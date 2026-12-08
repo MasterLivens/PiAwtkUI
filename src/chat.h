@@ -33,4 +33,8 @@ void chat_set_width(chat_view_t* cv, int32_t width);
 void chat_set_scale(float s);
 float chat_scale(void);
 
+/** 行被点击（展开/收起）后需要重排时回调应用主循环。 */
+typedef void (*chat_dirty_hook_t)(void);
+void chat_set_dirty_hook(chat_dirty_hook_t hook);
+
 #endif /*PIGUI_CHAT_H*/

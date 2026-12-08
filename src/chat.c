@@ -52,13 +52,24 @@ static bool_t row_expandable(item_t* it) {
   return it->type == IT_TOOL || it->type == IT_THINKING;
 }
 
+static chat_dirty_hook_t s_dirty_hook = NULL;
+
+void chat_set_dirty_hook(chat_dirty_hook_t hook) {
+  s_dirty_hook = hook;
+}
+
+static void chat_notify_dirty(void) {
+  if (s_dirty_hook != NULL) s_dirty_hook();
+}
+
 static ret_t on_row_click(void* ctx, event_t* e) {
   item_t* it = (item_t*)ctx;
   (void)e;
-  if (it == NULL) return RET_OK;
+  if (it == NULL || !row_expandable(it)) return RET_OK;
   it->expanded = it->expanded ? FALSE : TRUE;
   it->dirty = TRUE;
-  return RET_OK;
+  chat_notify_dirty();
+  return RET_STOP;
 }
 
 static widget_t* add_label(widget_t* parent, const char* style, const char* text) {
@@ -145,10 +156,13 @@ static void code_text_keep_indent(const char* text, sb_t* out) {
 
 static widget_t* ensure_row(item_t* it, widget_t* parent) {
   if (it->row == NULL) {
-    it->row = view_create(parent, 0, 0, 10, 10);
+    /* 普通 view 不会发 EVT_CLICK（只有 button/list_item 这类控件会），
+     * 而行上需要点展开/收起，所以用 list_item（它只在按下未拖动时发 click）。 */
+    it->row = list_item_create(parent, 0, 0, 10, 10);
+    if (it->row == NULL) it->row = view_create(parent, 0, 0, 10, 10);
     if (it->row == NULL) return NULL;
     widget_use_style(it->row, row_style(it));
-    if (row_expandable(it)) widget_on(it->row, EVT_CLICK, on_row_click, it);
+    widget_on(it->row, EVT_CLICK, on_row_click, it);
     it->dirty = TRUE;
   }
   return it->row;
@@ -312,6 +326,8 @@ void chat_rebuild(chat_view_t* cv) {
   }
   chat_destroy_rows(cv->scroll);
   chat_layout(cv);
+  /* 重新载入（切会话）后滚到最新一条；否则旧的 yoffset 会把列表顶到空白区域 */
+  chat_scroll_to_bottom(cv);
 }
 
 void chat_set_width(chat_view_t* cv, int32_t width) {
@@ -392,7 +408,12 @@ void chat_layout(chat_view_t* cv) {
   scroll_view_set_virtual_h(cv->scroll, cv->total_h);
 
   if (cv->follow) chat_scroll_to_bottom(cv);
+  log_debug("piGui: chat_layout n=%d total=%d h=%d yoff=%d\n", cv->tr->n, cv->total_h,
+            cv->scroll->h, (int32_t)SCROLL_VIEW(cv->scroll)->yoffset);
   if (changed) widget_invalidate_force(cv->scroll, NULL);
+  /* 行很多时仅靠上面的 invalidate 偶尔不重画，这里再强制刷一次 */
+  widget_invalidate_force(cv->scroll, NULL);
+  widget_invalidate(cv->scroll, NULL);
 }
 
 bool_t chat_at_bottom(chat_view_t* cv) {

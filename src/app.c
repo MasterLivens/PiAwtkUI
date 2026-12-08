@@ -62,6 +62,7 @@ typedef struct _model_entry {
 } model_entry_t;
 
 #define MAX_ATTACH 8
+#define MAX_LOAD_ITEMS 120
 typedef struct _attach {
   char* path;
   bool_t is_image;
@@ -813,11 +814,26 @@ static void on_message_end(cJSON* rec) {
 
 static void load_messages(cJSON* messages) {
   cJSON* msg = NULL;
+  int32_t total = 0;
+  int32_t skip = 0;
+  int32_t seen = 0;
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
   if (!cJSON_IsArray(messages)) return;
+  /* 几百条的老会话全部渲染会卡，也会把列表顶得很深；先只取最近 N 条 */
+  total = cJSON_GetArraySize(messages);
+  skip = total > MAX_LOAD_ITEMS ? (total - MAX_LOAD_ITEMS) : 0;
+  if (skip > 0) {
+    item_t* it = tr_append(&(a.tr), IT_SYSTEM, NULL);
+    if (it != NULL) {
+      sb_appendf(&(it->text), "（该会话共 %d 条消息，只加载最近 %d 条）", total, MAX_LOAD_ITEMS);
+      it->settled = TRUE;
+    }
+  }
   cJSON_ArrayForEach(msg, messages) {
-    const char* role = jstr(msg, "role");
+    const char* role;
+    if (seen++ < skip) continue;
+    role = jstr(msg, "role");
     if (role == NULL) continue;
     if (tk_str_eq(role, "user")) {
       item_t* it = tr_append(&(a.tr), IT_USER, NULL);
@@ -1498,7 +1514,8 @@ static ret_t on_session_row_click(void* ctx, event_t* e) {
 
 static void sidebar_add_row(widget_t* sv, int32_t* y, const char* style, const char* text,
                             int32_t x, int32_t w, int32_t h, event_func_t on_click, void* ctx) {
-  widget_t* row = view_create(sv, x, *y, w, h);
+  /* 普通 view 不发 EVT_CLICK；用 list_item 才能点（且拖动滚动不会误触） */
+  widget_t* row = list_item_create(sv, x, *y, w, h);
   widget_t* lb = label_create(row, 4, 0, w - 8, h);
   widget_set_name(row, "srow");
   widget_use_style(row, "default");
@@ -1545,7 +1562,7 @@ static void refresh_sidebar_now(void) {
       format_relative_time(s->mtime_ms, when, sizeof(when));
       tk_snprintf(label, sizeof(label), "%s", title);
       {
-        widget_t* row = view_create(sv, 18, y, sv->w - 20, SIDEBAR_ROW_H);
+        widget_t* row = list_item_create(sv, 18, y, sv->w - 20, SIDEBAR_ROW_H);
         widget_t* lb = label_create(row, 2, 0, sv->w - 20 - 76, SIDEBAR_ROW_H);
         widget_t* lb2 = label_create(row, sv->w - 20 - 70, 0, 66, SIDEBAR_ROW_H);
         widget_set_name(row, "srow");
@@ -2472,33 +2489,47 @@ static void prepare_theme(void) {
 static int32_t s_test_click = -1;
 
 static ret_t click_test_cb(void* ctx, const void* data) {
+  widget_t* w = (widget_t*)data;
   int32_t* idx = (int32_t*)ctx;
-  int32_t i, j;
-  (void)data;
-  /* 直接走 open_session（点击处理里做的事），验证打开历史会话链路 */
-  for (i = 0; i < a.catalog.n; i++) {
-    project_t* p = a.catalog.v[i];
-    if (p->collapsed) continue;
-    for (j = 0; j < p->n; j++) {
-      if (*idx <= 0) {
-        log_debug("piGui: 测试打开第 %d 个会话\n", *idx);
-        open_session(p->items[j]);
-        return RET_STOP;
-      }
-      (*idx)--;
+  (void)w;
+  if (w->name != NULL && tk_str_eq(w->name, "srow")) {
+    if (*idx <= 0) {
+      /* 呯真点击：向行控件发按下/抬起，list_item 会在“按下且未拖动”时发 EVT_CLICK */
+      pointer_event_t pe;
+      log_debug("piGui: 测试点击 srow\n");
+      pointer_event_init(&pe, EVT_POINTER_DOWN, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      pointer_event_init(&pe, EVT_POINTER_UP, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      return RET_STOP;
     }
+    (*idx)--;
   }
   return RET_OK;
 }
 
 static ret_t click_test_timer(const timer_info_t* timer) {
-  if (s_test_click >= 0) {
+  if (s_test_click >= 0 && a.sv_sessions != NULL) {
     int32_t idx = s_test_click;
-    click_test_cb(&idx, NULL);
+    widget_foreach(a.sv_sessions, click_test_cb, &idx);
     s_test_click = -1;
   }
   (void)timer;
   return RET_REMOVE;
+}
+
+static void app_mark_chat_dirty_hook(void) {
+  mark_chat_dirty();
+}
+
+static ret_t on_jump_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  a.chat.follow = TRUE;
+  chat_scroll_to_bottom(&(a.chat));
+  return RET_STOP;
 }
 
 ret_t app_open(int argc, char* argv[]) {
@@ -2540,6 +2571,7 @@ ret_t app_open(int argc, char* argv[]) {
   relayout_window();
   disable_im_recursive(a.win);
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
+  chat_set_dirty_hook(app_mark_chat_dirty_hook);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 
   widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
@@ -2554,6 +2586,7 @@ ret_t app_open(int argc, char* argv[]) {
   if (a.cb_model != NULL) widget_on(a.cb_model, EVT_CLICK, on_btn_model, NULL);
   if (a.cb_thinking != NULL) widget_on(a.cb_thinking, EVT_CLICK, on_btn_thinking, NULL);
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_SCROLL, on_chat_scroll, NULL);
+  if (s_lbJump != NULL) widget_on(s_lbJump, EVT_POINTER_DOWN, on_jump_click, NULL);
   {
     widget_t* b = widget_lookup(a.win, "btn_new", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_new, NULL);
