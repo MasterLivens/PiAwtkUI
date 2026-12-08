@@ -79,6 +79,7 @@ add_executable(pigui
   src/sessions.c
   src/util.c
   src/fonts.c
+  src/style_scale.c
   src/coloremoji.c
   third_party/md4c/src/md4c.c
   "${JSON_SRC}")
