@@ -2399,7 +2399,7 @@ static void scale_init(void) {
   if (s <= 0) {
     /* 没设环境/配置时：取系统 DPI；屏幕普遍偏大，给个不低于 1.25 的默认 */
     s = os_dpi_scale();
-    if (s < 1.25f) s = 1.25f;
+    if (s < 1.35f) s = 1.35f;
   }
   if (s < 0.8f) s = 0.8f;
   if (s > 4.0f) s = 4.0f;

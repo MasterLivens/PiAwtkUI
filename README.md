@@ -59,6 +59,18 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
 pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互相干扰。
 验收请用别的项目目录，例如 `./pigui.exe D:/Work/piGui_scratch --send "..."`。
 
+## 字体（默认用系统「微软雅黑」）
+
+- AWTK 用 **stb_truetype** 光栅化字体（`FONT_LOADER = stb`）：**只有灰度 AA，没有 ClearType/hinting**，
+  所以小字号必然发虚；解决办法是**用大字号的系统字体**。
+- 默认字体 = Windows 系统 UI 字体「微软雅黑」。系统的 `msyh.ttc` 是 **字体集合**，stb_truetype 不认，
+  所以用 `tools/ttc2ttf.py` 抽出第 0 个 face 存成单个 TTF：
+  `python tools/ttc2ttf.py C:/Windows/Fonts/msyh.ttc res/assets/default/raw/fonts/default.ttf 0`
+- 等宽字体 = 系统 Consolas（`fonts/mono.ttf`，同样直接取自 `C:/Windows/Fonts/consolli.ttf`）。
+- 想换成等线/黑体/华文字体：换掉 `fonts/default.ttf` 即可（必须是单个 ttf；`simsun.ttc` 这种集合要先抽）。
+- AWTK 的 `font_size` 只有像素（没有 point），`system_info_set_font_scale()` 会算出小数尺寸反而更虚，
+  所以本项目用**整数主题缩放**：`styles/default.xml` 里的字号/间距按比例重写生成 `pis<N>` 主题。
+
 ## 字号缩放（AWTK 没有 point/DPI）
 
 - **AWTK 的 `font_size` 只有像素**（nanovg 按 px 加载 TTF），没有 point/pt，也没有内建 DPI 缩放。
@@ -66,7 +78,7 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   - 启动时把 `res/assets/default/raw/styles/default.xml` 里的 `font_size / line_gap / spacer / margin* / bar_size / *_offset`
     按比例重写，生成一份主题 `res/assets/pis<N>/raw/styles/default.xml`（例：1.25 → `pis125`），然后 `assets_managers_set_theme("pis125")`。
   - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天内边距 `chat.c` 的 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
-- 缩放比例优先级：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 系统 DPI（`dpi/96`，不低于 **1.25**）。
+- 缩放比例优先级：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 系统 DPI（`dpi/96`，不低于 **1.35**）。
 - 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 跟随系统；会写进 `scale.txt`，**重启后生效**（当前未做运行时换主题）。
 
 ## 打开历史会话
