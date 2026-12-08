@@ -70,22 +70,22 @@
   </style>
   <style name="t_md">
     <normal text_color="#D8D8D8" font_name="default" font_size="18" text_align_h="left"
-            text_align_v="top" line_gap="4"/>
+            text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_head">
-    <normal text_color="#F2F2F2" font_name="default" font_size="19" text_align_h="left"
-            text_align_v="top" line_gap="4"/>
+    <normal text_color="#F5F5F5" font_name="default_bold" font_size="20" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_user">
     <normal text_color="#EDEDED" font_name="default" font_size="18" text_align_h="left"
-            text_align_v="top" line_gap="4"/>
+            text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_code">
     <normal text_color="#DCDCDC" font_name="mono" font_size="16" text_align_h="left"
-            text_align_v="top" line_gap="2"/>
+            text_align_v="top" line_gap="4"/>
   </style>
 
   <!-- 保留样式名：字体回退已由运行时“回退链”逐字做（mono/default 都是链），

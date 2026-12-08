@@ -54,6 +54,7 @@ static void scale_reset(void);
 static void scale_init(void);
 static void scale_compute(void);
 static void scale_apply(void);
+static ret_t on_scroll_view_wheel(void* ctx, event_t* e);
 static ret_t dpi_timer(const timer_info_t* info);
 static void prepare_theme(void);
 static char* make_scaled_style_xml(void);
@@ -2034,6 +2035,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
         sb_appendf(&s, "字体（运行时从系统目录读，不打包微软字体；逐码点回退）\n"
                        "  正文：%s\n"
                        "  等宽：%s%s%s\n"
+                       "  粗体：%s\n"
                        "  符号：%s\n"
                        "  黑白 emoji：%s\n"
                        "  彩色 emoji：%s\n",
@@ -2041,6 +2043,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
                    fi->mono_file[0] != '\0' ? fi->mono_file : "内置 default_full",
                    fi->mono_cjk_file[0] != '\0' ? " + " : "",
                    fi->mono_cjk_file[0] != '\0' ? fi->mono_cjk_file : "",
+                   fi->bold_file[0] != '\0' ? fi->bold_file : "（系统没有 Bold face，标题不加粗）",
                    fi->sym_file[0] != '\0' ? fi->sym_file : "-",
                    fi->emoji_file[0] != '\0' ? fi->emoji_file : "-",
                    ce_ready() ? ce_file() : "（无）");

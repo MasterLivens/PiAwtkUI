@@ -472,6 +472,17 @@ static const char* s_sym_candidates[] = {
 };
 
 /* 再找“补缺”字体用的候选（本机 Noto Sans SC 就有雅黑缺的 ✓） */
+/* 真·粗体 face（标题 / **强调** 用）。找不到就用普通链，视觉上没有粗体但不缺字。 */
+static const char* s_bold_candidates[] = {
+  "msyhbd.ttc", "msyhbd.ttf", "NotoSansSC-Bold.otf", "NotoSansSC-Bold.ttf",
+  "SourceHanSansSC-Bold.otf", "Dengb.ttf", "PingFangSC-Semibold.otf", "simhei.ttf",
+};
+static const char* s_bold_mono_candidates[] = {
+  "consolab.ttf", "CascadiaCode-Bold.ttf", "Cascadia-Bold.ttf", "DejaVuSansMono-Bold.ttf",
+  "UbuntuMono-B.ttf", "IBMPlexMono-Bold.ttf", "Cousine-Bold.ttf",
+};
+static const char s_probe_bold_mono[] = "ABCDEFabcdef0123456789(){}[]|/\+-=<>!?_%$#&*,";
+
 static const char* s_more_candidates[] = {
   "NotoSansSC-VF.ttf", "NotoSerifSC-VF.ttf", "NotoSansCJK-Regular.ttc", "Deng.ttf", "simhei.ttf",
   "simkai.ttf", "msyh.ttc", "segoeui.ttf", "Trebuc.ttf", "Code2000.TTF",
@@ -841,7 +852,7 @@ static font_t* load_font_file(const char* name, const char* path, uint32_t face)
  * （用我们自己解析的 cmap 覆盖表判断，避免命中 .notdef 的方框）。
  * 于是“一行里混排 中文(雅黑) + ASCII(Consolas) + 符号(宋体/Seg UI Symbol)”都正常。
  */
-#define FB_MAX 10
+#define FB_MAX 14
 
 typedef struct _fb_font_t {
   font_t base;
@@ -876,6 +887,7 @@ static bool_t fb_member_covers(fb_font_t* fb, int32_t i, uint32_t cp) {
 
 /* 第一个能画这个码点的成员下标；-1 = 都没有 */
 static int32_t fb_find(fb_font_t* fb, uint32_t cp) {
+  if (cp < 0x20 || cp == 0x7f) return -1; /* 控制字符：换行/制表之类，别让字体用 .notdef 画个框 */
   int32_t i = 0;
   for (i = 0; i < fb->n; i++) {
     if (fb->members[i] == NULL) continue;
@@ -1093,12 +1105,12 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
       glyphs_deinit(&(r->g));
     } else {
       /* 链上没人能画：留个空位（给个 advance，别让后面的字挤到一起） */
-      int16_t adv = (int16_t)(font_size / 2);
       uint32_t c = 0;
       while (c < r->str_len && gi < total) {
         uint32_t used = 1;
         glyph_t* dst = glyphs->glyphs + gi;
-        fb_next_cp(str + r->str_off, r->str_len, c, &used);
+        uint32_t cp = fb_next_cp(str + r->str_off, r->str_len, c, &used);
+        int16_t adv = (cp < 0x20 || cp == 0x7f) ? (int16_t)0 : (int16_t)(font_size / 2);
         memset(dst, 0, sizeof(glyph_t));
         dst->chr = (uint16_t)(uint16_t)str[r->str_off + c];
         dst->x = 0;
@@ -1178,6 +1190,29 @@ static font_t* fb_install(const char* name, font_t** members, font_cov_t** covs,
   return &(fb->base);
 }
 
+/* 在已有链前面加一张 face 做成新链（成员共用，不重复释放）：粗体链就是这么来的 */
+static font_t* fb_chain_with_head(const char* name, font_t* head, font_cov_t* hcov, font_t* base) {
+  font_t* m[FB_MAX];
+  font_cov_t* c[FB_MAX];
+  int32_t n = 0;
+  int32_t i = 0;
+  if (head == NULL && base == NULL) return NULL;
+  if (head != NULL) {
+    m[n] = head;
+    c[n] = hcov;
+    n++;
+  }
+  if (base != NULL) {
+    fb_font_t* fb = (fb_font_t*)base;
+    for (i = 0; i < fb->n && n < FB_MAX; i++) {
+      m[n] = fb->members[i];
+      c[n] = fb->covs[i];
+      n++;
+    }
+  }
+  return fb_install(name, m, c, n);
+}
+
 static void fb_debug_report(void);
 
 const fonts_info_t* fonts_install(const char* res_root) {
@@ -1192,6 +1227,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
   font_t* mono = NULL;
   font_t* mono_cjk = NULL;
   font_t* sym = NULL;
+  font_t* chain_def = NULL;
+  font_t* chain_mono = NULL;
   int32_t text_total = cp_count(s_probe_text);
   int64_t t0 = now_ms();
   bool_t no_chain = env_get("PIGUI_NO_FALLBACK") != NULL;
@@ -1478,7 +1515,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
         c[n] = g_cov_emoji;
         n++;
       }
-      if (fb_install("default", m, c, n) == NULL) {
+      chain_def = fb_install("default", m, c, n);
+      if (chain_def == NULL) {
         font_manager_add_font(font_manager(), ui);
         log_warn("piGui: 正文回退链创建失败，只用正文字体\n");
       }
@@ -1509,9 +1547,58 @@ const fonts_info_t* fonts_install(const char* res_root) {
         c[n] = g_cov_emoji;
         n++;
       }
-      if (fb_install("mono", m, c, n) == NULL) {
+      chain_mono = fb_install("mono", m, c, n);
+      if (chain_mono == NULL) {
         log_warn("piGui: 代码回退链创建失败\n");
       }
+    }
+
+    /* 粗体链：前面挂真 Bold face（雅黑粗体 / Consolas Bold…），后面接同一条链的全部成员，
+     * 所以粗体里出现没粗体版的字形（emoji、生僻符号）也不会缺字。
+     * 一张 Bold face 都找不到时，链内容和普通链一样 —— 样式里照旧写 default_bold，不会画不出。 */
+    {
+      char bpath[MAX_PATH + 1] = {0};
+      char mbpath[MAX_PATH + 1] = {0};
+      font_t* bui = NULL;
+      font_t* bmono = NULL;
+      font_cov_t* bcov = NULL;
+      font_cov_t* bmcov = NULL;
+      int32_t total = cp_count(s_probe_text);
+      int32_t total_m = cp_count(s_probe_bold_mono);
+      int32_t best =
+          pick_best(s_bold_candidates, (uint32_t)(sizeof(s_bold_candidates) / sizeof(s_bold_candidates[0])),
+                    s_probe_text, FALSE, bpath, sizeof(bpath), 0);
+      /* 不用“全覆盖”：粗体 face 少几个生僻字形很正常，缺的交给链上后面的成员 */
+      if (best * 100 >= total * 95 && bpath[0] != '\0') {
+        bui = load_font_file("piBoldUi", bpath, 0);
+        bcov = bui != NULL ? font_cov_open(bpath) : NULL;
+      } else {
+        bpath[0] = '\0';
+        log_debug("piGui: 没找到正文的 Bold face（%d/%d），粗体只能不加粗\n", best, total);
+      }
+      best = pick_best(s_bold_mono_candidates,
+                       (uint32_t)(sizeof(s_bold_mono_candidates) / sizeof(s_bold_mono_candidates[0])),
+                       s_probe_bold_mono, TRUE, mbpath, sizeof(mbpath), 0);
+      if (best >= total_m && mbpath[0] != '\0') {
+        bmono = load_font_file("piBoldMono", mbpath, 0);
+        bmcov = bmono != NULL ? font_cov_open(mbpath) : NULL;
+      } else {
+        mbpath[0] = '\0';
+      }
+      if (fb_chain_with_head("default_bold", bui, bcov, chain_def) == NULL && chain_def != NULL) {
+        fb_chain_with_head("default_bold", NULL, NULL, chain_def);
+      }
+      if (fb_chain_with_head("mono_bold", bmono, bmcov, chain_mono != NULL ? chain_mono : chain_def) ==
+          NULL &&
+          chain_def != NULL) {
+        fb_chain_with_head("mono_bold", NULL, NULL, chain_def);
+      }
+      tk_strncpy(g_info.bold_name, "default_bold", sizeof(g_info.bold_name) - 1);
+      tk_strncpy(g_info.bold_mono_name, "mono_bold", sizeof(g_info.bold_mono_name) - 1);
+      tk_strncpy(g_info.bold_file, bui != NULL ? bpath : "", MAX_PATH);
+      tk_strncpy(g_info.bold_mono_file, bmono != NULL ? mbpath : "", MAX_PATH);
+      g_info.has_bold = bui != NULL;
+      if (bui != NULL) log_warn("piGui: 粗体字体 %s\n", bpath);
     }
     tk_strncpy(g_info.ui_name, "default", sizeof(g_info.ui_name) - 1);
     tk_strncpy(g_info.mono_name, "mono", sizeof(g_info.mono_name) - 1);
