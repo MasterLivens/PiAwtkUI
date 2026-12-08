@@ -24,12 +24,8 @@
 
 ```sh
 git submodule update --init --depth 1        # 拉 AWTK（https://github.com/MasterLivens/awtk）
-
-# AWTK 子模块的本地补丁（CMake 开关 + 彩色字模绘制），已存在就跳过
-for p in awtk-cmake-font-shaping awtk-rgba-glyph; do
-  git -C third_party/awtk apply --check third_party/$p.patch && \
-    git -C third_party/awtk apply third_party/$p.patch
-done
+# 子模块锁定在 bbdf16c，已经包含我们的改动（CMake 字体/排版开关 + 外部 FreeType + RGBA 字模绘制），
+# 不需要再打补丁。改动已推到 MasterLivens/awtk 的 master。
 
 # 新版 FreeType：只要轮廓光栅 + COLRv0/CPAL，外部依赖全关，编成静态库
 git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git third_party/freetype
@@ -77,7 +73,7 @@ cmake --build build_ft
   正文链 `default`、代码链 `mono` 各挂多张 face，按 `cmap` 覆盖**逐码点**挑 face（`src/fonts.c`）。
 - 彩色 emoji：`res/assets/default/raw/fonts/twemoji.ttf`（Twemoji Mozilla，**COLRv0 + CPAL**，约 1.4MB）。
   `src/coloremoji.c` 用 FreeType 枚举图层 → 逐层 8bit 光栅 → 按 CPAL 颜色 over 合成 → 预乘 RGBA 字模
-  （`GLYPH_FMT_RGBA`）；AWTK 那半边由 `awtk-rgba-glyph.patch` 在 vgcanvas 里按贴图绘制。按 (码点, 字号) 缓存。
+  （`GLYPH_FMT_RGBA`）；AWTK 那半边在 `vgcanvas_nanovg_plus.inc` 里按贴图绘制（已在子模块里）。按 (码点, 字号) 缓存。
   它只接 emoji 码点，不会抢走 `✓ ★ ─ ①` 这类普通符号（黑白走微软雅黑/系统字体）。
 - Twemoji 图形版权 **CC-BY 4.0**（X Inc.），字体文件见 https://github.com/mozilla/twemoji-colr 。
 - 系统 `C:/Windows/Fonts/seguiemj.ttf` 的 COLRv1 是 Win11 26300 的早期草案，公开解析器读不出（CPAL/paint 偏移全是乱值），

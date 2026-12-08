@@ -4,6 +4,7 @@
  */
 #include "app.h"
 #include "chat.h"
+#include "coloremoji.h"
 #include "fonts.h"
 #include "model.h"
 #include "pi.h"
@@ -2021,9 +2022,31 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     sb_t s;
     sb_init(&s);
     sb_appendf(&s, "piGui · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n\n"
-                   "快捷键：\n  Enter 发送（运行中则转向）\n  Shift+Enter 换行\n  Esc 停止\n",
+                   "快捷键：\n  Enter 发送（运行中则转向）\n  Shift+Enter 换行\n  Esc 停止\n"
+                   "  Ctrl+= / Ctrl+- / Ctrl+0 缩放字号\n\n",
                sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
                pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi));
+    {
+      const fonts_info_t* fi = fonts_info();
+      if (fi != NULL) {
+        sb_appendf(&s, "字体（运行时从系统目录读，不打包微软字体；逐码点回退）\n"
+                       "  正文：%s\n"
+                       "  等宽：%s%s%s\n"
+                       "  符号：%s\n"
+                       "  黑白 emoji：%s\n"
+                       "  彩色 emoji：%s\n",
+                   fi->ui_file[0] != '\0' ? fi->ui_file : "内置 default",
+                   fi->mono_file[0] != '\0' ? fi->mono_file : "内置 default_full",
+                   fi->mono_cjk_file[0] != '\0' ? " + " : "",
+                   fi->mono_cjk_file[0] != '\0' ? fi->mono_cjk_file : "",
+                   fi->sym_file[0] != '\0' ? fi->sym_file : "-",
+                   fi->emoji_file[0] != '\0' ? fi->emoji_file : "-",
+                   ce_ready() ? ce_file() : "（无）");
+      }
+    }
+    sb_appendf(&s,
+               "\n彩色 emoji 图形：Twemoji © X Inc.，CC-BY 4.0（github.com/mozilla/twemoji-colr）\n"
+               "内置回退字体：AWTK default.ttf / default_full.ttf\n");
     if (w != NULL) widget_set_text_utf8(w, sb_str(&s));
     sb_free(&s);
     widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_close_dialog, NULL);
@@ -2705,6 +2728,12 @@ static ret_t click_test_cb(void* ctx, const void* data) {
   return RET_OK;
 }
 
+static ret_t about_test_timer(const timer_info_t* timer) {
+  (void)timer;
+  on_btn_about(NULL, NULL);
+  return RET_REMOVE;
+}
+
 static ret_t click_test_timer(const timer_info_t* timer) {
   if (s_test_click >= 0 && a.sv_sessions != NULL) {
     int32_t idx = s_test_click;
@@ -2840,6 +2869,14 @@ ret_t app_open(int argc, char* argv[]) {
   /* 轮询窗口 DPI：拖到另一块不同缩放的屏上时重算字号并重绘 */
   widget_add_timer(a.win, dpi_timer, 800);
   update_attach_ui();
+  {
+    /* 开发用：自动打开“关于”，看字体来源与署名行 */
+    char* s = env_get("PIGUI_ABOUT");
+    if (s != NULL) {
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, about_test_timer, 2500);
+    }
+  }
   {
     char* s = env_get("PIGUI_CLICK");
     if (s != NULL) {

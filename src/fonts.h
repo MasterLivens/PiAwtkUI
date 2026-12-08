@@ -33,6 +33,10 @@ typedef struct _fonts_info {
   char emoji_name[32];    /* emoji 字体名（"" 表示没找到 emoji 字体） */
   char color_name[32];    /* 彩色 emoji 字体名（"" 表示只有黑白 emoji） */
   char ui_file[MAX_PATH + 1];
+  char mono_file[MAX_PATH + 1];
+  char mono_cjk_file[MAX_PATH + 1];
+  char sym_file[MAX_PATH + 1];
+  char emoji_file[MAX_PATH + 1];
   bool_t ui_installed; /* TRUE = 用了系统字体（覆盖比内置的好） */
   int32_t ui_cov;
   int32_t ui_total;

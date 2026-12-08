@@ -1422,6 +1422,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
     if (best_gain >= 3 && best_path[0] != '\0') {
       emoji = load_font_file("piEmoji", best_path, 0);
       if (emoji != NULL) {
+        tk_strncpy(g_info.emoji_file, best_path, MAX_PATH);
         g_cov_emoji = font_cov_open(best_path);
         cov_add(g_cov_emoji);
         if (g_cov_emoji != NULL && n_union < FB_MAX) union_covs[n_union++] = g_cov_emoji;
@@ -1526,6 +1527,10 @@ const fonts_info_t* fonts_install(const char* res_root) {
   fb_debug_report();
   g_info.ui_cov = g_info.bundled_cov;
   g_info.ui_total = text_total;
+
+  tk_strncpy(g_info.mono_file, mono != NULL ? mono_path : "", MAX_PATH);
+  tk_strncpy(g_info.mono_cjk_file, mono_cjk != NULL ? monocjk_path : "", MAX_PATH);
+  tk_strncpy(g_info.sym_file, sym != NULL ? sym_path : "", MAX_PATH);
 
   log_debug("piGui: 字体就绪（用时 %lldms）正文=%s 等宽=%s 等宽CJK=%s 符号=%s emoji=%s 彩色=%s 回退=%s\n",
             (long long)(now_ms() - t0), ui != NULL ? ui_path : "-",
