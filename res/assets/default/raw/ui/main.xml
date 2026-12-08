@@ -16,7 +16,7 @@
     <edit name="filter" x="14" y="50" w="-28" h="34" state="default"
           text="" place_holder="过滤会话…" open_im_when_focused="false"/>
     <scroll_view name="sessions" x="0" y="94" w="100%" h="-122">
-      <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+      <scroll_bar_d name="scroll_bar" x="r" y="0" w="10" h="100%"/>
     </scroll_view>
     <label name="lb_side_foot" x="16" y="700" w="-32" h="20" style="foot" text=""/>
   </view>
@@ -31,7 +31,7 @@
     </view>
 
     <scroll_view name="chat" x="0" y="52" w="100%" h="-240">
-      <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+      <scroll_bar_d name="scroll_bar" x="r" y="0" w="10" h="100%"/>
     </scroll_view>
     <label name="lb_jump" x="900" y="480" w="150" h="30" style="t_meta" text="回到底部"
            visible="false" sensitive="true"/>

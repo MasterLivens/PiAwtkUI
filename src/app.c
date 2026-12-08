@@ -546,6 +546,8 @@ static void picker_show(const char* title, char** items, int32_t n, pick_kind_t 
   s_pick_dlg = dlg;
   s_pick_kind = kind;
   s_pick_sv = widget_lookup(dlg, "options", TRUE);
+  if (s_pick_sv != NULL)
+    widget_on(s_pick_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_pick_sv);
   s_pick_filter = widget_lookup(dlg, "filter", TRUE);
   copy_str(s_pick_ext_id, sizeof(s_pick_ext_id), ext_id);
   s_pick_items = items;
@@ -2090,10 +2092,110 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+#if 1 /* 只在 PIGUI_WHEEL_DEBUG=1 时才注册，留着方便查滚轮问题 */
+static ret_t on_wheel_debug(void* ctx, event_t* e) {
+  wheel_event_t* w = (wheel_event_t*)e;
+  log_debug("piGui: 滚轮事件 dy=%d x=%d y=%d target=%p\n", w->dy, (int)w->x, (int)w->y,
+            (void*)w->e.target);
+  return RET_OK;
+}
+
+static ret_t on_wheel_before_debug(void* ctx, event_t* e) {
+  wheel_event_t* w = (wheel_event_t*)e;
+  log_debug("piGui: 到达聊天滚动视图 dy=%d x=%d y=%d\n", w->dy, (int)w->x, (int)w->y);
+  return RET_OK;
+}
+
+static ret_t on_pointer_move_debug(void* ctx, event_t* e) {
+  pointer_event_t* p = (pointer_event_t*)e;
+  log_debug("piGui: 指针 x=%d y=%d\n", (int)p->x, (int)p->y);
+  return RET_OK;
+}
+#endif /* PIGUI_DEBUG_BUILD */
+
+/* 开发用：PIGUI_WHEEL=N 从 3s 起每 400ms 往窗口管理器注入一个滚轮事件（先上后下交替），
+ * 走的是和真实滚轮一样的路由（window_manager_dispatch_input_event），
+ * 用来验证 scroll_bar / 滚动视图那条链路，不依赖系统前台。 */
+static int32_t s_test_wheel_left = 0;
+static int32_t s_test_wheel_dir = -1;
+
+static ret_t wheel_test_timer(const timer_info_t* timer) {
+  wheel_event_t evt;
+  event_t* e;
+  int32_t cx = 0;
+  int32_t cy = 0;
+  (void)timer;
+  if (a.sv_chat != NULL) {
+    widget_t* p = a.sv_chat;
+    while (p != NULL && p != a.win) {
+      cx += p->x;
+      cy += p->y;
+      p = p->parent;
+    }
+    cx += a.sv_chat->w / 2;
+    cy += a.sv_chat->h / 2;
+  } else {
+    cx = 500;
+    cy = 300;
+  }
+  if (s_test_wheel_left <= 0) return RET_REMOVE;
+  s_test_wheel_left--;
+  /* PIGUI_WHEEL_DIR=1 才向下滚（默认向上，验证“看前面的历史”） */
+  {
+    char* d = env_get("PIGUI_WHEEL_DIR");
+    if (d != NULL) {
+      s_test_wheel_dir = atoi(d) > 0 ? 1 : -1;
+      TKMEM_FREE(d);
+    }
+  }
+  {
+    /* 先“动一下鼠标”：input_device_status 会把滚轮事件的 x/y 改成最后一次指针位置，
+     * 不先给指针事件的话滚轮会落到 (0,0) 那个控件上，测出来就是“滚轮没用”。 */
+    pointer_event_t pe;
+    event_t* p = pointer_event_init(&pe, EVT_POINTER_MOVE, a.win, cx, cy);
+    if (p != NULL) window_manager_dispatch_input_event(window_manager(), p);
+  }
+  e = wheel_event_init(&evt, EVT_WHEEL, window_manager(), s_test_wheel_dir * 120);
+  if (e == NULL) return RET_REMOVE;
+  evt.x = cx;
+  evt.y = cy;
+  log_debug("piGui: 注入滚轮 dy=%d x=%d y=%d\n", evt.dy, (int)evt.x, (int)evt.y);
+  window_manager_dispatch_input_event(window_manager(), e);
+  log_debug("piGui: 注入后 dy=%d x=%d y=%d yoff=%d virtual=%d\n", evt.dy, (int)evt.x, (int)evt.y, a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->yoffset,
+            a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h,
+            a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h);
+  return s_test_wheel_left > 0 ? RET_REPEAT : RET_REMOVE;
+}
+
+/* 滚轮兜底：AWTK 里滚轮是靠 scroll_bar 在父控件上注册的 EVT_WHEEL_BEFORE_CHILDREN 处理
+ * （scroll_bar_m 那个 mobile 变体压根没注册），实测某些情况下事件到了滚动视图也没滚。
+ * 这里自己接一层：scroll_bar 已经处理过会返回 RET_STOP，我们的处理器就不会被调到，
+ * 只有它没接住时才由我们滚，避免重复滚动。 */
+static ret_t on_scroll_view_wheel(void* ctx, event_t* e) {
+  wheel_event_t* w = (wheel_event_t*)e;
+  widget_t* sv = WIDGET(ctx);
+  int32_t step = tk_max(24, (int32_t)(90 * s_scale));
+  int32_t off = 0;
+  int32_t max_off = 0;
+  if (sv == NULL || w == NULL || w->dy == 0) return RET_OK;
+  if (w->ctrl || w->alt || w->shift) return RET_OK; /* 带修饰键留给别处用 */
+  max_off = tk_max(0, (int32_t)SCROLL_VIEW(sv)->virtual_h - sv->h);
+  if (max_off <= 0) return RET_OK;
+  off = (int32_t)SCROLL_VIEW(sv)->yoffset;
+  off += (w->dy > 0 ? -step : step);
+  off = tk_max(0, tk_min(off, max_off));
+  if (off == (int32_t)SCROLL_VIEW(sv)->yoffset) return RET_STOP; /* 到头了，别再冒泡 */
+  log_debug("piGui: 滚轮兜底 dy=%d -> yoff=%d/%d\n", w->dy, off, max_off);
+  scroll_view_set_offset(sv, 0, off);
+  return RET_STOP;
+}
+
 static ret_t on_chat_scroll(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
   a.chat.follow = chat_at_bottom(&(a.chat));
+  log_debug("piGui: 滚动 yoff=%d total=%d follow=%d\n", (int32_t)SCROLL_VIEW(a.sv_chat)->yoffset,
+            a.chat.total_h, (int)a.chat.follow);
   return RET_OK;
 }
 
@@ -2891,6 +2993,28 @@ ret_t app_open(int argc, char* argv[]) {
   if (a.cb_model != NULL) widget_on(a.cb_model, EVT_CLICK, on_btn_model, NULL);
   if (a.cb_thinking != NULL) widget_on(a.cb_thinking, EVT_CLICK, on_btn_thinking, NULL);
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_SCROLL, on_chat_scroll, NULL);
+  if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, a.sv_chat);
+  if (a.sv_sessions != NULL)
+    widget_on(a.sv_sessions, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, a.sv_sessions);
+  {
+    char* s = env_get("PIGUI_WHEEL");
+    if (s != NULL) {
+      s_test_wheel_left = tk_max(1, atoi(s));
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, wheel_test_timer, 3000);
+    }
+  }
+  if (env_get("PIGUI_WHEEL_DEBUG") != NULL) {
+    widget_on(window_manager(), EVT_WHEEL, on_wheel_debug, NULL);
+    widget_on(window_manager(), EVT_POINTER_MOVE, on_pointer_move_debug, NULL);
+    if (a.sv_chat != NULL) {
+      widget_t* bar = widget_lookup(a.sv_chat, "scroll_bar", FALSE);
+      widget_on(a.sv_chat, EVT_WHEEL_BEFORE_CHILDREN, on_wheel_before_debug, NULL);
+      log_debug("piGui: 聊天滚动条 type=%s enable=%d sensitive=%d\n",
+                bar == NULL ? "(无)" : widget_get_type(bar), bar == NULL ? -1 : (int)bar->enable,
+                bar == NULL ? -1 : (int)bar->sensitive);
+    }
+  }
   if (s_lbJump != NULL) widget_on(s_lbJump, EVT_POINTER_DOWN, on_jump_click, NULL);
   {
     widget_t* b = widget_lookup(a.win, "btn_new", TRUE);

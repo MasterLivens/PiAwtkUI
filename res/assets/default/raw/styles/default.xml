@@ -266,6 +266,14 @@
   </style>
 </scroll_view>
 
+<scroll_bar_d>
+  <style name="default">
+    <normal bg_color="#3E3E3E"/>
+    <over bg_color="#585858"/>
+    <pressed bg_color="#6A6A6A"/>
+  </style>
+</scroll_bar_d>
+
 <scroll_bar_m>
   <style name="default">
     <normal bg_color="#4A4A4A"/>
