@@ -45,6 +45,8 @@ static void update_attach_ui(void);
 static void attach_add(const char* path);
 static widget_t* open_dialog(const char* name);
 static void refresh_sidebar_now(void);
+#define path_same(a, b) sessions_path_same((a), (b))
+static void catalog_rescan(void);
 static void update_side_foot(void);
 static void update_header(void);
 
@@ -929,10 +931,323 @@ static void load_earlier(void) {
 
 static void show_ext_ui(cJSON* rec);
 
-static void on_record(void* ctx, cJSON* rec) {
+/* ------------------------------------------------------------ 多进程：后台会话继续跑
+ * 一个会话 = 一个 pi 进程。点别的会话**不打断**正在跑的那轮：
+ *   · 目标会话已经有进程 → 直接切过去看它（那边继续跑）
+ *   · 前台进程闲着       → 复用前台进程发 switch_session（没在跑，谈不上打断）
+ *   · 前台进程正忙       → 把它转后台，给目标会话另起一个进程（--session 绑定）
+ * 同一会话里上一轮没结束就发提示词 → 用 follow_up 排队（pi 会在当前轮结束后开始这一轮），
+ * 不再用 steer 插话，也不再靠 switch_session。
+ * 进程上限 WORKER_MAX；满了先收空闲的后台进程，正在跑的不收。 */
+#define WORKER_MAX 4
+
+typedef struct _worker {
+  pi_t* pi;
+  char* cwd;
+  char* session_path; /* 这个进程绑定的会话文件（get_state 会校准） */
+  bool_t fg;          /* 前台：界面显示它的转录 */
+  bool_t streaming;   /* 它那一轮还没结束 */
+} worker_t;
+
+static worker_t s_wk[WORKER_MAX];
+static int32_t s_wk_n = 0; /* 高位水位，槽位回收后置空不搬动 */
+
+static void on_record(void* ctx, cJSON* rec);
+
+static worker_t* fg_worker(void) {
+  int32_t i;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].pi != NULL && s_wk[i].fg) return s_wk + i;
+  }
+  return NULL;
+}
+
+static worker_t* worker_find(const char* session_path) {
+  int32_t i;
+  if (session_path == NULL) return NULL;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].pi != NULL && path_same(s_wk[i].session_path, session_path)) return s_wk + i;
+  }
+  return NULL;
+}
+
+/* 侧栏/状态栏用：后台里有几个还在跑 */
+static int32_t bg_running(void) {
+  int32_t i, n = 0;
+  for (i = 0; i < s_wk_n; i++) {
+    if (!s_wk[i].fg && s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) && s_wk[i].streaming) n++;
+  }
+  return n;
+}
+
+/* 这个会话在后台跑着呢（点它不该打断） */
+static bool_t worker_busy_session(const char* path) {
+  worker_t* w = worker_find(path);
+  return (w != NULL && pi_is_alive(w->pi) && w->streaming) ? TRUE : FALSE;
+}
+
+/* 直接改某个进程的绑定会话（复用进程 switch_session 之后要用） */
+static void worker_set_session_here(worker_t* w, const char* path) {
+  if (w == NULL) return;
+  TKMEM_FREE(w->session_path);
+  w->session_path = path == NULL ? NULL : xstrdup(path);
+  a.sidebar_dirty = TRUE;
+}
+
+/* 目录里有没有这个会话文件；found 带出条目（标题可能为空：刚建的会话
+   第一条消息还没落盘，要等下一次扫描才有标题） */
+static bool_t catalog_find_session(const char* path, session_info_t** found) {
+  int32_t i, j;
+  if (path == NULL) return FALSE;
+  if (found != NULL) *found = NULL;
+  for (i = 0; i < a.catalog.n; i++) {
+    project_t* pr = a.catalog.v[i];
+    for (j = 0; j < pr->n; j++) {
+      if (pr->items[j] != NULL && path_same(pr->items[j]->path, path)) {
+        if (found != NULL) *found = pr->items[j];
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
+/* pi 刚新建的会话文件在磁盘扫描里还没有 → 侧栏里看不到也就点不回去，补扫一次 */
+static uint64_t s_enscan_at = 0;
+static uint64_t s_encheck_at = 0;
+
+static void catalog_ensure_session(const char* path) {
+  uint64_t now = get_time_ms64();
+  session_info_t* got = NULL;
+  bool_t have = catalog_find_session(path, &got);
+  bool_t need_title = have && (got == NULL || got->title == NULL || got->title[0] == '\0');
+  if (path == NULL || (have && !need_title)) return;
+  if (need_title && !a.streaming && bg_running() == 0) return; /* 没在跑就别一直扫盘 */
+  if (now < s_encheck_at) return; /* 检查也限流：一秒最多一次 */
+  s_encheck_at = now + 1000;
+  if (now < s_enscan_at) return; /* 全量扫描不便宜，最多 3 秒补一次 */
+  s_enscan_at = now + 3000;
+  log_debug("piGui: 侧栏里这个会话还不对（没有行/没标题），重新扫描目录\n");
+  catalog_rescan();
+}
+
+/* 界面状态变了就同步回前台进程（会话文件、跑没跑） */
+static void worker_fg_sync(void) {
+  worker_t* w = fg_worker();
+  if (w == NULL) return;
+  w->streaming = a.streaming;
+  if ((a.session_path == NULL && w->session_path != NULL) ||
+      (a.session_path != NULL && w->session_path == NULL) ||
+      (a.session_path != NULL && w->session_path != NULL && !tk_str_eq(a.session_path, w->session_path))) {
+    TKMEM_FREE(w->session_path);
+    w->session_path = a.session_path == NULL ? NULL : xstrdup(a.session_path);
+    a.sidebar_dirty = TRUE; /* 侧栏「当前/运行中」标记要重画 */
+  }
+}
+
+/* 关掉一个进程。槽位就地清空（不搬动）：pi_start 里存的回调 ctx 是指向本数组的指针，
+ * 搬动会让那个指针悬空。 */
+static void worker_close(worker_t* w) {
+  if (w == NULL) return;
+  if (w->fg) {
+    w->fg = FALSE;
+    if (a.pi == w->pi) a.pi = NULL;
+  }
+  if (w->pi != NULL) {
+    pi_stop(w->pi);
+    pi_destroy(w->pi);
+    w->pi = NULL;
+  }
+  TKMEM_FREE(w->cwd);
+  TKMEM_FREE(w->session_path);
+  w->cwd = NULL;
+  w->session_path = NULL;
+  w->streaming = FALSE;
+}
+
+static int32_t worker_alive_count(void) {
+  int32_t i, n = 0;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi)) n++;
+  }
+  return n;
+}
+
+/* 腾一个槽出来：先捡空槽；没有就收掉一个空闲的后台进程（正在跑的不收），再没有就失败 */
+static worker_t* worker_slot(const char* cwd, const char* session_path) {
+  int32_t i;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].pi == NULL) break;
+  }
+  if (i >= s_wk_n && s_wk_n < WORKER_MAX) i = s_wk_n++;
+  if (i >= s_wk_n) {
+    /* 满了：回收一个后台进程。正在跑的一个都不能关（那就是打断用户说的"别打断"），
+       空闲的（哪怕进程还活着）关掉不丢任何东西 */
+    int32_t j;
+    for (j = 0; j < s_wk_n; j++) {
+      if (s_wk[j].fg || s_wk[j].pi == NULL) continue;
+      if (s_wk[j].streaming) continue;
+      log_debug("piGui: 进程位满了，回收空闲的后台会话 %s\n",
+                s_wk[j].session_path == NULL ? "?" : dir_basename(s_wk[j].session_path));
+      worker_close(s_wk + j);
+      break;
+    }
+    for (i = 0; i < s_wk_n; i++) {
+      if (s_wk[i].pi == NULL) break;
+    }
+  }
+  if (i >= s_wk_n) return NULL;
+  {
+    worker_t* w = s_wk + i;
+    w->pi = pi_create();
+    w->cwd = cwd == NULL ? NULL : xstrdup(cwd);
+    w->session_path = session_path == NULL ? NULL : xstrdup(session_path);
+    w->fg = FALSE;
+    w->streaming = FALSE;
+    return w;
+  }
+}
+
+/* 起进程：绑会话文件用 --session，这样不用发 switch_session（也就不会打断别的会话） */
+static bool_t worker_launch(worker_t* w, char** err) {
+  char* args = NULL;
+  bool_t ok;
+  if (w == NULL || w->pi == NULL) return FALSE;
+  if (w->session_path != NULL) args = xstrdupf("--session \"%s\"", w->session_path);
+  ok = pi_start(w->pi, w->cwd, args, on_record, w, err);
+  TKMEM_FREE(args);
+  if (ok) {
+    TKMEM_FREE(a.cwd);
+    a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
+  }
+  return ok;
+}
+
+/* 后台会话的显示名：优先用侧栏目录里的标题，没有就用会话文件名 */
+static const char* bg_session_label(worker_t* w) {
+  session_info_t* got = NULL;
+  static char buf[160];
+  if (w == NULL) return "?";
+  if (catalog_find_session(w->session_path, &got) && got != NULL && got->title != NULL &&
+      got->title[0] != '\0') {
+    one_line(buf, sizeof(buf), got->title);
+    return buf;
+  }
+  if (w->session_path == NULL) return "新会话";
+  tk_strncpy(buf, dir_basename(w->session_path), sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  return buf;
+}
+
+/* 后台进程的记录：只更新它自己的运行状态，界面（转录是前台的）一概不动 */
+/* 扩展弹窗（confirm/input/…）必须应答回"提问的那个进程"，不然后台那一轮会一直等 */
+static pi_t* s_ui_pi = NULL;
+
+static void on_record_bg(worker_t* w, cJSON* rec) {
   const char* type = jstr(rec, "type");
-  (void)ctx;
   if (type == NULL) return;
+  log_debug("piGui: 后台记录 %s 会话=%s\n", type,
+            w->session_path == NULL ? "?" : dir_basename(w->session_path));
+  if (tk_str_eq(type, "extension_ui_request")) {
+    cJSON* t = cJSON_GetObjectItemCaseSensitive(rec, "title");
+    char buf[320];
+    tk_snprintf(buf, sizeof(buf), "（后台会话 %s）%s", w->session_path == NULL ? "?" : dir_basename(w->session_path),
+                (t != NULL && cJSON_IsString(t)) ? t->valuestring : "扩展请求");
+    if (t != NULL) cJSON_DeleteItemFromObjectCaseSensitive(rec, "title");
+    cJSON_AddStringToObject(rec, "title", buf);
+    s_ui_pi = w->pi;
+    show_ext_ui(rec);
+    return;
+  }
+  if (tk_str_eq(type, "agent_start")) {
+    w->streaming = TRUE;
+  } else if (tk_str_eq(type, "agent_settled")) {
+    if (w->streaming) {
+      char tip[300];
+      tk_snprintf(tip, sizeof(tip), "后台会话跑完了：%s", bg_session_label(w));
+      dialog_toast(tip, 3000);
+    }
+    w->streaming = FALSE;
+  } else if (tk_str_eq(type, "__process_exit")) {
+    if (w->streaming) {
+      char tip[300];
+      tk_snprintf(tip, sizeof(tip), "后台会话的进程退出了：%s", bg_session_label(w));
+      dialog_toast(tip, 3000);
+    }
+    w->streaming = FALSE;
+    log_debug("piGui: 后台 pi 退出 会话=%s\n", w->session_path == NULL ? "?" : w->session_path);
+  } else if (tk_str_eq(type, "response")) {
+    const char* command = jstr(rec, "command");
+    if (command != NULL && tk_str_eq(command, "get_state")) {
+      cJSON* data = JGET(rec, "data");
+      if (data != NULL) {
+        const char* file = jstr(data, "sessionFile");
+        if (file != NULL && w->session_path == NULL) w->session_path = xstrdup(file);
+        /* 新建的会话文件刚出生时磁盘上还没有，侧栏就看不到这一行（也就点不回去）；
+           这里反复检查，函数自己限流（3 秒最多一次全量重扫） */
+        catalog_ensure_session(w->session_path);
+        w->streaming = jbool(data, "isStreaming");
+      }
+    }
+  }
+  a.sidebar_dirty = TRUE; /* 「运行中」标记跟着变 */
+}
+
+/* 后台进程也要读管道，不然它的输出堆在管道里、事件全卡住 */
+static void pump_bg_processes(void) {
+  int32_t i;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].fg || s_wk[i].pi == NULL) continue;
+    pi_pump(s_wk[i].pi, 60);
+  }
+}
+
+/* 前台降后台（不打断它）。降之前把界面上的会话文件/运行状态记到它身上，
+   否则之后再点这个会话认不出是这个进程，会再起一个绑同一份会话文件的进程 */
+static void worker_demote(void) {
+  worker_t* w = fg_worker();
+  if (w == NULL) return;
+  worker_fg_sync();
+  w->fg = FALSE;
+}
+
+/* 某个后台进程升前台：界面换成显示它，转录按它的历史重建 */
+static void worker_promote(worker_t* w) {
+  worker_t* old = fg_worker();
+  if (w == NULL || w->pi == NULL || old == w) return;
+  if (old != NULL) old->fg = FALSE;
+  w->fg = TRUE;
+  a.pi = w->pi;
+  TKMEM_FREE(a.cwd);
+  a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
+  TKMEM_FREE(a.session_path);
+  a.session_path = w->session_path == NULL ? NULL : xstrdup(w->session_path);
+  a.streaming = w->streaming;
+  tr_clear(&(a.tr));
+  a.cur_assistant = NULL;
+  chat_rebuild(&(a.chat));
+  set_state(w->streaming ? "· 工作中" : "· 就绪");
+  update_header();
+  log_debug("piGui: 切到后台进程 会话=%s 还在跑=%d\n", a.session_path == NULL ? "?" : a.session_path,
+            (int)a.streaming);
+  cmd_get_messages();
+  cmd_get_state();
+  cmd_get_models();
+  cmd_get_stats();
+  cmd_get_commands();
+  refresh_sidebar_now();
+}
+
+
+static void on_record(void* ctx, cJSON* rec) {
+  worker_t* w = (worker_t*)ctx;
+  const char* type = jstr(rec, "type");
+  if (type == NULL) return;
+  /* 后台进程的记录：不碰界面，只更新它自己的状态 */
+  if (w != NULL && !w->fg) {
+    on_record_bg(w, rec);
+    return;
+  }
   log_debug("piGui: +%lldms 记录 %s %s\n", (long long)(now_ms() - s_app_started_ms), type,
             (type != NULL && tk_str_eq(type, "extension_ui_request"))
                 ? (jstr(rec, "method") == NULL ? "?" : jstr(rec, "method"))
@@ -966,12 +1281,14 @@ static void on_record(void* ctx, cJSON* rec) {
       if (file != NULL) {
         TKMEM_FREE(a.session_path);
         a.session_path = xstrdup(file);
+        catalog_ensure_session(a.session_path);
       }
       if (name != NULL) {
         TKMEM_FREE(a.session_name);
         a.session_name = xstrdup(name);
       }
       a.streaming = streaming;
+      worker_fg_sync();
       a.state_ready = TRUE;
       set_state(streaming ? "· 工作中" : "· 就绪");
       update_header();
@@ -1043,12 +1360,17 @@ static void on_record(void* ctx, cJSON* rec) {
       /* 事件流负责显示 */
     } else if (tk_str_eq(command, "abort")) {
       a.streaming = FALSE;
+      worker_fg_sync();
       set_state("· 就绪");
+    } else if (tk_str_eq(command, "follow_up")) {
+      const char* disp = data == NULL ? NULL : jstr(data, "disposition");
+      if (disp != NULL && tk_str_eq(disp, "queued")) add_system_item("已排队：当前这轮结束后自动开始");
     }
     return;
   }
 
   if (tk_str_eq(type, "extension_ui_request")) {
+    s_ui_pi = a.pi;
     show_ext_ui(rec);
     return;
   }
@@ -1058,6 +1380,7 @@ static void on_record(void* ctx, cJSON* rec) {
     tk_snprintf(buf, sizeof(buf), "pi 进程已退出（代码 %d）", (int)jnum(rec, "exitCode", 0));
     add_system_item(buf);
     a.streaming = FALSE;
+    worker_fg_sync();
     set_state("· 已断开");
     return;
   }
@@ -1065,11 +1388,13 @@ static void on_record(void* ctx, cJSON* rec) {
   /* 会话事件 */
   if (tk_str_eq(type, "agent_start")) {
     a.streaming = TRUE;
+    worker_fg_sync();
     a.run_started_ms = now_ms();
     set_state("· 工作中");
   } else if (tk_str_eq(type, "agent_settled")) {
     item_t* th = tr_last(&(a.tr), IT_THINKING);
     a.streaming = FALSE;
+    worker_fg_sync();
     if (a.cur_assistant != NULL) {
       a.cur_assistant->settled = TRUE;
       a.cur_assistant->status = ST_DONE;
@@ -1172,7 +1497,7 @@ static void on_record(void* ctx, cJSON* rec) {
 
 static void respond_ui(cJSON* resp) {
   if (a.pi == NULL) return;
-  pi_send(a.pi, resp, NULL);
+  pi_send(s_ui_pi == NULL ? a.pi : s_ui_pi, resp, NULL);
 }
 
 static void respond_value(const char* id, const char* value) {
@@ -1287,12 +1612,20 @@ static void update_side_foot(void) {
     if (s.len > 0) sb_append(&s, "  ·  ");
     sb_append(&s, s_status[i].text);
   }
-  if (s.len > 0) {
-    widget_set_text_utf8(a.lb_side_foot, sb_str(&s));
-  } else {
-    char foot[128];
-    tk_snprintf(foot, sizeof(foot), "%d 个项目 · %d 个会话", (int)a.catalog.n, (int)a.catalog.total);
-    widget_set_text_utf8(a.lb_side_foot, foot);
+  {
+    /* 后台还有会话在跑就一直带上这个提示（扩展的 setStatus 会占脚注，不能把它挤掉） */
+    int32_t n_bg = bg_running();
+    const char* bg = n_bg > 0 ? (n_bg == 1 ? "  ·  后台 1 个会话在跑" : "  ·  后台 2 个会话在跑") : "";
+    if (n_bg > 2) bg = "  ·  后台多个会话在跑";
+    if (s.len > 0) {
+      sb_append(&s, bg);
+      widget_set_text_utf8(a.lb_side_foot, sb_str(&s));
+    } else {
+      char foot[200];
+      tk_snprintf(foot, sizeof(foot), "%d 个项目 · %d 个会话%s", (int)a.catalog.n, (int)a.catalog.total,
+                  bg);
+      widget_set_text_utf8(a.lb_side_foot, foot);
+    }
   }
   sb_free(&s);
 }
@@ -1466,15 +1799,31 @@ static void refresh_sidebar_now(void);
 
 static bool_t start_process(const char* dir) {
   char* err = NULL;
+  worker_t* w;
+  worker_t* old = fg_worker();
   if (dir == NULL) return FALSE;
-  if (a.pi == NULL) a.pi = pi_create();
-  if (pi_start(a.pi, dir, NULL, on_record, &a, &err)) {
-    TKMEM_FREE(a.cwd);
-    a.cwd = xstrdup(dir);
+  /* 前台正在跑就别杀，转后台继续；闲着才收掉，免得攒一堆进程 */
+  if (old != NULL) {
+    if (old->streaming || a.streaming)
+      worker_demote();
+    else
+      worker_close(old);
+  }
+  w = worker_slot(dir, NULL);
+  if (w == NULL) {
+    add_system_item_f("已经有 %d 个会话在跑，先停一个再开新的", (int)worker_alive_count());
+    return FALSE;
+  }
+  if (worker_launch(w, &err)) {
+    w->fg = TRUE;
+    a.pi = w->pi;
     TKMEM_FREE(a.last_dir);
     a.last_dir = xstrdup(dir);
+    TKMEM_FREE(a.session_path);
+    a.session_path = NULL;
     tr_clear(&(a.tr));
     a.cur_assistant = NULL;
+    a.streaming = FALSE;
     chat_rebuild(&(a.chat));
     add_system_item_f("已在 %s 启动 pi", dir_basename(dir));
     set_state("· 启动中");
@@ -1486,17 +1835,102 @@ static bool_t start_process(const char* dir) {
     cmd_get_messages();
     return TRUE;
   }
+  worker_close(w);
   set_state("· 启动失败");
   add_system_item(err == NULL ? "启动 pi 失败" : err);
   TKMEM_FREE(err);
   return FALSE;
 }
 
+/* 点会话：**绝不打断正在跑的**。
+ * 已有该会话的进程 → 切过去看（那边继续跑）；前台进程闲着 → 复用它的进程 switch_session；
+ * 前台正忙 → 前台转后台，另起一个进程绑到这个会话文件。 */
 static void open_session(session_info_t* s) {
-  if (s == NULL) return;
-  log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path == NULL ? "?" : s->path,
-            s->cwd == NULL ? "?" : s->cwd);
-  if (s->cwd != NULL && (a.cwd == NULL || !tk_str_eq(a.cwd, s->cwd))) {
+  worker_t* w;
+  worker_t* fg;
+  if (s == NULL || s->path == NULL) return;
+  log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd);
+  worker_fg_sync();
+
+  w = worker_find(s->path);
+  if (w != NULL && !w->fg) {
+    worker_promote(w);
+    return;
+  }
+  if (w != NULL && w->fg) {
+    /* 就是当前这个进程，本来就在看 */
+    return;
+  }
+
+  fg = fg_worker();
+  if (fg != NULL && pi_is_alive(fg->pi) && !a.streaming && !fg->streaming && s->cwd != NULL &&
+      a.cwd != NULL && path_same(a.cwd, s->cwd)) {
+    /* 前台空闲、同一个项目：复用它的进程（没有东西在跑，不会打断什么） */
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "switch_session");
+    cJSON_AddStringToObject(cmd, "sessionPath", s->path);
+    pi_send(a.pi, cmd, "switch");
+    TKMEM_FREE(a.session_path);
+    a.session_path = xstrdup(s->path);
+    worker_set_session_here(fg, s->path);
+    TKMEM_FREE(a.session_name);
+    a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
+    update_header();
+    set_state("· 打开会话…");
+    refresh_sidebar_now();
+    return;
+  }
+
+  if (fg != NULL && pi_is_alive(fg->pi)) {
+    /* 前台正在跑（或跨项目）：转后台继续，另起进程绑目标会话 */
+    char* err = NULL;
+    worker_t* nw;
+    log_debug("piGui: 前台还在跑 → 转后台（不打断），另起进程绑 %s\n", s->path);
+    worker_demote();
+    w = worker_find(s->path);
+    if (w != NULL && pi_is_alive(w->pi)) {
+      /* 降下来之后才发现这个会话本来就有一个进程在跑：直接接回它，不再起第二个 */
+      worker_promote(w);
+      return;
+    }
+    nw = worker_slot(s->cwd == NULL ? a.cwd : s->cwd, s->path);
+    if (nw != NULL && worker_launch(nw, &err)) {
+      nw->fg = TRUE;
+      a.pi = nw->pi;
+      log_debug("piGui: 新进程已起（会话 %s），前台进程数=%d\n", s->path, (int)worker_alive_count());
+      TKMEM_FREE(a.session_path);
+      a.session_path = xstrdup(s->path);
+      TKMEM_FREE(a.session_name);
+      a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
+      a.streaming = FALSE;
+      tr_clear(&(a.tr));
+      a.cur_assistant = NULL;
+      chat_rebuild(&(a.chat));
+      set_state("· 就绪");
+      update_header();
+      cmd_get_state();
+      cmd_get_models();
+      cmd_get_commands();
+      cmd_get_stats();
+      cmd_get_messages();
+      refresh_sidebar_now();
+      TKMEM_FREE(err);
+      return;
+    }
+    if (nw == NULL && err == NULL) {
+      add_system_item("同时在跑的会话已经满了（4 个）：先停掉一个，或先点停止");
+    } else {
+      add_system_item(err == NULL ? "起新会话进程失败" : err);
+    }
+    TKMEM_FREE(err);
+    if (nw != NULL) worker_close(nw);
+    if (fg != NULL) worker_promote(fg); /* 起不来就把前台还回去 */
+    return;
+  }
+
+  /* 没有活着的进程：起一个再切过去 */
+  if (s->cwd != NULL && (a.cwd == NULL || !path_same(a.cwd, s->cwd))) {
     if (!start_process(s->cwd)) return;
   }
   if (!pi_is_alive(a.pi)) return;
@@ -1509,6 +1943,7 @@ static void open_session(session_info_t* s) {
   }
   TKMEM_FREE(a.session_path);
   a.session_path = xstrdup(s->path);
+  worker_fg_sync();
   TKMEM_FREE(a.session_name);
   a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
   update_header();
@@ -1516,19 +1951,54 @@ static void open_session(session_info_t* s) {
   refresh_sidebar_now();
 }
 
+/* 新建：前台正在跑时不打断它（转后台），另起一个进程开新会话 */
 static void new_chat(void) {
+  worker_t* fg = fg_worker();
   if (!pi_is_alive(a.pi)) {
     if (a.cwd == NULL) {
       add_system_item("请先选择一个项目文件夹");
       return;
     }
     if (!start_process(a.cwd)) return;
+    return;
+  }
+  if (a.streaming && fg != NULL) {
+    char* err = NULL;
+    worker_t* nw = worker_slot(fg->cwd, NULL); /* 不带 --session：pi 自己新建会话文件 */
+    worker_demote();
+    if (nw != NULL && worker_launch(nw, &err)) {
+      nw->fg = TRUE;
+      a.pi = nw->pi;
+      a.streaming = FALSE;
+      TKMEM_FREE(a.session_path);
+      a.session_path = NULL;
+      TKMEM_FREE(a.session_name);
+      a.session_name = NULL;
+      tr_clear(&(a.tr));
+      a.cur_assistant = NULL;
+      chat_rebuild(&(a.chat));
+      set_state("· 启动中");
+      update_header();
+      cmd_get_state();
+      cmd_get_models();
+      cmd_get_commands();
+      cmd_get_stats();
+      refresh_sidebar_now();
+      TKMEM_FREE(err);
+      return;
+    }
+    add_system_item(err == NULL ? "起新会话进程失败" : err);
+    TKMEM_FREE(err);
+    if (nw != NULL) worker_close(nw);
+    worker_promote(fg);
+    return;
   }
   pi_send_simple(a.pi, "new_session");
   TKMEM_FREE(a.session_path);
   a.session_path = NULL;
   TKMEM_FREE(a.session_name);
   a.session_name = NULL;
+  worker_fg_sync();
   cmd_get_state();
   update_header();
 }
@@ -1597,6 +2067,7 @@ static void sidebar_add_row(widget_t* sv, int32_t* y, const char* style, const c
 static void refresh_sidebar_now(void) {
   int32_t y = 4;
   int32_t i;
+  int32_t row_no = 0; /* PIGUI_ROWS=1 时打出来，测试钩子按这个编号点行 */
   widget_t* sv = a.sv_sessions;
   widget_t* cur_row = NULL;
   widget_t* fl = widget_lookup(a.win, "filter", TRUE);
@@ -1619,6 +2090,9 @@ static void refresh_sidebar_now(void) {
                   p->n == 0 ? "（无会话）" : "");
       sidebar_add_row(sv, &y, "side_project", head, 10, sv->w - 12, SIDEBAR_HEAD_H,
                       on_project_row_click, p);
+      if (env_get_bool("PIGUI_ROWS"))
+        log_debug("piGui: 侧栏行 %d = 项目 %s 会话数=%d 目录=%s%s\n", row_no++, p->name, p->n,
+                  p->dir == NULL ? "?" : p->dir, p->added ? "（手动添加）" : "");
     }
     if (p->collapsed) continue;
     for (j = 0; j < p->n; j++) {
@@ -1628,7 +2102,12 @@ static void refresh_sidebar_now(void) {
           (s->title == NULL || !str_contains_ci(s->title, a.filter_text))) continue;
       char when[64];
       const char* title = (s->title != NULL && *s->title != '\0') ? s->title : "(无标题会话)";
-      format_relative_time(s->mtime_ms, when, sizeof(when));
+      /* 这个会话在后台跑着（它的进程还在，没被打断）→ 标出来，点它是去看，不是去打断 */
+      if (worker_busy_session(s->path)) {
+        tk_snprintf(when, sizeof(when), "运行中");
+      } else {
+        format_relative_time(s->mtime_ms, when, sizeof(when));
+      }
       tk_snprintf(label, sizeof(label), "%s", title);
       {
         widget_t* row = list_item_create(sv, 18, y, sv->w - 20, SIDEBAR_ROW_H);
@@ -1651,6 +2130,9 @@ static void refresh_sidebar_now(void) {
         }
         widget_set_text_utf8(lb2, when);
         widget_on(row, EVT_CLICK, on_session_row_click, s);
+        if (env_get_bool("PIGUI_ROWS"))
+          log_debug("piGui: 侧栏行 %d = 会话 %s（%s）\n", row_no++, title,
+                    worker_busy_session(s->path) ? "运行中" : "空闲");
         y += SIDEBAR_ROW_H;
       }
     }
@@ -1888,16 +2370,16 @@ static void send_current_text(const char* text) {
   }
   if (msg.len == 0) sb_append(&msg, "（见附件）");
 
-  cJSON_AddStringToObject(cmd, "type", "prompt");
+  /* 上一轮还没结束：不打断，走 follow_up 排队（pi 在当前轮结束后自动开始这一轮） */
+  cJSON_AddStringToObject(cmd, "type", a.streaming ? "follow_up" : "prompt");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
   if (cJSON_GetArraySize(images) > 0) {
     cJSON_AddItemToObject(cmd, "images", images);
   } else {
     cJSON_Delete(images);
   }
-  if (a.streaming) cJSON_AddStringToObject(cmd, "streamingBehavior", "steer");
   {
-    char* id = pi_send(a.pi, cmd, "prompt");
+    char* id = pi_send(a.pi, cmd, a.streaming ? "followup" : "prompt");
     if (id == NULL) add_system_item("发送失败");
     TKMEM_FREE(id);
   }
@@ -2479,6 +2961,15 @@ static ret_t maximize_timer(const timer_info_t* timer) {
 
 static ret_t pump_timer(const timer_info_t* timer) {
   if (a.pi != NULL) pi_pump(a.pi, 400);
+  pump_bg_processes();
+  {
+    /* 前台和所有后台进程新建的会话文件都要补进侧栏（函数内部限流）：
+       降后台之后 a.session_path 已经是别的会话了，只查前台会漏掉正在跑的那个 */
+    int32_t wi;
+    for (wi = 0; wi < s_wk_n; wi++) {
+      if (s_wk[wi].pi != NULL && pi_is_alive(s_wk[wi].pi)) catalog_ensure_session(s_wk[wi].session_path);
+    }
+  }
   if (a.pending_send != NULL && a.state_ready && pi_is_alive(a.pi)) {
     log_debug("piGui: 自动发送提示词\n");
     send_current_text(a.pending_send);
@@ -2744,6 +3235,22 @@ static ret_t dpi_timer(const timer_info_t* info) {
 
 
 
+/* 开发用：PIGUI_SEND2=文本 + PIGUI_SEND2_MS=毫秒：隔一会儿再发一条，
+ * 用来验证「上一轮还在跑时提交 → 排队，不打断」 */
+static char* s_pending_send2 = NULL;
+
+static ret_t send2_timer(const timer_info_t* timer) {
+  (void)timer;
+  if (s_pending_send2 != NULL && a.input != NULL) {
+    widget_set_text_utf8(a.input, s_pending_send2);
+    log_debug("piGui: 测试：第二条提交（正在跑=%d）\n", (int)a.streaming);
+    on_send_click(NULL, NULL);
+    TKMEM_FREE(s_pending_send2);
+    s_pending_send2 = NULL;
+  }
+  return RET_REMOVE;
+}
+
 /* 开发用：PIGUI_CLICK=N 自动“点击”侧栏第 N 个会话行，验证打开历史会话链路 */
 static int32_t s_test_click = -1;
 
@@ -2764,6 +3271,12 @@ static ret_t click_test_cb(void* ctx, const void* data) {
       widget_dispatch(w, &pe.e);
       return RET_STOP;
     }
+    {
+      widget_t* lb = widget_lookup(w, "label", FALSE);
+      char txt[96] = {0};
+      if (lb != NULL) widget_get_text_utf8(lb, txt, sizeof(txt));
+      log_debug("piGui: 测试跳过第 %d 行 srow：%s\n", *idx, txt);
+    }
     (*idx)--;
   }
   return RET_OK;
@@ -2772,6 +3285,70 @@ static ret_t click_test_cb(void* ctx, const void* data) {
 static ret_t about_test_timer(const timer_info_t* timer) {
   (void)timer;
   on_btn_about(NULL, NULL);
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_CLICK_TEXT=子串（默认 13 秒后）按标题点会话行
+ * （验证"点回正在后台跑的会话 = 接回它自己的进程"） */
+static char s_test_click_text[128] = {0};
+
+static ret_t click_text_visit(void* ctx, const void* data) {
+  widget_t* w = WIDGET(data);
+  const char* needle = (const char*)ctx;
+  if (w->name != NULL && tk_str_eq(w->name, "srow")) {
+    widget_t* lb = widget_get_child(w, 0);
+    char txt[256] = {0};
+    if (lb != NULL) widget_get_text_utf8(lb, txt, sizeof(txt));
+    if (env_get_bool("PIGUI_ROWS"))
+      log_debug("piGui: 测试找标题：孩子=%s 文本=[%s]\n", lb == NULL ? "(无)" : lb->name, txt);
+    if (txt[0] != '\0' && strstr(txt, needle) != NULL) {
+      pointer_event_t pe;
+      log_debug("piGui: 测试按标题点击：%s\n", txt);
+      pointer_event_init(&pe, EVT_POINTER_DOWN, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      pointer_event_init(&pe, EVT_POINTER_UP, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      return RET_STOP;
+    }
+  }
+  return RET_OK;
+}
+
+static int32_t s_test_click_b = -1; /* PIGUI_CLICK2 用（第二个点击） */
+
+static ret_t click2_test_timer(const timer_info_t* timer) {
+  if (a.sv_sessions != NULL && (s_test_click_b >= 0 || s_test_click_text[0] != '\0')) {
+    if (s_test_click_text[0] != '\0') {
+      widget_foreach(a.sv_sessions, click_text_visit, s_test_click_text);
+      s_test_click_text[0] = '\0';
+    } else {
+      int32_t idx = s_test_click_b;
+      log_debug("piGui: 测试第二次点击 idx=%d\n", idx);
+      widget_foreach(a.sv_sessions, click_test_cb, &idx);
+      s_test_click_b = -1;
+    }
+  }
+  (void)timer;
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_CLICK_MANY=2,3,5,7,9 每 4 秒按编号点一个会话行（压进程池） */
+static int32_t s_many[16];
+static int32_t s_many_n = 0;
+static int32_t s_many_i = 0;
+
+static ret_t click_many_timer(const timer_info_t* timer) {
+  if (s_many_i < s_many_n && a.sv_sessions != NULL) {
+    int32_t idx = s_many[s_many_i++];
+    log_debug("piGui: 测试连点 %d/%d idx=%d\n", s_many_i, s_many_n, idx);
+    widget_foreach(a.sv_sessions, click_test_cb, &idx);
+    return RET_REPEAT;
+  }
+  log_debug("piGui: 连点结束，活着的进程数=%d\n", (int)worker_alive_count());
+  fflush(stdout);
+  (void)timer;
   return RET_REMOVE;
 }
 
@@ -2960,6 +3537,46 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   {
+    char* s = env_get("PIGUI_CLICK2");
+    char* tx = env_get("PIGUI_CLICK_TEXT");
+    if (s != NULL || tx != NULL) {
+      char* ms = env_get("PIGUI_CLICK2_MS");
+      int32_t d = ms == NULL ? 9000 : (int32_t)atoi(ms);
+      TKMEM_FREE(ms);
+      if (s != NULL) {
+        s_test_click_b = (int32_t)atoi(s);
+        TKMEM_FREE(s);
+      }
+      if (tx != NULL) {
+        tk_strncpy(s_test_click_text, tx, sizeof(s_test_click_text) - 1);
+        TKMEM_FREE(tx);
+      }
+      widget_add_timer(a.win, click2_test_timer, d < 200 ? 200 : d);
+    }
+  }
+  {
+    char* s = env_get("PIGUI_SEND2");
+    if (s != NULL) {
+      char* ms = env_get("PIGUI_SEND2_MS");
+      int32_t d = ms == NULL ? 6000 : (int32_t)atoi(ms);
+      TKMEM_FREE(ms);
+      s_pending_send2 = s; /* 本函数接管 */
+      widget_add_timer(a.win, send2_timer, d < 200 ? 200 : d);
+    }
+  }
+  {
+    char* s = env_get("PIGUI_CLICK_MANY");
+    if (s != NULL) {
+      char* tok = strtok(s, ",");
+      while (tok != NULL && s_many_n < (int32_t)(sizeof(s_many) / sizeof(s_many[0]))) {
+        s_many[s_many_n++] = (int32_t)atoi(tok);
+        tok = strtok(NULL, ",");
+      }
+      TKMEM_FREE(s);
+      if (s_many_n > 0) widget_add_timer(a.win, click_many_timer, 4000);
+    }
+  }
+  {
     char* s = env_get("PIGUI_CLICK");
     if (s != NULL) {
       s_test_click = (int32_t)atoi(s);
@@ -3068,6 +3685,11 @@ ret_t app_open(int argc, char* argv[]) {
 }
 
 void app_close(void) {
+  {
+    int32_t i;
+    for (i = 0; i < s_wk_n; i++) worker_close(s_wk + i);
+    s_wk_n = 0;
+  }
   if (a.pi != NULL) {
     pi_stop(a.pi);
     pi_destroy(a.pi);

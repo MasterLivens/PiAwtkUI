@@ -95,11 +95,35 @@ void catalog_free(catalog_t* c) {
   catalog_init(c);
 }
 
+/* 路径归一化：反斜杠当斜杠，去掉结尾多余的 '/'（只用于比较，不改原串） */
+static void norm_path(char* dst, int32_t n, const char* src) {
+  int32_t i = 0;
+  if (dst == NULL || n <= 0) return;
+  if (src == NULL) {
+    dst[0] = '\0';
+    return;
+  }
+  for (; *src != '\0' && i < n - 1; src++, i++) dst[i] = (*src == '\\' ? '/' : *src);
+  dst[i] = '\0';
+  while (i > 1 && dst[i - 1] == '/') {
+    dst[i - 1] = '\0';
+    i--;
+  }
+}
+
+bool_t sessions_path_same(const char* a, const char* b) {
+  char x[512], y[512];
+  if (a == NULL || b == NULL) return FALSE;
+  norm_path(x, sizeof(x), a);
+  norm_path(y, sizeof(y), b);
+  return tk_str_icmp(x, y) == 0;
+}
+
 project_t* catalog_find_project(catalog_t* c, const char* dir) {
   int32_t i;
   if (dir == NULL) return NULL;
   for (i = 0; i < c->n; i++) {
-    if (tk_str_eq(c->v[i]->dir, dir)) return c->v[i];
+    if (sessions_path_same(c->v[i]->dir, dir)) return c->v[i];
   }
   return NULL;
 }
@@ -230,6 +254,14 @@ static int64_t filetime_to_ms(const FILETIME* ft) {
   return (int64_t)(ull.QuadPart / 10000ULL) - 11644473600000LL;
 }
 
+static int session_cmp_mtime(const void* a, const void* b) {
+  const session_info_t* x = *(const session_info_t* const*)a;
+  const session_info_t* y = *(const session_info_t* const*)b;
+  if (x == NULL || y == NULL) return 0;
+  if (x->mtime_ms != y->mtime_ms) return x->mtime_ms > y->mtime_ms ? -1 : 1;
+  return tk_str_cmp(x->path, y->path);
+}
+
 static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
   char* pattern = xstrdupf("%s/*.jsonl", dir_utf8);
   wchar_t* wp = win_utf8_to_utf16(pattern);
@@ -269,8 +301,7 @@ static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
         }
         if (p != NULL) {
           if (s->mtime_ms > p->mtime_ms) p->mtime_ms = s->mtime_ms;
-          if (p->n < MAX_SESSIONS_PER_PROJECT) project_push(p, s);
-          else session_info_free(s);
+          project_push(p, s);
           c->total++;
         } else {
           session_info_free(s);
@@ -324,6 +355,25 @@ void catalog_scan(catalog_t* c) {
 #else
   log_warn("piGui: 此平台尚未实现会话扫描");
 #endif
+  /* 会话按修改时间倒序，每个项目只留最新的 MAX_SESSIONS_PER_PROJECT 个。
+     以前是边扫边截：目录里是按文件名排序（文件名以时间开头 = 按时间正序），
+     结果留下的是最旧的 40 个，刚建出来的会话反而看不到。 */
+  {
+    int32_t i, j;
+    for (i = 0; i < c->n; i++) {
+      project_t* p = c->v[i];
+      if (p->n > 1) qsort(p->items, (size_t)p->n, sizeof(session_info_t*), session_cmp_mtime);
+      while (p->n > MAX_SESSIONS_PER_PROJECT) {
+        session_info_free(p->items[p->n - 1]);
+        p->items[p->n - 1] = NULL;
+        p->n--;
+      }
+    }
+    c->total = 0;
+    for (i = 0; i < c->n; i++) {
+      for (j = 0; j < c->v[i]->n; j++) c->total++;
+    }
+  }
   /* 保留手动添加但无会话的项目 */
 }
 
