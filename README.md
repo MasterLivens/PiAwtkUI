@@ -258,7 +258,7 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
 | 无序/有序列表 | `• ` / `1. ` 前缀，按嵌套深度缩进（每级 14px×缩放） |
 | 任务列表 `- [x]` | `☑ ` / `☐ `（彩色 emoji 字体接手绘框） |
 | 引用 | `t_dim`（暗一档）+ 左缩进 |
-| 表格 | 等宽字体 + 底色块；列宽按**实测像素宽**补空格对齐（见下） |
+| 表格 | 等宽字体 + 底色块；整张表画网格（上/下行 + 每行分隔 + `│` 分列），列宽按**实测像素宽**对齐（见下） |
 | 围栏代码块 / HTML 块 | `t_code` + `code_well` 底色块 |
 | 分割线 | 一行 `─`（`t_dim`） |
 | 行内 `**粗体**` `` `代码` `` `~~删除~~` `[文字](url)` | 标记去掉只留文字（不做行内换字体，AWTK label 一段只能一个样式） |
@@ -304,6 +304,14 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
   先把 `=` 当成了名字的一部分（`is_name_ch('=')` 为假，一步都没退），于是一个属性都没匹配上，
   **字号缩放从来没生效过**（生成的 `pis<N>` 主题和原文件一模一样），只有代码里的 `SC()` 度量在变 →
   表现就是“控件变大了，字没变大”。
+- **运行时改字号必须让“窗口”重载主题对象，只 `theme_set()` 没用**：控件取样式走
+  `widget_get_window_theme()` —— 优先用开窗时缓存的 `window_base->default_theme_obj`，全局 `theme()` 只是兜底。
+  所以 `Ctrl+=` 当时只有代码里 `SC()` 算的控件尺寸在变，字号纹丝不动（重启后又“好了”，因为启动时
+  `assets_managers_set_theme()` 在开窗之前，窗口加载的就是缩放后的主题）。
+  正确顺序：销毁旧控件 → `prepare_theme()`（写出 `assets/pis<N>/raw/styles/default.xml`）→
+  `assets_managers_set_theme(名字)` → 给窗口发 `EVT_THEME_CHANGED`（`window_base` 收到就 unload+reload 主题对象）
+  → `widget_update_style_recursive(win)`。`assets_manager_set_theme` 会清资源缓存，但**不会** `font_managers_unload_all()`，
+  所以运行注册的字体回退链不会被释放。写不进 `pis<N>`（只读目录）时主题名退回 `default`，别切一个不存在的主题名。
 - **运行时换主题别用 `widget_set_theme()`**：它会 `font_managers_unload_all()` + 清空资源缓存，
   正在使用的字体/样式指针变成野指针 —— 实测几次缩放来回切必崩（段错误在 `load asset default` 之后）。
   正确做法：先销毁绑定旧样式的控件（聊天行），再 `theme_set(theme_load_from_data(xml))`，

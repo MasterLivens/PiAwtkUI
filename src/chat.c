@@ -439,6 +439,20 @@ static char* md_cut_cell(const char* s, int32_t maxw, int32_t space_px) {
   return out;
 }
 
+/* 表格横线：表头下面用 ┼ 十字（和 pi 的终端渲染一样，整张表是网格） */
+static void md_hr(sb_t* buf, const int32_t* col_w, int32_t cols, int32_t dash_px, bool_t cross) {
+  int32_t c = 0;
+  for (c = 0; c < cols; c++) {
+    int32_t k = (col_w[c] + dash_px / 2) / dash_px;
+    for (; k > 0; k--) sb_append(buf, "\xe2\x94\x80");
+    if (c + 1 < cols) {
+      (void)cross; /* 表头那行也用 ┼：区分靠颜色/位置，不靠特殊十字（有的字体没有 ╂） */
+      sb_append(buf, "\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80");
+    }
+  }
+  sb_append_char(buf, '\n');
+}
+
 static void md_render_table(md_state_t* st) {
   int32_t i = 0;
   int32_t rows = st->cols > 0 ? st->ncell / st->cols : 0;
@@ -478,6 +492,7 @@ static void md_render_table(md_state_t* st) {
   }
   total += (st->cols - 1) * sep_px;
   if (total > avail) fitted = FALSE; /* 塞不下：不补齐，让它自然换行 */
+  if (fitted) md_hr(&buf, col_w, st->cols, dash_px, FALSE); /* 顶部边框 */
   for (i = 0; i < rows; i++) {
     int32_t c = 0;
     for (c = 0; c < st->cols; c++) {
@@ -501,14 +516,7 @@ static void md_render_table(md_state_t* st) {
       TKMEM_FREE(cut);
     }
     sb_append_char(&buf, '\n');
-    if (i + 1 == st->head_rows && i + 1 < rows && fitted) {
-      for (c = 0; c < st->cols; c++) {
-        int32_t k = (col_w[c] + dash_px / 2) / dash_px;
-        for (; k > 0; k--) sb_append(&buf, "\xe2\x94\x80");
-        if (c + 1 < st->cols) sb_append(&buf, "\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80");
-      }
-      sb_append_char(&buf, '\n');
-    }
+    if (fitted) md_hr(&buf, col_w, st->cols, dash_px, i + 1 == st->head_rows);
   }
   well = view_create(st->row, 0, 0, 10, 10);
   widget_use_style(well, "code_well");

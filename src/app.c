@@ -2570,15 +2570,30 @@ static void scale_apply(void) {
   /* 运行时只换“主题对象”，呸不用 widget_set_theme：
    * 它会 font_managers_unload_all + 清资源缓存，正在用的字体/样式变成野指针（实测必崩） */
   {
-    char* xml = make_scaled_style_xml();
-    theme_t* t =
-        xml != NULL ? theme_load_from_data("piGuiScaled", (const uint8_t*)xml, strlen(xml)) : NULL;
+    theme_change_event_t ev;
+    event_t* e = NULL;
+    char* xml = NULL;
+    theme_t* t = NULL;
+    /* 关键：控件取样式走的是“窗口自己的主题对象”（window_base->default_theme_obj，
+     * 开窗时按当时的主题名加载并缓存），只调 theme_set() 换全局主题是不生效的 ——
+     * 表现就是“控件按代码里的 SC() 缩放了，字号纹丝不动”。
+     * 正确做法：换主题名 → 让窗口按新名字重载主题对象（EVT_THEME_CHANGED 就是干这个的），
+     * 再递归刷新样式。不能图省事用 widget_set_theme()：它会 font_managers_unload_all()，
+     * 把运行时注册的字体回退链释放掉 → 野指针必崩。 */
+    assets_managers_set_theme(s_theme);
+    e = theme_change_event_init(&ev, EVT_THEME_CHANGED, s_theme);
+    if (e != NULL) {
+      e->target = a.win;
+      widget_dispatch(a.win, e);
+    }
+    xml = make_scaled_style_xml();
+    t = xml != NULL ? theme_load_from_data("piGuiScaled", (const uint8_t*)xml, strlen(xml)) : NULL;
     if (t != NULL) {
-      theme_set(t);
-      widget_update_style_recursive(a.win);
+      theme_set(t); /* 兜底：没有窗口主题对象的控件（比如还没开窗的对话框）走全局主题 */
     } else {
       log_warn("piGui: 生成缩放样式失败，字号未变\n");
     }
+    widget_update_style_recursive(a.win);
     TKMEM_FREE(xml);
   }
   if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
@@ -2667,6 +2682,7 @@ static void prepare_theme(void) {
   char* stylesDir = NULL;
   char* out = NULL;
   char* assets = NULL;
+  bool_t wrote = FALSE;
   if (s_res_root == NULL || pct == 100) {
     tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
     return;
@@ -2688,10 +2704,23 @@ static void prepare_theme(void) {
   path_ensure_dir(stylesDir);
   {
     FILE* fp = out == NULL ? NULL : fopen(out, "wb");
+    wrote = fp != NULL;
     if (fp != NULL) {
-      fwrite(scaled, 1, strlen(scaled), fp);
+      wrote = fwrite(scaled, 1, strlen(scaled), fp) == strlen(scaled);
       fclose(fp);
     }
+  }
+  if (!wrote) {
+    /* 写不进去（只读目录之类）：主题名保持 default，字号退回代码里的 SC() 缩放 */
+    log_warn("piGui: 写不进 %s，字号缩放退化为仅控件尺寸\n", out == NULL ? "?" : out);
+    tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
+    TKMEM_FREE(scaled);
+    TKMEM_FREE(out);
+    TKMEM_FREE(stylesDir);
+    TKMEM_FREE(rawDir);
+    TKMEM_FREE(themeDir);
+    TKMEM_FREE(assets);
+    return;
   }
   tk_strncpy(s_theme, name, sizeof(s_theme) - 1);
   log_debug("piGui: 已生成缩放主题 %s\n", name);
@@ -2770,6 +2799,19 @@ static ret_t on_jump_click(void* ctx, event_t* e) {
 /* 开发用：PIGUI_ZOOM=N 从 3s 起每 1.2s 缩放一次，方呌一正一负来回切，用于复现即时缩放问题 */
 static int32_t s_test_zoom_left = 0;
 static int32_t s_test_zoom_sign = 1;
+
+/* 开发用：PIGUI_ZOOM_AT=<百分数> 在 2.5s 后把用户倍数一次到位，用来核对“运行时字号真的变了没” */
+static int32_t s_test_zoom_at = 0;
+
+static ret_t zoom_at_timer(const timer_info_t* timer) {
+  int32_t pct = s_test_zoom_at;
+  int32_t cur = (int32_t)(s_user_zoom * 100.0f + 0.5f);
+  float delta = (pct - cur) / 100.0f;
+  if (delta != 0) scale_zoom(delta);
+  scale_percent_write_file(100); /* 测完恢复默认，别污染环境 */
+  (void)timer;
+  return RET_REMOVE;
+}
 
 static ret_t zoom_test_timer(const timer_info_t* timer) {
   if (s_test_zoom_left > 0) {
@@ -2896,6 +2938,15 @@ ret_t app_open(int argc, char* argv[]) {
   }
   if (env_get_bool("PIGUI_TOP")) widget_add_timer(a.win, scroll_top_test_timer, 5000);
   {
+    char* sat = env_get("PIGUI_ZOOM_AT");
+    if (sat != NULL) {
+      int32_t pct = atoi(sat);
+      TKMEM_FREE(sat);
+      if (pct >= 60 && pct <= 200) {
+        s_test_zoom_at = pct;
+        widget_add_timer(a.win, zoom_at_timer, 2500);
+      }
+    }
     char* s = env_get("PIGUI_ZOOM");
     if (s != NULL) {
       s_test_zoom_left = (int32_t)atoi(s);
