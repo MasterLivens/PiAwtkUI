@@ -1,0 +1,276 @@
+<window>
+  <style name="default">
+    <normal bg_color="#181818"/>
+  </style>
+</window>
+
+<view>
+  <style name="default">
+    <normal/>
+  </style>
+
+  <style name="rail">
+    <normal bg_color="#2A2A2A"/>
+  </style>
+
+  <style name="sidebar">
+    <normal bg_color="#212121"/>
+  </style>
+
+  <style name="content">
+    <normal bg_color="#181818"/>
+  </style>
+
+  <style name="header">
+    <normal bg_color="#181818" border="b" border_color="#3C3C3C"/>
+  </style>
+
+  <style name="hairline">
+    <normal bg_color="#3C3C3C"/>
+  </style>
+
+  <style name="row_plain">
+    <normal/>
+  </style>
+
+  <style name="row_user">
+    <normal bg_color="#2F2F2F" round_radius="10"/>
+  </style>
+
+  <style name="row_tool">
+    <normal bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+  </style>
+
+  <style name="row_system">
+    <normal/>
+  </style>
+
+  <style name="code_well">
+    <normal bg_color="#121212" round_radius="6"/>
+  </style>
+
+  <style name="composer">
+    <normal bg_color="#343434" round_radius="10"/>
+  </style>
+
+  <style name="side_head">
+    <normal/>
+  </style>
+</view>
+
+<label>
+  <style name="default">
+    <normal text_color="#D8D8D8" font_name="default" font_size="18"/>
+  </style>
+
+  <style name="t_md">
+    <normal text_color="#D8D8D8" font_name="default" font_size="18" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_head">
+    <normal text_color="#F2F2F2" font_name="default" font_size="19" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_user">
+    <normal text_color="#EDEDED" font_name="default" font_size="18" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_code">
+    <normal text_color="#C6C6C6" font_name="mono" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="2"/>
+  </style>
+
+  <style name="t_tool">
+    <normal text_color="#A6A6A6" font_name="default" font_size="17" text_align_h="left"
+            text_align_v="top"/>
+  </style>
+
+  <style name="t_dim">
+    <normal text_color="#8C8C8C" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top"/>
+  </style>
+
+  <style name="t_meta">
+    <normal text_color="#7C7C7C" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top"/>
+  </style>
+
+  <style name="brand">
+    <normal text_color="#EAEAEA" font_name="default" font_size="17" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="status">
+    <normal text_color="#8C8C8C" font_name="default" font_size="16" text_align_h="right"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="side_project">
+    <normal text_color="#CBCBCB" font_name="default" font_size="17" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="side_session">
+    <normal text_color="#A8A8A8" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="side_time">
+    <normal text_color="#6E6E6E" font_name="default" font_size="14" text_align_h="right"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="side_action">
+    <normal text_color="#EAEAEA" font_name="default" font_size="17" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="foot">
+    <normal text_color="#6E6E6E" font_name="default" font_size="14" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+</label>
+
+<button>
+  <style name="default" border_color="#4A4A4A" text_color="#D8D8D8" font_name="default" font_size="17">
+    <normal bg_color="#2E2E2E" round_radius="6"/>
+    <pressed bg_color="#3A3A3A" round_radius="6"/>
+    <over bg_color="#353535" round_radius="6"/>
+    <focused bg_color="#353535" round_radius="6"/>
+    <disable bg_color="#242424" text_color="#666666"/>
+  </style>
+
+  <style name="flat" border_color="#00000000" text_color="#C8C8C8" font_name="default" font_size="16">
+    <normal bg_color="#00000000" round_radius="6"/>
+    <pressed bg_color="#3C3C3C" round_radius="6"/>
+    <over bg_color="#333333" round_radius="6"/>
+  </style>
+
+  <style name="rail" border_color="#00000000" text_color="#C4C4C4" font_name="default" font_size="16">
+    <normal bg_color="#00000000" round_radius="8"/>
+    <pressed bg_color="#444444" round_radius="8"/>
+    <over bg_color="#3A3A3A" round_radius="8"/>
+  </style>
+
+  <style name="send" border_color="#00000000" text_color="#141414" font_name="default" font_size="17">
+    <normal bg_color="#E8E8E8" round_radius="8"/>
+    <pressed bg_color="#C8C8C8" round_radius="8"/>
+    <over bg_color="#FFFFFF" round_radius="8"/>
+    <disable bg_color="#4A4A4A" text_color="#8A8A8A"/>
+  </style>
+
+  <style name="stop" border_color="#6A4141" text_color="#E8B4B4" font_name="default" font_size="17">
+    <normal bg_color="#3A2626" round_radius="8"/>
+    <pressed bg_color="#4A3030" round_radius="8"/>
+    <over bg_color="#452B2B" round_radius="8"/>
+  </style>
+
+  <style name="chip" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="14"
+         text_align_h="left" margin_left="8" margin_right="6" ellipses="true">
+    <normal bg_color="#242424" round_radius="6"/>
+    <pressed bg_color="#3A3A3A" round_radius="6"/>
+    <over bg_color="#333333" round_radius="6"/>
+  </style>
+
+  <style name="side" border_color="#00000000" text_color="#CBCBCB" font_name="default" font_size="16">
+    <normal bg_color="#00000000" round_radius="6"/>
+    <pressed bg_color="#3C3C3C" round_radius="6"/>
+    <over bg_color="#2E2E2E" round_radius="6"/>
+  </style>
+</button>
+
+<edit>
+  <style name="default" text_color="#D8D8D8" font_name="default" font_size="17" margin_left="8"
+         bg_color="#141414" border_color="#3C3C3C" round_radius="6">
+    <normal/>
+    <over border_color="#4A4A4A"/>
+    <focused border_color="#6A6A6A"/>
+    <empty text_color="#6E6E6E"/>
+    <empty_focus text_color="#6E6E6E" border_color="#6A6A6A"/>
+    <disable bg_color="#1A1A1A" text_color="#666666"/>
+  </style>
+</edit>
+
+<mledit>
+  <style name="default" text_color="#EDEDED" font_name="default" font_size="18" margin_left="6"
+         margin_top="4" line_gap="3" text_align_h="left" text_align_v="top">
+    <normal bg_color="#00000000"/>
+    <focused bg_color="#00000000"/>
+    <empty text_color="#6E6E6E"/>
+  </style>
+</mledit>
+
+<combo_box>
+  <style name="default" text_color="#C8C8C8" font_name="default" font_size="16" border_color="#4A4A4A"
+         bg_color="#2A2A2A" round_radius="6" margin_left="8">
+    <normal/>
+    <pressed bg_color="#383838"/>
+    <over bg_color="#333333"/>
+    <focused border_color="#6A6A6A"/>
+  </style>
+</combo_box>
+
+<combo_box_ex>
+  <style name="default" text_color="#C8C8C8" font_name="default" font_size="16" border_color="#4A4A4A"
+         bg_color="#2A2A2A" round_radius="6" margin_left="8">
+    <normal/>
+    <pressed bg_color="#383838"/>
+    <over bg_color="#333333"/>
+    <focused border_color="#6A6A6A"/>
+  </style>
+</combo_box_ex>
+
+<combo_box_item>
+  <style name="default" text_color="#D8D8D8" font_name="default" font_size="16">
+    <normal bg_color="#242424"/>
+    <over bg_color="#333333"/>
+    <pressed bg_color="#3C3C3C"/>
+    <checked_with bg_color="#334155" text_color="#FFFFFF"/>
+  </style>
+</combo_box_item>
+
+<list_item>
+  <style name="default" text_color="#D8D8D8" font_name="default" font_size="16">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#2E2E2E" round_radius="6"/>
+    <pressed bg_color="#3A3A3A" round_radius="6"/>
+    <checked bg_color="#3C3C3C" round_radius="6"/>
+    <checked_with bg_color="#3C3C3C" round_radius="6"/>
+  </style>
+</list_item>
+
+<scroll_view>
+  <style name="default">
+    <normal bg_color="#00000000"/>
+  </style>
+</scroll_view>
+
+<scroll_bar_m>
+  <style name="default">
+    <normal bg_color="#4A4A4A"/>
+    <over bg_color="#5A5A5A"/>
+    <pressed bg_color="#666666"/>
+  </style>
+</scroll_bar_m>
+
+<popup>
+  <style name="default">
+    <normal bg_color="#242424" border_color="#3C3C3C"/>
+  </style>
+</popup>
+
+<dialog>
+  <style name="default">
+    <normal bg_color="#242424" border_color="#3C3C3C" round_radius="10"/>
+  </style>
+</dialog>
+
+<check_button>
+  <style name="default" text_color="#C8C8C8" font_name="default" font_size="16">
+    <normal bg_color="#00000000"/>
+    <checked bg_color="#00000000"/>
+  </style>
+</check_button>

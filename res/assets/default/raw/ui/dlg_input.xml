@@ -1,0 +1,7 @@
+<dialog name="dlg_input" x="c" y="m" w="560" h="250" title="输入" style="default" resize="false">
+  <label name="lb_title" x="24" y="24" w="-48" h="30" style="t_head" text=""/>
+  <edit name="ed_value" x="24" y="64" w="-48" h="42" style="default" focus="true"
+        open_im_when_focused="false"/>
+  <button name="btn_cancel" x="324" y="188" w="100" h="38" style="default" text="取消"/>
+  <button name="btn_ok" x="436" y="188" w="100" h="38" style="send" text="确定"/>
+</dialog>

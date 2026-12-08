@@ -1,0 +1,2685 @@
+/**
+ * \file app.c
+ * \brief 主窗口：侧栏、会话记录、输入区与 pi RPC 的接线。
+ */
+#include "app.h"
+#include "chat.h"
+#include "model.h"
+#include "pi.h"
+#include "sessions.h"
+#include "util.h"
+
+#include <cJSON.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define PUMP_INTERVAL 30
+#define MAX_MODELS 400
+#define MAX_LEVELS 8
+#define INPUT_BUF 65536
+
+/* AWTK 的 font_size 只有像素（没有 point/pt，nanovg 直接按 px 加载 TTF），
+ * 也没有内建 DPI 缩放。所以这里自己做比例缩放：
+ * 1) 把 styles/default.xml 里的尺寸数值按比例重写到一个生成主题 pis<N>；
+ * 2) 代码里的度量（行高/内边距/列宽）同比例放大。
+ * 缩放比例：< 启动时取 PIGUI_SCALE / %LOCALAPPDATA%\piGui\scale.txt / 系统 DPI > */
+static float s_scale = 1.0f;
+static char* s_res_root = NULL;
+
+float app_scale(void) {
+  return s_scale;
+}
+
+#define SC(v) ((int32_t)((v) * app_scale()))
+
+static void relayout_window(void);
+static void update_attach_ui(void);
+static void attach_add(const char* path);
+
+static widget_t* s_btnClip = NULL;
+static widget_t* s_btnClipX = NULL;
+static widget_t* s_lbAttach = NULL;
+
+static void scale_zoom(float delta);
+static void scale_reset(void);
+static void scale_init(void);
+static void prepare_theme(void);
+
+void app_set_res_root(const char* root) {
+  TKMEM_FREE(s_res_root);
+  s_res_root = root == NULL ? NULL : xstrdup(root);
+}
+
+#define SIDEBAR_ROW_H ((int32_t)(34 * app_scale()))
+#define SIDEBAR_HEAD_H ((int32_t)(40 * app_scale()))
+
+typedef struct _model_entry {
+  char* label;
+  char* provider;
+  char* id;
+  bool_t reasoning;
+} model_entry_t;
+
+#define MAX_ATTACH 8
+typedef struct _attach {
+  char* path;
+  bool_t is_image;
+} attach_t;
+
+typedef struct _app {
+  pi_t* pi;
+  transcript_t tr;
+  catalog_t catalog;
+  chat_view_t chat;
+
+  widget_t* win;
+  widget_t* sv_chat;
+  widget_t* sv_sessions;
+  widget_t* input;
+  widget_t* cb_model;
+  widget_t* cb_thinking;
+  widget_t* btn_send;
+  widget_t* lb_state;
+  widget_t* lb_project;
+  widget_t* lb_session;
+  widget_t* lb_usage;
+  widget_t* lb_mode;
+  widget_t* lb_side_foot;
+
+  char* cwd;
+  char* session_path;
+  char* session_name;
+  char* last_dir;
+  char* state_text;
+  char* usage_text;
+  char* model_label;
+  char* filter_text;
+  char* pending_send;
+  bool_t state_ready;
+  attach_t attach[MAX_ATTACH];
+  int32_t n_attach;
+  char* pending_ui_id;
+  /* 扩展 setStatus 的多键状态，显示在侧栏底部 */
+
+  model_entry_t models[MAX_MODELS];
+  int32_t n_models;
+  char* levels[MAX_LEVELS];
+  int32_t n_levels;
+  char* thinking_level;
+
+  int32_t queue_count;
+  int32_t n_commands;
+  bool_t streaming;
+  bool_t chat_dirty;
+  bool_t sidebar_dirty;
+
+  item_t* cur_assistant;
+  sb_t blocks[16];
+  int64_t run_started_ms;
+} app_t;
+
+static app_t a;
+static int64_t s_app_started_ms = 0;
+
+#define JGET(o, k) cJSON_GetObjectItemCaseSensitive((o), (k))
+static const char* jstr(cJSON* o, const char* key) {
+  cJSON* v = JGET(o, key);
+  return (cJSON_IsString(v) && v->valuestring != NULL) ? v->valuestring : NULL;
+}
+static double jnum(cJSON* o, const char* key, double dflt) {
+  cJSON* v = JGET(o, key);
+  return cJSON_IsNumber(v) ? v->valuedouble : dflt;
+}
+static bool_t jbool(cJSON* o, const char* key) {
+  cJSON* v = JGET(o, key);
+  return cJSON_IsTrue(v) ? TRUE : FALSE;
+}
+
+#define NZ(s) ((s) == NULL ? "" : (s))
+
+static void copy_str(char* dst, size_t size, const char* src) {
+  if (size == 0) return;
+  snprintf(dst, size, "%s", NZ(src));
+}
+
+static void respond_value(const char* id, const char* value);
+static void respond_confirmed(const char* id, bool_t confirmed);
+static void set_dialog_text(widget_t* dlg, const char* name, const char* text);
+static void disable_im_recursive(widget_t* root);
+
+/* 对话框按钮需要一份 id 副本；用环形缓冲避免悬挂与泄漏。 */
+#define ID_RING 32
+static char* s_id_ring[ID_RING];
+static int32_t s_id_pos = 0;
+static char* dup_id(const char* id) {
+  char* p;
+  s_id_pos = (s_id_pos + 1) % ID_RING;
+  TKMEM_FREE(s_id_ring[s_id_pos]);
+  p = xstrdup(id == NULL ? "" : id);
+  s_id_ring[s_id_pos] = p;
+  return p;
+}
+
+static void disable_im_recursive(widget_t* root) {
+  int32_t i;
+  if (root == NULL || root->children == NULL) return;
+  if (root->vt != NULL && root->vt->type != NULL &&
+      (tk_str_eq(root->vt->type, WIDGET_TYPE_EDIT) ||
+       tk_str_eq(root->vt->type, WIDGET_TYPE_MLEDIT))) {
+    edit_set_open_im_when_focused(root, FALSE);
+  }
+  for (i = 0; i < root->children->size; i++) {
+    disable_im_recursive(WIDGET(root->children->elms[i]));
+  }
+}
+
+static void mark_chat_dirty(void) {
+  a.chat_dirty = TRUE;
+}
+
+static void mark_sidebar_dirty(void) {
+  a.sidebar_dirty = TRUE;
+}
+
+static item_t* add_item(item_type_t type, const char* key) {
+  item_t* it = tr_append(&(a.tr), type, key);
+  if (it != NULL) {
+    it->start_ms = now_ms();
+    mark_chat_dirty();
+  }
+  return it;
+}
+
+static void add_system_item(const char* text) {
+  item_t* it = add_item(IT_SYSTEM, NULL);
+  if (it != NULL) {
+    sb_set(&(it->text), NZ(text));
+    it->settled = TRUE;
+  }
+}
+
+static void add_system_item_f(const char* fmt, ...) {
+  char buf[512];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  add_system_item(buf);
+}
+
+static void update_header(void) {
+  if (a.lb_project != NULL) {
+    widget_set_text_utf8(a.lb_project,
+                         a.cwd == NULL ? "未打开会话" : dir_basename(a.cwd));
+  }
+  if (a.lb_session != NULL) {
+    sb_t s;
+    sb_init(&s);
+    if (a.session_name != NULL) sb_append(&s, a.session_name);
+    if (a.pi != NULL && pi_is_alive(a.pi)) {
+      if (s.len > 0) sb_append(&s, "  ");
+      sb_append(&s, "");
+    }
+    widget_set_text_utf8(a.lb_session, sb_str(&s));
+    sb_free(&s);
+  }
+  if (a.lb_state != NULL) {
+    widget_set_text_utf8(a.lb_state, a.state_text == NULL ? "· 未连接" : a.state_text);
+  }
+  if (a.lb_usage != NULL) {
+    widget_set_text_utf8(a.lb_usage, a.usage_text == NULL ? "" : a.usage_text);
+  }
+  if (a.lb_mode != NULL) {
+    sb_t s;
+    sb_init(&s);
+    if (a.streaming) {
+      sb_appendf(&s, a.queue_count > 0 ? "运行中 · 排队 %d" : "运行中…", a.queue_count);
+    } else if (a.n_commands > 0) {
+      sb_appendf(&s, "%d 条命令", a.n_commands);
+    }
+    widget_set_text_utf8(a.lb_mode, sb_str(&s));
+    sb_free(&s);
+  }
+}
+
+static void set_state(const char* text) {
+  TKMEM_FREE(a.state_text);
+  a.state_text = xstrdup(text);
+  update_header();
+}
+
+/* ------------------------------------------------------------ 命令 */
+
+static void cmd_get_state(void) {
+  if (a.pi != NULL) pi_send_simple(a.pi, "get_state");
+}
+
+static void cmd_get_stats(void) {
+  if (a.pi != NULL) pi_send_simple(a.pi, "get_session_stats");
+}
+
+static void cmd_get_models(void) {
+  if (a.pi != NULL) pi_send_simple(a.pi, "get_available_models");
+}
+
+static void cmd_get_commands(void) {
+  if (a.pi != NULL) pi_send_simple(a.pi, "get_commands");
+}
+
+static void cmd_get_thinking_levels(void) {
+  if (a.pi != NULL) pi_send_simple(a.pi, "get_available_thinking_levels");
+}
+
+static void cmd_get_messages(void) {
+  if (a.pi != NULL) pi_send_simple(a.pi, "get_messages");
+}
+
+/* ------------------------------------------------------------ 内容解析 */
+
+static void content_to_text(cJSON* content, sb_t* out) {
+  if (content == NULL) return;
+  if (cJSON_IsString(content)) {
+    sb_append(out, content->valuestring);
+    return;
+  }
+  if (cJSON_IsArray(content)) {
+    cJSON* item = NULL;
+    bool_t first = TRUE;
+    cJSON_ArrayForEach(item, content) {
+      cJSON* type = JGET(item, "type");
+      if (!cJSON_IsString(type)) continue;
+      if (tk_str_eq(type->valuestring, "text")) {
+        cJSON* t = JGET(item, "text");
+        if (!first) sb_append(out, "\n\n");
+        first = FALSE;
+        if (cJSON_IsString(t)) sb_append(out, t->valuestring);
+      } else if (tk_str_eq(type->valuestring, "image")) {
+        if (!first) sb_append(out, "\n\n");
+        first = FALSE;
+        sb_append(out, "[图片]");
+      }
+    }
+  }
+}
+
+static void content_to_thinking(cJSON* content, sb_t* out) {
+  if (!cJSON_IsArray(content)) return;
+  {
+    cJSON* item = NULL;
+    cJSON_ArrayForEach(item, content) {
+      cJSON* type = JGET(item, "type");
+      if (cJSON_IsString(type) && tk_str_eq(type->valuestring, "thinking")) {
+        cJSON* t = JGET(item, "thinking");
+        if (cJSON_IsString(t)) {
+          if (out->len > 0) sb_append(out, "\n\n");
+          sb_append(out, t->valuestring);
+        }
+      }
+    }
+  }
+}
+
+static void one_line(char* out, size_t size, const char* text) {
+  size_t i = 0;
+  size_t o = 0;
+  if (text == NULL) {
+    *out = '\0';
+    return;
+  }
+  for (; text[i] != '\0' && o + 1 < size; i++) {
+    if (text[i] == '\n' || text[i] == '\r') break;
+    out[o++] = text[i];
+  }
+  if (text[i] != '\0' && o + 4 < size) {
+    out[o++] = ' ';
+    out[o++] = '\xe2';
+    out[o++] = '\x80';
+    out[o++] = '\xa6';
+    out[o] = '\0';
+  } else {
+    out[o] = '\0';
+  }
+}
+
+static void summarize_args(const char* tool, cJSON* args, sb_t* meta) {
+  const char* keys[] = {"command", "path", "file_path", "pattern", "query", "url", "prompt"};
+  uint32_t i;
+  if (args == NULL) return;
+  for (i = 0; i < ARRAY_SIZE(keys); i++) {
+    cJSON* v = JGET(args, keys[i]);
+    if (cJSON_IsString(v) && v->valuestring != NULL) {
+      char line[180];
+      one_line(line, sizeof(line), v->valuestring);
+      sb_append(meta, line);
+      return;
+    }
+  }
+  {
+    char* text = cJSON_PrintUnformatted(args);
+    if (text != NULL) {
+      char line[180];
+      one_line(line, sizeof(line), text);
+      sb_append(meta, line);
+      TKMEM_FREE(text);
+    }
+  }
+  (void)tool;
+}
+
+/* ------------------------------------------------------------ 事件处理 */
+
+static void models_free(void) {
+  int32_t i;
+  for (i = 0; i < a.n_models; i++) {
+    TKMEM_FREE(a.models[i].label);
+    TKMEM_FREE(a.models[i].provider);
+    TKMEM_FREE(a.models[i].id);
+  }
+  a.n_models = 0;
+}
+
+static void levels_free(void) {
+  int32_t i;
+  for (i = 0; i < a.n_levels; i++) TKMEM_FREE(a.levels[i]);
+  a.n_levels = 0;
+}
+
+/* 选择弹窗（模型 / 思考等级 / 扩展 select） */
+
+typedef enum _pick_kind_t { PICK_MODEL = 0, PICK_THINKING = 1, PICK_EXT = 2 } pick_kind_t;
+
+typedef struct _pick_ctx_t {
+  pick_kind_t kind;
+  char ext_id[80];
+  char* text;
+} pick_ctx_t;
+
+#define MAX_PICK_CTX 600
+static pick_ctx_t* s_pick_ctx[MAX_PICK_CTX];
+static int32_t s_pick_ctx_n = 0;
+static char** s_pick_items = NULL;
+static int32_t s_pick_items_n = 0;
+static pick_kind_t s_pick_kind = PICK_EXT;
+static char s_pick_ext_id[80] = {0};
+static widget_t* s_pick_dlg = NULL;
+static widget_t* s_pick_sv = NULL;
+static widget_t* s_pick_filter = NULL;
+
+static pick_ctx_t* pick_ctx_new(pick_kind_t kind, const char* id, const char* text) {
+  pick_ctx_t* c = NULL;
+  if (s_pick_ctx_n >= MAX_PICK_CTX) return NULL;
+  c = (pick_ctx_t*)TKMEM_ALLOC(sizeof(pick_ctx_t));
+  if (c == NULL) return NULL;
+  memset(c, 0, sizeof(pick_ctx_t));
+  c->kind = kind;
+  copy_str(c->ext_id, sizeof(c->ext_id), id);
+  c->text = xstrdup(text == NULL ? "" : text);
+  s_pick_ctx[s_pick_ctx_n++] = c;
+  return c;
+}
+
+static void pick_ctxs_free(void) {
+  int32_t i;
+  for (i = 0; i < s_pick_ctx_n; i++) {
+    TKMEM_FREE(s_pick_ctx[i]->text);
+    TKMEM_FREE(s_pick_ctx[i]);
+  }
+  s_pick_ctx_n = 0;
+}
+
+static void update_model_button(void) {
+  if (a.cb_model == NULL) return;
+  widget_set_text_utf8(a.cb_model, a.model_label == NULL ? "模型" : a.model_label);
+}
+
+static void update_thinking_button(void) {
+  if (a.cb_thinking == NULL) return;
+  widget_set_text_utf8(a.cb_thinking,
+                       a.thinking_level == NULL ? "思考等级" : a.thinking_level);
+}
+
+static ret_t on_pick_item(void* ctx, event_t* e) {
+  pick_ctx_t* c = (pick_ctx_t*)ctx;
+  (void)e;
+  if (c == NULL) return RET_OK;
+  switch (c->kind) {
+    case PICK_MODEL: {
+      int32_t i;
+      for (i = 0; i < a.n_models; i++) {
+        if (tk_str_eq(a.models[i].label, c->text)) {
+          cJSON* cmd = cJSON_CreateObject();
+          if (cmd != NULL) {
+            cJSON_AddStringToObject(cmd, "type", "set_model");
+            cJSON_AddStringToObject(cmd, "provider", a.models[i].provider);
+            cJSON_AddStringToObject(cmd, "modelId", a.models[i].id);
+            pi_send(a.pi, cmd, "setmodel");
+          }
+          break;
+        }
+      }
+    } break;
+    case PICK_THINKING: {
+      cJSON* cmd = cJSON_CreateObject();
+      if (cmd != NULL) {
+        cJSON_AddStringToObject(cmd, "type", "set_thinking_level");
+        cJSON_AddStringToObject(cmd, "level", c->text);
+        pi_send(a.pi, cmd, "setthinking");
+      }
+      TKMEM_FREE(a.thinking_level);
+      a.thinking_level = xstrdup(c->text);
+      update_thinking_button();
+    } break;
+    case PICK_EXT:
+    default:
+      respond_value(c->ext_id, c->text);
+      break;
+  }
+  if (s_pick_dlg != NULL) window_close(s_pick_dlg);
+  s_pick_dlg = NULL;
+  return RET_OK;
+}
+
+static void picker_rebuild(void) {
+  int32_t i;
+  int32_t y = 0;
+  char filter[256] = {0};
+  if (s_pick_sv == NULL) return;
+  if (s_pick_filter != NULL) widget_get_text_utf8(s_pick_filter, filter, sizeof(filter));
+  chat_destroy_rows(s_pick_sv);
+  for (i = 0; i < s_pick_items_n; i++) {
+    const char* text = s_pick_items[i];
+    if (*filter != '\0' && !str_contains_ci(text, filter)) continue;
+    {
+      widget_t* btn = button_create(s_pick_sv, 0, y, s_pick_sv->w, 38);
+      widget_use_style(btn, "chip");
+      widget_set_text_utf8(btn, text);
+      widget_on(btn, EVT_CLICK, on_pick_item, pick_ctx_new(s_pick_kind, s_pick_ext_id, text));
+      y += 40;
+    }
+  }
+  scroll_view_set_virtual_h(s_pick_sv, y + 6);
+  widget_invalidate_force(s_pick_sv, NULL);
+}
+
+static ret_t on_pick_filter_changed(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  picker_rebuild();
+  return RET_OK;
+}
+
+static ret_t on_pick_cancel(void* ctx, event_t* e) {
+  (void)ctx;
+  if (s_pick_kind == PICK_EXT && s_pick_ext_id[0] != '\0') respond_value(s_pick_ext_id, NULL);
+  if (s_pick_dlg != NULL) window_close(s_pick_dlg);
+  s_pick_dlg = NULL;
+  (void)e;
+  return RET_OK;
+}
+
+static void picker_show(const char* title, char** items, int32_t n, pick_kind_t kind,
+                        const char* ext_id) {
+  widget_t* dlg = window_open("dlg_select");
+  if (dlg == NULL) return;
+  pick_ctxs_free();
+  disable_im_recursive(dlg);
+  s_pick_dlg = dlg;
+  s_pick_kind = kind;
+  s_pick_sv = widget_lookup(dlg, "options", TRUE);
+  s_pick_filter = widget_lookup(dlg, "filter", TRUE);
+  copy_str(s_pick_ext_id, sizeof(s_pick_ext_id), ext_id);
+  s_pick_items = items;
+  s_pick_items_n = n;
+  set_dialog_text(dlg, "lb_title", title);
+  widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_pick_cancel, NULL);
+  if (s_pick_filter != NULL) {
+    widget_set_text_utf8(s_pick_filter, "");
+    widget_on(s_pick_filter, EVT_VALUE_CHANGED, on_pick_filter_changed, NULL);
+  }
+  picker_rebuild();
+}
+
+static void update_model_label(const char* provider, const char* id, const char* name) {
+  sb_t s;
+  sb_init(&s);
+  sb_append(&s, provider == NULL ? "?" : provider);
+  sb_append_char(&s, '/');
+  sb_append(&s, id == NULL ? "?" : id);
+  if (name != NULL && id != NULL && !tk_str_eq(name, id)) sb_appendf(&s, " · %s", name);
+  TKMEM_FREE(a.model_label);
+  a.model_label = xstrdup(sb_str(&s));
+  sb_free(&s);
+  update_model_button();
+}
+
+static void apply_model(cJSON* model) {
+  update_model_label(jstr(model, "provider"), jstr(model, "id"), jstr(model, "name"));
+}
+
+static void on_tool_start(item_t* it, const char* tool, cJSON* args, int64_t when) {
+  if (it->tool == NULL && tool != NULL) it->tool = xstrdup(tool);
+  it->status = ST_RUNNING;
+  it->start_ms = when;
+  it->end_ms = 0;
+  if (args != NULL) {
+    char* text = cJSON_PrintUnformatted(args);
+    if (text != NULL) {
+      sb_set(&(it->args), text);
+      TKMEM_FREE(text);
+    }
+    sb_set(&(it->meta), "");
+    summarize_args(tool, args, &(it->meta));
+  }
+  it->dirty = TRUE;
+  mark_chat_dirty();
+}
+
+static void on_tool_end(item_t* it, cJSON* result, bool_t is_error, double duration_ms) {
+  if (result != NULL) {
+    sb_t txt;
+    sb_init(&txt);
+    if (cJSON_IsObject(result)) {
+      cJSON* content = JGET(result, "content");
+      content_to_text(content, &txt);
+      if (txt.len == 0) {
+        char* raw = cJSON_PrintUnformatted(result);
+        if (raw != NULL) {
+          sb_set(&txt, raw);
+          TKMEM_FREE(raw);
+        }
+      }
+    } else {
+      content_to_text(result, &txt);
+    }
+    sb_set(&(it->result), sb_str(&txt));
+    sb_free(&txt);
+  }
+  it->status = is_error ? ST_ERROR : ST_DONE;
+  it->end_ms = it->start_ms + (int64_t)duration_ms;
+  if (it->end_ms < it->start_ms) it->end_ms = now_ms();
+  if (a.tr.pending > 0) a.tr.pending--;
+  it->dirty = TRUE;
+  mark_chat_dirty();
+}
+
+static item_t* ensure_tool_item(const char* call_id, const char* tool) {
+  item_t* it = tr_find(&(a.tr), call_id);
+  if (it == NULL) {
+    it = add_item(IT_TOOL, call_id);
+    if (it != NULL) a.tr.pending++;
+  }
+  if (it != NULL && it->tool == NULL && tool != NULL) it->tool = xstrdup(tool);
+  return it;
+}
+
+static void blocks_reset(void) {
+  int32_t i;
+  for (i = 0; i < 16; i++) sb_free(&(a.blocks[i]));
+  for (i = 0; i < 16; i++) sb_init(&(a.blocks[i]));
+}
+
+static void blocks_join(item_t* it) {
+  int32_t i;
+  sb_clear(&(it->text));
+  for (i = 0; i < 16; i++) {
+    if (a.blocks[i].len == 0) continue;
+    if (it->text.len > 0) sb_append(&(it->text), "\n\n");
+    sb_append(&(it->text), sb_str(&(a.blocks[i])));
+  }
+}
+
+static void apply_assistant_message(item_t* it, cJSON* msg) {
+  cJSON* content = JGET(msg, "content");
+  sb_t text;
+  sb_init(&text);
+  content_to_text(content, &text);
+  sb_set(&(it->text), sb_str(&text));
+  sb_free(&text);
+
+  if (cJSON_IsArray(content)) {
+    cJSON* item = NULL;
+    cJSON_ArrayForEach(item, content) {
+      cJSON* type = JGET(item, "type");
+      if (!cJSON_IsString(type)) continue;
+      if (tk_str_eq(type->valuestring, "toolCall")) {
+        const char* id = jstr(item, "id");
+        const char* name = jstr(item, "name");
+        item_t* tool = ensure_tool_item(id, name);
+        if (tool != NULL) {
+          cJSON* args = JGET(item, "arguments");
+          if (args != NULL) {
+            char* raw = cJSON_PrintUnformatted(args);
+            if (raw != NULL) {
+              sb_set(&(tool->args), raw);
+              TKMEM_FREE(raw);
+            }
+            sb_set(&(tool->meta), "");
+            summarize_args(name, args, &(tool->meta));
+          }
+          if (tool->status == ST_RUNNING) {
+            tool->status = ST_DONE;
+            if (a.tr.pending > 0) a.tr.pending--;
+          }
+          tool->dirty = TRUE;
+        }
+      } else if (tk_str_eq(type->valuestring, "thinking")) {
+        sb_t th;
+        sb_init(&th);
+        content_to_thinking(content, &th);
+        if (th.len > 0) {
+          item_t* find = tr_last(&(a.tr), IT_THINKING);
+          if (find == NULL || find->settled) {
+            find = add_item(IT_THINKING, NULL);
+          }
+          if (find != NULL) {
+            sb_set(&(find->text), sb_str(&th));
+            find->settled = TRUE;
+            find->dirty = TRUE;
+          }
+        }
+        sb_free(&th);
+      }
+    }
+  }
+  it->settled = TRUE;
+  it->streaming = FALSE;
+  it->end_ms = now_ms();
+  it->dirty = TRUE;
+  mark_chat_dirty();
+}
+
+static void on_message_start(cJSON* rec) {
+  cJSON* msg = JGET(rec, "message");
+  const char* role = jstr(msg, "role");
+  if (role == NULL) return;
+  if (tk_str_eq(role, "user")) {
+    item_t* it = add_item(IT_USER, NULL);
+    if (it != NULL) {
+      content_to_text(JGET(msg, "content"), &(it->text));
+      it->settled = TRUE;
+    }
+  } else if (tk_str_eq(role, "assistant")) {
+    item_t* it = add_item(IT_ASSISTANT, NULL);
+    if (it != NULL) {
+      it->streaming = TRUE;
+      it->status = ST_RUNNING;
+      a.cur_assistant = it;
+      blocks_reset();
+    }
+  }
+}
+
+static void on_message_update(cJSON* rec) {
+  cJSON* ev = JGET(rec, "assistantMessageEvent");
+  const char* type = jstr(ev, "type");
+  item_t* it = a.cur_assistant;
+  int32_t idx = (int32_t)jnum(ev, "contentIndex", 0);
+  if (type == NULL || it == NULL) return;
+
+  if (idx < 0 || idx >= 16) idx = 0;
+
+  if (tk_str_eq(type, "text_start")) {
+    sb_clear(&(a.blocks[idx]));
+  } else if (tk_str_eq(type, "text_delta")) {
+    const char* delta = jstr(ev, "delta");
+    if (delta != NULL) {
+      sb_append(&(a.blocks[idx]), delta);
+      sb_append(&(it->text), delta);
+      it->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  } else if (tk_str_eq(type, "text_end")) {
+    const char* content = jstr(ev, "content");
+    if (content != NULL) {
+      sb_set(&(a.blocks[idx]), content);
+      blocks_join(it);
+      it->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  } else if (tk_str_eq(type, "thinking_start")) {
+    item_t* th = tr_last(&(a.tr), IT_THINKING);
+    if (th == NULL || th->settled) {
+      th = add_item(IT_THINKING, NULL);
+      if (th != NULL) {
+        th->status = ST_RUNNING;
+        th->start_ms = now_ms();
+      }
+    }
+  } else if (tk_str_eq(type, "thinking_delta")) {
+    const char* delta = jstr(ev, "delta");
+    item_t* th = tr_last(&(a.tr), IT_THINKING);
+    if (delta != NULL && th != NULL) {
+      sb_append(&(th->text), delta);
+      th->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  } else if (tk_str_eq(type, "thinking_end")) {
+    const char* content = jstr(ev, "content");
+    item_t* th = tr_last(&(a.tr), IT_THINKING);
+    if (th != NULL) {
+      if (content != NULL && *content != '\0') sb_set(&(th->text), content);
+      th->settled = TRUE;
+      th->status = ST_DONE;
+      th->end_ms = now_ms();
+      th->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  } else if (tk_str_eq(type, "toolcall_start")) {
+    const char* id = jstr(ev, "id");
+    const char* name = jstr(ev, "toolName");
+    item_t* tool = ensure_tool_item(id, name);
+    if (tool != NULL) on_tool_start(tool, name, NULL, now_ms());
+  } else if (tk_str_eq(type, "toolcall_end")) {
+    cJSON* call = JGET(ev, "toolCall");
+    const char* id = jstr(call, "id");
+    item_t* tool = id == NULL ? tr_last(&(a.tr), IT_TOOL) : ensure_tool_item(id, jstr(call, "name"));
+    if (tool != NULL) {
+      cJSON* args = JGET(call, "arguments");
+      if (args != NULL) {
+        char* raw = cJSON_PrintUnformatted(args);
+        if (raw != NULL) {
+          sb_set(&(tool->args), raw);
+          TKMEM_FREE(raw);
+        }
+        sb_set(&(tool->meta), "");
+        summarize_args(tool->tool, args, &(tool->meta));
+      }
+      tool->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  }
+}
+
+static void on_message_end(cJSON* rec) {
+  cJSON* msg = JGET(rec, "message");
+  const char* role = jstr(msg, "role");
+  if (role == NULL) return;
+  if (tk_str_eq(role, "assistant") && a.cur_assistant != NULL) {
+    apply_assistant_message(a.cur_assistant, msg);
+    a.cur_assistant = NULL;
+  } else if (tk_str_eq(role, "user")) {
+    item_t* it = tr_last(&(a.tr), IT_USER);
+    if (it != NULL) {
+      /* message_start 时已经填过一次，这里以最终内容为准，先清空避免重复 */
+      sb_clear(&(it->text));
+      content_to_text(JGET(msg, "content"), &(it->text));
+      it->settled = TRUE;
+      it->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  }
+}
+
+static void load_messages(cJSON* messages) {
+  cJSON* msg = NULL;
+  tr_clear(&(a.tr));
+  a.cur_assistant = NULL;
+  if (!cJSON_IsArray(messages)) return;
+  cJSON_ArrayForEach(msg, messages) {
+    const char* role = jstr(msg, "role");
+    if (role == NULL) continue;
+    if (tk_str_eq(role, "user")) {
+      item_t* it = tr_append(&(a.tr), IT_USER, NULL);
+      if (it != NULL) {
+        content_to_text(JGET(msg, "content"), &(it->text));
+        it->settled = TRUE;
+      }
+    } else if (tk_str_eq(role, "assistant")) {
+      item_t* it = tr_append(&(a.tr), IT_ASSISTANT, NULL);
+      if (it != NULL) apply_assistant_message(it, msg);
+    } else if (tk_str_eq(role, "toolResult")) {
+      const char* call_id = jstr(msg, "toolCallId");
+      item_t* tool = call_id == NULL ? NULL : tr_find(&(a.tr), call_id);
+      if (tool == NULL) {
+        tool = tr_append(&(a.tr), IT_TOOL, call_id);
+        if (tool != NULL) tool->tool = xstrdup(jstr(msg, "toolName"));
+      }
+      if (tool != NULL) {
+        sb_t txt;
+        sb_init(&txt);
+        content_to_text(JGET(msg, "content"), &txt);
+        sb_set(&(tool->result), sb_str(&txt));
+        sb_free(&txt);
+        tool->status = jbool(msg, "isError") ? ST_ERROR : ST_DONE;
+        tool->dirty = TRUE;
+      }
+    } else if (tk_str_eq(role, "system")) {
+      item_t* it = tr_append(&(a.tr), IT_SYSTEM, NULL);
+      if (it != NULL) {
+        content_to_text(JGET(msg, "content"), &(it->text));
+        it->settled = TRUE;
+      }
+    }
+  }
+  a.tr.pending = 0;
+  log_debug("piGui: 历史消息条目=%d\n", a.tr.n);
+  chat_rebuild(&(a.chat));
+}
+
+static void show_ext_ui(cJSON* rec);
+
+static void on_record(void* ctx, cJSON* rec) {
+  const char* type = jstr(rec, "type");
+  (void)ctx;
+  if (type == NULL) return;
+  log_debug("piGui: +%lldms 记录 %s %s\n", (long long)(now_ms() - s_app_started_ms), type,
+            (type != NULL && tk_str_eq(type, "extension_ui_request"))
+                ? (jstr(rec, "method") == NULL ? "?" : jstr(rec, "method"))
+                : "");
+
+  if (tk_str_eq(type, "response")) {
+    const char* command = jstr(rec, "command");
+
+    bool_t ok = jbool(rec, "success");
+    cJSON* data = JGET(rec, "data");
+    if (!ok) {
+      const char* err = jstr(rec, "error");
+      if (err != NULL) add_system_item(err);
+      return;
+    }
+    if (command == NULL) return;
+
+    if (tk_str_eq(command, "get_state")) {
+      cJSON* model = JGET(data, "model");
+
+      const char* level = jstr(data, "thinkingLevel");
+      const char* file = jstr(data, "sessionFile");
+      const char* name = jstr(data, "sessionName");
+      bool_t streaming = jbool(data, "isStreaming");
+      if (model != NULL) apply_model(model);
+      if (level != NULL) {
+        TKMEM_FREE(a.thinking_level);
+        a.thinking_level = xstrdup(level);
+        update_thinking_button();
+      }
+      if (file != NULL) {
+        TKMEM_FREE(a.session_path);
+        a.session_path = xstrdup(file);
+      }
+      if (name != NULL) {
+        TKMEM_FREE(a.session_name);
+        a.session_name = xstrdup(name);
+      }
+      a.streaming = streaming;
+      a.state_ready = TRUE;
+      set_state(streaming ? "· 工作中" : "· 就绪");
+      update_header();
+    } else if (tk_str_eq(command, "get_available_models")) {
+      cJSON* models = JGET(data, "models");
+      cJSON* m = NULL;
+      models_free();
+      if (cJSON_IsArray(models)) {
+        cJSON_ArrayForEach(m, models) {
+          if (a.n_models >= MAX_MODELS) break;
+          {
+            const char* provider = jstr(m, "provider");
+            const char* id = jstr(m, "id");
+            model_entry_t* e = &(a.models[a.n_models++]);
+            e->provider = xstrdup(provider == NULL ? "?" : provider);
+            e->id = xstrdup(id == NULL ? "?" : id);
+            e->label = xstrdupf("%s/%s", e->provider, e->id);
+            e->reasoning = jbool(m, "reasoning");
+          }
+        }
+      }
+      update_model_button();
+      cmd_get_state();
+    } else if (tk_str_eq(command, "get_available_thinking_levels")) {
+      cJSON* levels = JGET(data, "levels");
+      cJSON* v = NULL;
+      levels_free();
+      if (cJSON_IsArray(levels)) {
+        cJSON_ArrayForEach(v, levels) {
+          if (a.n_levels >= MAX_LEVELS) break;
+          if (cJSON_IsString(v)) a.levels[a.n_levels++] = xstrdup(v->valuestring);
+        }
+      }
+      update_thinking_button();
+    } else if (tk_str_eq(command, "get_session_stats")) {
+      cJSON* ctx = JGET(data, "contextUsage");
+      cJSON* tokens = JGET(data, "tokens");
+      sb_t s;
+      sb_init(&s);
+      if (cJSON_IsObject(ctx)) {
+        double used = jnum(ctx, "tokens", 0);
+        double win = jnum(ctx, "contextWindow", 0);
+        double pct = jnum(ctx, "percent", 0);
+        if (win > 0) sb_appendf(&s, "上下文 %.0f%% (%.0fk/%.0fk)", pct, used / 1000.0, win / 1000.0);
+      }
+      if (cJSON_IsObject(tokens)) {
+        double total = jnum(tokens, "total", 0);
+        if (s.len > 0) sb_append(&s, "  ");
+        sb_appendf(&s, "累计 %.0fk", total / 1000.0);
+      }
+      TKMEM_FREE(a.usage_text);
+      a.usage_text = xstrdup(sb_str(&s));
+      sb_free(&s);
+      update_header();
+    } else if (tk_str_eq(command, "get_commands")) {
+      cJSON* cmds = JGET(data, "commands");
+      a.n_commands = cJSON_IsArray(cmds) ? cJSON_GetArraySize(cmds) : 0;
+      update_header();
+    } else if (tk_str_eq(command, "get_messages")) {
+      load_messages(JGET(data, "messages"));
+    } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
+      if (data != NULL && jbool(data, "cancelled")) add_system_item("会话切换被扩展取消");
+      cmd_get_messages();
+      cmd_get_state();
+      cmd_get_models();
+      cmd_get_stats();
+      cmd_get_commands();
+    } else if (tk_str_eq(command, "prompt")) {
+      /* 事件流负责显示 */
+    } else if (tk_str_eq(command, "abort")) {
+      a.streaming = FALSE;
+      set_state("· 就绪");
+    }
+    return;
+  }
+
+  if (tk_str_eq(type, "extension_ui_request")) {
+    show_ext_ui(rec);
+    return;
+  }
+
+  if (tk_str_eq(type, "__process_exit")) {
+    char buf[128];
+    tk_snprintf(buf, sizeof(buf), "pi 进程已退出（代码 %d）", (int)jnum(rec, "exitCode", 0));
+    add_system_item(buf);
+    a.streaming = FALSE;
+    set_state("· 已断开");
+    return;
+  }
+
+  /* 会话事件 */
+  if (tk_str_eq(type, "agent_start")) {
+    a.streaming = TRUE;
+    a.run_started_ms = now_ms();
+    set_state("· 工作中");
+  } else if (tk_str_eq(type, "agent_settled")) {
+    item_t* th = tr_last(&(a.tr), IT_THINKING);
+    a.streaming = FALSE;
+    if (a.cur_assistant != NULL) {
+      a.cur_assistant->settled = TRUE;
+      a.cur_assistant->status = ST_DONE;
+      a.cur_assistant->dirty = TRUE;
+      a.cur_assistant = NULL;
+    }
+    if (th != NULL && !th->settled) {
+      th->settled = TRUE;
+      th->status = ST_DONE;
+      th->end_ms = now_ms();
+      th->dirty = TRUE;
+    }
+    set_state(jbool(rec, "aborted") ? "· 已停止" : "· 就绪");
+    cmd_get_stats();
+  } else if (tk_str_eq(type, "message_start")) {
+    {
+      char* raw = cJSON_PrintUnformatted(rec);
+      log_debug("piGui: message_start 原始 %.400s\n", NZ(raw));
+      TKMEM_FREE(raw);
+    }
+    on_message_start(rec);
+  } else if (tk_str_eq(type, "message_update")) {
+    on_message_update(rec);
+  } else if (tk_str_eq(type, "message_end")) {
+    on_message_end(rec);
+  } else if (tk_str_eq(type, "tool_execution_start")) {
+    const char* id = jstr(rec, "toolCallId");
+    const char* name = jstr(rec, "toolName");
+    item_t* tool = ensure_tool_item(id, name);
+    if (tool != NULL) on_tool_start(tool, name, JGET(rec, "args"), now_ms());
+  } else if (tk_str_eq(type, "tool_execution_update")) {
+    cJSON* partial = JGET(rec, "partialResult");
+    item_t* tool = tr_find(&(a.tr), jstr(rec, "toolCallId"));
+    if (tool != NULL && partial != NULL) {
+      sb_t txt;
+      sb_init(&txt);
+      content_to_text(JGET(partial, "content"), &txt);
+      if (txt.len > 0) sb_set(&(tool->result), sb_str(&txt));
+      sb_free(&txt);
+      tool->dirty = TRUE;
+      mark_chat_dirty();
+    }
+  } else if (tk_str_eq(type, "tool_execution_end")) {
+    item_t* tool = tr_find(&(a.tr), jstr(rec, "toolCallId"));
+    if (tool != NULL)
+      on_tool_end(tool, JGET(rec, "result"), jbool(rec, "isError"), jnum(rec, "durationMs", 0));
+  } else if (tk_str_eq(type, "queue_update")) {
+    cJSON* steering = JGET(rec, "steering");
+    cJSON* follow = JGET(rec, "followUp");
+    a.queue_count = (cJSON_IsArray(steering) ? cJSON_GetArraySize(steering) : 0) +
+                    (cJSON_IsArray(follow) ? cJSON_GetArraySize(follow) : 0);
+    update_header();
+  } else if (tk_str_eq(type, "compaction_start")) {
+    add_system_item("正在压缩上下文…");
+  } else if (tk_str_eq(type, "compaction_end")) {
+    cJSON* result = JGET(rec, "result");
+    char buf[160];
+    if (jbool(rec, "aborted")) {
+      tk_snprintf(buf, sizeof(buf), "压缩已取消");
+    } else if (result != NULL) {
+      tk_snprintf(buf, sizeof(buf), "已压缩上下文：%dk -> 约 %dk",
+                  (int)(jnum(result, "tokensBefore", 0) / 1000.0),
+                  (int)(jnum(result, "estimatedTokensAfter", 0) / 1000.0));
+    } else {
+      const char* err = jstr(rec, "errorMessage");
+      tk_snprintf(buf, sizeof(buf), "压缩失败：%s", err == NULL ? "未知错误" : err);
+    }
+    add_system_item(buf);
+    cmd_get_stats();
+  } else if (tk_str_eq(type, "auto_retry_start")) {
+    char buf[200];
+    tk_snprintf(buf, sizeof(buf), "自动重试 %d/%d：%s", (int)jnum(rec, "attempt", 0),
+                (int)jnum(rec, "maxAttempts", 0), jstr(rec, "errorMessage"));
+    add_system_item(buf);
+  } else if (tk_str_eq(type, "auto_retry_end")) {
+    add_system_item(jbool(rec, "success") ? "重试成功" : "重试失败");
+  } else if (tk_str_eq(type, "session_info_changed")) {
+    const char* name = jstr(rec, "name");
+    TKMEM_FREE(a.session_name);
+    a.session_name = (name == NULL) ? NULL : xstrdup(name);
+    update_header();
+  } else if (tk_str_eq(type, "thinking_level_changed")) {
+    const char* level = jstr(rec, "level");
+    if (level != NULL) {
+      TKMEM_FREE(a.thinking_level);
+      a.thinking_level = xstrdup(level);
+      update_thinking_button();
+    }
+  } else if (tk_str_eq(type, "extension_error")) {
+    char buf[300];
+    tk_snprintf(buf, sizeof(buf), "扩展错误：%s", jstr(rec, "error"));
+    add_system_item(buf);
+  } else if (tk_str_eq(type, "turn_start") || tk_str_eq(type, "turn_end") ||
+             tk_str_eq(type, "agent_end") || tk_str_eq(type, "entry_appended")) {
+    /* 暂不单独显示 */
+  }
+}
+
+/* ------------------------------------------------------------ 扩展 UI */
+
+static void respond_ui(cJSON* resp) {
+  if (a.pi == NULL) return;
+  pi_send(a.pi, resp, NULL);
+}
+
+static void respond_value(const char* id, const char* value) {
+  cJSON* r = cJSON_CreateObject();
+  if (r == NULL) return;
+  cJSON_AddStringToObject(r, "type", "extension_ui_response");
+  cJSON_AddStringToObject(r, "id", id == NULL ? "" : id);
+  if (value == NULL) {
+    cJSON_AddBoolToObject(r, "cancelled", 1);
+  } else {
+    cJSON_AddStringToObject(r, "value", value);
+  }
+  respond_ui(r);
+}
+
+static void respond_confirmed(const char* id, bool_t confirmed) {
+  cJSON* r = cJSON_CreateObject();
+  if (r == NULL) return;
+  cJSON_AddStringToObject(r, "type", "extension_ui_response");
+  cJSON_AddStringToObject(r, "id", id == NULL ? "" : id);
+  if (confirmed) {
+    cJSON_AddBoolToObject(r, "confirmed", 1);
+  } else {
+    cJSON_AddBoolToObject(r, "cancelled", 1);
+  }
+  respond_ui(r);
+}
+
+static widget_t* top_dialog(const char* name) {
+  return widget_lookup(window_manager(), name, FALSE);
+}
+
+static ret_t on_close_dialog(void* ctx, event_t* e) {
+  widget_t* btn = WIDGET(e->target);
+  widget_t* dlg = widget_get_window(btn);
+  (void)ctx;
+  if (dlg != NULL) window_close(dlg);
+  return RET_OK;
+}
+
+static ret_t on_ext_confirm_ok(void* ctx, event_t* e) {
+  char* id = (char*)ctx;
+  respond_confirmed(id, TRUE);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_ext_confirm_cancel(void* ctx, event_t* e) {
+  char* id = (char*)ctx;
+  respond_confirmed(id, FALSE);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_ext_select_item(void* ctx, event_t* e) {
+  char* id = (char*)ctx;
+  widget_t* btn = WIDGET(e->target);
+  char text[512];
+  widget_get_text_utf8(btn, text, sizeof(text));
+  respond_value(id, text);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_ext_cancel(void* ctx, event_t* e) {
+  char* id = (char*)ctx;
+  respond_value(id, NULL);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_ext_input_ok(void* ctx, event_t* e) {
+  char* id = (char*)ctx;
+  widget_t* dlg = top_dialog("dlg_input");
+  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, "ed_value", TRUE);
+  char text[2048] = {0};
+  if (ed != NULL) widget_get_text_utf8(ed, text, sizeof(text));
+  respond_value(id, text);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_ext_editor_ok(void* ctx, event_t* e) {
+  char* id = (char*)ctx;
+  widget_t* dlg = top_dialog("dlg_editor");
+  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, "ed_value", TRUE);
+  char* text = NULL;
+  if (ed != NULL) {
+    static char buf[INPUT_BUF];
+    widget_get_text_utf8(ed, buf, sizeof(buf));
+    text = buf;
+  }
+  respond_value(id, text == NULL ? "" : text);
+  return on_close_dialog(NULL, e);
+}
+
+static void set_dialog_text(widget_t* dlg, const char* name, const char* text) {
+  widget_t* w = widget_lookup(dlg, name, TRUE);
+  if (w != NULL) widget_set_text_utf8(w, text == NULL ? "" : text);
+}
+
+#define MAX_STATUS 8
+typedef struct _status_entry {
+  char key[64];
+  char text[220];
+} status_entry_t;
+static status_entry_t s_status[MAX_STATUS];
+
+static void update_side_foot(void) {
+  sb_t s;
+  int32_t i;
+
+  if (a.lb_side_foot == NULL) return;
+  sb_init(&s);
+  for (i = 0; i < MAX_STATUS; i++) {
+    if (s_status[i].key[0] == '\0') continue;
+    if (s.len > 0) sb_append(&s, "  ·  ");
+    sb_append(&s, s_status[i].text);
+  }
+  if (s.len > 0) {
+    widget_set_text_utf8(a.lb_side_foot, sb_str(&s));
+  } else {
+    char foot[128];
+    tk_snprintf(foot, sizeof(foot), "%d 个项目 · %d 个会话", (int)a.catalog.n, (int)a.catalog.total);
+    widget_set_text_utf8(a.lb_side_foot, foot);
+  }
+  sb_free(&s);
+}
+
+static void status_set(const char* key, const char* text) {
+  int32_t i;
+
+  if (key == NULL) key = "ext";
+  for (i = 0; i < MAX_STATUS; i++) {
+    if (s_status[i].key[0] != '\0' && tk_str_eq(s_status[i].key, key)) {
+      if (text == NULL || *text == '\0') {
+        s_status[i].key[0] = '\0';
+        s_status[i].text[0] = '\0';
+      } else {
+        tk_strncpy(s_status[i].text, text, sizeof(s_status[i].text) - 1);
+      }
+      update_side_foot();
+      return;
+    }
+  }
+  if (text != NULL && *text != '\0') {
+    for (i = 0; i < MAX_STATUS; i++) {
+      if (s_status[i].key[0] == '\0') {
+        tk_strncpy(s_status[i].key, key, sizeof(s_status[i].key) - 1);
+        tk_strncpy(s_status[i].text, text, sizeof(s_status[i].text) - 1);
+        break;
+      }
+    }
+  }
+  update_side_foot();
+}
+
+static void show_ext_ui(cJSON* rec) {
+  const char* method = jstr(rec, "method");
+  const char* id = jstr(rec, "id");
+  const char* title = jstr(rec, "title");
+  const char* message;
+
+  if (method == NULL) return;
+
+  if (tk_str_eq(method, "notify")) {
+    const char* kind = jstr(rec, "notifyType");
+    const char* msg = jstr(rec, "message");
+    if (msg != NULL) {
+      if (kind != NULL && tk_str_eq(kind, "error"))
+        add_system_item(msg);
+      else if (kind != NULL && tk_str_eq(kind, "warning"))
+        add_system_item(msg);
+      else
+        add_system_item(msg);
+    }
+    return;
+  }
+  if (tk_str_eq(method, "setStatus")) {
+    const char* key = jstr(rec, "statusKey");
+    const char* text = jstr(rec, "statusText");
+    status_set(key == NULL ? "ext" : key, text);
+    return;
+  }
+  if (tk_str_eq(method, "set_editor_text") || tk_str_eq(method, "setEditorText")) {
+    const char* text = jstr(rec, "text");
+    if (a.input != NULL) {
+      widget_set_text_utf8(a.input, text == NULL ? "" : text);
+      widget_set_focused(a.input, TRUE);
+    }
+    return;
+  }
+  if (tk_str_eq(method, "setTitle")) {
+    const char* text = jstr(rec, "title");
+    if (a.win != NULL && text != NULL) widget_set_text_utf8(a.win, text);
+    return;
+  }
+  if (tk_str_eq(method, "setWidget")) {
+    cJSON* lines = JGET(rec, "widgetLines");
+    if (cJSON_IsArray(lines)) {
+      sb_t s;
+      cJSON* line = NULL;
+      sb_init(&s);
+      cJSON_ArrayForEach(line, lines) {
+        if (cJSON_IsString(line)) {
+          if (s.len > 0) sb_append_char(&s, '\n');
+          sb_append(&s, line->valuestring);
+        }
+      }
+      if (s.len > 0) {
+        item_t* it = add_item(IT_SYSTEM, NULL);
+        if (it != NULL) {
+          sb_set(&(it->text), sb_str(&s));
+          it->settled = TRUE;
+        }
+      }
+      sb_free(&s);
+    }
+    return;
+  }
+
+  /* 需要应答的对话框 */
+  if (id == NULL) return;
+
+  if (tk_str_eq(method, "confirm")) {
+    widget_t* dlg = window_open("dlg_confirm");
+    if (dlg == NULL) {
+      respond_confirmed(id, FALSE);
+      return;
+    }
+    message = jstr(rec, "message");
+    set_dialog_text(dlg, "lb_title", title);
+    set_dialog_text(dlg, "lb_msg", message);
+    widget_set_text_utf8(dlg, title == NULL ? "确认" : title);
+    {
+      char* idcopy = dup_id(id);
+      widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_ext_confirm_ok, idcopy);
+      widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_ext_confirm_cancel, idcopy);
+    }
+    TKMEM_FREE(a.pending_ui_id);
+    a.pending_ui_id = xstrdup(id);
+    return;
+  }
+
+  if (tk_str_eq(method, "input") || tk_str_eq(method, "editor")) {
+    bool_t is_editor = tk_str_eq(method, "editor");
+    widget_t* dlg = window_open(is_editor ? "dlg_editor" : "dlg_input");
+    if (dlg == NULL) {
+      respond_value(id, NULL);
+      return;
+    }
+    disable_im_recursive(dlg);
+    set_dialog_text(dlg, "lb_title", title);
+    {
+      widget_t* ed = widget_lookup(dlg, "ed_value", TRUE);
+      const char* prefill = jstr(rec, is_editor ? "prefill" : "placeholder");
+      if (ed != NULL && prefill != NULL) widget_set_text_utf8(ed, prefill);
+    }
+    {
+      char* idcopy = dup_id(id);
+      widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK,
+                is_editor ? on_ext_editor_ok : on_ext_input_ok, idcopy);
+      widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_ext_cancel, idcopy);
+    }
+    return;
+  }
+
+  if (tk_str_eq(method, "select")) {
+    cJSON* options = JGET(rec, "options");
+    char** items = NULL;
+    int32_t n = 0;
+    int32_t cap = 0;
+    cJSON* opt = NULL;
+    if (cJSON_IsArray(options)) {
+      cJSON_ArrayForEach(opt, options) {
+        if (!cJSON_IsString(opt)) continue;
+        if (n >= cap) {
+          cap = cap == 0 ? 32 : cap * 2;
+          items = (char**)TKMEM_REALLOC(items, sizeof(char*) * (size_t)cap);
+        }
+        items[n++] = opt->valuestring;
+      }
+    }
+    if (n == 0) {
+      respond_value(id, NULL);
+      return;
+    }
+    picker_show(title == NULL ? "选择" : title, items, n, PICK_EXT, id);
+    TKMEM_FREE(items);
+  }
+}
+
+/* ------------------------------------------------------------ 会话与进程 */
+
+static void refresh_sidebar_now(void);
+
+static bool_t start_process(const char* dir) {
+  char* err = NULL;
+  if (dir == NULL) return FALSE;
+  if (a.pi == NULL) a.pi = pi_create();
+  if (pi_start(a.pi, dir, NULL, on_record, &a, &err)) {
+    TKMEM_FREE(a.cwd);
+    a.cwd = xstrdup(dir);
+    TKMEM_FREE(a.last_dir);
+    a.last_dir = xstrdup(dir);
+    tr_clear(&(a.tr));
+    a.cur_assistant = NULL;
+    chat_rebuild(&(a.chat));
+    add_system_item_f("已在 %s 启动 pi", dir_basename(dir));
+    set_state("· 启动中");
+    update_header();
+    cmd_get_state();
+    cmd_get_models();
+    cmd_get_commands();
+    cmd_get_stats();
+    cmd_get_messages();
+    return TRUE;
+  }
+  set_state("· 启动失败");
+  add_system_item(err == NULL ? "启动 pi 失败" : err);
+  TKMEM_FREE(err);
+  return FALSE;
+}
+
+static void open_session(session_info_t* s) {
+  if (s == NULL) return;
+  log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path == NULL ? "?" : s->path,
+            s->cwd == NULL ? "?" : s->cwd);
+  if (s->cwd != NULL && (a.cwd == NULL || !tk_str_eq(a.cwd, s->cwd))) {
+    if (!start_process(s->cwd)) return;
+  }
+  if (!pi_is_alive(a.pi)) return;
+  {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "switch_session");
+    cJSON_AddStringToObject(cmd, "sessionPath", s->path);
+    pi_send(a.pi, cmd, "switch");
+  }
+  TKMEM_FREE(a.session_path);
+  a.session_path = xstrdup(s->path);
+  TKMEM_FREE(a.session_name);
+  a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
+  update_header();
+  set_state("· 打开会话…");
+  refresh_sidebar_now();
+}
+
+static void new_chat(void) {
+  if (!pi_is_alive(a.pi)) {
+    if (a.cwd == NULL) {
+      add_system_item("请先选择一个项目文件夹");
+      return;
+    }
+    if (!start_process(a.cwd)) return;
+  }
+  pi_send_simple(a.pi, "new_session");
+  TKMEM_FREE(a.session_path);
+  a.session_path = NULL;
+  TKMEM_FREE(a.session_name);
+  a.session_name = NULL;
+  cmd_get_state();
+  update_header();
+}
+
+static void pick_folder_and_open(void) {
+  file_chooser_t* chooser = file_chooser_create();
+  if (chooser == NULL) return;
+  if (a.last_dir != NULL) file_chooser_set_init_dir(chooser, a.last_dir);
+  if (file_chooser_choose_folder(chooser) == RET_OK) {
+    const char* dir = file_chooser_get_dir(chooser);
+    if (dir != NULL && *dir != '\0') {
+      catalog_add_project(&(a.catalog), dir);
+      start_process(dir);
+      refresh_sidebar_now();
+    }
+  }
+  file_chooser_destroy(chooser);
+}
+
+/* ------------------------------------------------------------ 侧栏 */
+
+static ret_t on_project_row_click(void* ctx, event_t* e) {
+  project_t* p = (project_t*)ctx;
+  (void)e;
+  if (p == NULL) return RET_OK;
+  p->collapsed = p->collapsed ? FALSE : TRUE;
+  refresh_sidebar_now();
+  return RET_OK;
+}
+
+static ret_t on_session_row_click(void* ctx, event_t* e) {
+  session_info_t* s = (session_info_t*)ctx;
+  (void)e;
+  open_session(s);
+  return RET_OK;
+}
+
+static void sidebar_add_row(widget_t* sv, int32_t* y, const char* style, const char* text,
+                            int32_t x, int32_t w, int32_t h, event_func_t on_click, void* ctx) {
+  widget_t* row = view_create(sv, x, *y, w, h);
+  widget_t* lb = label_create(row, 4, 0, w - 8, h);
+  widget_set_name(row, "srow");
+  widget_use_style(row, "default");
+  widget_use_style(lb, style);
+  widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+  widget_set_text_utf8(lb, text);
+  if (on_click != NULL) widget_on(row, EVT_CLICK, on_click, ctx);
+  *y += h;
+}
+
+static void refresh_sidebar_now(void) {
+  int32_t y = 4;
+  int32_t i;
+  widget_t* sv = a.sv_sessions;
+  widget_t* fl = widget_lookup(a.win, "filter", TRUE);
+  if (sv == NULL) return;
+  if (fl != NULL) {
+    char buf[256] = {0};
+    widget_get_text_utf8(fl, buf, sizeof(buf));
+    TKMEM_FREE(a.filter_text);
+    a.filter_text = xstrdup(buf);
+  }
+
+  chat_destroy_rows(sv);
+
+  for (i = 0; i < a.catalog.n; i++) {
+    project_t* p = a.catalog.v[i];
+    int32_t j;
+    {
+      char head[256];
+      tk_snprintf(head, sizeof(head), "%s %s%s", p->collapsed ? "+" : "-", p->name,
+                  p->n == 0 ? "（无会话）" : "");
+      sidebar_add_row(sv, &y, "side_project", head, 10, sv->w - 12, SIDEBAR_HEAD_H,
+                      on_project_row_click, p);
+    }
+    if (p->collapsed) continue;
+    for (j = 0; j < p->n; j++) {
+      session_info_t* s = p->items[j];
+      char label[512];
+      if (a.filter_text != NULL && *a.filter_text != '\0' &&
+          (s->title == NULL || !str_contains_ci(s->title, a.filter_text))) continue;
+      char when[64];
+      const char* title = (s->title != NULL && *s->title != '\0') ? s->title : "(无标题会话)";
+      format_relative_time(s->mtime_ms, when, sizeof(when));
+      tk_snprintf(label, sizeof(label), "%s", title);
+      {
+        widget_t* row = view_create(sv, 18, y, sv->w - 20, SIDEBAR_ROW_H);
+        widget_t* lb = label_create(row, 2, 0, sv->w - 20 - 76, SIDEBAR_ROW_H);
+        widget_t* lb2 = label_create(row, sv->w - 20 - 70, 0, 66, SIDEBAR_ROW_H);
+        widget_set_name(row, "srow");
+        widget_use_style(row, "default");
+        widget_use_style(lb, "side_session");
+        widget_use_style(lb2, "side_time");
+        widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+        if (a.session_path != NULL && tk_str_eq(a.session_path, s->path)) {
+          sb_t s2;
+          sb_init(&s2);
+          sb_appendf(&s2, "* %s", label);
+          widget_set_text_utf8(lb, sb_str(&s2));
+          sb_free(&s2);
+        } else {
+          widget_set_text_utf8(lb, label);
+        }
+        widget_set_text_utf8(lb2, when);
+        widget_on(row, EVT_CLICK, on_session_row_click, s);
+        y += SIDEBAR_ROW_H;
+      }
+    }
+  }
+
+  update_side_foot();
+
+  scroll_view_set_virtual_h(sv, y + 10);
+  widget_invalidate_force(sv, NULL);
+  a.sidebar_dirty = FALSE;
+}
+
+static void catalog_rescan(void) {
+  int32_t i;
+  char** kept = NULL;
+  int32_t n_kept = 0;
+
+  /* 保留用户手动添加的项目 */
+  for (i = 0; i < a.catalog.n; i++) {
+    if (a.catalog.v[i]->added) n_kept++;
+  }
+  if (n_kept > 0) {
+    kept = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)n_kept);
+    for (i = 0, n_kept = 0; i < a.catalog.n; i++) {
+      if (a.catalog.v[i]->added) kept[n_kept++] = xstrdup(a.catalog.v[i]->dir);
+    }
+  }
+
+  chat_destroy_rows(a.sv_sessions);
+  catalog_free(&(a.catalog));
+  catalog_init(&(a.catalog));
+  catalog_scan(&(a.catalog));
+  for (i = 0; i < n_kept; i++) {
+    catalog_add_project(&(a.catalog), kept[i]);
+    TKMEM_FREE(kept[i]);
+  }
+  TKMEM_FREE(kept);
+  refresh_sidebar_now();
+}
+
+/* ------------------------------------------------------------ 输入区 */
+
+static void get_input_text(sb_t* out) {
+  static char buf[INPUT_BUF];
+  if (a.input == NULL) return;
+  widget_get_text_utf8(a.input, buf, sizeof(buf));
+  sb_set(out, buf);
+}
+
+static void clear_input(void) {
+  if (a.input != NULL) widget_set_text_utf8(a.input, "");
+}
+
+/* ------------------------------------------------------------ 附件 */
+
+static bool_t ext_is_image(const char* path) {
+  return mime_from_ext(path) != NULL ? TRUE : FALSE;
+}
+
+static void update_attach_ui(void) {
+  if (s_btnClipX != NULL) widget_set_visible(s_btnClipX, a.n_attach > 0 ? TRUE : FALSE);
+  if (s_lbAttach != NULL) {
+    if (a.n_attach == 0) {
+      widget_set_visible(s_lbAttach, FALSE);
+    } else {
+      int32_t i;
+      sb_t s;
+      sb_init(&s);
+      sb_appendf(&s, "附件 %d：", a.n_attach);
+      for (i = 0; i < a.n_attach && i < 3; i++) {
+        if (i > 0) sb_append(&s, ", ");
+        sb_append(&s, a.attach[i].path == NULL ? "?" : dir_basename(a.attach[i].path));
+      }
+      if (a.n_attach > 3) sb_append(&s, " …");
+      sb_append(&s, "（图片直接发，其他文件发路径）");
+      widget_set_text_utf8(s_lbAttach, sb_str(&s));
+      sb_free(&s);
+      widget_set_visible(s_lbAttach, TRUE);
+    }
+  }
+  relayout_window();
+}
+
+static void attach_clear(void) {
+  int32_t i;
+  for (i = 0; i < a.n_attach; i++) {
+    TKMEM_FREE(a.attach[i].path);
+    a.attach[i].path = NULL;
+    a.attach[i].is_image = FALSE;
+  }
+  a.n_attach = 0;
+  update_attach_ui();
+}
+
+static void attach_add(const char* path) {
+  int32_t i;
+  if (path == NULL || *path == '\0') return;
+  for (i = 0; i < a.n_attach; i++) {
+    if (a.attach[i].path != NULL && tk_str_eq(a.attach[i].path, path)) return;
+  }
+  if (a.n_attach >= MAX_ATTACH) {
+    add_system_item("附件最多 8 个");
+    return;
+  }
+  if (ext_is_image(path)) {
+    int32_t sz = 0;
+    char* data = file_read_all(path, &sz);
+    if (data == NULL) {
+      add_system_item_f("读不到图片：%s", path);
+      return;
+    }
+    TKMEM_FREE(data);
+    if (sz > 5 * 1024 * 1024) {
+      add_system_item("图片超过 5MB，未添加");
+      return;
+    }
+  }
+  a.attach[a.n_attach].path = xstrdup(path);
+  a.attach[a.n_attach].is_image = ext_is_image(path);
+  a.n_attach++;
+  update_attach_ui();
+}
+
+static ret_t on_btn_clip(void* ctx, event_t* e) {
+  file_chooser_t* chooser = file_chooser_create();
+  (void)ctx;
+  (void)e;
+  if (chooser == NULL) return RET_OK;
+  if (a.last_dir != NULL) file_chooser_set_init_dir(chooser, a.last_dir);
+  if (file_chooser_choose_file_for_open(chooser) == RET_OK) {
+    const char* f = file_chooser_get_filename(chooser);
+    const char* d = file_chooser_get_dir(chooser);
+    if (f != NULL && *f != '\0') {
+      if (strchr(f, '/') != NULL || strchr(f, '\\') != NULL) {
+        attach_add(f);
+      } else if (d != NULL && *d != '\0') {
+        char* full = path_join(d, f);
+        if (full != NULL) {
+          attach_add(full);
+          TKMEM_FREE(full);
+        }
+      } else {
+        attach_add(f);
+      }
+    }
+  }
+  file_chooser_destroy(chooser);
+  return RET_OK;
+}
+
+static ret_t on_btn_clip_clear(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  attach_clear();
+  return RET_OK;
+}
+
+/* 把文件/图片拖进窗口也能加附件（SDL 会发 EVT_DROP_FILE） */
+static ret_t on_drop_file(void* ctx, event_t* e) {
+  drop_file_event_t* d = drop_file_event_cast(e);
+  (void)ctx;
+  if (d == NULL || d->filename == NULL) return RET_OK;
+  attach_add(d->filename);
+  return RET_STOP;
+}
+
+static void send_current_text(const char* text) {
+  cJSON* cmd;
+  cJSON* images = NULL;
+  sb_t msg;
+  int32_t i;
+  int32_t n_files = 0;
+  if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
+  if (!pi_is_alive(a.pi)) {
+    add_system_item("pi 未运行，无法发送");
+    return;
+  }
+  cmd = cJSON_CreateObject();
+  if (cmd == NULL) return;
+  images = cJSON_CreateArray();
+  sb_init(&msg);
+  if (text != NULL) sb_append(&msg, text);
+
+  for (i = 0; i < a.n_attach; i++) {
+    const char* path = a.attach[i].path;
+    const char* mime = a.attach[i].is_image ? mime_from_ext(path) : NULL;
+    if (path == NULL) continue;
+    if (mime != NULL) {
+      int32_t sz = 0;
+      char* data = file_read_all(path, &sz);
+      if (data == NULL) {
+        add_system_item_f("读不到附件：%s", path);
+        continue;
+      }
+      {
+        char* b64 = base64_encode(data, sz);
+        TKMEM_FREE(data);
+        if (b64 == NULL) continue;
+        {
+          cJSON* o = cJSON_CreateObject();
+          if (o != NULL) {
+            cJSON_AddStringToObject(o, "type", "image");
+            cJSON_AddStringToObject(o, "data", b64);
+            cJSON_AddStringToObject(o, "mimeType", mime);
+            cJSON_AddItemToArray(images, o);
+          }
+          TKMEM_FREE(b64);
+        }
+      }
+    } else {
+      n_files++;
+    }
+  }
+
+  if (n_files > 0) {
+    sb_append(&msg, msg.len == 0 ? "" : "\n\n");
+    sb_append(&msg, "附件文件（请用工具读取）：");
+    for (i = 0; i < a.n_attach; i++) {
+      const char* path = a.attach[i].path;
+      if (path == NULL || a.attach[i].is_image) continue;
+      sb_appendf(&msg, "\n- %s", path);
+    }
+  }
+  if (msg.len == 0) sb_append(&msg, "（见附件）");
+
+  cJSON_AddStringToObject(cmd, "type", "prompt");
+  cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
+  if (cJSON_GetArraySize(images) > 0) {
+    cJSON_AddItemToObject(cmd, "images", images);
+  } else {
+    cJSON_Delete(images);
+  }
+  if (a.streaming) cJSON_AddStringToObject(cmd, "streamingBehavior", "steer");
+  {
+    char* id = pi_send(a.pi, cmd, "prompt");
+    if (id == NULL) add_system_item("发送失败");
+    TKMEM_FREE(id);
+  }
+  sb_free(&msg);
+  clear_input();
+  attach_clear();
+}
+
+static void stop_run(void) {
+  if (!pi_is_alive(a.pi)) return;
+  if (a.queue_count > 0) {
+    /* 取回队列内容并放回输入框，再中止（与 pi 的 Esc 行为一致） */
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd != NULL) cJSON_AddStringToObject(cmd, "type", "clear_queue");
+    pi_send(a.pi, cmd, "clearq");
+  }
+  pi_send_simple(a.pi, "abort");
+  set_state("· 停止中");
+}
+
+static ret_t on_send_click(void* ctx, event_t* e) {
+  sb_t text;
+  (void)ctx;
+  (void)e;
+  sb_init(&text);
+  get_input_text(&text);
+  send_current_text(sb_str(&text));
+  sb_free(&text);
+  return RET_OK;
+}
+
+static ret_t on_input_key(void* ctx, event_t* e) {
+  key_event_t* evt = key_event_cast(e);
+  (void)ctx;
+  if (evt == NULL) return RET_OK;
+
+  if (evt->key == TK_KEY_RETURN) {
+    if (evt->shift) return RET_OK; /* 插入换行 */
+    {
+      sb_t text;
+      sb_init(&text);
+      get_input_text(&text);
+      send_current_text(sb_str(&text));
+      sb_free(&text);
+    }
+    return RET_STOP;
+  }
+  if (evt->key == TK_KEY_ESCAPE) {
+    if (a.streaming) stop_run();
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+static ret_t on_btn_model(void* ctx, event_t* e) {
+  int32_t i;
+  (void)ctx;
+  (void)e;
+  if (a.n_models <= 0) {
+    cmd_get_models();
+    add_system_item("模型列表尚未取得，请稍后再试");
+    return RET_OK;
+  }
+  {
+    char** items = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)a.n_models);
+    if (items == NULL) return RET_OK;
+    for (i = 0; i < a.n_models; i++) items[i] = a.models[i].label;
+    picker_show(xstrdupf("模型（%d）", (int)a.n_models), items, a.n_models, PICK_MODEL, NULL);
+    TKMEM_FREE(items);
+  }
+  return RET_OK;
+}
+
+static ret_t on_btn_thinking(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (a.n_levels <= 0) {
+    cmd_get_thinking_levels();
+    add_system_item("该模型没有可用的思考等级");
+    return RET_OK;
+  }
+  picker_show("思考等级", a.levels, a.n_levels, PICK_THINKING, NULL);
+  return RET_OK;
+}
+
+static ret_t on_btn_stop(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  stop_run();
+  return RET_OK;
+}
+
+static ret_t on_filter_changed(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  mark_sidebar_dirty();
+  return RET_OK;
+}
+
+static ret_t on_btn_new(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (pi_is_alive(a.pi)) {
+    new_chat();
+  } else {
+    pick_folder_and_open();
+  }
+  return RET_OK;
+}
+
+static ret_t on_btn_folder(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  pick_folder_and_open();
+  return RET_OK;
+}
+
+static ret_t on_btn_refresh(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  catalog_rescan();
+  return RET_OK;
+}
+
+static ret_t on_btn_about(void* ctx, event_t* e) {
+  widget_t* dlg = window_open("dlg_about");
+  (void)ctx;
+  (void)e;
+  if (dlg != NULL) {
+    widget_t* w = widget_lookup(dlg, "lb_info", TRUE);
+    sb_t s;
+    sb_init(&s);
+    sb_appendf(&s, "piGui · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n\n"
+                   "快捷键：\n  Enter 发送（运行中则转向）\n  Shift+Enter 换行\n  Esc 停止\n",
+               sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
+               pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi));
+    if (w != NULL) widget_set_text_utf8(w, sb_str(&s));
+    sb_free(&s);
+    widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_close_dialog, NULL);
+  }
+  return RET_OK;
+}
+
+static ret_t on_key_shortcut(void* ctx, event_t* e) {
+  key_event_t* evt = key_event_cast(e);
+  (void)ctx;
+  if (evt == NULL || !evt->ctrl) return RET_OK;
+  switch (evt->key) {
+    case TK_KEY_n:
+      new_chat();
+      return RET_STOP;
+    case TK_KEY_o:
+      pick_folder_and_open();
+      return RET_STOP;
+    case TK_KEY_k:
+      if (pi_is_alive(a.pi)) pi_send_simple(a.pi, "compact");
+      return RET_STOP;
+    case TK_KEY_r:
+      catalog_rescan();
+      return RET_STOP;
+    case TK_KEY_d:
+      new_chat();
+      return RET_STOP;
+    case TK_KEY_EQUAL:
+    case TK_KEY_PLUS:
+      scale_zoom(0.1f);
+      return RET_STOP;
+    case TK_KEY_MINUS:
+      scale_zoom(-0.1f);
+      return RET_STOP;
+    case TK_KEY_0:
+      scale_reset();
+      return RET_STOP;
+    default:
+      break;
+  }
+  return RET_OK;
+}
+
+static ret_t on_chat_scroll(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  a.chat.follow = chat_at_bottom(&(a.chat));
+  return RET_OK;
+}
+
+/* AWTK 的 x/y 表达式只支持 c/m/r/b 与绝对值，不支持 "r-76" 这类偏移；
+ * 主窗口的动态布局统一在这里按当前窗口尺寸算。 */
+#define RAIL_W ((int32_t)(56 * app_scale()))
+#define HEADER_H ((int32_t)(52 * app_scale()))
+#define COMPOSER_H ((int32_t)(132 * app_scale()))
+#define PAD_X ((int32_t)(24 * app_scale()))
+
+static widget_t* s_wRail = NULL;
+static widget_t* s_wSidebar = NULL;
+static widget_t* s_wContent = NULL;
+static widget_t* s_wHeader = NULL;
+static widget_t* s_wComposer = NULL;
+static widget_t* s_btnAbout = NULL;
+static widget_t* s_edFilter = NULL;
+static widget_t* s_btnStop = NULL;
+static widget_t* s_lbJump = NULL;
+
+static void cache_layout_widgets(void) {
+  if (a.win == NULL) return;
+  s_wRail = widget_lookup(a.win, "rail", TRUE);
+  s_wSidebar = widget_lookup(a.win, "sidebar", TRUE);
+  s_wContent = widget_lookup(a.win, "content", TRUE);
+  s_wHeader = widget_lookup(a.win, "header", TRUE);
+  s_wComposer = widget_lookup(a.win, "composer", TRUE);
+  s_btnAbout = widget_lookup(a.win, "btn_about", TRUE);
+  s_edFilter = widget_lookup(a.win, "filter", TRUE);
+  s_btnStop = widget_lookup(a.win, "btn_stop", TRUE);
+  s_btnClip = widget_lookup(a.win, "btn_clip", TRUE);
+  s_btnClipX = widget_lookup(a.win, "btn_clip_x", TRUE);
+  s_lbAttach = widget_lookup(a.win, "lb_attach", TRUE);
+  s_lbJump = widget_lookup(a.win, "lb_jump", TRUE);
+}
+
+static void relayout_window(void) {
+  int32_t ww = a.win == NULL ? 0 : a.win->w;
+  int32_t wh = a.win == NULL ? 0 : a.win->h;
+  int32_t side_w;
+  int32_t cx;
+  int32_t cw;
+  int32_t comp_w;
+  int32_t comp_y;
+  int32_t row_y;
+  int32_t in_w;
+  int32_t model_w;
+  int32_t send_x;
+  int32_t stop_x;
+  int32_t btn_w;
+  int32_t btn_h;
+  int32_t state_w = SC(110);
+  int32_t usage_w;
+
+  if (ww <= 0 || wh <= 0) return;
+
+  side_w = (ww < 1100) ? 240 : 300;
+  if (side_w > ww / 3) side_w = tk_max(170, ww / 3);
+
+  if (s_wRail != NULL) widget_move_resize(s_wRail, 0, 0, RAIL_W, wh);
+  if (s_btnAbout != NULL) widget_move_resize(s_btnAbout, 8, wh - 46, 40, 32);
+
+  if (s_wSidebar != NULL) widget_move_resize(s_wSidebar, RAIL_W, 0, side_w, wh);
+  if (s_edFilter != NULL) widget_move_resize(s_edFilter, 14, 50, side_w - 28, 34);
+  if (a.sv_sessions != NULL)
+    widget_move_resize(a.sv_sessions, 0, 94, side_w, tk_max(60, wh - 94 - 28));
+  if (a.lb_side_foot != NULL)
+    widget_move_resize(a.lb_side_foot, 16, tk_max(94, wh - 26), tk_max(60, side_w - 32), 20);
+
+  cx = RAIL_W + side_w;
+  cw = tk_max(360, ww - cx);
+  if (s_wContent != NULL) widget_move_resize(s_wContent, cx, 0, cw, wh);
+
+  usage_w = tk_min(400, tk_max(120, cw / 3));
+  if (s_wHeader != NULL) widget_move_resize(s_wHeader, 0, 0, cw, HEADER_H);
+  if (a.lb_project != NULL)
+    widget_move_resize(a.lb_project, 18, 0, tk_min(SC(220), cw), HEADER_H);
+  if (a.lb_state != NULL) widget_move_resize(a.lb_state, cw - PAD_X - state_w, 0, state_w, HEADER_H);
+  if (a.lb_usage != NULL)
+    widget_move_resize(a.lb_usage, cw - PAD_X - state_w - 12 - usage_w, 0, usage_w, HEADER_H);
+  if (a.lb_session != NULL)
+    widget_move_resize(a.lb_session, SC(236), 0,
+                       tk_max(60, cw - SC(236) - PAD_X - state_w - 12 - usage_w - 12), HEADER_H);
+
+  comp_w = tk_max(320, cw - 2 * PAD_X);
+  comp_y = tk_max(HEADER_H + 80, wh - PAD_X - COMPOSER_H);
+  if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, COMPOSER_H);
+  in_w = comp_w - 2 * SC(12);
+  row_y = COMPOSER_H - SC(46);
+  if (a.input != NULL)
+    widget_move_resize(a.input, SC(12), SC(8), in_w,
+                       tk_max(SC(40), COMPOSER_H - SC(8) - SC(46) - SC(6)));
+  btn_w = SC(76);
+  btn_h = SC(38);
+  send_x = comp_w - SC(12) - btn_w;
+  stop_x = send_x - SC(8) - btn_w;
+  if (a.btn_send != NULL) widget_move_resize(a.btn_send, send_x, row_y, btn_w, btn_h);
+  if (s_btnStop != NULL) widget_move_resize(s_btnStop, stop_x, row_y, btn_w, btn_h);
+
+  model_w = tk_min(SC(300), in_w / 3);
+  if (a.cb_model != NULL) widget_move_resize(a.cb_model, SC(12), row_y + SC(4), model_w, SC(32));
+  {
+    int32_t think_x = SC(12) + model_w + SC(8);
+    int32_t think_w = tk_max(SC(70), tk_min(SC(120), in_w / 8));
+    int32_t clip_x = think_x + think_w + SC(8);
+    int32_t clip_w = SC(64);
+    int32_t clipx_x = clip_x + clip_w + SC(6);
+    int32_t clipx_w = SC(64);
+    int32_t att_x = clipx_x + clipx_w + SC(10);
+    int32_t att_w = stop_x - SC(12) - att_x;
+    int32_t mode_x = att_x;
+    int32_t mode_w = stop_x - SC(12) - mode_x;
+    if (a.cb_thinking != NULL)
+      widget_move_resize(a.cb_thinking, think_x, row_y + SC(4), think_w, SC(32));
+    if (s_btnClip != NULL)
+      widget_move_resize(s_btnClip, clip_x, row_y + SC(4), clip_w, SC(32));
+    if (s_btnClipX != NULL)
+      widget_move_resize(s_btnClipX, clipx_x, row_y + SC(4), clipx_w, SC(32));
+    if (s_lbAttach != NULL) {
+      if (a.n_attach == 0 || att_w < SC(60)) {
+        widget_set_visible(s_lbAttach, FALSE);
+      } else {
+        widget_move_resize(s_lbAttach, att_x, row_y + SC(6), att_w, SC(26));
+        widget_set_visible(s_lbAttach, TRUE);
+      }
+    }
+    if (a.lb_mode != NULL) {
+      if (a.n_attach > 0 || mode_w < SC(60)) {
+        widget_set_visible(a.lb_mode, FALSE);
+      } else {
+        widget_set_visible(a.lb_mode, TRUE);
+        widget_move_resize(a.lb_mode, mode_x, row_y + SC(6), mode_w, SC(26));
+      }
+    }
+  }
+
+  if (a.sv_chat != NULL)
+    widget_move_resize(a.sv_chat, 0, HEADER_H, cw, tk_max(80, comp_y - HEADER_H - PAD_X));
+  if (s_lbJump != NULL)
+    widget_move_resize(s_lbJump, tk_max(0, cw - 174),
+                       tk_max(HEADER_H + 8, comp_y - PAD_X - 44), 150, 30);
+}
+
+static ret_t on_window_resize(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  relayout_window();
+  if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
+  if (a.sv_sessions != NULL) mark_sidebar_dirty();
+  mark_chat_dirty();
+  return RET_OK;
+}
+
+/* ------------------------------------------------------------ 定时泵 */
+
+#ifdef PIGUI_DEMO_BUILT
+static void demo_fill(void) {
+  item_t* it;
+
+  it = add_item(IT_USER, NULL);
+  sb_set(&(it->text), "把 chat.c 里的行高缓存改成可配置的，然后确认编译和测试都没问题。");
+  it->settled = TRUE;
+
+  it = add_item(IT_ASSISTANT, NULL);
+  sb_set(&(it->text),
+         "先看一下现在的行高是从哪里来的，再决定参数放在哪一层。\n\n"
+         "计划：\n"
+         "1. 把行高放到 chat_view_t 里，按样式区分正文和代码\n"
+         "2. 测量函数只读这个字段，不再自己猜\n"
+         "3. 重新编译，确认没有回归\n\n"
+         "改动大概是这样：\n\n"
+         "```c\n"
+         "static int32_t line_h(chat_view_t* cv, style_t kind)\n"
+         "{\n"
+         "    int32_t n = (kind == ST_CODE) ? cv->code_line_h : cv->line_h;\n"
+         "    return n > 0 ? n : 18;\n"
+         "}\n"
+         "```\n\n"
+         "以后要调行距只需要改一个地方。");
+  it->settled = TRUE;
+
+  it = add_item(IT_THINKING, NULL);
+  sb_set(&(it->text), "他说的“行高缓存”应该是指 measure_text 每行都调一次 fk_text_measure_to_width 的开销……");
+  it->settled = TRUE;
+
+  it = add_item(IT_TOOL, "tc-1");
+  it->tool = xstrdup("read");
+  sb_set(&(it->meta), "D:/Work/piGui/src/chat.c");
+  sb_set(&(it->args), "{\"path\":\"D:/Work/piGui/src/chat.c\",\"offset\":120,\"limit\":40}");
+  sb_set(&(it->result),
+         "static int32_t measure_text(widget_t* w, const char* text, int32_t wmax)\n"
+         "{\n"
+         "    fk_text_measure_to_width(context, text, wmax, &info);\n"
+         "    return info.height;\n"
+         "}\n");
+  it->status = ST_DONE;
+  it->start_ms = now_ms() - 1200;
+  it->end_ms = it->start_ms + 1200;
+  it->settled = TRUE;
+
+  it = add_item(IT_TOOL, "tc-2");
+  it->tool = xstrdup("bash");
+  sb_set(&(it->meta), "cmake --build build");
+  sb_set(&(it->result),
+         "ninja: build stopped: subcommand failed.\n"
+         "src/chat.c:325:13: error: 'widget_t' has no member named 'yoffset'");
+  it->status = ST_ERROR;
+  it->start_ms = now_ms() - 3500;
+  it->end_ms = it->start_ms + 3500;
+  it->settled = TRUE;
+
+  it = add_item(IT_ASSISTANT, NULL);
+  sb_set(&(it->text),
+         "编译错误在 325 行：`yoffset` 不是 `widget_t` 的成员，要改成 `SCROLL_VIEW(sv)->yoffset`。"
+         "改完重新编译通过，测试全绿。");
+  it->settled = TRUE;
+
+  add_system_item("上下文已压缩：38k -> 约 12k");
+  a.streaming = FALSE;
+}
+#endif /*PIGUI_DEMO_BUILT*/
+
+static bool_t s_no_max = FALSE;
+static int32_t s_max_tries = 0;
+
+static ret_t maximize_timer(const timer_info_t* timer) {
+  if (s_no_max || s_max_tries >= 10) return RET_REMOVE;
+  s_max_tries++;
+  if (os_maximize_window()) {
+    mark_chat_dirty();
+    mark_sidebar_dirty();
+    return RET_REMOVE;
+  }
+  return RET_REPEAT;
+}
+
+static ret_t pump_timer(const timer_info_t* timer) {
+  if (a.pi != NULL) pi_pump(a.pi, 400);
+  if (a.pending_send != NULL && a.state_ready && pi_is_alive(a.pi)) {
+    log_debug("piGui: 自动发送提示词\n");
+    send_current_text(a.pending_send);
+    fflush(stdout);
+    TKMEM_FREE(a.pending_send);
+  }
+  {
+    static int32_t last_win_w = 0;
+    static int32_t last_win_h = 0;
+    if (a.win != NULL && (a.win->w != last_win_w || a.win->h != last_win_h)) {
+      last_win_w = a.win->w;
+      last_win_h = a.win->h;
+      relayout_window();
+    }
+  }
+  if (a.chat_dirty) {
+    if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
+    chat_layout(&(a.chat));
+    a.chat_dirty = FALSE;
+  }
+  if (a.sidebar_dirty) refresh_sidebar_now();
+  (void)timer;
+  return RET_REPEAT;
+}
+
+/* ------------------------------------------------------------ 入口 */
+
+/* ------------------------------------------------------------ 字号缩放 */
+
+static const char* s_scale_attrs[] = {"font_size", "line_gap",  "spacer",   "margin", "margin_top",
+                                      "margin_bottom", "margin_left", "margin_right", "bar_size",
+                                      "x_offset", "y_offset"};
+
+static bool_t is_scale_attr(const char* name, int32_t len) {
+  int32_t i;
+  for (i = 0; i < (int32_t)(sizeof(s_scale_attrs) / sizeof(s_scale_attrs[0])); i++) {
+    if ((int32_t)strlen(s_scale_attrs[i]) == len && strncmp(s_scale_attrs[i], name, len) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
+static char* read_text_file(const char* path) {
+  FILE* fp = NULL;
+  long sz = 0;
+  char* buf = NULL;
+  if (path == NULL) return NULL;
+  fp = fopen(path, "rb");
+  if (fp == NULL) return NULL;
+  fseek(fp, 0, SEEK_END);
+  sz = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (sz <= 0) {
+    fclose(fp);
+    return NULL;
+  }
+  buf = (char*)TKMEM_ALLOC(sz + 1);
+  if (buf != NULL && fread(buf, 1, sz, fp) != (size_t)sz) {
+    TKMEM_FREE(buf);
+    buf = NULL;
+  }
+  if (buf != NULL) buf[sz] = '\0';
+  fclose(fp);
+  return buf;
+}
+
+static bool_t is_name_ch(char c) {
+  return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+             ? TRUE
+             : FALSE;
+}
+
+/* 把 XML 里白名单属性的整数值按比例放大（font_size/line_gap/margin…） */
+static char* scale_xml(const char* src, float s) {
+  sb_t out;
+  const char* p = src;
+  char* ret = NULL;
+  if (src == NULL) return NULL;
+  sb_init(&out);
+  while (*p != '\0') {
+    if (*p == '"' && p > src && *(p - 1) == '=') {
+      const char* name_end = p - 1;
+      const char* name_start = name_end;
+      while (name_start > src && is_name_ch(*name_start)) name_start--;
+      if (name_end > name_start && is_scale_attr(name_start, (int32_t)(name_end - name_start))) {
+        const char* v = p + 1;
+        char* endp = NULL;
+        long num = strtol(v, &endp, 10);
+        if (endp != v) {
+          int32_t scaled = (int32_t)((double)num * s + (num >= 0 ? 0.5 : -0.5));
+          sb_appendf(&out, "\"%d", scaled);
+          p = endp;
+          continue;
+        }
+      }
+    }
+    {
+      char c[2];
+      c[0] = *p;
+      c[1] = '\0';
+      sb_append(&out, c);
+    }
+    p++;
+  }
+  ret = xstrdup(sb_str(&out));
+  sb_free(&out);
+  return ret;
+}
+
+static char* scale_dir(void) {
+  return app_state_dir();
+}
+
+static int32_t scale_percent_read_file(void) {
+  char* dir = scale_dir();
+  char* f = NULL;
+  int32_t pct = 0;
+  if (dir == NULL) return 0;
+  f = path_join(dir, "scale.txt");
+  if (f != NULL) {
+    FILE* fp = fopen(f, "rb");
+    if (fp != NULL) {
+      if (fscanf(fp, "%d", &pct) != 1) pct = 0;
+      fclose(fp);
+    }
+    TKMEM_FREE(f);
+  }
+  TKMEM_FREE(dir);
+  return pct;
+}
+
+static void scale_percent_write_file(int32_t pct) {
+  char* dir = scale_dir();
+  char* f = NULL;
+  if (dir == NULL) return;
+  path_ensure_dir(dir);
+  f = path_join(dir, "scale.txt");
+  if (f != NULL) {
+    FILE* fp = fopen(f, "wb");
+    if (fp != NULL) {
+      fprintf(fp, "%d\n", pct);
+      fclose(fp);
+    }
+    TKMEM_FREE(f);
+  }
+  TKMEM_FREE(dir);
+}
+
+static void scale_init(void) {
+  float s = 0;
+  char* v = env_get("PIGUI_SCALE");
+  if (v != NULL) {
+    s = (float)atof(v);
+    TKMEM_FREE(v);
+  }
+  if (s <= 0) {
+    int32_t pct = scale_percent_read_file();
+    if (pct >= 80 && pct <= 400) s = pct / 100.0f;
+  }
+  if (s <= 0) {
+    /* 没设环境/配置时：取系统 DPI；屏幕普遍偏大，给个不低于 1.25 的默认 */
+    s = os_dpi_scale();
+    if (s < 1.25f) s = 1.25f;
+  }
+  if (s < 0.8f) s = 0.8f;
+  if (s > 4.0f) s = 4.0f;
+  s_scale = s;
+  log_debug("piGui: 字号比例=%.2f\n", s_scale);
+}
+
+static void scale_zoom(float delta) {
+  int32_t pct;
+  if (delta == 0) return;
+  s_scale = s_scale + delta;
+  if (s_scale < 0.8f) s_scale = 0.8f;
+  if (s_scale > 4.0f) s_scale = 4.0f;
+  pct = (int32_t)(s_scale * 100.0f + 0.5f);
+  scale_percent_write_file(pct);
+  add_system_item_f("字号已设为 %d%%，重启后生效（Ctrl+= 放大 / Ctrl+- 缩小 / Ctrl+0 跟随系统）",
+                    pct);
+}
+
+static void scale_reset(void) {
+  int32_t pct;
+  s_scale = os_dpi_scale();
+  if (s_scale < 0.8f) s_scale = 0.8f;
+  pct = (int32_t)(s_scale * 100.0f + 0.5f);
+  scale_percent_write_file(pct);
+  add_system_item_f("字号已重置为系统比例 %d%%，重启后生效", pct);
+}
+
+/* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
+static void prepare_theme(void) {
+  int32_t pct = (int32_t)(s_scale * 100.0f + 0.5f);
+  char name[32];
+  char* assets = NULL;
+  char* in = NULL;
+  char* src = NULL;
+  char* scaled = NULL;
+  char* themeDir = NULL;
+  char* rawDir = NULL;
+  char* stylesDir = NULL;
+  char* out = NULL;
+  if (s_res_root == NULL || pct == 100) return;
+  tk_snprintf(name, sizeof(name), "pis%d", pct);
+  assets = path_join(s_res_root, "assets");
+  if (assets == NULL) return;
+  in = path_join(assets, "default/raw/styles/default.xml");
+  src = read_text_file(in);
+  TKMEM_FREE(in);
+  if (src == NULL) {
+    log_warn("piGui: 读不到 styles/default.xml，字号缩放未生效\n");
+    TKMEM_FREE(assets);
+    return;
+  }
+  scaled = scale_xml(src, s_scale);
+  TKMEM_FREE(src);
+  if (scaled == NULL) {
+    TKMEM_FREE(assets);
+    return;
+  }
+  themeDir = path_join(assets, name);
+  rawDir = path_join(themeDir, "raw");
+  stylesDir = path_join(rawDir, "styles");
+  out = path_join(stylesDir, "default.xml");
+  path_ensure_dir(themeDir);
+  path_ensure_dir(rawDir);
+  path_ensure_dir(stylesDir);
+  {
+    FILE* fp = out == NULL ? NULL : fopen(out, "wb");
+    if (fp != NULL) {
+      fwrite(scaled, 1, strlen(scaled), fp);
+      fclose(fp);
+    }
+  }
+  if (assets_managers_set_theme(name) == RET_OK) {
+    log_debug("piGui: 已启用缩放主题 %s\n", name);
+  } else {
+    log_warn("piGui: 切换主题失败 %s\n", name);
+  }
+  TKMEM_FREE(scaled);
+  TKMEM_FREE(out);
+  TKMEM_FREE(stylesDir);
+  TKMEM_FREE(rawDir);
+  TKMEM_FREE(themeDir);
+  TKMEM_FREE(assets);
+}
+
+/* 开发用：PIGUI_CLICK=N 自动“点击”侧栏第 N 个会话行，验证打开历史会话链路 */
+static int32_t s_test_click = -1;
+
+static ret_t click_test_cb(void* ctx, const void* data) {
+  int32_t* idx = (int32_t*)ctx;
+  int32_t i, j;
+  (void)data;
+  /* 直接走 open_session（点击处理里做的事），验证打开历史会话链路 */
+  for (i = 0; i < a.catalog.n; i++) {
+    project_t* p = a.catalog.v[i];
+    if (p->collapsed) continue;
+    for (j = 0; j < p->n; j++) {
+      if (*idx <= 0) {
+        log_debug("piGui: 测试打开第 %d 个会话\n", *idx);
+        open_session(p->items[j]);
+        return RET_STOP;
+      }
+      (*idx)--;
+    }
+  }
+  return RET_OK;
+}
+
+static ret_t click_test_timer(const timer_info_t* timer) {
+  if (s_test_click >= 0) {
+    int32_t idx = s_test_click;
+    click_test_cb(&idx, NULL);
+    s_test_click = -1;
+  }
+  (void)timer;
+  return RET_REMOVE;
+}
+
+ret_t app_open(int argc, char* argv[]) {
+  const char* env_project = NULL;
+  (void)argc;
+  (void)argv;
+  memset(&a, 0, sizeof(a));
+  scale_init();
+  prepare_theme();
+  chat_set_scale(s_scale);
+  s_app_started_ms = now_ms();
+  tr_init(&(a.tr));
+  catalog_init(&(a.catalog));
+  {
+    int32_t i;
+    for (i = 0; i < 16; i++) sb_init(&(a.blocks[i]));
+  }
+
+  a.win = window_open("main");
+  if (a.win == NULL) {
+    log_error("无法打开主窗口 main.xml");
+    return RET_FAIL;
+  }
+
+  a.sv_chat = widget_lookup(a.win, "chat", TRUE);
+  a.sv_sessions = widget_lookup(a.win, "sessions", TRUE);
+  a.input = widget_lookup(a.win, "input", TRUE);
+  a.cb_model = widget_lookup(a.win, "model", TRUE);
+  a.cb_thinking = widget_lookup(a.win, "thinking", TRUE);
+  a.btn_send = widget_lookup(a.win, "btn_send", TRUE);
+  a.lb_state = widget_lookup(a.win, "lb_state", TRUE);
+  a.lb_project = widget_lookup(a.win, "lb_project", TRUE);
+  a.lb_session = widget_lookup(a.win, "lb_session", TRUE);
+  a.lb_usage = widget_lookup(a.win, "lb_usage", TRUE);
+  a.lb_mode = widget_lookup(a.win, "lb_mode", TRUE);
+  a.lb_side_foot = widget_lookup(a.win, "lb_side_foot", TRUE);
+
+  cache_layout_widgets();
+  relayout_window();
+  disable_im_recursive(a.win);
+  chat_init(&(a.chat), a.sv_chat, &(a.tr));
+  chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
+
+  widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
+  widget_on(a.win, EVT_MOVE_RESIZE, on_window_resize, NULL);
+  widget_on(a.win, EVT_DROP_FILE, on_drop_file, NULL);
+  if (s_btnClip != NULL) widget_on(s_btnClip, EVT_CLICK, on_btn_clip, NULL);
+  if (s_btnClipX != NULL) widget_on(s_btnClipX, EVT_CLICK, on_btn_clip_clear, NULL);
+  if (a.input != NULL) {
+    widget_on(a.input, EVT_KEY_DOWN_BEFORE_CHILDREN, on_input_key, NULL);
+  }
+  if (a.btn_send != NULL) widget_on(a.btn_send, EVT_CLICK, on_send_click, NULL);
+  if (a.cb_model != NULL) widget_on(a.cb_model, EVT_CLICK, on_btn_model, NULL);
+  if (a.cb_thinking != NULL) widget_on(a.cb_thinking, EVT_CLICK, on_btn_thinking, NULL);
+  if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_SCROLL, on_chat_scroll, NULL);
+  {
+    widget_t* b = widget_lookup(a.win, "btn_new", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_new, NULL);
+    b = widget_lookup(a.win, "btn_refresh", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_refresh, NULL);
+    b = widget_lookup(a.win, "btn_folder", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_folder, NULL);
+    b = widget_lookup(a.win, "btn_stop", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_stop, NULL);
+    b = widget_lookup(a.win, "filter", TRUE);
+    if (b != NULL) widget_on(b, EVT_VALUE_CHANGED, on_filter_changed, NULL);
+    b = widget_lookup(a.win, "btn_about", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_about, NULL);
+  }
+  widget_add_timer(a.win, pump_timer, PUMP_INTERVAL);
+  widget_add_timer(a.win, maximize_timer, 120);
+  update_attach_ui();
+  {
+    char* s = env_get("PIGUI_CLICK");
+    if (s != NULL) {
+      s_test_click = (int32_t)atoi(s);
+      log_debug("piGui: 测试钩子 idx=%d\n", s_test_click);
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, click_test_timer, 2500);
+    }
+  }
+  {
+    /* 开发用：直接加一个附件，验证图片/文件发送链路 */
+    char* s = env_get("PIGUI_ATTACH");
+    if (s != NULL) {
+      attach_add(s);
+      TKMEM_FREE(s);
+    }
+  }
+
+  catalog_scan(&(a.catalog));
+  refresh_sidebar_now();
+  add_system_item("点击左侧 ⟳ 刷新会话，点击 ＋ 选择项目文件夹开始。");
+  update_header();
+
+  /* 命令行：<项目目录> [--demo] [--no-max] */
+  {
+    const char* project = NULL;
+    char* project_env = NULL;
+    int32_t i;
+    for (i = 1; i < argc; i++) {
+      if (argv[i] == NULL) continue;
+      if (tk_str_eq(argv[i], "--no-max")) {
+        s_no_max = TRUE;
+      } else if (tk_str_eq(argv[i], "--send") && i + 1 < argc) {
+        a.pending_send = xstrdup(argv[++i]);
+      } else if (argv[i][0] != '-' && project == NULL) {
+        project = argv[i];
+      }
+    }
+    if (a.pending_send == NULL) a.pending_send = env_get("PIGUI_SEND");
+    if (project == NULL) {
+      project = project_env = env_get("PIGUI_PROJECT");
+    }
+    if (project != NULL && *project != '\0') {
+      if (str_ends_with(project, ".jsonl")) {
+        session_info_t* s = session_info_load(project);
+        if (s != NULL) {
+          if (s->cwd != NULL) {
+            catalog_add_project(&(a.catalog), s->cwd);
+            start_process(s->cwd);
+          }
+          refresh_sidebar_now();
+          open_session(s);
+          session_info_destroy(s);
+        }
+      } else {
+        catalog_add_project(&(a.catalog), project);
+        start_process(project);
+        refresh_sidebar_now();
+      }
+    }
+    TKMEM_FREE(project_env);
+  }
+
+#ifdef PIGUI_DEMO_BUILT
+  {
+    bool_t demo = env_get_bool("PIGUI_DEMO");
+    int32_t i;
+    for (i = 1; i < argc; i++) {
+      if (argv[i] != NULL && tk_str_eq(argv[i], "--demo")) demo = TRUE;
+    }
+    if (demo) {
+      log_info("piGui: demo transcript\n");
+      demo_fill();
+      chat_rebuild(&(a.chat));
+    }
+  }
+#endif
+
+  if (env_get_bool("PIGUI_NO_MAX")) s_no_max = TRUE;
+
+  return RET_OK;
+}
+
+void app_close(void) {
+  if (a.pi != NULL) {
+    pi_stop(a.pi);
+    pi_destroy(a.pi);
+    a.pi = NULL;
+  }
+  chat_destroy_rows(a.sv_sessions);
+  tr_free(&(a.tr));
+  models_free();
+  levels_free();
+  catalog_free(&(a.catalog));
+  {
+    int32_t i;
+    for (i = 0; i < 16; i++) sb_free(&(a.blocks[i]));
+  }
+  TKMEM_FREE(a.cwd);
+  TKMEM_FREE(a.session_path);
+  TKMEM_FREE(a.session_name);
+  TKMEM_FREE(a.last_dir);
+  TKMEM_FREE(a.state_text);
+  TKMEM_FREE(a.usage_text);
+  TKMEM_FREE(a.model_label);
+  TKMEM_FREE(a.filter_text);
+  TKMEM_FREE(a.pending_send);
+  TKMEM_FREE(a.pending_ui_id);
+  TKMEM_FREE(a.thinking_level);
+  pick_ctxs_free();
+  memset(&a, 0, sizeof(a));
+}

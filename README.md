@@ -1,0 +1,109 @@
+# piGui
+
+用 [AWTK](https://github.com/opensourcedtk/awtk) 写的 [pi](https://pi.dev) 编码代理桌面客户端。当前以 Windows + MinGW 为主，
+通过 pi 的 JSONL RPC 模式（`--mode rpc`）与 pi 进程通信。
+
+行为参考了 macOS/SwiftUI 的同类项目 `D:\Work\Pie`（PiCode）。
+
+## 功能
+
+- **会话侧栏**：按项目（cwd）分组扫描 `~/.pi/agent/sessions`，显示会话标题（首条用户消息）、相对时间，
+  点击打开会话，点击项目名折叠/展开，顶部有过滤框。
+- **会话区**：用户消息（右侧气泡）、助手消息（Markdown 分块 + 代码块等宽字体 + 保留缩进）、
+  思考项（可点击展开）、工具调用（可点击展开看输入/结果、显示耗时与状态）、系统消息（压缩、错误等）。
+- **输入区**：多行输入，Enter 发送 / Shift+Enter 换行，模型与思考等级按钮（弹出带过滤的选择器），停止 / 发送。
+- **扩展 UI**（`extension_ui_request`）：`confirm` / `input` / `editor` / `select` 弹窗并回 `extension_ui_response`；
+  `notify`（进会话区）、`setStatus`（按 `statusKey` 合并显示在侧栏底部）、`setTitle`、`setWidget`、`set_editor_text`。
+- **窗口**：可自由缩放、支持 Windows 标准最大化/还原；启动后默认最大化（`--no-max` 关闭）。
+  所有布局在 `relayout_window()` 里按当前窗口尺寸重算。
+
+## 构建
+
+依赖：CMake + Ninja + w64devkit（gcc），以及已经编译好的 AWTK（MinGW）。
+
+```sh
+# AWTK（只需一次）
+cd /d/Work/AWTK/awtk-master && scons mingw   # 产物在 build_mingw/
+
+# piGui
+cd /d/Work/piGui
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+构建会把 `awtk.dll`、`SDL2.dll` 复制到 `build/`，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
+
+## 运行
+
+```sh
+cd build && ./pigui.exe                      # 打开上次的项目
+./pigui.exe D:/Work/piGui --send "只回复：好"  # 指定项目并自动发一条
+./pigui.exe <某个会话.jsonl>                  # 直接打开会话
+```
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `PIGUI_PROJECT` | 启动时打开的项目目录 |
+| `PIGUI_SEND` | 状态就绪后自动发送的一条提示词 |
+| `PIGUI_PI_CMD` | 覆盖 pi 启动命令（默认找 `~/.pi/agent/bin/pi-launcher.js`，再退回 `node`/`pi`） |
+| `PIGUI_DEBUG=1` | 打开 debug 日志（含每条 RPC 记录类型、扩展方法名） |
+| `PIGUI_DEMO=1` | 填充演示会话（需要 CMake 选项 `-DPIGUI_DEMO=ON`） |
+| `PIGUI_NO_MAX=1` | 启动不最大化（等价于 `--no-max`） |
+
+日志级别默认 INFO；`log_debug` 只在 `PIGUI_DEBUG=1` 时输出。
+pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
+
+## 手工验收注意
+
+**不要把 piGui 的项目目录设成你当前 pi 会话所在的目录**（比如就在 `D:/Work/piGui` 里跑本仓库的会话时）。
+pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互相干扰。
+验收请用别的项目目录，例如 `./pigui.exe D:/Work/piGui_scratch --send "..."`。
+
+## 字号缩放（AWTK 没有 point/DPI）
+
+- **AWTK 的 `font_size` 只有像素**（nanovg 按 px 加载 TTF），没有 point/pt，也没有内建 DPI 缩放。
+- 本项目自己做了**比例缩放**（`src/app.c`）：
+  - 启动时把 `res/assets/default/raw/styles/default.xml` 里的 `font_size / line_gap / spacer / margin* / bar_size / *_offset`
+    按比例重写，生成一份主题 `res/assets/pis<N>/raw/styles/default.xml`（例：1.25 → `pis125`），然后 `assets_managers_set_theme("pis125")`。
+  - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天内边距 `chat.c` 的 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
+- 缩放比例优先级：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 系统 DPI（`dpi/96`，不低于 **1.25**）。
+- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 跟随系统；会写进 `scale.txt`，**重启后生效**（当前未做运行时换主题）。
+
+## 打开历史会话
+
+- 侧栏点会话行 → `open_session()`：若目标会话属于别的项目，先用该 cwd 重启 pi，再发 `switch_session`。
+- **关键：切换会话后必须 `get_messages` 重新拉历史**（否则界面看起来“点了没反应”）；
+  启动 pi 后也会拉一次 `get_messages`，恢复上次会话的内容。
+- `chat_rebuild()` 之后会滚到最新一条，避免残留的旧 `yoffset` 把列表顶进空白区域。
+- 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）。
+
+## 输入框附件（图片 / 文件）
+
+- pi 的 `prompt`（以及 `steer`/`follow_up`）支持 `images: [{type:"image", data:<base64>, mimeType:"image/png"}]`，见 `docs/rpc-commands.md`。
+- 输入区有 **附件** 按钮（`file_chooser_choose_file_for_open`）；也可以**把文件拖进窗口**（SDL 的 `EVT_DROP_FILE`）。
+- 处理规则：图片（png/jpg/gif/webp/bmp）→ 读文件 + base64 → 放进 `images`；
+  其它文件 → 把绝对路径追加到消息文本里（“附件文件（请用工具读取）：”），让 pi 用工具去读。
+- 限制：最多 8 个附件；图片 ≤ 5MB；同一个文件不会重复加。发送后附件自动清空。
+- 还没做：剪贴板粘贴图片、图片缩略图预览、非图片文件的行内内联。
+- 开发钩子：`PIGUI_ATTACH=D:/x/a.png ./pigui.exe <项目> --send "这是什么？"`。
+
+## 测试辅助（tools/）
+
+- `tools/fakepi.js`：假 pi（走同样的 RPC 协议），用来触发扩展弹窗与状态。
+  `PIGUI_PI_CMD="node tools/fakepi.js select" ./pigui.exe` → `confirm|input|editor|select|notify`
+- `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。
+- `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。
+- `tools/ptest.c`：单独验证 `CreateProcessW` + 匿名管道启动子进程（排查启动失败时用）。
+
+## 踩过的坑（改代码前先看）
+
+- **AWTK 的 XML 里 `x="r-76"`、`y="b-56"` 这类带偏移的表达式不支持**：偏移会被丢掉（变成 `r`/`b`），
+  结果按钮会叠在一起看不见。只支持 `c/m/r/b`、绝对值，以及宽高的 `-N`、`N%`。
+  主窗口动态布局因此全部放在 `src/app.c` 的 `relayout_window()`；对话框尺寸固定，用绝对坐标。
+- **`swprintf` 的 `%s` 在宽字符格式串里按窄字符串处理**（MinGW/MSVC 语义），传 `wchar_t*` 要用 `%ls`，
+  否则路径会被截成一个字符。
+- **环境变量块必须每条之后只留一个 `\0`**，最后再补一个空串构成双终止；多插一个 `\0`
+  会让 node 在 `CSPRNG` 断言处崩溃（退出码 134）。
+- **给子进程的环境要去掉继承来的 `PI_*`**，否则内层 pi 会以为自己在托管环境里。
+- **默认字体（`res/assets/default/raw/fonts/default.ttf`）缺 `●▸▾✓✗★↓` 这类符号**，
+  UI 里用 ASCII（`+ - [ ] * ·`）和中文词代替。

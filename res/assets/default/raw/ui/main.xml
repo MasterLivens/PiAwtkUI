@@ -1,0 +1,54 @@
+<window name="main" text="piGui" style="default" theme="default">
+  <!-- 注意：AWTK 的 x/y 表达式只支持 c/m/r/b 与绝对值，不支持 "r-76" 这类偏移。
+       窗口里的动态位置统一由 src/app.c 的 relayout_window() 计算，这里只给安全的初始值。 -->
+
+  <!-- 左侧图标栏 -->
+  <view name="rail" x="0" y="0" w="56" h="100%" style="rail">
+    <button name="btn_new" x="8" y="14" w="40" h="32" style="rail" text="新建" focusable="false"/>
+    <button name="btn_folder" x="8" y="52" w="40" h="32" style="rail" text="打开" focusable="false"/>
+    <button name="btn_refresh" x="8" y="90" w="40" h="32" style="rail" text="刷新" focusable="false"/>
+    <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="关于" focusable="false"/>
+  </view>
+
+  <!-- 项目 / 会话列表 -->
+  <view name="sidebar" x="56" y="0" w="300" h="100%" style="sidebar">
+    <label name="lb_side_title" x="16" y="14" w="140" h="28" style="side_action" text="会话"/>
+    <edit name="filter" x="14" y="50" w="-28" h="34" state="default"
+          text="" place_holder="过滤会话…" open_im_when_focused="false"/>
+    <scroll_view name="sessions" x="0" y="94" w="100%" h="-122">
+      <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+    </scroll_view>
+    <label name="lb_side_foot" x="16" y="700" w="-32" h="20" style="foot" text=""/>
+  </view>
+
+  <!-- 会话内容 -->
+  <view name="content" x="356" y="0" w="-356" h="100%" style="content">
+    <view name="header" x="0" y="0" w="100%" h="52" style="header">
+      <label name="lb_project" x="18" y="0" w="200" h="52" style="brand" text="未打开会话"/>
+      <label name="lb_session" x="236" y="0" w="300" h="52" style="t_dim" text="" with_ellipses="true"/>
+      <label name="lb_usage" x="620" y="0" w="300" h="52" style="status" text="" with_ellipses="true"/>
+      <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· 未连接" with_ellipses="true"/>
+    </view>
+
+    <scroll_view name="chat" x="0" y="52" w="100%" h="-240">
+      <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+    </scroll_view>
+    <label name="lb_jump" x="900" y="480" w="150" h="30" style="t_meta" text="回到底部"
+           visible="false" sensitive="true"/>
+
+    <view name="composer" x="24" y="620" w="-48" h="132" style="composer">
+      <mledit name="input" x="12" y="8" w="-24" h="70" style="default" focus="true"
+              place_holder="输入消息  ·  Enter 发送  ·  Shift+Enter 换行" open_im_when_focused="false"/>
+      <button name="model" x="12" y="90" w="290" h="32" style="chip" text="模型" focusable="false"/>
+      <button name="thinking" x="310" y="90" w="112" h="32" style="chip" text="思考" focusable="false"/>
+      <button name="btn_clip" x="430" y="90" w="64" h="32" style="chip" text="附件" focusable="false"/>
+      <button name="btn_clip_x" x="500" y="90" w="64" h="32" style="chip" text="清除" focusable="false"
+              visible="false"/>
+      <label name="lb_attach" x="574" y="94" w="200" h="26" style="t_meta" text="" visible="false"
+             with_ellipses="true"/>
+      <label name="lb_mode" x="436" y="94" w="120" h="26" style="t_meta" text="空闲"/>
+      <button name="btn_stop" x="620" y="88" w="76" h="38" style="stop" text="停止" focusable="false"/>
+      <button name="btn_send" x="704" y="88" w="76" h="38" style="send" text="发送" focusable="false"/>
+    </view>
+  </view>
+</window>

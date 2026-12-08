@@ -1,0 +1,9 @@
+<dialog name="dlg_select" x="c" y="m" w="560" h="480" title="选择" style="default" resize="false">
+  <label name="lb_title" x="24" y="24" w="-48" h="30" style="t_head" text=""/>
+  <edit name="filter" x="24" y="62" w="-48" h="36" style="default" place_holder="过滤…"
+        open_im_when_focused="false"/>
+  <scroll_view name="options" x="24" y="110" w="-48" h="-180">
+    <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+  </scroll_view>
+  <button name="btn_cancel" x="436" y="418" w="100" h="38" style="default" text="取消"/>
+</dialog>

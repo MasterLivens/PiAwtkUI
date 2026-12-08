@@ -1,0 +1,6 @@
+<dialog name="dlg_confirm" x="c" y="m" w="520" h="240" title="确认" style="default" resize="false">
+  <label name="lb_title" x="24" y="24" w="-48" h="30" style="t_head" text=""/>
+  <label name="lb_msg" x="24" y="62" w="-48" h="110" style="t_md" text=""/>
+  <button name="btn_cancel" x="284" y="178" w="100" h="38" style="default" text="取消"/>
+  <button name="btn_ok" x="396" y="178" w="100" h="38" style="send" text="确定"/>
+</dialog>

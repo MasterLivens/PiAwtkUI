@@ -1,0 +1,6 @@
+*.log
+*.png
+build*/
+build/
+res/assets/pis*/
+tools/ptest.exe

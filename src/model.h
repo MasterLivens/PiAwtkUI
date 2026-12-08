@@ -1,0 +1,66 @@
+/**
+ * \file model.h
+ * \brief 会话记录（transcript）数据模型。
+ */
+#ifndef PIGUI_MODEL_H
+#define PIGUI_MODEL_H
+
+#include "awtk.h"
+#include "util.h"
+
+typedef enum _item_type {
+  IT_USER = 0,   /* 用户输入 */
+  IT_ASSISTANT,  /* 助手回答（Markdown） */
+  IT_THINKING,   /* 思考过程 */
+  IT_TOOL,       /* 工具调用 */
+  IT_SYSTEM      /* 系统事件：压缩、重试、错误、队列 */
+} item_type_t;
+
+typedef enum _item_status {
+  ST_RUNNING = 0,
+  ST_DONE,
+  ST_ERROR,
+  ST_ABORTED
+} item_status_t;
+
+typedef struct _item {
+  int32_t seq;
+  item_type_t type;
+  item_status_t status;
+  bool_t streaming;
+  bool_t expanded;
+  bool_t dirty;
+  bool_t settled;   /* 该条目已终结，不再接受增量 */
+  char key[96];
+  char* tool;
+  sb_t text;    /* 正文（Markdown） */
+  sb_t meta;    /* 单行摘要（工具名/命令/路径） */
+  sb_t args;    /* 工具输入（JSON 文本） */
+  sb_t result;  /* 工具输出（文本） */
+  int64_t start_ms;
+  int64_t end_ms;
+
+  /* 视图绑定 */
+  widget_t* row;
+  widget_t* lb_body;
+  widget_t* lb_meta;
+  widget_t* lb_detail;
+  int32_t row_h;
+} item_t;
+
+typedef struct _transcript {
+  item_t** v;
+  int32_t n;
+  int32_t cap;
+  int32_t next_seq;
+  int32_t pending;  /* 正在运行的工具调用数量 */
+} transcript_t;
+
+void tr_init(transcript_t* tr);
+void tr_free(transcript_t* tr);
+void tr_clear(transcript_t* tr);
+item_t* tr_append(transcript_t* tr, item_type_t type, const char* key);
+item_t* tr_find(transcript_t* tr, const char* key);
+item_t* tr_last(transcript_t* tr, item_type_t type);
+
+#endif /*PIGUI_MODEL_H*/
