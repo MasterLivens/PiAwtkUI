@@ -887,7 +887,9 @@ static void render_from(cJSON* messages, int32_t start) {
   }
   a.tr.pending = 0;
   log_debug("piGui: 历史消息条目=%d（从第 %d 条开始）\n", a.tr.n, start);
+  mem_probe("历史渲染前");
   chat_rebuild(&(a.chat));
+  mem_probe("历史渲染后");
 }
 
 /* 留住本次 get_messages 的全部消息，先只渲染最近 MAX_LOAD_ITEMS 条 */
@@ -2935,6 +2937,7 @@ ret_t app_open(int argc, char* argv[]) {
   (void)argc;
   (void)argv;
   memset(&a, 0, sizeof(a));
+  mem_probe("tk_init 之后");
   scale_init();
   /* 先检测内置字体缺不缺字形，缺就从系统字体目录注册一个覆盖更全的（名字 sys），
    * 这一步必须在生成主题前，样式里的 font_name 才能改指到它 */
@@ -2947,6 +2950,7 @@ ret_t app_open(int argc, char* argv[]) {
       TKMEM_FREE(probe);
     }
   }
+  mem_probe("字体加载完");
   prepare_theme();
   assets_managers_set_theme(s_theme);
   chat_set_scale(s_scale);
@@ -2977,6 +2981,7 @@ ret_t app_open(int argc, char* argv[]) {
   a.lb_mode = widget_lookup(a.win, "lb_mode", TRUE);
   a.lb_side_foot = widget_lookup(a.win, "lb_side_foot", TRUE);
 
+  mem_probe("窗口打开");
   cache_layout_widgets();
   relayout_window();
   disable_im_recursive(a.win);

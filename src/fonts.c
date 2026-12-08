@@ -684,6 +684,7 @@ static int32_t pick_best(const char* const* list, uint32_t n, const char* probe,
 
 /* 字体数据必须和 font_t 同生命周期，这里常驻不释放（AWTK 退出时整体回收） */
 #define MAX_KEEP 32
+static uint64_t s_keep_bytes = 0;
 static uint8_t* s_keep[MAX_KEEP];
 static int32_t s_keep_n = 0;
 
@@ -840,7 +841,17 @@ static font_t* load_font_file(const char* name, const char* path, uint32_t face)
   }
   font = create_font_from_data(name, sfnt, sfnt_size);
   if (font == NULL) TKMEM_FREE(sfnt);
-  if (font != NULL) log_debug("piGui: 读字体 %s <- %s（%u 字节）\n", name, path, (uint32_t)sfnt_size);
+  if (font != NULL) {
+    /* PIGUI_MEM=1：一张 face 建成后的常驻字节 + 内存，用来看谁吃内存 */
+    s_keep_bytes += sfnt_size;
+    log_debug("piGui: 读字体 %s <- %s（%u 字节，累计字体数据 %lluKB）\n", name, path,
+              (uint32_t)sfnt_size, (unsigned long long)(s_keep_bytes >> 10));
+    {
+      char tag[80];
+      tk_snprintf(tag, sizeof(tag), "建好 %s", name);
+      mem_probe(tag);
+    }
+  }
   return font;
 }
 

@@ -66,6 +66,12 @@ char* env_get(const char* name);
 bool_t env_get_bool(const char* name);
 
 /** 把当前进程的主窗口最大化（Windows）。 */
+
+/**
+ * rief 打一条内存快照（PIGUI_MEM=1 才打），用来定位启动/渲染各阶段谁吃内存。
+ */
+void mem_probe(const char* tag);
+
 bool_t os_maximize_window(void);
 
 /** 设成 DPI 感知（Per-Monitor V2，失败逐级降级）。必须在创建窗口前调。 */

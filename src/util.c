@@ -15,6 +15,49 @@
 #include <shlobj.h>
 #endif
 
+
+#ifdef _WIN32
+/* mingw 的头里 PSAPI 结构体有一堆 _WIN32_WINNT 门槛，这里自己声明，
+ * 然后从 kernel32 取 K32GetProcessMemoryInfo（Vista 起就在 kernel32 里，不用额外链接）。 */
+typedef struct {
+  DWORD cb;
+  SIZE_T WorkingSetSize;
+  SIZE_T QuotaPeakPagedPoolUsage;
+  SIZE_T QuotaPagedPoolUsage;
+  SIZE_T QuotaPeakNonPagedPoolUsage;
+  SIZE_T QuotaNonPagedPoolUsage;
+  SIZE_T PagefileUsage;
+  SIZE_T PeakPagefileUsage;
+  SIZE_T PrivateUsage;
+} pigui_pmc;
+
+typedef BOOL(WINAPI* pigui_mem_fn)(HANDLE, void*, DWORD);
+#endif
+
+void mem_probe(const char* tag) {
+#ifdef _WIN32
+  static pigui_mem_fn fn = NULL;
+  static int probed = 0;
+  pigui_pmc pmc;
+
+  if (getenv("PIGUI_MEM") == NULL) return;
+  if (fn == NULL && !probed) {
+    probed = 1;
+    fn = (pigui_mem_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
+  }
+  if (fn == NULL) return;
+  memset(&pmc, 0, sizeof(pmc));
+  pmc.cb = sizeof(pmc);
+  if (fn(GetCurrentProcess(), &pmc, (DWORD)sizeof(pmc))) {
+    log_warn("piGui: 内存[%s] 工作集=%lluMB 私有页=%lluMB\n", tag == NULL ? "?" : tag,
+             (unsigned long long)(pmc.WorkingSetSize >> 20),
+             (unsigned long long)(pmc.PrivateUsage >> 20));
+  }
+#else
+  (void)tag;
+#endif
+}
+
 void sb_init(sb_t* s) {
   if (s == NULL) return;
   s->p = NULL;
