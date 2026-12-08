@@ -83,16 +83,16 @@
             text_align_v="top" line_gap="2"/>
   </style>
 
-  <!-- 代码块里含中日韩字时用的等宽不全会空白，改成正文字体（src/chat.c 按覆盖选）。
-       font_name="monofallback" 是占位名，运行时由 src/app.c 换成 monocjk（有则用）或正文字体。 -->
+  <!-- 保留样式名：字体回退已由运行时“回退链”逐字做（mono/default 都是链），
+       所以这里直接指向链名即可。 -->
   <style name="t_code_cjk">
-    <normal text_color="#DCDCDC" font_name="monofallback" font_size="16" text_align_h="left"
+    <normal text_color="#DCDCDC" font_name="mono" font_size="16" text_align_h="left"
             text_align_v="top" line_gap="2"/>
   </style>
 
   <!-- 符号补兵：正文字体缺 ✓ ● ★ → 这类字形时，短标签改用这个（src/chat.c 按覆盖选） -->
   <style name="t_sym">
-    <normal text_color="#C4C4C4" font_name="syms" font_size="17" text_align_h="left"
+    <normal text_color="#C4C4C4" font_name="default" font_size="17" text_align_h="left"
             text_align_v="top"/>
   </style>
 

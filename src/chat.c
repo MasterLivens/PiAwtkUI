@@ -75,25 +75,15 @@ static ret_t on_row_click(void* ctx, event_t* e) {
 
 static widget_t* add_label(widget_t* parent, const char* style, const char* text) {
   widget_t* lb = label_create(parent, 0, 0, 10, 10);
-  const char* use_style = style;
   if (lb == NULL) return NULL;
-  /* 等宽字体（Consolas）没有中日韩字形，代码块里带中文会整段空白 → 换正文字体 */
-  if (text != NULL && tk_str_eq(style, "t_code") && !fonts_mono_covers(text)) {
-    use_style = "t_code_cjk";
-  }
-  /* 短标签里出现正文字体画不出的符号（✓ ● ★ →）→ 换符号字体 */
-  if (text != NULL && use_style == style &&
-      (tk_str_eq(style, "t_meta") || tk_str_eq(style, "t_tool") || tk_str_eq(style, "t_dim")) &&
-      (int32_t)strlen(text) < 48 && !fonts_ui_covers(text) && fonts_sym_covers(text)) {
-    use_style = "t_sym";
-  }
-  widget_use_style(lb, use_style);
+  /* 字体回退现在由 src/fonts.c 的“回退链”逐字做（default / mono 都是链），
+   * 这里不再按内容切样式；只把“任何字体都画不出来”的码点剔掉，免得出现空白/方框。 */
+  widget_use_style(lb, style);
   widget_set_prop_bool(lb, WIDGET_PROP_WORD_WRAP, TRUE);
   widget_set_prop_bool(lb, WIDGET_PROP_LINE_WRAP, TRUE);
   if (text == NULL) {
     widget_set_text_utf8(lb, "");
   } else {
-    /* 并把当前字体根本画不出来的码点剔掉，免得一排空白/方框 */
     sb_t clean;
     sb_init(&clean);
     fonts_sanitize(text, &clean);

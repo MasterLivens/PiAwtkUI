@@ -2609,32 +2609,6 @@ static ret_t dpi_timer(const timer_info_t* info) {
 }
 
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
-/* 把主题里的占位字体名换成运行时注册的字体（正文字体已经直接注册成 "default"，不需改） */
-static char* retarget_font_names(const char* src) {
-  sb_t out;
-  char* ret = NULL;
-  const char* mono_cjk = fonts_mono_cjk_font();
-  const char* p = NULL;
-  const char* kMono = "font_name=\"monofallback\"";
-  const char* to = (mono_cjk != NULL) ? mono_cjk : "default";
-  int32_t kMonoLen = (int32_t)strlen(kMono);
-  if (src == NULL) return NULL;
-  if (strstr(src, kMono) == NULL) return xstrdup(src);
-  sb_init(&out);
-  p = src;
-  while (*p != '\0') {
-    if (strncmp(p, kMono, (size_t)kMonoLen) == 0) {
-      sb_appendf(&out, "font_name=\"%s\"", to);
-      p += kMonoLen;
-      continue;
-    }
-    sb_append_char(&out, *p);
-    p++;
-  }
-  ret = xstrdup(sb_str(&out));
-  sb_free(&out);
-  return ret;
-}
 
 /* 把基础主题按比例缩放，返回新主题 XML 文本（调用方释放） */
 static char* make_scaled_style_xml(void) {
@@ -2656,11 +2630,6 @@ static char* make_scaled_style_xml(void) {
   scaled = scale_xml(src, s_scale);
   TKMEM_FREE(src);
   if (scaled != NULL) {
-    char* retargeted = retarget_font_names(scaled);
-    if (retargeted != NULL) {
-      TKMEM_FREE(scaled);
-      scaled = retargeted;
-    }
   }
   return scaled;
 }
@@ -2675,8 +2644,7 @@ static void prepare_theme(void) {
   char* stylesDir = NULL;
   char* out = NULL;
   char* assets = NULL;
-  if (s_res_root == NULL ||
-      (pct == 100 && tk_str_eq(fonts_ui_font(), "default") && fonts_mono_cjk_font() == NULL)) {
+  if (s_res_root == NULL || pct == 100) {
     tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
     return;
   }
