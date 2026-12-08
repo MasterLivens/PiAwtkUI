@@ -19,19 +19,38 @@
 
 ## 构建
 
-依赖：CMake + Ninja + w64devkit（gcc），以及已经编译好的 AWTK（MinGW）。
+依赖：CMake + Ninja + w64devkit（gcc）。AWTK 现在是**项目子模块** `third_party/awtk`。
 
 ```sh
-# AWTK（只需一次）
-cd /d/Work/AWTK/awtk-master && scons mingw   # 产物在 build_mingw/
+git submodule update --init --depth 1        # 拉 AWTK（https://github.com/MasterLivens/awtk）
+
+# AWTK 子模块的 CMake 原本写死了 stb、也没有排版开关，先打上我们的补丁（已存在就跳过）
+git -C third_party/awtk apply --check third_party/awtk-cmake-font-shaping.patch && \
+  git -C third_party/awtk apply third_party/awtk-cmake-font-shaping.patch
+
+# 编 AWTK：用 FreeType + HarfBuzz（推荐；字体质量、TTC、 shaping 都比 stb 好）
+cmake -S third_party/awtk -B third_party/awtk/build_ft -G Ninja \
+  -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+  -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
+cmake --build third_party/awtk/build_ft -j8
 
 # piGui
-cd /d/Work/piGui
-cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+cmake -S . -B build_ft -G Ninja -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release \
+  -DAWTK_DIR=$PWD/third_party/awtk -DAWTK_BUILD=$PWD/third_party/awtk/build_ft \
+  -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz
+cmake --build build_ft
 ```
 
-构建会把 `awtk.dll`、`SDL2.dll` 复制到 `build/`，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
+要点：
+
+- `AWTK_FONT_LOADER` / `AWTK_TEXT_SHAPING` 在编 AWTK 和编 piGui 时**必须一致**（piGui 会 include AWTK 的
+  `cmake/awtk_compile_defs.cmake`，定义不一致结构体布局/可用接口就对不上）。
+- `-DDIRECTX=OFF`：新版自带的 SDL2 在 Ninja+MinGW 下会误判需要 DXSDK，关掉即可。
+- 也可以用老的 stb 版（`-DAWTK_FONT_LOADER=stb`，默认值），但逐字回退链用的是**新版 `font_t.init_glyphs`
+  接口**（旧版叫 `create_glyphs`），所以必须用 `third_party/awtk` 这份 AWTK。
+- 构建会把 `awtk.dll`、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
 
 ## 运行
 
@@ -71,8 +90,12 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 |---|---|---|
 | `default`（正文） | `msyh.ttc` → Noto Sans SC → 宋体/黑体… → 内置兜底 | `C:/Windows/Fonts/msyh.ttc`（微软雅黑） |
 | `mono`（代码） | Cascadia → `consola.ttf` → 内置兜底 | `C:/Windows/Fonts/consola.ttf` |
-| `monocjk`（代码里的中日韩） | 等宽 + 含中日韩（按 hmtx 度量判定） | `C:/Windows/Fonts/simsun.ttc` |
-| `syms`（正文缺符号时） | `segsym.ttf` / `SegoeIcons.ttf` / `segmdl2.ttf` … | 本机不需要 |
+| `piMonoCjk`（代码里的中日韩） | 等宽 + 含中日韩（按 hmtx 度量判定） | `C:/Windows/Fonts/simsun.ttc` |
+| `piSym`（正文缺符号时） | `segsym.ttf` / `SegoeIcons.ttf` / `segmdl2.ttf` / `micross.ttf` … | `C:/Windows/Fonts/micross.ttf` |
+| `piExtra*`（补缺字形） | 谁能让整条链多画几个字就收谁 | `C:/Windows/Fonts/NotoSansSC-VF.ttf` |
+| `piEmoji`（emoji） | `seguiemj.ttf` / Noto Color Emoji … | `C:/Windows/Fonts/seguiemj.ttf` |
+
+这些成员不是各自注册成独立字体名，而是挂在 `default` / `mono` 两个**回退链**下面（见下一节）。
 
 关键技巧：**把运行时字体注册成和样式里一样的名字**（`default`/`mono`）。`font_manager_get_font()`
 先在已注册数组里按名字匹配，匹配到就不会去加载资源文件 —— 所以样式 XML 一行都不用改，
@@ -82,14 +105,34 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 
 ```
 piGui: 注册字体 default <- C:/Windows/Fonts/msyh.ttc（19583608 字节）
-piGui: 正文用系统字体 default=C:/Windows/Fonts/msyh.ttc
 piGui: 注册字体 mono <- C:/Windows/Fonts/consola.ttf（453088 字节）
 piGui: 等宽中文字体 monocjk=C:/Windows/Fonts/simsun.ttc
-piGui: 字体就绪（用时 176ms）正文=default 等宽=mono 等宽CJK=monocjk 符号=-
+piGui: 补入回退字体 C:/Windows/Fonts/NotoSansSC-VF.ttf（能补 11 个字符）
+piGui: 补上 emoji 字体 C:/Windows/Fonts/seguiemj.ttf（能补 19 个）
+piGui: 字体就绪（用时 336ms）正文=…msyh.ttc 等宽=…consola.ttf 等宽CJK=…simsun.ttc 符号=…micross.ttf emoji=piEmoji 回退=开
 ```
 
 TTC 坑：AWTK 的 stb **不认 TTC（字体集合）**，`src/fonts.c` 的 `sfnt_extract()` 会在内存里把
-TTC 里某个 face 重排成独立 sfnt（重建表目录、偏移改成相对新缓冲；校验和字段清 0，stb 不校验）。
+TTC 里某个 face 重排成独立 sfnt（重建表目录、偏移改成相对新缓冲；校验和字段清 0）。
+（TTC 里每个 face 的表偏移是**相对整个文件开头**，不是相对该 face 开头。）
+
+## 逐字回退（font fallback）
+
+`src/fonts.c` 自己实现了一个“链字体”对象（`fb_font_t`），注册成 `default` / `mono`：
+
+- 每个链字体挂多张 face（正文链：雅黑 → 符号 → 等宽中文 → 等宽 → 补缺 → emoji）。
+- 实现新 AWTK 的 `font_t.init_glyphs`：先把字符串按“哪个成员能画”切段，**整段**交给那个成员做
+  整形+光栅（HarfBuzz 照常生效，emoji 的代理对也能正确出一个字模），再把各段结果拼回去：
+  坐标累加、`l2v_maps/v2l_maps` 重算、`next_glyph`（一字多形）指针重定向、位图各自拷一份统一释放。
+- 谁覆盖谁不覆盖，用**自己解析的 cmap**（`cmap` format 0/2/4/6/12）判断，避免命中 `.notdef` 的方框。
+- 于是 `中✓★─①😀` 这种一行混排，每个字符各取所需：`中`→雅黑、`✓`→Noto、`─`→Consolas、`😀`→Segoe UI Emoji。
+- 验证（`PIGUI_DEBUG=1` 启动时自动打印）：
+
+```
+piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+2713 11x13 adv=10 有位图 … U+D83D 21x21 adv=26 有位图
+```
+
+- 关掉回退做 A/B 对比：`PIGUI_NO_FALLBACK=1`。
 
 ## 字号缩放（AWTK 没有 point/DPI）
 
@@ -125,17 +168,19 @@ TTC 里某个 face 重排成独立 sfnt（重建表目录、偏移改成相对�
 
 ## 缺字形 / 乱码怎么处理
 
-AWTK 的 stb 加载器**一个控件只用一种字体**，缺字形直接画成空白（现象就是“有些字不见了”）。
+AWTK 一个 `font_t` 只用一张 face，缺字形直接画成空白（现象就是“有些字不见了”）。
 `src/fonts.c` 的做法：
 
-1. **自己解析字体**（只读文件，不改 AWTK）：`cmap` format 0/2/4/6/12 判断“这个字体有没有这个码点”，
+1. **自己解析字体**（只读文件）：`cmap` format 0/2/4/6/12 判断“这个字体有没有这个码点”，
    `hhea/hmtx + cmap` 取 advance 判断“是不是等宽”。
    注意 **`post.isFixedPitch` 不可靠**：宋体/黑体/MS Gothic 全是 0，只能用度量推
    （中日韩同宽 + 拉丁 `i`/`W` 同宽 → 等宽）。
-2. **按内容挑字体**（不是整块换字体）：代码块纯 ASCII → `t_code`（Consolas）；代码块含中日韩 →
-   `t_code_cjk`（`monocjk`）；短标签里出现正文字体没有的符号 → `t_sym`（`syms`）。
-3. **兜底剔除**：`fonts_sanitize()` 把所有字体都画不出来的码点从**显示文本**里去掉（发给 pi 的原文不变），
-   debug 日志会带上上下文：`隐藏了 N 个字符（非法 UTF8=24 首个缺字=U+05BF 位置=3）上下文=[...]`。
+2. **逐字回退**（见上一节）：一个 label 里混排中日韩/符号/emoji 都能各用各的 face，
+   不需要再按整块切换样式。
+3. **兜底剔除**：`fonts_sanitize()` 把**整条链都画不出来**的码点（以及非法 UTF-8）从**显示文本**
+   里去掉（发给 pi 的原文不变），debug 日志会带上上下文：
+   `隐藏了 N 个字符（非法 UTF8=24 首个缺字=U+05BF 位置=3）上下文=[...]`。
+   历史会话里那串 `非法 UTF8=N` 是早期 argv 乱码写进会话文件留下的脏数据，不是新 bug。
 
 排查工具：
 
@@ -145,20 +190,27 @@ PIGUI_PROBE="乱码文本" ./pigui.exe D:/Work/piGui_scratch   # 逐码点打印
 # U+2713 '✓' ui=0 mono=0 sym=-1 monoCJK=0
 ```
 
-候选字体清单：`src/fonts.c` 的 `s_ui_candidates[] / s_mono_candidates[] / s_monocjk_candidates[] / s_sym_candidates[]`。
+候选字体清单：`src/fonts.c` 的 `s_ui_candidates[] / s_mono_candidates[] / s_monocjk_candidates[] /
+s_sym_candidates[] / s_more_candidates[] / s_emoji_candidates[]`。
 
-还没做（按优先级）：
-1. **单行内按字形分段混排（真正的 font fallback）**：现在按“整块”选字体，一个 label 里
-   中日韩和 ASCII 混排时只能用同一张 face。要做就得实现一个合成 `font_t`（`get_advance`/
-   `get_text_size`/`paint_text` 里逐码点查回退链并分段画）。
-2. **彩色 emoji**：AWTK 做不到。`glyph_format_t` 有 `GLYPH_FMT_RGBA`、`vgcanvas` 里也有
-   `case GLYPH_FMT_RGBA:` 分支（下游能画彩色字模），但**没有任何 loader 产出 RGBA 字模**：
-   stb 是 outline→alpha；`font_loader_ft.c` 用 `FT_LOAD_RENDER`（没有 `FT_LOAD_COLOR`），
-   而且 `3rd/freetype_single_header` 是 **FreeType 2.4.11（2013）**，`FT_LOAD_COLOR`(2.5) /
-   `FT_Get_Color_Glyph_Palette`(2.10) 都没有。要做必须换现代 FreeType + 给 loader 打补丁。
-3. 顺便：AWTK 支持 `FONT_LOADER='freetype'`（`-DWITH_FT_FONT`，有 TrueType hinting、原生吃 TTC）和
-   `TEXT_SHAPING='harfbuzz'`，但都是**编译期**选项；当前 `build_mingw` 是 stb（`nm` 里只有
-   `font_stb_create`）。切过去要重编 AWTK 并重新校准行高。
+## emoji 现在到什么程度
+
+- **能显示了**（黑白轮廓）：链里有 `piEmoji`（本机是 `C:/Windows/Fonts/seguiemj.ttf`），
+  FreeType 光栅 + HarfBuzz 整形，代理对正确合成一个码点：
+  `U+D83D 21x21 adv=26 有位图`（截图里用户消息里的 `😀👍🔥` 就是它）。
+- **还不是彩色**：AWTK 新不新版都没有彩色字形支持 —— `src/` 里没有 `emoji`/`COLR`/`CPAL`/`CBDT`/
+  `FT_LOAD_COLOR` 相关代码，自带的 `3rd/freetype_single_header` 仍是 **FreeType 2.4.11（2013）**，
+  `FT_LOAD_COLOR`(2.5+) / `FT_Get_Color_Glyph_Palette`(2.10+) 都没有；
+  HarfBuzz 只管 shaping，不管颜色。
+  （`glyph_format_t` 里有 `GLYPH_FMT_RGBA`，`vgcanvas_cairo.c` / `vgcanvas_nanovg_soft_text.inc` 也有
+  `case GLYPH_FMT_RGBA:` 分支，但**没有任何 loader 产出 RGBA 字模**，而且我们用的 NANOVG_PLUS/GL3
+  路径把 `g->data` 当 alpha 面具传给 `nvgp_glyph`，不看 format。）
+- 要做彩色的两条路（都还要动 AWTK，补丁开在子模块里）：
+  A. 在 piGui 里自己解 `COLR`(v0)+`CPAL`（`seguiemj.ttf` 就是这套），把每层轮廓用自带的 stb_truetype
+     光栅成 alpha、按调色盘合成 RGBA 字模，再给 `vgcanvas_nanovg_plus_fill_text_by_glyphs` 加
+     `GLYPH_FMT_RGBA` 分支（用 `nvgp_create_image_rgba` + `nvgp_image_pattern` 贴上去）。
+  B. 把自带 FreeType 换成现代版（amalgamation 2.13），用 `FT_LOAD_COLOR` + palette API（顺便拿到更好的
+     hinting，但重编成本高）。
 
 ## 输入框附件（图片 / 文件）
 

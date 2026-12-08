@@ -1,0 +1,93 @@
+diff --git a/cmake/awtk_compile_defs.cmake b/cmake/awtk_compile_defs.cmake
+index e630ed9..c3928bf 100644
+--- a/cmake/awtk_compile_defs.cmake
++++ b/cmake/awtk_compile_defs.cmake
+@@ -5,6 +5,24 @@ function(awtk_apply_common_compile_definitions _target)
+     target_compile_definitions(${_target} PRIVATE AWTK_SDL3=1)
+   endif()
+ 
++  # 字体引擎（对应 awtk_config.py 的 FONT_LOADER）
++  if(AWTK_FONT_LOADER STREQUAL "freetype")
++    set(_awtk_font_def WITH_FT_FONT=1)
++  elseif(AWTK_FONT_LOADER STREQUAL "bitmap")
++    set(_awtk_font_def WITH_BITMAP_FONT=1)
++  else()
++    set(_awtk_font_def WITH_STB_FONT=1)
++  endif()
++
++  # 文字排版（对应 awtk_config.py 的 TEXT_SHAPING）
++  if(AWTK_TEXT_SHAPING STREQUAL "harfbuzz")
++    set(_awtk_shaping_def WITH_HARFBUZZ_TEXT_SHAPING=1)
++  elseif(AWTK_TEXT_SHAPING STREQUAL "harfbuzz_data")
++    set(_awtk_shaping_def WITH_HARFBUZZ_DATA_TEXT_SHAPING=1)
++  else()
++    set(_awtk_shaping_def WITH_NO_TEXT_SHAPING=1)
++  endif()
++
+   # Match awtk_config.py: -DTK_ROOT as a C string literal for the repo root.
+   cmake_path(NATIVE_PATH CMAKE_SOURCE_DIR NORMALIZE _tkr)
+   string(REPLACE "\\" "\\\\" _tkr "${_tkr}")
+@@ -38,6 +56,8 @@ function(awtk_apply_common_compile_definitions _target)
+     TK_MAX_MEM_BLOCK_NR=3
+     WITH_RES_TOOLS
+     WITH_MAIN_LOOP_CONSOLE=1
++    ${_awtk_font_def}
++    ${_awtk_shaping_def}
+   )
+   if(NOT AWTK_BIDI_BACKEND STREQUAL "fribidi")
+     target_compile_definitions(${_target} PRIVATE SB_CONFIG_EXPERIMENTAL_TEXT_API=1)
+@@ -93,8 +113,8 @@ function(awtk_apply_common_compile_definitions _target)
+     set(_lcd "SDL_FB")
+   endif()
+   if(_lcd STREQUAL "SDL_GPU")
+-    target_compile_definitions(${_target} PRIVATE WITH_GPU WITH_VGCANVAS_LCD WITH_STB_FONT)
++    target_compile_definitions(${_target} PRIVATE WITH_GPU WITH_VGCANVAS_LCD ${_awtk_font_def})
+   else()
+-    target_compile_definitions(${_target} PRIVATE WITH_STB_FONT WITH_BITMAP_BGRA WITH_NANOVG_SOFT WITH_FB_BGR565=1)
++    target_compile_definitions(${_target} PRIVATE ${_awtk_font_def} WITH_BITMAP_BGRA WITH_NANOVG_SOFT WITH_FB_BGR565=1)
+   endif()
+ endfunction()
+diff --git a/cmake/awtk_options.cmake b/cmake/awtk_options.cmake
+index 37be0ac..b82b4f1 100644
+--- a/cmake/awtk_options.cmake
++++ b/cmake/awtk_options.cmake
+@@ -31,6 +31,14 @@ option(AWTK_WITH_NFD "Build nativefiledialog (off if SDL_VIDEODRIVER set in env)
+ set(AWTK_BIDI_BACKEND "sheenbidi" CACHE STRING "Unicode bidi backend: sheenbidi (default) or fribidi")
+ set_property(CACHE AWTK_BIDI_BACKEND PROPERTY STRINGS sheenbidi fribidi)
+ 
++# 字体引擎与文字排版（对应 awtk_config.py 里的 FONT_LOADER / TEXT_SHAPING）。
++# SCons 那条路支持这两个开关，CMake 这条路以前写死了 stb，这里补上开关。
++set(AWTK_FONT_LOADER "stb" CACHE STRING "Font loader: stb (default), freetype or bitmap")
++set_property(CACHE AWTK_FONT_LOADER PROPERTY STRINGS stb freetype bitmap)
++
++set(AWTK_TEXT_SHAPING "no_text_shaping" CACHE STRING "Text shaping: no_text_shaping (default), harfbuzz or harfbuzz_data")
++set_property(CACHE AWTK_TEXT_SHAPING PROPERTY STRINGS no_text_shaping harfbuzz harfbuzz_data)
++
+ set(AWTK_SDL_VIDEODRIVER "" CACHE STRING "Linux: x11|wayland (empty uses x11; matches SDL_VIDEODRIVER env in SCons)")
+ 
+ set(AWTK_SDL_VERSION "2" CACHE STRING "SDL backend: 2 (bundled 3rd/SDL) or 3 (find_package SDL3)")
+diff --git a/cmake/src_libs.cmake b/cmake/src_libs.cmake
+index 17a3adf..b995053 100644
+--- a/cmake/src_libs.cmake
++++ b/cmake/src_libs.cmake
+@@ -234,5 +234,20 @@ list(APPEND AWTK_CORE_STATIC_LIBS
+   awtk_nanovg_plus
+ )
+ 
++# HarfBuzz（合并文件 amalgamation），仅在开文字排版时编译；经与 3rd/harfbuzz/SConscript 对齐。
++if(AWTK_TEXT_SHAPING STREQUAL "harfbuzz")
++  add_library(awtk_harfbuzz STATIC "${CMAKE_SOURCE_DIR}/3rd/harfbuzz/harfbuzz.cc")
++  target_include_directories(awtk_harfbuzz PUBLIC
++    "${CMAKE_SOURCE_DIR}/3rd"
++    "${CMAKE_SOURCE_DIR}/3rd/harfbuzz")
++  target_compile_definitions(awtk_harfbuzz PRIVATE HAVE_CONFIG_H)
++  if(MSVC)
++    target_compile_options(awtk_harfbuzz PRIVATE /O2 /EHsc)
++  else()
++    target_compile_options(awtk_harfbuzz PRIVATE -O3 -std=gnu++11 -fno-rtti -fno-exceptions)
++  endif()
++  list(APPEND AWTK_CORE_STATIC_LIBS awtk_harfbuzz)
++endif()
++
+ # Passed to cmake/awtk_link_bundle.cmake:awtk_link_whole_archive_static_libs (see awtk_config_common.genDllLinkFlags).
+ set(AWTK_WHOLE_ARCHIVE_LIBS ${AWTK_CORE_STATIC_LIBS})

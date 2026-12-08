@@ -9,6 +9,17 @@ project(pigui LANGUAGES C)
 set(AWTK_DIR "D:/Work/AWTK/awtk-master" CACHE PATH "AWTK source root")
 set(AWTK_BUILD "${AWTK_DIR}/build_mingw" CACHE PATH "AWTK cmake build dir")
 
+# 必须和编译 AWTK 时用的开关一致（否则结构体布局 / 可用字体接口不对）。
+# freetype + harfbuzz 版本：
+#   cmake -S third_party/awtk -B third_party/awtk/build_ft -G Ninja \
+#     -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
+#     -DCMAKE_BUILD_TYPE=Release -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+#     -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
+# 然后 pigui 这边：-DAWTK_DIR=.../third_party/awtk -DAWTK_BUILD=.../build_ft \
+#   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz
+set(AWTK_FONT_LOADER "stb" CACHE STRING "AWTK font loader used in that build: stb|freetype|bitmap")
+set(AWTK_TEXT_SHAPING "no_text_shaping" CACHE STRING "AWTK text shaping used in that build: no_text_shaping|harfbuzz|harfbuzz_data")
+
 if(NOT EXISTS "${AWTK_BUILD}/libawtk.dll.a")
   message(FATAL_ERROR "AWTK import library not found in ${AWTK_BUILD}. Build AWTK first:
     cmake -S ${AWTK_DIR} -B ${AWTK_DIR}/build_mingw -G Ninja -DCMAKE_BUILD_TYPE=Release

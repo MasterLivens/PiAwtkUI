@@ -30,6 +30,7 @@ typedef struct _fonts_info {
   char sym_name[32];  /* 符号用字体名（"" 表示没有额外符号字体） */
   char mono_name[32]; /* 等宽字体名（"mono"） */
   char mono_cjk_name[32]; /* 等宽且含中日韩的字体名（可能为空） */
+  char emoji_name[32];    /* emoji 字体名（"" 表示没找到 emoji 字体） */
   char ui_file[MAX_PATH + 1];
   bool_t ui_installed; /* TRUE = 用了系统字体（覆盖比内置的好） */
   int32_t ui_cov;
