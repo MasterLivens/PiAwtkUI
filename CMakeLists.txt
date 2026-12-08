@@ -80,9 +80,12 @@ add_executable(pigui
   src/util.c
   src/fonts.c
   src/coloremoji.c
+  third_party/md4c/src/md4c.c
   "${JSON_SRC}")
 target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson"
-  "${FREETYPE_DIR}/include")
+  "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
+# Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
+target_compile_definitions(pigui PRIVATE WITH_MD4C=1)
 awtk_apply_common_compile_definitions(pigui)
 
 if(PIGUI_DEMO)

@@ -23,9 +23,13 @@
 彩色 emoji 还需要一份**新版 FreeType**（AWTK 自带的单头版是 2.4.11，没有 COLR/CPAL 接口）。
 
 ```sh
-git submodule update --init --depth 1        # 拉 AWTK（https://github.com/MasterLivens/awtk）
+git submodule update --init --depth 1        # 拉子模块：AWTK + md4c
 # 子模块锁定在 bbdf16c，已经包含我们的改动（CMake 字体/排版开关 + 外部 FreeType + RGBA 字模绘制），
 # 不需要再打补丁。改动已推到 MasterLivens/awtk 的 master。
+
+# md4c（Markdown 解析）子模块钉在 v0.6.0：
+#   git submodule add https://github.com/mity/md4c third_party/md4c
+#   git -C third_party/md4c checkout v0.6.0
 
 # 新版 FreeType：只要轮廓光栅 + COLRv0/CPAL，外部依赖全关，编成静态库
 git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git third_party/freetype
@@ -241,6 +245,33 @@ s_sym_candidates[] / s_more_candidates[] / s_emoji_candidates[]`。
   B. 把自带 FreeType 换成现代版（amalgamation 2.13），用 `FT_LOAD_COLOR` + palette API（顺便拿到更好的
      hinting，但重编成本高）。
 
+## Markdown 渲染（md4c）
+
+AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签，不是块级解析）。
+现在用 **md4c**（子模块 `third_party/md4c`，MIT，CommonMark + GFM，零依赖，只编一个 `md4c.c`）。
+事件流正好映射成“一个块一个 label”（`src/chat.c` 的 `chat_render_markdown()`）：
+
+| 语法 | 渲染 |
+| --- | --- |
+| 段落 | `t_md`，段内软换行**保留**（会话里换行有意义，不做 CommonMark 的软换行合并） |
+| 标题 H1-H6 | `t_head`（H1-H3 更大），按 `level` 分级 |
+| 无序/有序列表 | `• ` / `1. ` 前缀，按嵌套深度缩进（每级 14px×缩放） |
+| 任务列表 `- [x]` | `☑ ` / `☐ `（彩色 emoji 字体接手绘框） |
+| 引用 | `t_dim`（暗一档）+ 左缩进 |
+| 表格 | 等宽字体 + 底色块；列宽按**实测像素宽**补空格对齐（见下） |
+| 围栏代码块 / HTML 块 | `t_code` + `code_well` 底色块 |
+| 分割线 | 一行 `─`（`t_dim`） |
+| 行内 `**粗体**` `` `代码` `` `~~删除~~` `[文字](url)` | 标记去掉只留文字（不做行内换字体，AWTK label 一段只能一个样式） |
+
+细节：
+
+- **表格列宽按实测像素宽算**：单元格里 CJK 常常来自另一张 face，它的 advance 不是等宽拉丁的严格 2 倍，
+  按“字符格”估会整列错位。现在用同一个样式 + 同一条回退链把每个单元格 `label_resize_to_content` 量一遍，
+  再按像素差补空格；总宽超出可用宽度就退回“不补齐、只加 `│` 分隔”，让它自然换行。
+- 只有 `settled`（消息结束）的助手消息走 markdown；**流式过程中用整段纯文本**，省得每个 chunk 重解析重排版。
+- 表格单元格上限 12 列 × 16 行；超了就不补齐（避免为超大表格做虚拟滚动）。
+- 代码块里的行首缩进保留（`code_text_keep_indent`），markdown 的缩进列表不会吃掉代码缩进。
+
 ## 输入框附件（图片 / 文件）
 
 - pi 的 `prompt`（以及 `steer`/`follow_up`）支持 `images: [{type:"image", data:<base64>, mimeType:"image/png"}]`，见 `docs/rpc-commands.md`。
@@ -258,9 +289,16 @@ s_sym_candidates[] / s_more_candidates[] / s_emoji_candidates[]`。
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。
 - `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。
 - `tools/keys.ps1`：往窗口里发快捷键，例：`-Keys "^=" -Repeat 2`（即 Ctrl+= 两次，验证即时字号缩放）。
+- `tools/fakemd.js`：假 pi，吐一段 markdown（标题/表格/列表/代码块/emoji）验证渲染；
+  `PIGUI_PI_CMD="node tools/fakemd.js" PIGUI_FAKE_TEXT=$'...' ./pigui.exe` 可自定义文本。
 - `tools/ptest.c`：单独验证 `CreateProcessW` + 匿名管道启动子进程（排查启动失败时用）。
 
 ## 踩过的坑（改代码前先看）
+
+- **别给自己写解析器**：以前自研的 `md_parse` 会把段内换行拼掉、表格当普通段落，列表和表格看着就是“内容全乱”。
+  换 md4c 后要把旧的 `md_parse` 删干净 —— 它和 md4c 的 `md_parse(text, size, parser, ud)` **同名冲突**
+  （链接期不报，编译期直接 conflicting types）。
+- **表格里的空格补齐别按字符数**：见“Markdown 渲染（md4c）”，用实测像素宽。
 
 - **改 XML 里的数字时注意扫描边界**：`font_size="18"` 这种，属性名在 `=` 左边 —— 以前从 `=` 往左退时
   先把 `=` 当成了名字的一部分（`is_name_ch('=')` 为假，一步都没退），于是一个属性都没匹配上，

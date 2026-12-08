@@ -49,6 +49,9 @@ char* win_utf16_to_utf8(const void* w);
 bool_t win_file_exists(const char* path_utf8);
 char* win_find_in_path(const char* name_utf8);
 /** 不区分大小写的子串匹配（ASCII 大小写折叠，其余按字节）。 */
+/** 字符串占几个“格”（CJK/全角/emoji 记 2，组合符号 0），用来对齐表格。 */
+int32_t utf8_disp_width(const char* s);
+
 bool_t str_contains_ci(const char* haystack, const char* needle);
 
 /** 大小写不敏感的后缀匹配。 */
@@ -96,29 +99,6 @@ int64_t now_ms(void);
 void format_relative_time(int64_t epoch_ms, char* out, size_t size);
 void format_duration(int64_t ms, char* out, size_t size);
 
-/* ---------------- Markdown 轻量分块 ---------------- */
-typedef enum _md_block_type {
-  MD_PARA = 0,
-  MD_HEADING,
-  MD_CODE,
-  MD_LIST,
-  MD_QUOTE
-} md_block_type_t;
-
-typedef struct _md_block {
-  md_block_type_t type;
-  int level;
-  sb_t text;
-} md_block_t;
-
-typedef struct _md_doc {
-  md_block_t* v;
-  int n;
-  int cap;
-} md_doc_t;
-
-void md_doc_init(md_doc_t* d);
-void md_doc_free(md_doc_t* d);
-void md_parse(const char* text, md_doc_t* out);
+/* Markdown 解析用 md4c（third_party/md4c，MIT）；原来自研的分块器已删（和 md4c 的 md_parse 同名）。 */
 
 #endif /*PIGUI_UTIL_H*/

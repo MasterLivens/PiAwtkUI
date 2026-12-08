@@ -337,130 +337,59 @@ void format_duration(int64_t ms, char* out, size_t size) {
   }
 }
 
-/* ---------------- Markdown ---------------- */
-
-void md_doc_init(md_doc_t* d) {
-  d->v = NULL;
-  d->n = 0;
-  d->cap = 0;
-}
-
-void md_doc_free(md_doc_t* d) {
-  int i;
-  if (d == NULL) return;
-  for (i = 0; i < d->n; i++) sb_free(&(d->v[i].text));
-  TKMEM_FREE(d->v);
-  md_doc_init(d);
-}
-
-static md_block_t* md_push(md_doc_t* d, md_block_type_t type, int level) {
-  if (d->n == d->cap) {
-    d->cap = d->cap == 0 ? 8 : d->cap * 2;
-    d->v = (md_block_t*)TKMEM_REALLOC(d->v, sizeof(md_block_t) * (size_t)d->cap);
+static uint32_t utf8_next_cp(const char* s, int32_t* used) {
+  unsigned char b0 = (unsigned char)s[0];
+  uint32_t cp = b0;
+  *used = 1;
+  if (b0 >= 0xF0 && s[1] && s[2] && s[3]) {
+    cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(s[1] & 0x3F) << 12) |
+         ((uint32_t)(s[2] & 0x3F) << 6) | (uint32_t)(s[3] & 0x3F);
+    *used = 4;
+  } else if (b0 >= 0xE0 && s[1] && s[2]) {
+    cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(s[1] & 0x3F) << 6) | (uint32_t)(s[2] & 0x3F);
+    *used = 3;
+  } else if (b0 >= 0xC0 && s[1]) {
+    cp = ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
+    *used = 2;
   }
-  memset(&(d->v[d->n]), 0, sizeof(md_block_t));
-  d->v[d->n].type = type;
-  d->v[d->n].level = level;
-  sb_init(&(d->v[d->n].text));
-  return &(d->v[d->n++]);
+  return cp;
 }
 
-static int is_blank(const char* s) {
-  while (*s == ' ' || *s == '\t') s++;
-  return *s == '\0';
-}
-
-static void trim_sb(sb_t* s) {
-  size_t start = 0;
-  size_t end = s->len;
-  if (s->p == NULL) return;
-  while (start < end && (s->p[start] == ' ' || s->p[start] == '\t' || s->p[start] == '\r')) start++;
-  while (end > start &&
-         (s->p[end - 1] == ' ' || s->p[end - 1] == '\t' || s->p[end - 1] == '\r' ||
-          s->p[end - 1] == '\n')) {
-    end--;
+static bool_t cp_is_wide(uint32_t cp) {
+  static const uint32_t ranges[] = {
+      0x1100, 0x115F,   0x2E80, 0x303E,   0x3041, 0x33FF,   0x3400, 0x4DBF,
+      0x4E00, 0x9FFF,   0xA000, 0xA4CF,   0xAC00, 0xD7A3,   0xF900, 0xFAFF,
+      0xFE10, 0xFE19,   0xFE30, 0xFE6F,   0xFF00, 0xFF60,   0xFFE0, 0xFFE6,
+      0x1F000,0x1FAFF,  0x20000,0x3FFFD,  0x2600, 0x27BF,   0x2B00, 0x2BFF,
+      0x30000,0x3FFFD};
+  uint32_t i = 0;
+  for (i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i += 2) {
+    if (cp >= ranges[i] && cp <= ranges[i + 1]) return TRUE;
   }
-  if (start > 0 || end < s->len) {
-    memmove(s->p, s->p + start, end - start);
-    s->len = end - start;
-    s->p[s->len] = '\0';
-  }
+  return FALSE;
 }
 
-void md_parse(const char* text, md_doc_t* out) {
-  const char* p;
-  md_block_t* cur = NULL;
-  sb_t fence;
+static bool_t cp_is_combining(uint32_t cp) {
+  return (cp >= 0x0300 && cp <= 0x036F) || cp == 0xFE0F || cp == 0xFE0E ||
+         (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x1F3FB && cp <= 0x1F3FF);
+}
 
-  if (text == NULL) return;
-  sb_init(&fence);
-  p = text;
-  while (*p != '\0') {
-    const char* eol = strchr(p, '\n');
-    size_t len = eol == NULL ? strlen(p) : (size_t)(eol - p);
-    sb_t line;
-    sb_init(&line);
-    sb_set_n(&line, p, len);
-    trim_sb(&line);
-
-    if (cur != NULL && cur->type == MD_CODE) {
-      if (tk_str_eq(sb_str(&line), "```")) {
-        cur = NULL;
-      } else {
-        sb_append(&(cur->text), sb_str(&line));
-        sb_append_char(&(cur->text), '\n');
-      }
-      sb_free(&line);
-      p = eol == NULL ? p + len : eol + 1;
-      continue;
+int32_t utf8_disp_width(const char* s) {
+  int32_t w = 0;
+  if (s == NULL) return 0;
+  while (*s != '\0') {
+    int32_t used = 1;
+    uint32_t cp = utf8_next_cp(s, &used);
+    if (cp_is_combining(cp)) {
+      /* 变体选择符、组合附加符：不占格 */
+    } else if (cp_is_wide(cp)) {
+      w += 2;
+    } else {
+      w += 1;
     }
-
-    if (len >= 3 &&strncmp(p, "```", 3) == 0) {
-      cur = md_push(out, MD_CODE, 0);
-      sb_free(&fence);
-      sb_free(&line);
-      p = eol == NULL ? p + len : eol + 1;
-      continue;
-    }
-
-    if (is_blank(sb_str(&line))) {
-      cur = NULL;
-      sb_free(&line);
-      p = eol == NULL ? p + len : eol + 1;
-      continue;
-    }
-
-    {
-      const char* t = sb_str(&line);
-      int level = 0;
-      while (level < 6 && t[level] == '#') level++;
-      if (level > 0 && t[level] == ' ') {
-        cur = md_push(out, MD_HEADING, level);
-        sb_append(&(cur->text), t + level + 1);
-      } else if (t[0] == '>' || t[0] == '-' || t[0] == '*' || t[0] == '+' ||
-                 (t[0] >= '0' && t[0] <= '9' && t[1] == '.')) {
-        if (cur == NULL || (cur->type != MD_LIST && cur->type != MD_QUOTE)) {
-          cur = md_push(out, t[0] == '>' ? MD_QUOTE : MD_LIST, 0);
-        }
-        sb_append(&(cur->text), t);
-        sb_append_char(&(cur->text), '\n');
-      } else {
-        if (cur == NULL || cur->type != MD_PARA) cur = md_push(out, MD_PARA, 0);
-        if (cur->text.len > 0) sb_append_char(&(cur->text), ' ');
-        sb_append(&(cur->text), t);
-      }
-    }
-
-    sb_free(&line);
-    p = eol == NULL ? p + len : eol + 1;
+    s += used;
   }
-
-  trim_sb(&fence);
-  sb_free(&fence);
-  {
-    int i;
-    for (i = 0; i < out->n; i++) trim_sb(&(out->v[i].text));
-  }
+  return w;
 }
 
 static void ascii_lower_copy(char* dst, size_t size, const char* src) {
