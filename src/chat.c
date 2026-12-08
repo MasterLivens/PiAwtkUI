@@ -370,6 +370,20 @@ static void md_add(md_state_t* st, const char* text) {
   md_run_add(st, text, (uint32_t)strlen(text));
 }
 
+/* label 的“自适应宽度”= 文字 advance 之和 + 1px 余量 + 左右 margin（样式没写 margin 时默认 2+2）。
+ * 行内排版要的是纯文字 advance，不然每个分段之间会被塞进 4~5px 的缝，中文看着就一个一个字散开。 */
+static void md_label_margins(widget_t* lb, int32_t* ml, int32_t* mr) {
+  style_t* st = lb != NULL ? lb->astyle : NULL; /* label_resize_to_content 里已经 update_style */
+  int32_t margin = 2;
+  *ml = 2;
+  *mr = 2;
+  if (st != NULL) {
+    margin = style_get_int(st, STYLE_ID_MARGIN, 2);
+    *ml = style_get_int(st, STYLE_ID_MARGIN_LEFT, margin);
+    *mr = style_get_int(st, STYLE_ID_MARGIN_RIGHT, margin);
+  }
+}
+
 static int32_t md_measure(md_state_t* st, const char* base, int32_t rs, const char* text,
                           int32_t* h_out) {
   widget_t* lb = st->meas[rs];
@@ -383,7 +397,14 @@ static int32_t md_measure(md_state_t* st, const char* base, int32_t rs, const ch
   widget_set_text_utf8(lb, text);
   if (label_resize_to_content(lb, 0, 0xffff, 0, 0xffff) != RET_OK) return 0;
   if (h_out != NULL) *h_out = lb->h;
-  return lb->w;
+  {
+    int32_t ml = 0;
+    int32_t mr = 0;
+    int32_t w = 0;
+    md_label_margins(lb, &ml, &mr);
+    w = (int32_t)lb->w - ml - mr - 1;
+    return w > 0 ? w : 0;
+  }
 }
 
 static void md_line_flush(md_state_t* st, const char* base, int32_t x, int32_t maxw,
@@ -401,7 +422,11 @@ static void md_line_flush(md_state_t* st, const char* base, int32_t x, int32_t m
     {
       widget_t* lb = add_label(st->row, md_run_style(base, r->style), txt);
       if (lb != NULL) {
-        int32_t h = label_layout(lb, px, st->y, x + maxw - px);
+        int32_t ml = 0;
+        int32_t mr = 0;
+        int32_t h;
+        md_label_margins(lb, &ml, &mr);
+        h = label_layout(lb, px - ml, st->y, x + maxw - px);
         if (h > lh) lh = h;
         if (st->out_body != NULL && *st->out_body == NULL) *st->out_body = lb;
       }
@@ -672,7 +697,12 @@ static int32_t md_px(widget_t* row, const char* style, const char* s) {
   if (s == NULL || *s == '\0') return 0;
   lb = add_label(row, style, s);
   if (lb == NULL) return 0;
-  if (label_resize_to_content(lb, 0, 0xffff, 0, 0xffff) == RET_OK) w = lb->w;
+  if (label_resize_to_content(lb, 0, 0xffff, 0, 0xffff) == RET_OK) {
+    int32_t ml = 0;
+    int32_t mr = 0;
+    md_label_margins(lb, &ml, &mr);
+    w = (int32_t)lb->w - ml - mr - 1;
+  }
   widget_destroy(lb);
   return w;
 }
