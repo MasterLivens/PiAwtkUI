@@ -973,7 +973,6 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   uint32_t gi = 0;
   uint32_t i = 0;
   uint32_t k = 0;
-  float_t xacc = 0;
 
   return_value_if_fail(f != NULL && glyphs != NULL && str != NULL && len > 0, RET_BAD_PARAMS);
   if (params == NULL) {
@@ -1059,7 +1058,10 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
         *dst = *src;
         dst->data = NULL;
         dst->next_glyph = NULL; /* 下面统一重新指向合并后的数组 */
-        dst->x = (int16_t)(src->x + xacc);
+        /* glyph_t.x 是相对当前画笔位置的偏移（AWTK 各 loader 都这样），
+         * 渲染端自己按 advance 累加，所以这里**不能**再加已排版宽度，
+         * 否则每过一个 run（换行、换字体）就整体右移一档。 */
+        dst->x = src->x;
         if (src->data != NULL && bytes > 0 && src->w > 0 && src->h > 0) {
           uint8_t* buf = (uint8_t*)TKMEM_ALLOC(bytes);
           if (buf != NULL) {
@@ -1088,7 +1090,6 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
           if (m >= 0 && (uint32_t)m < r->g.length) glyphs->l2v_maps[r->str_off + c] = base + m;
         }
       }
-      xacc += glyphs_measure(&(r->g), 0, r->g.length);
       glyphs_deinit(&(r->g));
     } else {
       /* 链上没人能画：留个空位（给个 advance，别让后面的字挤到一起） */
@@ -1100,7 +1101,7 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
         fb_next_cp(str + r->str_off, r->str_len, c, &used);
         memset(dst, 0, sizeof(glyph_t));
         dst->chr = (uint16_t)(uint16_t)str[r->str_off + c];
-        dst->x = (int16_t)xacc;
+        dst->x = 0;
         dst->advance = adv;
         dst->str_count = (uint16_t)used;
         dst->glyph_count = 1;
@@ -1112,7 +1113,6 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
           for (; q < used && (r->str_off + c + q) < len; q++)
             glyphs->l2v_maps[r->str_off + c + q] = (int32_t)gi;
         }
-        xacc += adv;
         gi++;
         c += used;
       }
@@ -1614,8 +1614,8 @@ static void fb_debug_report(void) {
     for (i = 0; i < gl->length; i++) {
       const glyph_t* g = glyphs_get(gl, i);
       if (g == NULL) continue;
-      log_debug(" U+%04X %dx%d adv=%d %s", (uint32_t)(uint16_t)g->chr, g->w, g->h,
-                (int32_t)g->advance, g->data != NULL ? "有位图" : "空");
+      log_debug(" U+%04X %dx%d adv=%d fmt=%d pitch=%d %s", (uint32_t)(uint16_t)g->chr, g->w, g->h,
+                (int32_t)g->advance, (int)g->format, (int)g->pitch, g->data != NULL ? "有位图" : "空");
     }
     log_debug("\n 宽=%dpx ascent=%d descent=%d\n", (int32_t)glyphs_measure(gl, 0, gl->length),
               glyphs_get_font_ascent(gl), glyphs_get_physical_font_descent(gl));

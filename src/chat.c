@@ -94,6 +94,23 @@ static widget_t* add_label(widget_t* parent, const char* style, const char* text
 }
 
 /* 按 max_w 断行，测量并摆放标签，返回其高度。 */
+static int32_t s_layout_debug = -1; /* -1 = 还没读环境变量 */
+
+/* 开发用：PIGUI_LAYOUT_DEBUG=1 时挨个打 label 的位置/尺寸，查排版错位 */
+static bool_t layout_debug_on(void) {
+  if (s_layout_debug < 0) s_layout_debug = env_get("PIGUI_LAYOUT_DEBUG") != NULL ? 1 : 0;
+  return s_layout_debug == 1;
+}
+
+static void layout_debug_dump(const widget_t* lb, int32_t x, int32_t y, int32_t max_w) {
+  const char* t;
+  char head[48];
+  if (!layout_debug_on()) return;
+  t = lb->text.str == NULL ? "" : (const char*)lb->text.str;
+  tk_strncpy(head, t, sizeof(head) - 1);
+  log_warn("piGui: 排版 x=%d y=%d max_w=%d -> w=%d h=%d | %.24s\n", x, y, max_w, lb->w, lb->h, head);
+}
+
 static int32_t label_layout(widget_t* lb, int32_t x, int32_t y, int32_t max_w) {
   int32_t h;
   if (lb == NULL || max_w <= 0) return 0;
@@ -107,6 +124,7 @@ static int32_t label_layout(widget_t* lb, int32_t x, int32_t y, int32_t max_w) {
     return h;
   }
   h = lb->h;
+  layout_debug_dump(lb, x, y, max_w);
   widget_move_resize(lb, x, y, tk_min(lb->w, max_w), h);
   return h;
 }
@@ -210,11 +228,16 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
           widget_t* lb;
           int32_t h;
           widget_use_style(well, "code_well");
+          if (env_get("PIGUI_CODE_FONT_DEFAULT") != NULL) {
+            /* 排查用：代码块改用正文字体，看糊不糊（区分等宽链与绘制） */
+            widget_set_style_str(well, "normal:font_name", "default");
+          }
           {
             sb_t code;
             sb_init(&code);
             code_text_keep_indent(sb_str(&(b->text)), &code);
-            lb = add_label(well, "t_code", sb_str(&code));
+            lb = add_label(well, env_get("PIGUI_CODE_FONT_DEFAULT") != NULL ? "t_code_default" : "t_code",
+                           sb_str(&code));
             sb_free(&code);
           }
           h = label_layout(lb, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);

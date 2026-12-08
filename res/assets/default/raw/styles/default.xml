@@ -63,6 +63,11 @@
     <normal text_color="#D8D8D8" font_name="default" font_size="18"/>
   </style>
 
+  <!-- 排查用：代码块走正文字体（判断是等宽链的问题还是绘制的问题） -->
+  <style name="t_code_default">
+    <normal text_color="#DCDCDC" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="2"/>
+  </style>
   <style name="t_md">
     <normal text_color="#D8D8D8" font_name="default" font_size="18" text_align_h="left"
             text_align_v="top" line_gap="4"/>
