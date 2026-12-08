@@ -653,6 +653,32 @@ char* file_read_all(const char* path, int32_t* out_len) {
   return buf;
 }
 
+size_t utf8_trim_partial(char* s, size_t len) {
+  size_t i;
+  int back = 0;
+  if (s == NULL || len == 0) return len;
+  /* 从尾往前最多回看 4 字节，找到最后一个首字节 */
+  for (i = len; i > 0 && back < 4; i--, back++) {
+    unsigned char c = (unsigned char)s[i - 1];
+    int need;
+    if (c < 0x80) return len; /* ASCII 边界，安全 */
+    if ((c & 0xC0) == 0x80) continue; /* 续字节，继续往前 */
+    if ((c & 0xE0) == 0xC0) need = 1;
+    else if ((c & 0xF0) == 0xE0) need = 2;
+    else if ((c & 0xF8) == 0xF0) need = 3;
+    else {
+      s[i - 1] = '\0'; /* 非法首字节 */
+      return i - 1;
+    }
+    if ((int32_t)(len - i) < need) { /* 后续不够，半个字 */
+      s[i - 1] = '\0';
+      return i - 1;
+    }
+    return len;
+  }
+  return len;
+}
+
 const char* mime_from_ext(const char* path) {
   const char* dot = NULL;
   if (path == NULL) return NULL;

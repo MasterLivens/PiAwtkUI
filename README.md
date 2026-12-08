@@ -59,17 +59,37 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
 pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互相干扰。
 验收请用别的项目目录，例如 `./pigui.exe D:/Work/piGui_scratch --send "..."`。
 
-## 字体（默认用系统「微软雅黑」）
+## 字体：运行时读系统字体（仓库里不分发任何商业字体）
 
-- AWTK 用 **stb_truetype** 光栅化字体（`FONT_LOADER = stb`）：**只有灰度 AA，没有 ClearType/hinting**，
-  所以小字号必然发虚；解决办法是**用大字号的系统字体**。
-- 默认字体 = Windows 系统 UI 字体「微软雅黑」。系统的 `msyh.ttc` 是 **字体集合**，stb_truetype 不认，
-  所以用 `tools/ttc2ttf.py` 抽出第 0 个 face 存成单个 TTF：
-  `python tools/ttc2ttf.py C:/Windows/Fonts/msyh.ttc res/assets/default/raw/fonts/default.ttf 0`
-- 等宽字体 = 系统 Consolas（`fonts/mono.ttf`，同样直接取自 `C:/Windows/Fonts/consolli.ttf`）。
-- 想换成等线/黑体/华文字体：换掉 `fonts/default.ttf` 即可（必须是单个 ttf；`simsun.ttc` 这种集合要先抽）。
-- AWTK 的 `font_size` 只有像素（没有 point），`system_info_set_font_scale()` 会算出小数尺寸反而更虚，
-  所以本项目用**整数主题缩放**：`styles/default.xml` 里的字号/间距按比例重写生成 `pis<N>` 主题。
+仓库 `res/assets/default/raw/fonts/` 只放 **AWTK 官方自带**的 `default.ttf` / `default_full.ttf`
+（AWTK 是 Apache-2.0），作为最后的兜底。**不打包微软雅黑/Consolas 等系统字体**（有版权问题）。
+
+真正用的字体在**程序启动时**从系统字体目录读出来、注册进 AWTK（`src/fonts.c`，`app_open()` 里
+`fonts_install(res_root)`，实测约 0.2s）：
+
+| AWTK 里的字体名 | 来源（按优先级找） | 本机结果 |
+|---|---|---|
+| `default`（正文） | `msyh.ttc` → Noto Sans SC → 宋体/黑体… → 内置兜底 | `C:/Windows/Fonts/msyh.ttc`（微软雅黑） |
+| `mono`（代码） | Cascadia → `consola.ttf` → 内置兜底 | `C:/Windows/Fonts/consola.ttf` |
+| `monocjk`（代码里的中日韩） | 等宽 + 含中日韩（按 hmtx 度量判定） | `C:/Windows/Fonts/simsun.ttc` |
+| `syms`（正文缺符号时） | `segsym.ttf` / `SegoeIcons.ttf` / `segmdl2.ttf` … | 本机不需要 |
+
+关键技巧：**把运行时字体注册成和样式里一样的名字**（`default`/`mono`）。`font_manager_get_font()`
+先在已注册数组里按名字匹配，匹配到就不会去加载资源文件 —— 所以样式 XML 一行都不用改，
+且注册失败时自动退回内置 AWTK 字体。
+
+日志长这样：
+
+```
+piGui: 注册字体 default <- C:/Windows/Fonts/msyh.ttc（19583608 字节）
+piGui: 正文用系统字体 default=C:/Windows/Fonts/msyh.ttc
+piGui: 注册字体 mono <- C:/Windows/Fonts/consola.ttf（453088 字节）
+piGui: 等宽中文字体 monocjk=C:/Windows/Fonts/simsun.ttc
+piGui: 字体就绪（用时 176ms）正文=default 等宽=mono 等宽CJK=monocjk 符号=-
+```
+
+TTC 坑：AWTK 的 stb **不认 TTC（字体集合）**，`src/fonts.c` 的 `sfnt_extract()` 会在内存里把
+TTC 里某个 face 重排成独立 sfnt（重建表目录、偏移改成相对新缓冲；校验和字段清 0，stb 不校验）。
 
 ## 字号缩放（AWTK 没有 point/DPI）
 
@@ -103,38 +123,42 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 - 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）；
   `PIGUI_TOP=1` 会在 5s 后把聊天区滚到顶（验证自动加载更早消息）。
 
-## 乱码 / 缺字形（自动注册系统字体）
+## 缺字形 / 乱码怎么处理
 
-AWTK 的 stb 字体加载器**一个控件只用一种字体**，缺字形就画成空白/方框（表现就是“有些字不见了”）。
-`src/fonts.c` 自己解决：
+AWTK 的 stb 加载器**一个控件只用一种字体**，缺字形直接画成空白（现象就是“有些字不见了”）。
+`src/fonts.c` 的做法：
 
-1. **覆盖检测**：自己解析 TTF/TTC/OTF 的 `cmap`（format 0/2/4/6/12）+ `post.isFixedPitch`，
-   能精确回答“这个码点这个字体有没有字形”（`font_cov_has`）。
-2. **缺就注册**：用探针文本（中文 + 标点 + 制表符 + 箭头 + 数学符号）测内置 `default.ttf` 的覆盖，
-   不全就扫 `C:/Windows/Fonts`（外加 `%LOCALAPPDATA%/Microsoft/Windows/Fonts`）里已知的候选字体，
-   取覆盖最广的，用 `font_stb_create(name, bytes, size)` + `font_manager_add_font(font_manager(), f)`
-   **手动注册进 font_manager**（`font_stb_match` 不按字号匹配，所以一个名字全字号通用）：
-   - `sys` = 覆盖最全的正文/CJK 字体（本机选中 `NotoSansSC-VF.ttf`，155/155）
-   - `monocjk` = **既等宽又含中日韩**的字体，给代码块用（本机选中 `msjh.ttc`）
-   - `syms` = 小的符号字体（正文字体缺符号时才注册，>8MB 的不要）
-3. **让样式指过去**：运行时生成的主题（`pis<N>`）里把 `font_name="default"` → `sys`、
-   `font_name="monofallback"` → `monocjk`（`retarget_font_names`）。
-4. **按内容选字体**：`chat.c` 里代码块若含 mono 画不出的字符就用 `t_code_cjk`（等宽中文），
-   短标签里出现正文字体缺的符号就用 `t_sym`（`syms`）。
-5. **兜底**：`fonts_sanitize()` 把三个字体都画不出来的码点剔掉（只影响显示，不改发给 pi 的文本），
-   并打日志 `隐藏了 N 个缺字形字符（首个 U+XXXX）`。
+1. **自己解析字体**（只读文件，不改 AWTK）：`cmap` format 0/2/4/6/12 判断“这个字体有没有这个码点”，
+   `hhea/hmtx + cmap` 取 advance 判断“是不是等宽”。
+   注意 **`post.isFixedPitch` 不可靠**：宋体/黑体/MS Gothic 全是 0，只能用度量推
+   （中日韩同宽 + 拉丁 `i`/`W` 同宽 → 等宽）。
+2. **按内容挑字体**（不是整块换字体）：代码块纯 ASCII → `t_code`（Consolas）；代码块含中日韩 →
+   `t_code_cjk`（`monocjk`）；短标签里出现正文字体没有的符号 → `t_sym`（`syms`）。
+3. **兜底剔除**：`fonts_sanitize()` 把所有字体都画不出来的码点从**显示文本**里去掉（发给 pi 的原文不变），
+   debug 日志会带上上下文：`隐藏了 N 个字符（非法 UTF8=24 首个缺字=U+05BF 位置=3）上下文=[...]`。
 
-排查工具：`PIGUI_PROBE="乱码文本" ./pigui.exe <项目>` 会逐字打印覆盖情况：
+排查工具：
 
-```
-U+4E2D '中' ui=1 mono=0 sym=-1 monoCJK=1
-U+2713 '✓' ui=1 mono=0 sym=-1 monoCJK=1
-U+1F600 '😀' ui=0 mono=0 sym=-1 monoCJK=1
+```bash
+PIGUI_PROBE="乱码文本" ./pigui.exe D:/Work/piGui_scratch   # 逐码点打印覆盖情况
+# U+4E2D '中' ui=1 mono=0 sym=-1 monoCJK=1
+# U+2713 '✓' ui=0 mono=0 sym=-1 monoCJK=0
 ```
 
-日志里看结果：`内置字体缺字形 1/155，已注册系统字体 sys=...`、`已注册等宽中文字体 monocjk=...`、
-`字体扫描/注册完成，用时 504ms`。想加候选字体：`src/fonts.c` 的 `s_candidates[]`。
-还没做：一个 label 内部按字形分段混排（emoji 目前只能整块换字体或剔除）。
+候选字体清单：`src/fonts.c` 的 `s_ui_candidates[] / s_mono_candidates[] / s_monocjk_candidates[] / s_sym_candidates[]`。
+
+还没做（按优先级）：
+1. **单行内按字形分段混排（真正的 font fallback）**：现在按“整块”选字体，一个 label 里
+   中日韩和 ASCII 混排时只能用同一张 face。要做就得实现一个合成 `font_t`（`get_advance`/
+   `get_text_size`/`paint_text` 里逐码点查回退链并分段画）。
+2. **彩色 emoji**：AWTK 做不到。`glyph_format_t` 有 `GLYPH_FMT_RGBA`、`vgcanvas` 里也有
+   `case GLYPH_FMT_RGBA:` 分支（下游能画彩色字模），但**没有任何 loader 产出 RGBA 字模**：
+   stb 是 outline→alpha；`font_loader_ft.c` 用 `FT_LOAD_RENDER`（没有 `FT_LOAD_COLOR`），
+   而且 `3rd/freetype_single_header` 是 **FreeType 2.4.11（2013）**，`FT_LOAD_COLOR`(2.5) /
+   `FT_Get_Color_Glyph_Palette`(2.10) 都没有。要做必须换现代 FreeType + 给 loader 打补丁。
+3. 顺便：AWTK 支持 `FONT_LOADER='freetype'`（`-DWITH_FT_FONT`，有 TrueType hinting、原生吃 TTC）和
+   `TEXT_SHAPING='harfbuzz'`，但都是**编译期**选项；当前 `build_mingw` 是 stb（`nm` 里只有
+   `font_stb_create`）。切过去要重编 AWTK 并重新校准行高。
 
 ## 输入框附件（图片 / 文件）
 
@@ -183,5 +207,15 @@ U+1F600 '😀' ui=0 mono=0 sym=-1 monoCJK=1
 - **环境变量块必须每条之后只留一个 `\0`**，最后再补一个空串构成双终止；多插一个 `\0`
   会让 node 在 `CSPRNG` 断言处崩溃（退出码 134）。
 - **给子进程的环境要去掉继承来的 `PI_*`**，否则内层 pi 会以为自己在托管环境里。
-- **默认字体（`res/assets/default/raw/fonts/default.ttf`）缺 `●▸▾✓✗★↓` 这类符号**，
-  UI 里用 ASCII（`+ - [ ] * ·`）和中文词代替。
+- **不要把系统字体打包进仓库**（雅黑/Consolas 都有授权问题）。仓库只放 AWTK 官方字体当兜底，
+  正式字体在启动时从 `C:/Windows/Fonts` 读并注册（见“字体”一节）。
+- **TTC 里每个 face 的表偏移是“相对整个文件开头”，不是相对那个 face 的开头**；
+  把 face 目录拷到新 sfnt 时必须按文件开头取表、并把偏移改成相对新缓冲。
+  同时 TTC 头字段顺序是 `tag, version, numFonts, offsets[]`（把 `version` 当成 `numFonts` 会读出 131072）。
+  弄错的结枟是“所有字都不见了”（stb 拿到一个没有有效 cmap 的 face）而不是报错。
+- **`post.isFixedPitch` 不能用来判断等宽**：宋体/黑体/MS Gothic 都是 0。
+  用 `hhea/hmtx` 度量推：中日韩同宽且拉丁 `i`/`W` 同宽。
+- **按字节截断字符串会把 UTF-8 半个字切下来**（表现：某些会话标题里出现乱码/方块）。
+  截断后要用 `utf8_trim_partial()` 修边界；`sessions.c` 里按码点计数截标题。
+- **UI 里尽量用 ASCII（`+ - [ ] * ·`）和中文词**：即使用雅黑，`●▸▾✓✗★↓` 之类符号也不全有，
+  缺了就是空白（现在会被 `fonts_sanitize` 剔除，但看起来就是“字掉了”）。

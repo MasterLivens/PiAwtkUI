@@ -348,13 +348,15 @@ static void one_line(char* out, size_t size, const char* text) {
     out[o++] = text[i];
   }
   if (text[i] != '\0' && o + 4 < size) {
+    /* 按字节截容易把 UTF-8 半个字切下来（后面会变成乱码），先修边界 */
+    o = utf8_trim_partial(out, o);
     out[o++] = ' ';
     out[o++] = '\xe2';
     out[o++] = '\x80';
     out[o++] = '\xa6';
     out[o] = '\0';
   } else {
-    out[o] = '\0';
+    out[utf8_trim_partial(out, o)] = '\0';
   }
 }
 
@@ -2607,31 +2609,23 @@ static ret_t dpi_timer(const timer_info_t* info) {
 }
 
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
-/* 把主题里的占位字体名换成实际可用的字体（可能是从系统注册进来的 sys/monocjk） */
+/* 把主题里的占位字体名换成运行时注册的字体（正文字体已经直接注册成 "default"，不需改） */
 static char* retarget_font_names(const char* src) {
   sb_t out;
   char* ret = NULL;
-  const char* ui = fonts_ui_font();
   const char* mono_cjk = fonts_mono_cjk_font();
   const char* p = NULL;
-  const char* kUi = "font_name=\"default\"";
   const char* kMono = "font_name=\"monofallback\"";
-  int32_t kUiLen = (int32_t)strlen(kUi);
+  const char* to = (mono_cjk != NULL) ? mono_cjk : "default";
   int32_t kMonoLen = (int32_t)strlen(kMono);
-  bool_t need = (ui != NULL && !tk_str_eq(ui, "default")) || (mono_cjk != NULL);
   if (src == NULL) return NULL;
-  if (mono_cjk == NULL && (ui == NULL || tk_str_eq(ui, "default"))) return xstrdup(src);
+  if (strstr(src, kMono) == NULL) return xstrdup(src);
   sb_init(&out);
   p = src;
   while (*p != '\0') {
     if (strncmp(p, kMono, (size_t)kMonoLen) == 0) {
-      sb_appendf(&out, "font_name=\"%s\"", mono_cjk != NULL ? mono_cjk : ui);
+      sb_appendf(&out, "font_name=\"%s\"", to);
       p += kMonoLen;
-      continue;
-    }
-    if (strncmp(p, kUi, (size_t)kUiLen) == 0) {
-      sb_appendf(&out, "font_name=\"%s\"", ui);
-      p += kUiLen;
       continue;
     }
     sb_append_char(&out, *p);
@@ -2639,7 +2633,6 @@ static char* retarget_font_names(const char* src) {
   }
   ret = xstrdup(sb_str(&out));
   sb_free(&out);
-  (void)need;
   return ret;
 }
 

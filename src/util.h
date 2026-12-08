@@ -80,6 +80,9 @@ char* base64_encode(const void* data, int32_t len);
 /** 读整个文件（返回 TKMEM_ALLOC 内寸，需自己释放）。 */
 char* file_read_all(const char* path, int32_t* out_len);
 
+/** 去掉末尾被切一半的 UTF-8 序列（按字节截断后调）。返回修剪后的长度。 */
+size_t utf8_trim_partial(char* s, size_t len);
+
 /** 根据扩展名猜测图片 MIME；不是图片返回 NULL。 */
 const char* mime_from_ext(const char* path);
 

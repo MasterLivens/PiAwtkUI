@@ -36,15 +36,16 @@ struct _font_cov {
   char path[MAX_PATH + 1];
 };
 
-static const uint8_t* cov_find_table(const uint8_t* sfnt, const uint8_t* end, uint32_t tag,
-                                     uint32_t* out_len) {
+/* dir = 表目录起点（TTC 里是某个 face 的开头）；rel = 表偏移的基准（TTC 里是文件开头！） */
+static const uint8_t* cov_find_table(const uint8_t* dir, const uint8_t* rel, const uint8_t* end,
+                                     uint32_t tag, uint32_t* out_len) {
   uint32_t n;
   uint32_t i;
-  if (sfnt + 12 > end) return NULL;
-  n = be16(sfnt + 4);
+  if (dir + 12 > end) return NULL;
+  n = be16(dir + 4);
   if (n == 0 || n > 4096) return NULL;
   for (i = 0; i < n; i++) {
-    const uint8_t* rec = sfnt + 12 + i * 16;
+    const uint8_t* rec = dir + 12 + i * 16;
     uint32_t off;
     uint32_t len;
     if (rec + 16 > end) return NULL;
@@ -53,9 +54,9 @@ static const uint8_t* cov_find_table(const uint8_t* sfnt, const uint8_t* end, ui
     }
     off = be32(rec + 8);
     len = be32(rec + 12);
-    if (sfnt + off + len > end || len == 0) return NULL;
+    if (rel + off + len > end || len == 0) return NULL;
     *out_len = len;
-    return sfnt + off;
+    return rel + off;
   }
   return NULL;
 }
@@ -140,7 +141,7 @@ font_cov_t* font_cov_open(const char* path) {
     font_cov_close(fc);
     return NULL;
   }
-  cmap = cov_find_table(sfnt, fc->end, 0x636D6170 /* 'cmap' */, &cmap_len);
+  cmap = cov_find_table(sfnt, fc->data, fc->end, 0x636D6170 /* 'cmap' */, &cmap_len);
   if (cmap != NULL) {
     cov_parse_cmap(fc, cmap, cmap_len);
   } else {
@@ -260,6 +261,82 @@ static bool_t cov_has0(font_cov_t* fc, uint32_t cp) {
   return s[6 + cp] != 0;
 }
 
+/* 取码点的 glyph id（只支持 format 4 / 12，其余格式不做度量推断） */
+static uint32_t cov_gid(font_cov_t* fc, uint32_t cp) {
+  if (fc->fmt12 != NULL) {
+    const uint8_t* s = fc->fmt12;
+    uint32_t n = be32(s + 12);
+    uint32_t lo = 0;
+    uint32_t hi = n;
+    while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      const uint8_t* g = s + 16 + mid * 12;
+      uint32_t start = be32(g);
+      uint32_t endCp = be32(g + 4);
+      if (cp < start) {
+        hi = mid;
+      } else if (cp > endCp) {
+        lo = mid + 1;
+      } else {
+        return be32(g + 8) + (cp - start);
+      }
+    }
+  }
+  if (fc->fmt4 != NULL && cp <= 0xFFFF) {
+    const uint8_t* s = fc->fmt4;
+    uint32_t segx2 = be16(s + 6);
+    uint32_t seg = segx2 / 2;
+    const uint8_t* ends = s + 14;
+    const uint8_t* starts = ends + segx2 + 2;
+    const uint8_t* deltas = starts + segx2;
+    const uint8_t* ranges = deltas + segx2;
+    uint32_t lo = 0;
+    uint32_t hi = seg;
+    while (lo < hi) {
+      uint32_t mid = lo + (hi - lo) / 2;
+      if (be16(ends + mid * 2) < cp) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    if (lo < seg) {
+      uint16_t st = be16(starts + lo * 2);
+      uint16_t ro = be16(ranges + lo * 2);
+      uint16_t delta = be16(deltas + lo * 2);
+      if (cp >= st) {
+        if (ro == 0) return (uint32_t)((delta + cp) & 0xFFFF);
+        {
+          const uint8_t* addr = ranges + lo * 2 + ro + (cp - st) * 2;
+          uint16_t g;
+          if (addr + 2 > fc->end) return 0;
+          g = be16(addr);
+          return (g == 0) ? 0 : (uint32_t)((g + delta) & 0xFFFF);
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+/* 水平 advance（像素单位 em）。取不到返回 -1 */
+static int32_t cov_advance(font_cov_t* fc, uint32_t cp) {
+  uint32_t hlen = 0;
+  uint32_t hhlen = 0;
+  const uint8_t* sfnt = cov_sfnt(fc, fc->data, fc->size);
+  const uint8_t* hmtx = sfnt != NULL ? cov_find_table(sfnt, fc->data, fc->end, 0x686D7478, &hlen) : NULL;
+  const uint8_t* hhea = sfnt != NULL ? cov_find_table(sfnt, fc->data, fc->end, 0x68686561, &hhlen) : NULL;
+  uint32_t n_h;
+  uint32_t gid;
+  if (hmtx == NULL || hhea == NULL || hhlen < 36) return -1;
+  n_h = be16(hhea + 34); /* numberOfHMetrics */
+  gid = cov_gid(fc, cp);
+  if (gid == 0 || n_h == 0) return -1;
+  if (gid >= n_h) gid = n_h - 1;
+  if (hmtx + gid * 4 + 2 > fc->end) return -1;
+  return (int32_t)be16(hmtx + gid * 4);
+}
+
 bool_t font_cov_has(font_cov_t* fc, uint32_t cp) {
   if (fc == NULL) return TRUE;
   if (cp == 0) return TRUE;
@@ -336,23 +413,6 @@ int32_t font_cov_missing(font_cov_t* fc, const char* utf8) {
   return n;
 }
 
-/* ------------------------------------------------------------ 注册到 font_manager */
-
-/* 字体数据必须和 font_t 同生命周期，这里常驻不释放（AWTK 退出时整体回收） */
-#define MAX_KEEP 8
-static uint8_t* s_keep[MAX_KEEP];
-static int32_t s_keep_n = 0;
-
-static bool_t register_font_data(const char* name, uint8_t* data, uint32_t size) {
-  font_t* font = NULL;
-  if (name == NULL || data == NULL || size == 0) return FALSE;
-  font = font_stb_create(name, data, size);
-  if (font == NULL) return FALSE;
-  if (font_manager_add_font(font_manager(), font) != RET_OK) return FALSE;
-  if (s_keep_n < MAX_KEEP) s_keep[s_keep_n++] = data;
-  return TRUE;
-}
-
 /* ------------------------------------------------------------ 选字体 */
 
 static const char* s_probe_text =
@@ -371,12 +431,28 @@ static const char* s_probe_mono =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 +-*/=(){}[]<>;,.:!?\"'`#$%&@|\\^~"
     "的一是了我不人在这个有他上们来到时地对为子中你说生国年";
 
-static const char* s_candidates[] = {
-  "NotoSansSC-VF.ttf", "NotoSerifSC-VF.ttf", "msyh.ttc",  "Deng.ttf",    "simhei.ttf",
-  "simkai.ttf",        "simfang.ttf",        "simsun.ttc", "mingliub.ttc", "malgun.ttf",
-  "msjh.ttc",          "YuGothR.ttc",        "segsym.ttf", "segmdl2.ttf",  "SegoeIcons.ttf",
-  "seguiemj.ttf",      "micross.ttf",        "arialuni.ttf", "CascadiaCode.ttf", "CascadiaMono.ttf",
-  "consola.ttf",
+/* 字体候选（都是“运行时从系统目录读”，仓库里不分发任何字体文件） */
+
+/* 正文（UI）：优先系统微软雅黑 */
+static const char* s_ui_candidates[] = {
+  "msyh.ttc", "msyh.ttf", "NotoSansSC-VF.ttf", "NotoSansSC-Regular.otf", "SourceHanSansSC-Regular.otf",
+  "Deng.ttf", "simhei.ttf", "msjh.ttc", "simsun.ttc", "PingFangSC-Regular.otf",
+};
+
+/* 代码块：等宽 */
+static const char* s_mono_candidates[] = {
+  "CascadiaCode.ttf", "CascadiaMono.ttf", "consola.ttf", "cour.ttf", "mono.ttf",
+};
+
+/* 代码块里出现中日韩时用的“等宽 + 中日韩” */
+static const char* s_monocjk_candidates[] = {
+  "NotoSansMonoCJKsc-Regular.otf", "NotoSansMonoCJKtc-Regular.otf", "msjh.ttc", "mingliub.ttc",
+  "simsun.ttc", "Deng.ttf", "simhei.ttf", "simkai.ttf",
+};
+
+/* 符号（✓ ★ ● ▸ 这类）：小文件优先，别把几十 MB 的 CJK 正文集当符号字体 */
+static const char* s_sym_candidates[] = {
+  "segsym.ttf", "SegoeIcons.ttf", "segmdl2.ttf", "arialuni.ttf", "micross.ttf",
 };
 
 static fonts_info_t g_info;
@@ -405,81 +481,60 @@ static bool_t file_exists(const char* path) {
   return TRUE;
 }
 
+/* 字体搜索目录：C:/Windows/Fonts + 用户字体目录 */
+static int32_t font_dirs(const char* dirs[3], char* local, int32_t local_size) {
+  const char* env = getenv("LOCALAPPDATA");
+  int32_t n = 0;
+  dirs[n++] = "C:/Windows/Fonts";
+  if (env != NULL && *env != '\0') {
+    tk_snprintf(local, local_size, "%s/Microsoft/Windows/Fonts", env);
+    dirs[n++] = local;
+  }
+  return n;
+}
+
 static const char* dir_for(const char* base, const char* file, char* out, int32_t out_size) {
   if (base == NULL || file == NULL) return NULL;
   tk_snprintf(out, out_size, "%s/%s", base, file);
   return file_exists(out) ? out : NULL;
 }
 
-static const char* find_candidate(char* out, int32_t out_size) {
-  char local[MAX_PATH + 1] = {0};
-  const char* env = getenv("LOCALAPPDATA");
+/* 按候选顺序找第一个存在的文件 */
+static const char* find_first(const char* const* list, uint32_t n, char* out, int32_t out_size) {
   const char* dirs[3];
-  int32_t ndirs = 0;
-  uint32_t i = 0;
+  char local[MAX_PATH + 1] = {0};
+  int32_t ndirs = font_dirs(dirs, local, sizeof(local));
   uint32_t d = 0;
-
-  dirs[ndirs++] = "C:/Windows/Fonts";
-  if (env != NULL && *env != '\0') {
-    tk_snprintf(local, sizeof(local), "%s/Microsoft/Windows/Fonts", env);
-    dirs[ndirs++] = local;
-  }
-
+  uint32_t i = 0;
   for (d = 0; d < (uint32_t)ndirs; d++) {
-    for (i = 0; i < (uint32_t)(sizeof(s_candidates) / sizeof(s_candidates[0])); i++) {
-      if (dir_for(dirs[d], s_candidates[i], out, out_size) != NULL) return out;
+    for (i = 0; i < n; i++) {
+      if (dir_for(dirs[d], list[i], out, out_size) != NULL) return out;
     }
   }
   return NULL;
 }
 
-/* post 表的 isFixedPitch：这个字体是不是等宽 */
+/* 是不是等宽：post.isFixedPitch 很多中日韩字体不标（宋体/黑体都是 0），
+   所以用度量推：中日韩同宽 + 拉丁 i/W 同宽 */
 static bool_t cov_is_mono(font_cov_t* fc) {
-  uint32_t len = 0;
-  const uint8_t* post = NULL;
-  const uint8_t* sfnt = cov_sfnt(fc, fc->data, fc->size);
-  if (sfnt == NULL) return FALSE;
-  post = cov_find_table(sfnt, fc->end, 0x706F7374 /* 'post' */, &len);
-  if (post == NULL || post + 20 > fc->end) return FALSE;
-  /* post 表：version(4) italicAngle(4) underlinePosition(2) underlineThickness(2) isFixedPitch(4) */
-  return be32(post + 12) != 0;
-}
-
-/* 在所有候选里挑覆盖 probe 最好的；返回分数，路径写到 out_path */
-static int32_t pick_best(const char* probe, char* out_path, int32_t path_size) {
-  char local[MAX_PATH + 1] = {0};
-  const char* env = getenv("LOCALAPPDATA");
-  const char* dirs[3];
-  int32_t ndirs = 0;
-  int32_t best = -1;
-  int32_t total = cp_count(probe);
-  uint32_t i = 0;
-  uint32_t d = 0;
-
-  dirs[ndirs++] = "C:/Windows/Fonts";
-  if (env != NULL && *env != '\0') {
-    tk_snprintf(local, sizeof(local), "%s/Microsoft/Windows/Fonts", env);
-    dirs[ndirs++] = local;
+  int32_t a = cov_advance(fc, 0x4E2D); /* 中 */
+  int32_t b = cov_advance(fc, 0x6587); /* 文 */
+  int32_t c = cov_advance(fc, 0x4E00); /* 一 */
+  int32_t i = cov_advance(fc, 'i');
+  int32_t w = cov_advance(fc, 'W');
+  if (a > 0 && b > 0 && c > 0) {
+    if (a != b || a != c) return FALSE;
+    if (i > 0 && w > 0 && i != w) return FALSE;
+    return TRUE;
   }
-
-  for (d = 0; d < (uint32_t)ndirs; d++) {
-    for (i = 0; i < (uint32_t)(sizeof(s_candidates) / sizeof(s_candidates[0])); i++) {
-      char path[MAX_PATH + 1] = {0};
-      font_cov_t* fc = NULL;
-      int32_t cov = 0;
-      if (dir_for(dirs[d], s_candidates[i], path, sizeof(path)) == NULL) continue;
-      fc = font_cov_open(path);
-      if (fc == NULL) continue;
-      cov = font_cov_covered(fc, probe);
-      if (cov > best) {
-        best = cov;
-        if (out_path != NULL && path_size > 0) tk_strncpy(out_path, path, path_size - 1);
-      }
-      font_cov_close(fc);
-    }
+  /* 没中日韩字形的情冫退而求其次：看 post.isFixedPitch */
+  {
+    uint32_t len = 0;
+    const uint8_t* sfnt = cov_sfnt(fc, fc->data, fc->size);
+    const uint8_t* post = sfnt != NULL ? cov_find_table(sfnt, fc->data, fc->end, 0x706F7374, &len) : NULL;
+    if (post == NULL || post + 20 > fc->end) return FALSE;
+    return be32(post + 12) != 0;
   }
-  (void)total;
-  return best < 0 ? 0 : best;
 }
 
 /* 选符号字体时只要小的：大字体多半是 CJK 正文集，当符号补兵太浪费内存 */
@@ -495,31 +550,28 @@ static bool_t file_small_enough(const char* path, int32_t max_bytes) {
   return (sz > 0 && sz <= max_bytes) ? TRUE : FALSE;
 }
 
-static int32_t pick_sym(const char* probe, const char* skip_path, char* out_path,
-                        int32_t path_size) {
-  char local[MAX_PATH + 1] = {0};
-  const char* env = getenv("LOCALAPPDATA");
+/* 候选里挑覆盖 probe 最好的（可选要求等宽）；返回覆盖数，路径写 out_path */
+static int32_t pick_best(const char* const* list, uint32_t n, const char* probe,
+                         bool_t need_mono, char* out_path, int32_t path_size, int32_t max_bytes) {
   const char* dirs[3];
-  int32_t ndirs = 0;
+  char local[MAX_PATH + 1] = {0};
+  int32_t ndirs = font_dirs(dirs, local, sizeof(local));
   int32_t best = -1;
-  uint32_t i = 0;
   uint32_t d = 0;
-
-  dirs[ndirs++] = "C:/Windows/Fonts";
-  if (env != NULL && *env != '\0') {
-    tk_snprintf(local, sizeof(local), "%s/Microsoft/Windows/Fonts", env);
-    dirs[ndirs++] = local;
-  }
+  uint32_t i = 0;
   for (d = 0; d < (uint32_t)ndirs; d++) {
-    for (i = 0; i < (uint32_t)(sizeof(s_candidates) / sizeof(s_candidates[0])); i++) {
+    for (i = 0; i < n; i++) {
       char path[MAX_PATH + 1] = {0};
       font_cov_t* fc = NULL;
       int32_t cov = 0;
-      if (dir_for(dirs[d], s_candidates[i], path, sizeof(path)) == NULL) continue;
-      if (skip_path != NULL && tk_str_eq(path, skip_path)) continue;
-      if (!file_small_enough(path, SYM_MAX_BYTES)) continue;
+      if (dir_for(dirs[d], list[i], path, sizeof(path)) == NULL) continue;
+      if (max_bytes > 0 && !file_small_enough(path, max_bytes)) continue;
       fc = font_cov_open(path);
       if (fc == NULL) continue;
+      if (need_mono && !cov_is_mono(fc)) {
+        font_cov_close(fc);
+        continue;
+      }
       cov = font_cov_covered(fc, probe);
       font_cov_close(fc);
       if (cov > best) {
@@ -531,10 +583,164 @@ static int32_t pick_sym(const char* probe, const char* skip_path, char* out_path
   return best < 0 ? 0 : best;
 }
 
+/* ------------------------------------------------------------ 注册进 AWTK */
+
+/* 字体数据必须和 font_t 同生命周期，这里常驻不释放（AWTK 退出时整体回收） */
+#define MAX_KEEP 12
+static uint8_t* s_keep[MAX_KEEP];
+static int32_t s_keep_n = 0;
+
+static bool_t register_font_data(const char* name, uint8_t* data, uint32_t size) {
+  font_t* font = NULL;
+  if (name == NULL || data == NULL || size == 0) return FALSE;
+  font = font_stb_create(name, data, size);
+  if (font == NULL) return FALSE;
+  if (font_manager_add_font(font_manager(), font) != RET_OK) {
+    font_destroy(font);
+    return FALSE;
+  }
+  if (s_keep_n < MAX_KEEP) s_keep[s_keep_n++] = data;
+  return TRUE;
+}
+
+static bool_t sfnt_is_ttc(const uint8_t* data, uint32_t size) {
+  return (size >= 8 && be32(data) == 0x74746366 /* 'ttcf' */);
+}
+
+/*
+ * AWTK 的 stb 不认 TTC（字体集合），所以把 TTC 里某一个 face 抽成独立 sfnt。
+ * 只做“表目录 + 表数据”的重排（校验和字段清 0，stb 不校验）。
+ */
+static uint8_t* sfnt_extract(const uint8_t* data, uint32_t size, uint32_t index,
+                             uint32_t* out_size) {
+  uint32_t base_off = 0;
+  const uint8_t* base = NULL;
+  uint32_t num_tables = 0;
+  uint32_t dir_size = 0;
+  uint32_t total = 0;
+  uint32_t wpos = 0;
+  uint32_t i = 0;
+  uint32_t sr = 16;
+  uint32_t es = 0;
+  uint8_t* out = NULL;
+
+  if (out_size != NULL) *out_size = 0;
+  if (data == NULL || size < 12) return NULL;
+  if (sfnt_is_ttc(data, size)) {
+    /* ttcf: tag(4) version(4) numFonts(4) offsets[numFonts] */
+    uint32_t num = be32(data + 8);
+    if (index >= num) index = 0;
+    if (12 + (index + 1) * 4 > size) return NULL;
+    base_off = be32(data + 12 + index * 4);
+  }
+  if (base_off + 12 > size) return NULL;
+  base = data + base_off;
+  num_tables = be16(base + 4);
+  if (num_tables == 0 || num_tables > 64) return NULL;
+  if (base_off + 12 + num_tables * 16 > size) return NULL;
+
+  dir_size = 12 + num_tables * 16;
+  total = dir_size;
+  for (i = 0; i < num_tables; i++) {
+    total += ((be32(base + 12 + i * 16 + 12) + 3) / 4) * 4;
+  }
+
+  out = (uint8_t*)TKMEM_ALLOC(total);
+  if (out == NULL) return NULL;
+
+  while (sr * 2 <= num_tables * 16) {
+    sr *= 2;
+    es++;
+  }
+  out[0] = base[0];
+  out[1] = base[1];
+  out[2] = base[2];
+  out[3] = base[3];
+  out[4] = (uint8_t)((num_tables >> 8) & 0xFF);
+  out[5] = (uint8_t)(num_tables & 0xFF);
+  out[6] = (uint8_t)((sr >> 8) & 0xFF);
+  out[7] = (uint8_t)(sr & 0xFF);
+  out[8] = (uint8_t)((es >> 8) & 0xFF);
+  out[9] = (uint8_t)(es & 0xFF);
+  {
+    uint32_t rs = num_tables * 16 - sr;
+    out[10] = (uint8_t)((rs >> 8) & 0xFF);
+    out[11] = (uint8_t)(rs & 0xFF);
+  }
+
+  wpos = dir_size;
+  for (i = 0; i < num_tables; i++) {
+    const uint8_t* e = base + 12 + i * 16;
+    uint32_t toff = be32(e + 8);
+    uint32_t len = be32(e + 12);
+    uint8_t* rec = out + 12 + i * 16;
+    /* TTC 里表偏移是“相对文件开头”的（不是相对 face），所以拷贝时用 data 做基准 */
+    if (data + toff + len > data + size || wpos + len > total) {
+      TKMEM_FREE(out);
+      return NULL;
+    }
+    rec[0] = e[0];
+    rec[1] = e[1];
+    rec[2] = e[2];
+    rec[3] = e[3];
+    rec[4] = rec[5] = rec[6] = rec[7] = 0; /* checkSum：stb 不校验 */
+    rec[8] = (uint8_t)((wpos >> 24) & 0xFF);
+    rec[9] = (uint8_t)((wpos >> 16) & 0xFF);
+    rec[10] = (uint8_t)((wpos >> 8) & 0xFF);
+    rec[11] = (uint8_t)(wpos & 0xFF);
+    rec[12] = (uint8_t)((len >> 24) & 0xFF);
+    rec[13] = (uint8_t)((len >> 16) & 0xFF);
+    rec[14] = (uint8_t)((len >> 8) & 0xFF);
+    rec[15] = (uint8_t)(len & 0xFF);
+    memmove(out + wpos, data + toff, len);
+    wpos += ((len + 3) / 4) * 4;
+  }
+
+  if (out_size != NULL) *out_size = wpos;
+  return out;
+}
+
+/* 读文件（TTC 会抽 face）并注册进 font_manager。name 就是样式里用的字体名 */
+static bool_t register_font_file(const char* name, const char* path, uint32_t face) {
+  uint8_t* buf = NULL;
+  uint32_t size = 0;
+  uint8_t* sfnt = NULL;
+  uint32_t sfnt_size = 0;
+  bool_t ok = FALSE;
+
+  if (name == NULL || path == NULL) return FALSE;
+  {
+    int32_t len = 0;
+    char* raw = file_read_all(path, &len);
+    if (raw == NULL || len <= 0) {
+      if (raw != NULL) TKMEM_FREE(raw);
+      return FALSE;
+    }
+    buf = (uint8_t*)raw;
+    size = (uint32_t)len;
+  }
+  if (sfnt_is_ttc(buf, size) || face > 0) {
+    sfnt = sfnt_extract(buf, size, face, &sfnt_size);
+    TKMEM_FREE(buf);
+    if (sfnt == NULL) {
+      log_warn("piGui: 抽 TTC face 失败：%s\n", path);
+      return FALSE;
+    }
+  } else {
+    sfnt = buf;
+    sfnt_size = size;
+  }
+  ok = register_font_data(name, sfnt, sfnt_size);
+  if (!ok) TKMEM_FREE(sfnt);
+  if (ok) log_debug("piGui: 注册字体 %s <- %s（%u 字节）\n", name, path, (uint32_t)sfnt_size);
+  return ok;
+}
+
 const fonts_info_t* fonts_install(const char* res_root) {
   char bundled[MAX_PATH + 1] = {0};
-  char mono[MAX_PATH + 1] = {0};
-  int32_t bundled_cov = 0;
+  char bundled_full[MAX_PATH + 1] = {0};
+  char ui_path[MAX_PATH + 1] = {0};
+  char mono_path[MAX_PATH + 1] = {0};
   int32_t text_total = cp_count(s_probe_text);
   int64_t t0 = now_ms();
 
@@ -544,132 +750,84 @@ const fonts_info_t* fonts_install(const char* res_root) {
   tk_strncpy(g_info.ui_name, "default", sizeof(g_info.ui_name) - 1);
   tk_strncpy(g_info.mono_name, "mono", sizeof(g_info.mono_name) - 1);
   g_info.sym_name[0] = '\0';
+  g_info.mono_cjk_name[0] = '\0';
 
   if (res_root != NULL) {
     tk_snprintf(bundled, sizeof(bundled), "%s/assets/default/raw/fonts/default.ttf", res_root);
-    tk_snprintf(mono, sizeof(mono), "%s/assets/default/raw/fonts/mono.ttf", res_root);
+    tk_snprintf(bundled_full, sizeof(bundled_full), "%s/assets/default/raw/fonts/default_full.ttf",
+                res_root);
   }
 
-  g_cov_ui = font_cov_open(bundled);
-  if (g_cov_ui != NULL) bundled_cov = font_cov_covered(g_cov_ui, s_probe_text);
-  g_info.bundled_cov = bundled_cov;
-  g_cov_mono = file_exists(mono) ? font_cov_open(mono) : NULL;
-
-  g_info.ui_total = text_total;
-  g_info.ui_cov = bundled_cov;
-
-  /* 内置字体已经覆盖全部探针字符就不用换（省内存、也不动资源） */
-  if (g_cov_ui != NULL && bundled_cov >= text_total) {
-    log_debug("piGui: 内置字体覆盖 %d/%d，无需注册系统字体\n", bundled_cov, text_total);
-    return &g_info;
+  /* 1) 正文：把系统的微软雅黑注册成 "default"。
+     AWTK 找不到同名 font_t 才会去资源里加载 default.ttf，所以先注册就能盖掉内置字体，
+     而仓库里只带 AWTK 官方字体文件（避免分发微软字体）。 */
+  if (find_first(s_ui_candidates, (uint32_t)(sizeof(s_ui_candidates) / sizeof(s_ui_candidates[0])),
+                 ui_path, sizeof(ui_path)) != NULL &&
+      register_font_file("default", ui_path, 0)) {
+    g_info.ui_installed = TRUE;
+    tk_strncpy(g_info.ui_file, ui_path, MAX_PATH);
+    log_warn("piGui: 正文用系统字体 default=%s\n", ui_path);
+  } else {
+    log_warn("piGui: 没找到可用的系统正文字体，退回内置字体 %s\n", bundled);
   }
 
+  /* 2) 代码块：等宽字体注册成 "mono"（同样不分发，运行时读系统的） */
+  if (find_first(s_mono_candidates, (uint32_t)(sizeof(s_mono_candidates) / sizeof(s_mono_candidates[0])),
+                 mono_path, sizeof(mono_path)) == NULL ||
+      !register_font_file("mono", mono_path, 0)) {
+    mono_path[0] = '\0';
+    if (file_exists(bundled_full) && register_font_file("mono", bundled_full, 0)) {
+      tk_strncpy(mono_path, bundled_full, MAX_PATH);
+      log_warn("piGui: 没找到系统等宽字体，代码用内置字体\n");
+    }
+  }
+
+  /* 3) 等宽 + 中日韩：代码块里出现中文时用（"monocjk"） */
   {
     char best_path[MAX_PATH + 1] = {0};
-    int32_t best = pick_best(s_probe_text, best_path, sizeof(best_path));
-    if (best > bundled_cov && best_path[0] != '\0') {
-      font_cov_t* fc = font_cov_open(best_path);
-      if (fc != NULL) {
-        /* cmap 检测确认它确实更全 → 注册进 font_manager，名字 "sys" */
-        uint8_t* data = fc->data;
-        uint32_t size = fc->size;
-        if (register_font_data("sys", data, size)) {
-          fc->data = NULL; /* 归 font_manager 用，别再释放 */
-          if (g_cov_ui != NULL) font_cov_close(g_cov_ui);
-          g_cov_ui = fc;
-          tk_strncpy(g_info.ui_name, "sys", sizeof(g_info.ui_name) - 1);
-          tk_strncpy(g_info.ui_file, best_path, MAX_PATH);
-          g_info.ui_installed = TRUE;
-          g_info.ui_cov = best;
-          log_warn("piGui: 内置字体缺字形 %d/%d，已注册系统字体 sys=%s（覆盖 %d/%d）\n",
-                   text_total - bundled_cov, text_total, best_path, best, text_total);
-        } else {
-          font_cov_close(fc);
-        }
-      }
-    }
-  }
-
-  /* 符号字体（✓ ● ▸ ★ → 这类）：能补上正文字体缺的符号就注册成 "syms" */
-  {
-    char best_path[MAX_PATH + 1] = {0};
-    int32_t best = pick_sym(s_probe_sym, g_info.ui_installed ? g_info.ui_file : NULL, best_path,
-                            sizeof(best_path));
-    int32_t mine = g_cov_ui != NULL ? font_cov_covered(g_cov_ui, s_probe_sym) : 0;
-    int32_t sym_total = cp_count(s_probe_sym);
-    if (best > mine && best_path[0] != '\0') {
-      font_cov_t* fc = font_cov_open(best_path);
-      if (fc != NULL) {
-        uint8_t* data = fc->data;
-        uint32_t size = fc->size;
-        if (register_font_data("syms", data, size)) {
-          fc->data = NULL;
-          g_cov_sym = fc;
-          tk_strncpy(g_info.sym_name, "syms", sizeof(g_info.sym_name) - 1);
-          log_warn("piGui: 正文字体缺 %d 个符号（共 %d），已注册符号字体 syms=%s\n",
-                   sym_total - mine, sym_total, best_path);
-        } else {
-          font_cov_close(fc);
-        }
-      }
-    }
-  }
-
-  /* 等宽且含中文的字体（代码块用）：有就注册成 "monocjk" */
-  {
-    char local[MAX_PATH + 1] = {0};
-    const char* env2 = getenv("LOCALAPPDATA");
-    const char* dirs[3];
-    int32_t ndirs = 0;
-    int32_t mono_total = cp_count(s_probe_mono);
-    int32_t best = -1;
-    char best_path[MAX_PATH + 1] = {0};
-    uint32_t d = 0;
-    uint32_t i = 0;
-
-    dirs[ndirs++] = "C:/Windows/Fonts";
-    if (env2 != NULL && *env2 != '\0') {
-      tk_snprintf(local, sizeof(local), "%s/Microsoft/Windows/Fonts", env2);
-      dirs[ndirs++] = local;
-    }
-    for (d = 0; d < (uint32_t)ndirs; d++) {
-      for (i = 0; i < (uint32_t)(sizeof(s_candidates) / sizeof(s_candidates[0])); i++) {
-        char path[MAX_PATH + 1] = {0};
-        font_cov_t* fc = NULL;
-        int32_t cov = 0;
-        if (dir_for(dirs[d], s_candidates[i], path, sizeof(path)) == NULL) continue;
-        fc = font_cov_open(path);
-        if (fc == NULL) continue;
-        if (cov_is_mono(fc)) cov = font_cov_covered(fc, s_probe_mono);
-        font_cov_close(fc);
-        if (cov > best) {
-          best = cov;
-          tk_strncpy(best_path, path, MAX_PATH);
-        }
-      }
-    }
-    if (best >= mono_total && best_path[0] != '\0') {
-      font_cov_t* fc = font_cov_open(best_path);
-      if (fc != NULL) {
-        uint8_t* data = fc->data;
-        uint32_t size = fc->size;
-        if (register_font_data("monocjk", data, size)) {
-          fc->data = NULL;
-          g_mono_cjk = fc;
-          tk_strncpy(g_info.mono_cjk_name, "monocjk", sizeof(g_info.mono_cjk_name) - 1);
-          log_warn("piGui: 已注册等宽中文字体 monocjk=%s\n", best_path);
-        } else {
-          font_cov_close(fc);
-        }
-      }
+    int32_t total = cp_count(s_probe_mono);
+    int32_t best =
+        pick_best(s_monocjk_candidates,
+                  (uint32_t)(sizeof(s_monocjk_candidates) / sizeof(s_monocjk_candidates[0])),
+                  s_probe_mono, TRUE, best_path, sizeof(best_path), 0);
+    if (best >= total && best_path[0] != '\0' && register_font_file("monocjk", best_path, 0)) {
+      g_mono_cjk = font_cov_open(best_path);
+      tk_strncpy(g_info.mono_cjk_name, "monocjk", sizeof(g_info.mono_cjk_name) - 1);
+      log_warn("piGui: 等宽中文字体 monocjk=%s\n", best_path);
     } else {
-      log_debug("piGui: 没找到既等宽又含中文的字体（最好的覆盖 %d/%d）\n", best < 0 ? 0 : best,
-                mono_total);
+      log_debug("piGui: 没找到既等宽又含中日韩的字体（最好的覆盖 %d/%d）\n", best, total);
     }
   }
 
-  log_debug("piGui: 字体扫描/注册完成，用时 %lldms（正文=%s 等宽=%s 符号=%s）\n",
+  /* 4) 符号字体：正文里画不出的符号（✓ ★ ● ▸）交给 "syms" */
+  {
+    char best_path[MAX_PATH + 1] = {0};
+    int32_t mine = 0;
+    int32_t total = cp_count(s_probe_sym);
+    int32_t best =
+        pick_best(s_sym_candidates, (uint32_t)(sizeof(s_sym_candidates) / sizeof(s_sym_candidates[0])),
+                  s_probe_sym, FALSE, best_path, sizeof(best_path), SYM_MAX_BYTES);
+    font_cov_t* tmp = font_cov_open(g_info.ui_installed ? g_info.ui_file : bundled);
+    mine = tmp != NULL ? font_cov_covered(tmp, s_probe_sym) : 0;
+    if (tmp != NULL) font_cov_close(tmp);
+    if (best > mine && best >= 16 && best_path[0] != '\0' && register_font_file("syms", best_path, 0)) {
+      g_cov_sym = font_cov_open(best_path);
+      tk_strncpy(g_info.sym_name, "syms", sizeof(g_info.sym_name) - 1);
+      log_warn("piGui: 正文字体缺 %d/%d 个符号，已注册符号字体 syms=%s\n", total - mine, total,
+               best_path);
+    }
+  }
+
+  /* 覆盖率数据：用于“代码块换字体”“剔除画不出的字符”这些判定 */
+  g_cov_ui = font_cov_open(g_info.ui_installed ? g_info.ui_file : bundled);
+  g_cov_mono = mono_path[0] != '\0' ? font_cov_open(mono_path) : NULL;
+  g_info.bundled_cov = g_cov_ui != NULL ? font_cov_covered(g_cov_ui, s_probe_text) : 0;
+  g_info.ui_cov = g_info.bundled_cov;
+  g_info.ui_total = text_total;
+
+  log_debug("piGui: 字体就绪（用时 %lldms）正文=%s 等宽=%s 等宽CJK=%s 符号=%s\n",
             (long long)(now_ms() - t0), g_info.ui_name, g_info.mono_name,
+            g_info.mono_cjk_name[0] != '\0' ? g_info.mono_cjk_name : "-",
             g_info.sym_name[0] != '\0' ? g_info.sym_name : "-");
 
   return &g_info;
@@ -749,18 +907,25 @@ void fonts_probe(const char* text) {
 void fonts_sanitize(const char* in, sb_t* out) {
   const char* p = in;
   int32_t dropped = 0;
+  int32_t bad_utf8 = 0;
   uint32_t first_drop = 0;
+  int32_t off = 0;
+  int32_t first_off = -1;
   if (in == NULL || out == NULL) return;
   while (*p != '\0') {
     int32_t adv = 1;
     uint32_t cp = next_cp(p, &adv);
     if (cp == 0xFFFD) {
       p += adv;
+      off += adv;
       dropped++;
+      bad_utf8++;
+      if (first_off < 0) first_off = off;
       continue;
     }
     if (cp == 0xFE0F || cp == 0xFE0E || cp == 0x200D) {
       p += adv;
+      off += adv;
       continue;
     }
     if (cp < 0x20 || (g_cov_ui != NULL && font_cov_has(g_cov_ui, cp)) ||
@@ -768,13 +933,46 @@ void fonts_sanitize(const char* in, sb_t* out) {
         (g_cov_sym != NULL && font_cov_has(g_cov_sym, cp))) {
       sb_append_n(out, p, (size_t)adv);
       p += adv;
+      off += adv;
       continue;
     }
     if (first_drop == 0) first_drop = cp;
+    if (first_off < 0) first_off = off;
     dropped++;
     p += adv;
+    off += adv;
   }
   if (dropped > 0) {
-    log_debug("piGui: 隐藏了 %d 个缺字形字符（首个 U+%04X）\n", dropped, first_drop);
+    /* 带上下文方便定位：是哪段文字里有脏东西 */
+    char ctx[120];
+    int32_t i = 0;
+    int32_t start = 0;
+    const char* q = in;
+    int32_t pos = 0;
+    ctx[0] = '\0';
+    while (*q != '\0' && pos < start) {
+      q++;
+      pos++;
+    }
+    /* 手写转义，方便定位 */
+    {
+      char* w = ctx;
+      while (*q != '\0' && w < ctx + (int32_t)sizeof(ctx) - 6) {
+        unsigned char c = (unsigned char)*q;
+        if (c >= 0x20 && c < 0x7F) {
+          *w++ = (char)c;
+        } else {
+          static const char* hex = "0123456789abcdef";
+          *w++ = '\\';
+          *w++ = 'x';
+          *w++ = hex[(c >> 4) & 0xF];
+          *w++ = hex[c & 0xF];
+        }
+        q++;
+      }
+      *w = '\0';
+    }
+    log_debug("piGui: 隐藏了 %d 个字符（非法 UTF8=%d 首个缺字=U+%04X 位置=%d）上下文=[%s]\n", dropped,
+              bad_utf8, first_drop, first_off, ctx);
   }
 }
