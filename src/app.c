@@ -54,6 +54,7 @@ static widget_t* s_lbAttach = NULL;
 
 static void scale_zoom(float delta);
 static void scale_apply_now(void);
+static ret_t scale_fixup_timer(const timer_info_t* timer);
 static void scale_reset(void);
 static void scale_init(void);
 static void scale_compute(void);
@@ -2649,6 +2650,7 @@ static void scale_apply_now(void) {
     return;
   }
   style_scale_set(s_scale);
+  if (a.win != NULL) style_scale_dump(a.win);
   if (sv != NULL) chat_destroy_rows(sv);
   chat_set_scale(s_scale);
   if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
@@ -2664,6 +2666,7 @@ static void scale_apply_now(void) {
   update_header();
   /* 动态建的控件已经按新比例盖过了，这里把静态控件（按钮、输入框、标题…）也盖一遍 */
   style_scale_apply_tree(a.win);
+  if (a.win != NULL) style_scale_dump(a.win);
   widget_invalidate_force(a.win, NULL);
   {
     static int32_t s_n = 0;
@@ -2686,6 +2689,19 @@ static void scale_apply(void) {
   chat_set_scale(s_scale);
   s_scale_pending = TRUE;
   s_scale_at = get_time_ms64() + 150;
+}
+
+/* 刚开窗时样式还没解析，读回来的字号是 0（原始值就记不上，那些控件永远不会缩放）。
+ * 画过一遍之后再扫一次树补上，一次就够。 */
+static ret_t scale_fixup_timer(const timer_info_t* timer) {
+  (void)timer;
+  if (a.win != NULL) {
+    style_scale_apply_tree(a.win);
+    if (a.sv_chat != NULL) style_scale_apply_tree(a.sv_chat);
+    if (a.sv_sessions != NULL) style_scale_apply_tree(a.sv_sessions);
+    widget_invalidate_force(a.win, NULL);
+  }
+  return RET_REMOVE;
 }
 
 static void scale_zoom(float delta) {
@@ -2874,6 +2890,7 @@ ret_t app_open(int argc, char* argv[]) {
   cache_layout_widgets();
   style_scale_set(s_scale);
   style_scale_apply_tree(a.win); /* 先把静态控件的字号按比例盖好，再做布局 */
+  widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
   relayout_window();
   disable_im_recursive(a.win);
   chat_init(&(a.chat), a.sv_chat, &(a.tr));

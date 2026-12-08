@@ -191,12 +191,18 @@ piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+271
 ## 字号缩放（AWTK 没有 point/DPI）
 
 - **AWTK 的 `font_size` 只有像素**（nanovg 按 px 加载 TTF），没有 point/pt，也没有内建 DPI 缩放。
-- 现在的做法（`src/style_scale.c`）：**不换主题，直接往控件身上覆盖字号**。
-  - 开机（以及每次新建一行 label）时 `style_scale_remember(w)` 把每个样式用过的 `font_size`/`line_gap`
-    按**样式名**记下原始值（只记一次），并清掉控件上那个不可变样式里的数字。
-  - `style_scale_visit(w)` 按当前比例用 `widget_set_style_int()` 把 `font_size`/`line_gap` 写进控件的可变样式
-    （`widget_set_style_int` 内部走 `widget_ensure_style(w, FALSE)`，每个控件一份可变副本，不碰共享样式）。
-  - `style_scale_apply_tree(win)` 扫整棵树；侧栏行、聊天行是动态建的，建完各自补一遍。
+- 现在的做法（`src/style_scale.c`）：**不换主题，遍历控件树挨个把字号按比例写回控件自己身上**。
+  - 原始字号记在**控件身上**（widget prop `pigui_fs0`/`pigui_lg0`，只记一次），不是记在样式名上：
+    同一个样式名会被不同控件用，而且刚开窗时样式还没解析、按样式名记会把原始值记成 0
+    （记成 0 就永远不会缩放 —— 当时侧栏列表和下面按钮的字号纹丝不动就是这个）。
+  - 写之前先 `widget_update_style(w)` 逼样式解析出状态（新建还没画过的控件 `style_get_int` 直接读回来是 0）。
+  - 覆盖值走可变样式（`widget_set_style_int` → `widget_ensure_style_mutable`，每控件一份副本，不碰共享样式、不碰缓存）。
+    可变样式是**按状态**存的：只写 `normal` 那一份的话，输入框一拿到焦点读的是 `focused` 那一份，
+    字号就又不跟着变了 —— 所以当前状态写一份、`normal` 写一份，并挂 `EVT_WIDGET_UPDATE_STYLE`
+    在状态变化时补一遍（`ss_on_style_update`）。
+  - `style_scale_apply_tree(win)` 扫整棵树；侧栏行、聊天行是动态建的，建完各自补一遍；
+    开窗后 150ms 再补扫一次（`scale_fixup_timer`，此时样式已解析，原始值才记得上）。
+  - 排查用：`PIGUI_SCALE_DEBUG=1` 会把整棵树的「当前字号 / 记下的原始字号 / 是否已可变」打出来。
   - 对话框开窗时除了字号，几何尺寸（x/y/w/h）也按同比例放大：XML 里的相对写法（`w="-48"`、`h="-104"`、`x="m"`）
     对尺寸是线性的，开窗时已按设计尺寸算成像素，整体乘比例 == 按缩放后的设计尺寸重算，结果一致。
   - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。

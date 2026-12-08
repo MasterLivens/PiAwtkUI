@@ -28,6 +28,9 @@ void style_scale_visit(widget_t* w);
 /** 整棵树来一遍（含 root 自己）。 */
 void style_scale_apply_tree(widget_t* root);
 
+/** 打印整棵树上每个控件当前的字号（PIGUI_SCALE_DEBUG=1 才干活），排查"改了没生效"用。 */
+void style_scale_dump(widget_t* root);
+
 END_C_DECLS
 
 #endif /*PIGUI_STYLE_SCALE_H*/
