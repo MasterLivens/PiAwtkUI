@@ -52,6 +52,7 @@ add_executable(pigui
   src/chat.c
   src/sessions.c
   src/util.c
+  src/fonts.c
   "${JSON_SRC}")
 target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson")
 awtk_apply_common_compile_definitions(pigui)

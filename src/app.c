@@ -4,6 +4,7 @@
  */
 #include "app.h"
 #include "chat.h"
+#include "fonts.h"
 #include "model.h"
 #include "pi.h"
 #include "sessions.h"
@@ -1554,6 +1555,20 @@ static ret_t on_session_row_click(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+/* 标题/列表里的文本可能含当前字体画不出的字符 → 先洗一遍再显示 */
+static void set_text_safe(widget_t* w, const char* text) {
+  sb_t clean;
+  if (w == NULL) return;
+  if (text == NULL) {
+    widget_set_text_utf8(w, "");
+    return;
+  }
+  sb_init(&clean);
+  fonts_sanitize(text, &clean);
+  widget_set_text_utf8(w, sb_str(&clean));
+  sb_free(&clean);
+}
+
 static void sidebar_add_row(widget_t* sv, int32_t* y, const char* style, const char* text,
                             int32_t x, int32_t w, int32_t h, event_func_t on_click, void* ctx) {
   /* 普通 view 不发 EVT_CLICK；用 list_item 才能点（且拖动滚动不会误触） */
@@ -1563,7 +1578,7 @@ static void sidebar_add_row(widget_t* sv, int32_t* y, const char* style, const c
   widget_use_style(row, "default");
   widget_use_style(lb, style);
   widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
-  widget_set_text_utf8(lb, text);
+  set_text_safe(lb, text);
   if (on_click != NULL) widget_on(row, EVT_CLICK, on_click, ctx);
   *y += h;
 }
@@ -1617,11 +1632,11 @@ static void refresh_sidebar_now(void) {
           sb_t s2;
           sb_init(&s2);
           sb_appendf(&s2, "* %s", label);
-          widget_set_text_utf8(lb, sb_str(&s2));
+          set_text_safe(lb, sb_str(&s2));
           sb_free(&s2);
           cur_row = row;
         } else {
-          widget_set_text_utf8(lb, label);
+          set_text_safe(lb, label);
         }
         widget_set_text_utf8(lb2, when);
         widget_on(row, EVT_CLICK, on_session_row_click, s);
@@ -2592,6 +2607,42 @@ static ret_t dpi_timer(const timer_info_t* info) {
 }
 
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
+/* 把主题里的占位字体名换成实际可用的字体（可能是从系统注册进来的 sys/monocjk） */
+static char* retarget_font_names(const char* src) {
+  sb_t out;
+  char* ret = NULL;
+  const char* ui = fonts_ui_font();
+  const char* mono_cjk = fonts_mono_cjk_font();
+  const char* p = NULL;
+  const char* kUi = "font_name=\"default\"";
+  const char* kMono = "font_name=\"monofallback\"";
+  int32_t kUiLen = (int32_t)strlen(kUi);
+  int32_t kMonoLen = (int32_t)strlen(kMono);
+  bool_t need = (ui != NULL && !tk_str_eq(ui, "default")) || (mono_cjk != NULL);
+  if (src == NULL) return NULL;
+  if (mono_cjk == NULL && (ui == NULL || tk_str_eq(ui, "default"))) return xstrdup(src);
+  sb_init(&out);
+  p = src;
+  while (*p != '\0') {
+    if (strncmp(p, kMono, (size_t)kMonoLen) == 0) {
+      sb_appendf(&out, "font_name=\"%s\"", mono_cjk != NULL ? mono_cjk : ui);
+      p += kMonoLen;
+      continue;
+    }
+    if (strncmp(p, kUi, (size_t)kUiLen) == 0) {
+      sb_appendf(&out, "font_name=\"%s\"", ui);
+      p += kUiLen;
+      continue;
+    }
+    sb_append_char(&out, *p);
+    p++;
+  }
+  ret = xstrdup(sb_str(&out));
+  sb_free(&out);
+  (void)need;
+  return ret;
+}
+
 /* 把基础主题按比例缩放，返回新主题 XML 文本（调用方释放） */
 static char* make_scaled_style_xml(void) {
   char* assets = NULL;
@@ -2611,6 +2662,13 @@ static char* make_scaled_style_xml(void) {
   }
   scaled = scale_xml(src, s_scale);
   TKMEM_FREE(src);
+  if (scaled != NULL) {
+    char* retargeted = retarget_font_names(scaled);
+    if (retargeted != NULL) {
+      TKMEM_FREE(scaled);
+      scaled = retargeted;
+    }
+  }
   return scaled;
 }
 
@@ -2624,7 +2682,8 @@ static void prepare_theme(void) {
   char* stylesDir = NULL;
   char* out = NULL;
   char* assets = NULL;
-  if (s_res_root == NULL || pct == 100) {
+  if (s_res_root == NULL ||
+      (pct == 100 && tk_str_eq(fonts_ui_font(), "default") && fonts_mono_cjk_font() == NULL)) {
     tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
     return;
   }
@@ -2740,6 +2799,17 @@ ret_t app_open(int argc, char* argv[]) {
   (void)argv;
   memset(&a, 0, sizeof(a));
   scale_init();
+  /* 先检测内置字体缺不缺字形，缺就从系统字体目录注册一个覆盖更全的（名字 sys），
+   * 这一步必须在生成主题前，样式里的 font_name 才能改指到它 */
+  fonts_install(s_res_root);
+  {
+    /* 开发用：PIGUI_PROBE="乱码文本" 把每个字的覆盖情况打出来，方便定位缺哪个字体 */
+    char* probe = env_get("PIGUI_PROBE");
+    if (probe != NULL) {
+      fonts_probe(probe);
+      TKMEM_FREE(probe);
+    }
+  }
   prepare_theme();
   assets_managers_set_theme(s_theme);
   chat_set_scale(s_scale);

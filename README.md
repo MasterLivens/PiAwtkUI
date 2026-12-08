@@ -103,6 +103,39 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 - 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）；
   `PIGUI_TOP=1` 会在 5s 后把聊天区滚到顶（验证自动加载更早消息）。
 
+## 乱码 / 缺字形（自动注册系统字体）
+
+AWTK 的 stb 字体加载器**一个控件只用一种字体**，缺字形就画成空白/方框（表现就是“有些字不见了”）。
+`src/fonts.c` 自己解决：
+
+1. **覆盖检测**：自己解析 TTF/TTC/OTF 的 `cmap`（format 0/2/4/6/12）+ `post.isFixedPitch`，
+   能精确回答“这个码点这个字体有没有字形”（`font_cov_has`）。
+2. **缺就注册**：用探针文本（中文 + 标点 + 制表符 + 箭头 + 数学符号）测内置 `default.ttf` 的覆盖，
+   不全就扫 `C:/Windows/Fonts`（外加 `%LOCALAPPDATA%/Microsoft/Windows/Fonts`）里已知的候选字体，
+   取覆盖最广的，用 `font_stb_create(name, bytes, size)` + `font_manager_add_font(font_manager(), f)`
+   **手动注册进 font_manager**（`font_stb_match` 不按字号匹配，所以一个名字全字号通用）：
+   - `sys` = 覆盖最全的正文/CJK 字体（本机选中 `NotoSansSC-VF.ttf`，155/155）
+   - `monocjk` = **既等宽又含中日韩**的字体，给代码块用（本机选中 `msjh.ttc`）
+   - `syms` = 小的符号字体（正文字体缺符号时才注册，>8MB 的不要）
+3. **让样式指过去**：运行时生成的主题（`pis<N>`）里把 `font_name="default"` → `sys`、
+   `font_name="monofallback"` → `monocjk`（`retarget_font_names`）。
+4. **按内容选字体**：`chat.c` 里代码块若含 mono 画不出的字符就用 `t_code_cjk`（等宽中文），
+   短标签里出现正文字体缺的符号就用 `t_sym`（`syms`）。
+5. **兜底**：`fonts_sanitize()` 把三个字体都画不出来的码点剔掉（只影响显示，不改发给 pi 的文本），
+   并打日志 `隐藏了 N 个缺字形字符（首个 U+XXXX）`。
+
+排查工具：`PIGUI_PROBE="乱码文本" ./pigui.exe <项目>` 会逐字打印覆盖情况：
+
+```
+U+4E2D '中' ui=1 mono=0 sym=-1 monoCJK=1
+U+2713 '✓' ui=1 mono=0 sym=-1 monoCJK=1
+U+1F600 '😀' ui=0 mono=0 sym=-1 monoCJK=1
+```
+
+日志里看结果：`内置字体缺字形 1/155，已注册系统字体 sys=...`、`已注册等宽中文字体 monocjk=...`、
+`字体扫描/注册完成，用时 504ms`。想加候选字体：`src/fonts.c` 的 `s_candidates[]`。
+还没做：一个 label 内部按字形分段混排（emoji 目前只能整块换字体或剔除）。
+
 ## 输入框附件（图片 / 文件）
 
 - pi 的 `prompt`（以及 `steer`/`follow_up`）支持 `images: [{type:"image", data:<base64>, mimeType:"image/png"}]`，见 `docs/rpc-commands.md`。

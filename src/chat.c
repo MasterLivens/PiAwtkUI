@@ -2,6 +2,7 @@
  * \file chat.c
  */
 #include "chat.h"
+#include "fonts.h"
 #include "util.h"
 
 float chat_scale(void);
@@ -74,11 +75,31 @@ static ret_t on_row_click(void* ctx, event_t* e) {
 
 static widget_t* add_label(widget_t* parent, const char* style, const char* text) {
   widget_t* lb = label_create(parent, 0, 0, 10, 10);
+  const char* use_style = style;
   if (lb == NULL) return NULL;
-  widget_use_style(lb, style);
+  /* 等宽字体（Consolas）没有中日韩字形，代码块里带中文会整段空白 → 换正文字体 */
+  if (text != NULL && tk_str_eq(style, "t_code") && !fonts_mono_covers(text)) {
+    use_style = "t_code_cjk";
+  }
+  /* 短标签里出现正文字体画不出的符号（✓ ● ★ →）→ 换符号字体 */
+  if (text != NULL && use_style == style &&
+      (tk_str_eq(style, "t_meta") || tk_str_eq(style, "t_tool") || tk_str_eq(style, "t_dim")) &&
+      (int32_t)strlen(text) < 48 && !fonts_ui_covers(text) && fonts_sym_covers(text)) {
+    use_style = "t_sym";
+  }
+  widget_use_style(lb, use_style);
   widget_set_prop_bool(lb, WIDGET_PROP_WORD_WRAP, TRUE);
   widget_set_prop_bool(lb, WIDGET_PROP_LINE_WRAP, TRUE);
-  widget_set_text_utf8(lb, text == NULL ? "" : text);
+  if (text == NULL) {
+    widget_set_text_utf8(lb, "");
+  } else {
+    /* 并把当前字体根本画不出来的码点剔掉，免得一排空白/方框 */
+    sb_t clean;
+    sb_init(&clean);
+    fonts_sanitize(text, &clean);
+    widget_set_text_utf8(lb, sb_str(&clean));
+    sb_free(&clean);
+  }
   return lb;
 }
 
