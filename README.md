@@ -85,9 +85,10 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
     `os_window_dpi_scale()` 用 `GetDpiForWindow(hwnd)/96`（窗口所在屏的 DPI，不是系统 DPI）。
   - `dpi_timer`（800ms）轮询窗口 DPI：**拖到另一块不同缩放的屏上 / 改系统缩放 → 自动重算比例 + 重绘 + 重新最大化**。
   - 用户倍数持久化：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 默认 **1.35**。
-- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.35；**即时生效**（`scale_apply()`：
-  重新生成 `pis<N>` 主题 → `widget_set_theme(win, ...)`（它会卸字体/图并重读 `styles/default.xml`）
-  → `chat_rebuild` + `refresh_sidebar_now` + `relayout_window`，并按比例保住阅读位置）。
+- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.0；**即时生效**（`scale_apply()`：
+  `make_scaled_style_xml()` 按比例重写样式 → `theme_set(theme_load_from_data(...))` →
+  `widget_update_style_recursive(win)` → `chat_rebuild` + `refresh_sidebar_now` + `relayout_window`，并按比例保住阅读位置。
+  用户倍数范围 0.6–2.0，最终比例封顶 2.5（再大窗口就摆不下了）。
 
 ## 打开历史会话
 
@@ -123,6 +124,14 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 
 ## 踩过的坑（改代码前先看）
 
+- **改 XML 里的数字时注意扫描边界**：`font_size="18"` 这种，属性名在 `=` 左边 —— 以前从 `=` 往左退时
+  先把 `=` 当成了名字的一部分（`is_name_ch('=')` 为假，一步都没退），于是一个属性都没匹配上，
+  **字号缩放从来没生效过**（生成的 `pis<N>` 主题和原文件一模一样），只有代码里的 `SC()` 度量在变 →
+  表现就是“控件变大了，字没变大”。
+- **运行时换主题别用 `widget_set_theme()`**：它会 `font_managers_unload_all()` + 清空资源缓存，
+  正在使用的字体/样式指针变成野指针 —— 实测几次缩放来回切必崩（段错误在 `load asset default` 之后）。
+  正确做法：先销毁绑定旧样式的控件（聊天行），再 `theme_set(theme_load_from_data(xml))`，
+  最后 `widget_update_style_recursive(win)` 让现存控件重取字号。
 - **普通 `view` 不会发 `EVT_CLICK`**（AWTK 里只有 `button`/`list_item` 这类控件会在按下+抬起时发 click）。
   侧栏行和聊天行都是代码创建的，以前用 `view_create` + `widget_on(EVT_CLICK)` 根本不会触发 →
   “点会话没反应”。现在用 `list_item_create`（它只在“按下且未拖动”时发 click，滚动拖拽不会误触）。

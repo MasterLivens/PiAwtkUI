@@ -25,7 +25,7 @@
  * 2) 代码里的度量（行高/内边距/列宽）同比例放大。
  * 缩放比例：< 启动时取 PIGUI_SCALE / %LOCALAPPDATA%\piGui\scale.txt / 系统 DPI > */
 static float s_scale = 1.0f;
-static float s_user_zoom = 1.35f; /* 用户自己调的倍数（持久化） */
+static float s_user_zoom = 1.0f;  /* 用户自己调的倍数（持久化）；屏幕比例另算 */
 static float s_dpi = 1.0f;        /* 当前窗口所在屏的 DPI 比例 */
 static char s_theme[32] = "default";
 static char* s_res_root = NULL;
@@ -54,6 +54,7 @@ static void scale_compute(void);
 static void scale_apply(void);
 static ret_t dpi_timer(const timer_info_t* info);
 static void prepare_theme(void);
+static char* make_scaled_style_xml(void);
 
 void app_set_res_root(const char* root) {
   TKMEM_FREE(s_res_root);
@@ -2400,10 +2401,11 @@ static char* scale_xml(const char* src, float s) {
   sb_init(&out);
   while (*p != '\0') {
     if (*p == '"' && p > src && *(p - 1) == '=') {
-      const char* name_end = p - 1;
-      const char* name_start = name_end;
-      while (name_start > src && is_name_ch(*name_start)) name_start--;
-      if (name_end > name_start && is_scale_attr(name_start, (int32_t)(name_end - name_start))) {
+      /* 属性名在 '=' 左边：从 '=' 往左退到名字开头（名字区间 = [s2, eq)） */
+      const char* eq = p - 1;
+      const char* s2 = eq;
+      while (s2 > src && is_name_ch(*(s2 - 1))) s2--;
+      if (eq > s2 && is_scale_attr(s2, (int32_t)(eq - s2))) {
         const char* v = p + 1;
         char* endp = NULL;
         long num = strtol(v, &endp, 10);
@@ -2473,7 +2475,7 @@ static void scale_compute(void) {
   if (s_dpi < 0.5f) s_dpi = 1.0f;
   s_scale = s_dpi * s_user_zoom;
   if (s_scale < 0.5f) s_scale = 0.5f;
-  if (s_scale > 4.0f) s_scale = 4.0f;
+  if (s_scale > 2.5f) s_scale = 2.5f; /* 再大布局就摆不下了 */
 }
 
 static void scale_init(void) {
@@ -2487,7 +2489,7 @@ static void scale_init(void) {
     int32_t pct = scale_percent_read_file();
     if (pct >= 50 && pct <= 400) s = pct / 100.0f;
   }
-  if (s <= 0) s = 1.35f; /* 用户默认倍数 */
+  if (s <= 0) s = 1.0f; /* 用户默认倍数：主题里的字号就是调好的，屏幕比例另算 */
   s_user_zoom = s;
   scale_compute();
   log_debug("piGui: DPI=%.2f 用户倍数=%.2f 字号比例=%.2f\n", s_dpi, s_user_zoom, s_scale);
@@ -2495,15 +2497,37 @@ static void scale_init(void) {
 
 /* 重算尺标 + 切主题 + 重绘现有界面（不用重启） */
 static void scale_apply(void) {
+  static bool_t s_in_apply = FALSE;
   widget_t* sv = a.sv_chat;
   int32_t old_total = a.chat.total_h;
   int32_t old_off = sv != NULL ? (int32_t)SCROLL_VIEW(sv)->yoffset : 0;
 
+  if (s_in_apply) return; /* 快捷键和 DPI 轮询可能碰一起，不可重入 */
+  s_in_apply = TRUE;
+
   prepare_theme();
-  if (a.win == NULL) return;
+  if (a.win == NULL) {
+    assets_managers_set_theme(s_theme);
+    s_in_apply = FALSE;
+    return;
+  }
+  /* 先把旧行摧毁：它们绑的是旧主题里的样式，换主题后那些内存会被释放 */
+  if (sv != NULL) chat_destroy_rows(sv);
   chat_set_scale(s_scale);
-  /* widget_set_theme 会卸字体/图、重读 styles/default.xml 并通知所有控件重取样式 */
-  widget_set_theme(a.win, s_theme);
+  /* 运行时只换“主题对象”，呸不用 widget_set_theme：
+   * 它会 font_managers_unload_all + 清资源缓存，正在用的字体/样式变成野指针（实测必崩） */
+  {
+    char* xml = make_scaled_style_xml();
+    theme_t* t =
+        xml != NULL ? theme_load_from_data("piGuiScaled", (const uint8_t*)xml, strlen(xml)) : NULL;
+    if (t != NULL) {
+      theme_set(t);
+      widget_update_style_recursive(a.win);
+    } else {
+      log_warn("piGui: 生成缩放样式失败，字号未变\n");
+    }
+    TKMEM_FREE(xml);
+  }
   if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
   chat_rebuild(&(a.chat));
   /* 保持原来的阅读位置（按比例），不要一律跳到底 */
@@ -2515,14 +2539,15 @@ static void scale_apply(void) {
   relayout_window();
   update_side_foot();
   update_header();
+  s_in_apply = FALSE;
 }
 
 static void scale_zoom(float delta) {
   int32_t pct;
   if (delta == 0) return;
   s_user_zoom = s_user_zoom + delta;
-  if (s_user_zoom < 0.5f) s_user_zoom = 0.5f;
-  if (s_user_zoom > 4.0f) s_user_zoom = 4.0f;
+  if (s_user_zoom < 0.6f) s_user_zoom = 0.6f;
+  if (s_user_zoom > 2.0f) s_user_zoom = 2.0f;
   scale_compute();
   pct = (int32_t)(s_user_zoom * 100.0f + 0.5f);
   scale_percent_write_file(pct);
@@ -2532,7 +2557,7 @@ static void scale_zoom(float delta) {
 
 static void scale_reset(void) {
   int32_t pct;
-  s_user_zoom = 1.35f;
+  s_user_zoom = 1.0f;
   scale_compute();
   pct = (int32_t)(s_user_zoom * 100.0f + 0.5f);
   scale_percent_write_file(pct);
@@ -2554,36 +2579,48 @@ static ret_t dpi_timer(const timer_info_t* info) {
 }
 
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
-static void prepare_theme(void) {
-  int32_t pct = (int32_t)(s_scale * 100.0f + 0.5f);
-  char name[32];
+/* 把基础主题按比例缩放，返回新主题 XML 文本（调用方释放） */
+static char* make_scaled_style_xml(void) {
   char* assets = NULL;
   char* in = NULL;
   char* src = NULL;
+  char* scaled = NULL;
+  if (s_res_root == NULL) return NULL;
+  assets = path_join(s_res_root, "assets");
+  if (assets == NULL) return NULL;
+  in = path_join(assets, "default/raw/styles/default.xml");
+  TKMEM_FREE(assets);
+  src = read_text_file(in);
+  TKMEM_FREE(in);
+  if (src == NULL) {
+    log_warn("piGui: 读不到 styles/default.xml，字号缩放未生效\n");
+    return NULL;
+  }
+  scaled = scale_xml(src, s_scale);
+  TKMEM_FREE(src);
+  return scaled;
+}
+
+/* 生成缩放后的主题文件（res/assets/pis<N>/…）并记下主题名；切主题由调用方做 */
+static void prepare_theme(void) {
+  int32_t pct = (int32_t)(s_scale * 100.0f + 0.5f);
+  char name[32];
   char* scaled = NULL;
   char* themeDir = NULL;
   char* rawDir = NULL;
   char* stylesDir = NULL;
   char* out = NULL;
+  char* assets = NULL;
   if (s_res_root == NULL || pct == 100) {
     tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
     return;
   }
+  scaled = make_scaled_style_xml();
+  if (scaled == NULL) return;
   tk_snprintf(name, sizeof(name), "pis%d", pct);
   assets = path_join(s_res_root, "assets");
-  if (assets == NULL) return;
-  in = path_join(assets, "default/raw/styles/default.xml");
-  src = read_text_file(in);
-  TKMEM_FREE(in);
-  if (src == NULL) {
-    log_warn("piGui: 读不到 styles/default.xml，字号缩放未生效\n");
-    TKMEM_FREE(assets);
-    return;
-  }
-  scaled = scale_xml(src, s_scale);
-  TKMEM_FREE(src);
-  if (scaled == NULL) {
-    TKMEM_FREE(assets);
+  if (assets == NULL) {
+    TKMEM_FREE(scaled);
     return;
   }
   themeDir = path_join(assets, name);
@@ -2600,12 +2637,8 @@ static void prepare_theme(void) {
       fclose(fp);
     }
   }
-  if (assets_managers_set_theme(name) == RET_OK) {
-    tk_strncpy(s_theme, name, sizeof(s_theme) - 1);
-    log_debug("piGui: 已启用缩放主题 %s\n", name);
-  } else {
-    log_warn("piGui: 切换主题失败 %s\n", name);
-  }
+  tk_strncpy(s_theme, name, sizeof(s_theme) - 1);
+  log_debug("piGui: 已生成缩放主题 %s\n", name);
   TKMEM_FREE(scaled);
   TKMEM_FREE(out);
   TKMEM_FREE(stylesDir);
@@ -2672,6 +2705,22 @@ static ret_t on_jump_click(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* 开发用：PIGUI_ZOOM=N 从 3s 起每 1.2s 缩放一次，方呌一正一负来回切，用于复现即时缩放问题 */
+static int32_t s_test_zoom_left = 0;
+static int32_t s_test_zoom_sign = 1;
+
+static ret_t zoom_test_timer(const timer_info_t* timer) {
+  if (s_test_zoom_left > 0) {
+    scale_zoom(0.1f * s_test_zoom_sign);
+    s_test_zoom_sign = -s_test_zoom_sign;
+    s_test_zoom_left--;
+    if (s_test_zoom_left == 0) scale_percent_write_file(100); /* 测完把设置恢复，别污染环境 */
+    return RET_REPEAT;
+  }
+  (void)timer;
+  return RET_REMOVE;
+}
+
 ret_t app_open(int argc, char* argv[]) {
   const char* env_project = NULL;
   (void)argc;
@@ -2679,6 +2728,7 @@ ret_t app_open(int argc, char* argv[]) {
   memset(&a, 0, sizeof(a));
   scale_init();
   prepare_theme();
+  assets_managers_set_theme(s_theme);
   chat_set_scale(s_scale);
   s_app_started_ms = now_ms();
   tr_init(&(a.tr));
@@ -2764,6 +2814,14 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   if (env_get_bool("PIGUI_TOP")) widget_add_timer(a.win, scroll_top_test_timer, 5000);
+  {
+    char* s = env_get("PIGUI_ZOOM");
+    if (s != NULL) {
+      s_test_zoom_left = (int32_t)atoi(s);
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, zoom_test_timer, 1200);
+    }
+  }
 
   catalog_scan(&(a.catalog));
   refresh_sidebar_now();
