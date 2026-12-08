@@ -116,6 +116,9 @@ int main(int argc, char* argv[]) {
   setvbuf(stderr, NULL, _IONBF, 0);
   /* 默认只输出 info 及以上级别日志；设 PIGUI_DEBUG=1 可打开 debug 日志。 */
   if (getenv("PIGUI_DEBUG") == NULL) log_set_log_level(LOG_LEVEL_INFO);
+  /* 必须在建窗口前：让进程声明 DPI 感知，Windows 才不会把窗口拉伸虚掉，
+   * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
+  os_set_dpi_aware();
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
   tk_ext_widgets_init();
   setup_res_root();

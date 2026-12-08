@@ -78,8 +78,16 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   - 启动时把 `res/assets/default/raw/styles/default.xml` 里的 `font_size / line_gap / spacer / margin* / bar_size / *_offset`
     按比例重写，生成一份主题 `res/assets/pis<N>/raw/styles/default.xml`（例：1.25 → `pis125`），然后 `assets_managers_set_theme("pis125")`。
   - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天内边距 `chat.c` 的 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
-- 缩放比例优先级：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 系统 DPI（`dpi/96`，不低于 **1.35**）。
-- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 跟随系统；会写进 `scale.txt`，**重启后生效**（当前未做运行时换主题）。
+- 比例不是写死的像素，而是 **屏幕 DPI × 用户倍数**：
+  - 进程开头调 `os_set_dpi_aware()`（`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，失败降级），
+    必须在 `tk_init` 之前 —— 否则 Windows 会把窗口拉伸虚掉，也拿不到真实 DPI。
+  - 启动时 `scale_compute()`：`s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 4)`；
+    `os_window_dpi_scale()` 用 `GetDpiForWindow(hwnd)/96`（窗口所在屏的 DPI，不是系统 DPI）。
+  - `dpi_timer`（800ms）轮询窗口 DPI：**拖到另一块不同缩放的屏上 / 改系统缩放 → 自动重算比例 + 重绘 + 重新最大化**。
+  - 用户倍数持久化：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 默认 **1.35**。
+- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.35；**即时生效**（`scale_apply()`：
+  重新生成 `pis<N>` 主题 → `widget_set_theme(win, ...)`（它会卸字体/图并重读 `styles/default.xml`）
+  → `chat_rebuild` + `refresh_sidebar_now` + `relayout_window`，并按比例保住阅读位置）。
 
 ## 打开历史会话
 
@@ -87,7 +95,12 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 - **关键：切换会话后必须 `get_messages` 重新拉历史**（否则界面看起来“点了没反应”）；
   启动 pi 后也会拉一次 `get_messages`，恢复上次会话的内容。
 - `chat_rebuild()` 之后会滚到最新一条，避免残留的旧 `yoffset` 把列表顶进空白区域。
-- 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）。
+- **历史消息分页**：`get_messages` 的全部消息会留在 `a.msgs_json`，先只渲染最近 **120** 条（`MAX_LOAD_ITEMS`）；
+  顶部有一条“上面还有 N 条更早的消息”提示，**向上滚到头会自动加载下一页**（`load_earlier()`），
+  加载后按新增高度补偿 `yoffset`，阅读位置不跳。
+- 侧栏会把**当前会话行自动滚进可视区**（`refresh_sidebar_now()` 里比较 `yoffset`），长列表里不会看不到高亮项。
+- 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）；
+  `PIGUI_TOP=1` 会在 5s 后把聊天区滚到顶（验证自动加载更早消息）。
 
 ## 输入框附件（图片 / 文件）
 
@@ -105,6 +118,7 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   `PIGUI_PI_CMD="node tools/fakepi.js select" ./pigui.exe` → `confirm|input|editor|select|notify`
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。
 - `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。
+- `tools/keys.ps1`：往窗口里发快捷键，例：`-Keys "^=" -Repeat 2`（即 Ctrl+= 两次，验证即时字号缩放）。
 - `tools/ptest.c`：单独验证 `CreateProcessW` + 匿名管道启动子进程（排查启动失败时用）。
 
 ## 踩过的坑（改代码前先看）
@@ -113,6 +127,8 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   侧栏行和聊天行都是代码创建的，以前用 `view_create` + `widget_on(EVT_CLICK)` 根本不会触发 →
   “点会话没反应”。现在用 `list_item_create`（它只在“按下且未拖动”时发 click，滚动拖拽不会误触）。
   给 label 做可点区域时用 `EVT_POINTER_DOWN`（如“回到底部”）。
+- **DPI 感知必须在建窗口之前声明**：`os_set_dpi_aware()` 要在 `tk_init()` 前调；
+  否则 Windows 会按 96dpi 渲染再拉伸（整屏发虚），`GetDpiForWindow` 也永远返回 96，跳屏不会重算字号。
 - **`scroll_view` 的 `yoffset` 是正数向下**（取值 `0..virtual_h-h`）：
   以前按“负数向下”写（`sv->h - total`），内容被画到视口下面 → 只要需要滚动就整屏空白
   （打开长会话、鼠标滚轮滚动都表现为“没反应”）。正确写法：滚到底 `scroll_view_set_offset(sv, 0, total_h - h)`，

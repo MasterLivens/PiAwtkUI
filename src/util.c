@@ -515,6 +515,8 @@ bool_t env_get_bool(const char* name) {
 }
 
 #ifdef _WIN32
+static HWND g_my_hwnd = NULL;
+
 static BOOL CALLBACK pigui_enum_window(HWND hwnd, LPARAM lparam) {
   DWORD pid = 0;
   wchar_t title[128] = {0};
@@ -522,18 +524,65 @@ static BOOL CALLBACK pigui_enum_window(HWND hwnd, LPARAM lparam) {
   if (pid != (DWORD)(size_t)lparam) return TRUE;
   if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
   if (GetWindowTextW(hwnd, title, ARRAY_SIZE(title)) <= 0) return TRUE;
-  ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+  g_my_hwnd = hwnd;
+  if (lparam == 1) ShowWindow(hwnd, SW_SHOWMAXIMIZED);
   return FALSE;
 }
 
+static HWND my_hwnd(void) {
+  g_my_hwnd = NULL;
+  EnumWindows(pigui_enum_window, (LPARAM)(size_t)GetCurrentProcessId());
+  return g_my_hwnd;
+}
+
 bool_t os_maximize_window(void) {
-  return EnumWindows(pigui_enum_window, (LPARAM)(size_t)GetCurrentProcessId()) == FALSE
-             ? TRUE
-             : FALSE;
+  g_my_hwnd = NULL;
+  return EnumWindows(pigui_enum_window, (LPARAM)1) == FALSE ? TRUE : FALSE;
+}
+
+/* DPI 感知：必须在创建窗口之前调。
+ * Per-Monitor V2：跨不同 DPI 屏幕时 Windows 会重发 WM_DPICHANGED，窗口像素尺寸跟着变，
+ * 我们再用 GetDpiForWindow 重算字号 —— 而不是假设 96dpi 固定像素。 */
+typedef BOOL (*SetProcessDpiAwarenessContext_fn)(void* ctx);
+
+bool_t os_set_dpi_aware(void) {
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (user32 != NULL) {
+    SetProcessDpiAwarenessContext_fn fn =
+        (SetProcessDpiAwarenessContext_fn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+    /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (void*)-4 */
+    if (fn != NULL && fn((void*)-4)) return TRUE;
+    fn = (SetProcessDpiAwarenessContext_fn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+    if (fn != NULL && fn((void*)-3)) return TRUE; /* PER_MONITOR_AWARE */
+  }
+  return SetProcessDPIAware();
+}
+
+typedef UINT (*GetDpiForWindow_fn)(HWND);
+
+float os_window_dpi_scale(void) {
+  HWND hwnd = my_hwnd();
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (hwnd != NULL && user32 != NULL) {
+    GetDpiForWindow_fn fn = (GetDpiForWindow_fn)GetProcAddress(user32, "GetDpiForWindow");
+    if (fn != NULL) {
+      UINT dpi = fn(hwnd);
+      if (dpi > 0) return (float)dpi / 96.0f;
+    }
+  }
+  return os_dpi_scale();
 }
 #else
 bool_t os_maximize_window(void) {
   return FALSE;
+}
+
+bool_t os_set_dpi_aware(void) {
+  return FALSE;
+}
+
+float os_window_dpi_scale(void) {
+  return 1.0f;
 }
 #endif
 

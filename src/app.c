@@ -25,6 +25,9 @@
  * 2) 代码里的度量（行高/内边距/列宽）同比例放大。
  * 缩放比例：< 启动时取 PIGUI_SCALE / %LOCALAPPDATA%\piGui\scale.txt / 系统 DPI > */
 static float s_scale = 1.0f;
+static float s_user_zoom = 1.35f; /* 用户自己调的倍数（持久化） */
+static float s_dpi = 1.0f;        /* 当前窗口所在屏的 DPI 比例 */
+static char s_theme[32] = "default";
 static char* s_res_root = NULL;
 
 float app_scale(void) {
@@ -36,6 +39,9 @@ float app_scale(void) {
 static void relayout_window(void);
 static void update_attach_ui(void);
 static void attach_add(const char* path);
+static void refresh_sidebar_now(void);
+static void update_side_foot(void);
+static void update_header(void);
 
 static widget_t* s_btnClip = NULL;
 static widget_t* s_btnClipX = NULL;
@@ -44,6 +50,9 @@ static widget_t* s_lbAttach = NULL;
 static void scale_zoom(float delta);
 static void scale_reset(void);
 static void scale_init(void);
+static void scale_compute(void);
+static void scale_apply(void);
+static ret_t dpi_timer(const timer_info_t* info);
 static void prepare_theme(void);
 
 void app_set_res_root(const char* root) {
@@ -101,6 +110,10 @@ typedef struct _app {
   attach_t attach[MAX_ATTACH];
   int32_t n_attach;
   char* pending_ui_id;
+  /* 历史消息分页：留住上次 get_messages 的原始 JSON，向上滚到头就再加载更早的 */
+  char* msgs_json;
+  int32_t msgs_total;
+  int32_t msg_start;
   /* 扩展 setStatus 的多键状态，显示在侧栏底部 */
 
   model_entry_t models[MAX_MODELS];
@@ -812,27 +825,23 @@ static void on_message_end(cJSON* rec) {
   }
 }
 
-static void load_messages(cJSON* messages) {
+/* 从 messages 的第 start 条开始渲染（start>0 时顶部放一条“更早”提示） */
+static void render_from(cJSON* messages, int32_t start) {
   cJSON* msg = NULL;
-  int32_t total = 0;
-  int32_t skip = 0;
   int32_t seen = 0;
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
   if (!cJSON_IsArray(messages)) return;
-  /* 几百条的老会话全部渲染会卡，也会把列表顶得很深；先只取最近 N 条 */
-  total = cJSON_GetArraySize(messages);
-  skip = total > MAX_LOAD_ITEMS ? (total - MAX_LOAD_ITEMS) : 0;
-  if (skip > 0) {
+  if (start > 0) {
     item_t* it = tr_append(&(a.tr), IT_SYSTEM, NULL);
     if (it != NULL) {
-      sb_appendf(&(it->text), "（该会话共 %d 条消息，只加载最近 %d 条）", total, MAX_LOAD_ITEMS);
+      sb_appendf(&(it->text), "（上面还有 %d 条更早的消息，继续往上滚可加载）", start);
       it->settled = TRUE;
     }
   }
   cJSON_ArrayForEach(msg, messages) {
     const char* role;
-    if (seen++ < skip) continue;
+    if (seen++ < start) continue;
     role = jstr(msg, "role");
     if (role == NULL) continue;
     if (tk_str_eq(role, "user")) {
@@ -869,8 +878,40 @@ static void load_messages(cJSON* messages) {
     }
   }
   a.tr.pending = 0;
-  log_debug("piGui: 历史消息条目=%d\n", a.tr.n);
+  log_debug("piGui: 历史消息条目=%d（从第 %d 条开始）\n", a.tr.n, start);
   chat_rebuild(&(a.chat));
+}
+
+/* 留住本次 get_messages 的全部消息，先只渲染最近 MAX_LOAD_ITEMS 条 */
+static void load_messages(cJSON* messages) {
+  if (!cJSON_IsArray(messages)) return;
+  a.msgs_total = cJSON_GetArraySize(messages);
+  TKMEM_FREE(a.msgs_json);
+  a.msgs_json = cJSON_PrintUnformatted(messages);
+  a.msg_start = a.msgs_total > MAX_LOAD_ITEMS ? (a.msgs_total - MAX_LOAD_ITEMS) : 0;
+  render_from(messages, a.msg_start);
+}
+
+/* 向上滚到头：再加载更早的 MAX_LOAD_ITEMS 条，并保住当前阅读位置 */
+static void load_earlier(void) {
+  cJSON* arr = NULL;
+  widget_t* sv = a.sv_chat;
+  int32_t new_start, old_total, old_off;
+  if (a.msgs_json == NULL || a.msg_start <= 0) return;
+  new_start = a.msg_start - MAX_LOAD_ITEMS;
+  if (new_start < 0) new_start = 0;
+  old_total = a.chat.total_h;
+  old_off = sv != NULL ? (int32_t)SCROLL_VIEW(sv)->yoffset : 0;
+  arr = cJSON_Parse(a.msgs_json);
+  if (arr == NULL) return;
+  a.msg_start = new_start;
+  a.chat.follow = FALSE; /* 在读历史，别再自动跳到底 */
+  log_debug("piGui: 加载更早消息 -> 从第 %d 条开始\n", new_start);
+  render_from(arr, new_start);
+  cJSON_Delete(arr);
+  if (sv != NULL && a.chat.total_h > old_total) {
+    scroll_view_set_offset(sv, 0, old_off + (a.chat.total_h - old_total) + 8);
+  }
 }
 
 static void show_ext_ui(cJSON* rec);
@@ -1530,6 +1571,7 @@ static void refresh_sidebar_now(void) {
   int32_t y = 4;
   int32_t i;
   widget_t* sv = a.sv_sessions;
+  widget_t* cur_row = NULL;
   widget_t* fl = widget_lookup(a.win, "filter", TRUE);
   if (sv == NULL) return;
   if (fl != NULL) {
@@ -1576,6 +1618,7 @@ static void refresh_sidebar_now(void) {
           sb_appendf(&s2, "* %s", label);
           widget_set_text_utf8(lb, sb_str(&s2));
           sb_free(&s2);
+          cur_row = row;
         } else {
           widget_set_text_utf8(lb, label);
         }
@@ -1589,6 +1632,17 @@ static void refresh_sidebar_now(void) {
   update_side_foot();
 
   scroll_view_set_virtual_h(sv, y + 10);
+
+  /* 当前会话行不在可视区就滚过去（长列表里打开会话后能看到高亮那行） */
+  if (cur_row != NULL && cur_row->parent == sv) {
+    int32_t off = (int32_t)SCROLL_VIEW(sv)->yoffset;
+    if (cur_row->y < off) {
+      scroll_view_set_offset(sv, 0, cur_row->y - 6);
+    } else if (cur_row->y + cur_row->h > off + sv->h) {
+      scroll_view_set_offset(sv, 0, cur_row->y + cur_row->h - sv->h);
+    }
+  }
+
   widget_invalidate_force(sv, NULL);
   a.sidebar_dirty = FALSE;
 }
@@ -2018,6 +2072,10 @@ static widget_t* s_btnAbout = NULL;
 static widget_t* s_edFilter = NULL;
 static widget_t* s_btnStop = NULL;
 static widget_t* s_lbJump = NULL;
+static widget_t* s_btnNew = NULL;
+static widget_t* s_btnFolder = NULL;
+static widget_t* s_btnRefresh = NULL;
+static widget_t* s_lbSideTitle = NULL;
 
 static void cache_layout_widgets(void) {
   if (a.win == NULL) return;
@@ -2027,6 +2085,10 @@ static void cache_layout_widgets(void) {
   s_wHeader = widget_lookup(a.win, "header", TRUE);
   s_wComposer = widget_lookup(a.win, "composer", TRUE);
   s_btnAbout = widget_lookup(a.win, "btn_about", TRUE);
+  s_btnNew = widget_lookup(a.win, "btn_new", TRUE);
+  s_btnFolder = widget_lookup(a.win, "btn_folder", TRUE);
+  s_btnRefresh = widget_lookup(a.win, "btn_refresh", TRUE);
+  s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
   s_btnStop = widget_lookup(a.win, "btn_stop", TRUE);
   s_btnClip = widget_lookup(a.win, "btn_clip", TRUE);
@@ -2055,18 +2117,33 @@ static void relayout_window(void) {
 
   if (ww <= 0 || wh <= 0) return;
 
-  side_w = (ww < 1100) ? 240 : 300;
-  if (side_w > ww / 3) side_w = tk_max(170, ww / 3);
+  side_w = (ww < SC(1100)) ? SC(240) : SC(300);
+  if (side_w > ww / 3) side_w = tk_max(SC(170), ww / 3);
 
   if (s_wRail != NULL) widget_move_resize(s_wRail, 0, 0, RAIL_W, wh);
-  if (s_btnAbout != NULL) widget_move_resize(s_btnAbout, 8, wh - 46, 40, 32);
+  if (s_btnAbout != NULL) widget_move_resize(s_btnAbout, SC(8), wh - SC(46), SC(40), SC(32));
+  {
+    /* 左侧图标栏的按钮也按比例排（XML 里是固定像素） */
+    int32_t b_x = SC(8);
+    int32_t b_w = RAIL_W - SC(16);
+    int32_t b_h = SC(32);
+    int32_t gap = SC(6);
+    int32_t b_y = SC(14);
+    if (s_btnNew != NULL) widget_move_resize(s_btnNew, b_x, b_y, b_w, b_h);
+    if (s_btnFolder != NULL) widget_move_resize(s_btnFolder, b_x, b_y + (b_h + gap), b_w, b_h);
+    if (s_btnRefresh != NULL) widget_move_resize(s_btnRefresh, b_x, b_y + 2 * (b_h + gap), b_w, b_h);
+  }
+  if (s_lbSideTitle != NULL)
+    widget_move_resize(s_lbSideTitle, SC(16), SC(10), side_w - SC(32), SC(28));
 
   if (s_wSidebar != NULL) widget_move_resize(s_wSidebar, RAIL_W, 0, side_w, wh);
-  if (s_edFilter != NULL) widget_move_resize(s_edFilter, 14, 50, side_w - 28, 34);
+  if (s_edFilter != NULL)
+    widget_move_resize(s_edFilter, SC(14), SC(46), side_w - SC(28), SC(34));
   if (a.sv_sessions != NULL)
-    widget_move_resize(a.sv_sessions, 0, 94, side_w, tk_max(60, wh - 94 - 28));
+    widget_move_resize(a.sv_sessions, 0, SC(90), side_w, tk_max(SC(60), wh - SC(90) - SC(38)));
   if (a.lb_side_foot != NULL)
-    widget_move_resize(a.lb_side_foot, 16, tk_max(94, wh - 26), tk_max(60, side_w - 32), 20);
+    widget_move_resize(a.lb_side_foot, SC(16), wh - SC(30), tk_max(SC(60), side_w - SC(32)),
+                       SC(24));
 
   cx = RAIL_W + side_w;
   cw = tk_max(360, ww - cx);
@@ -2257,6 +2334,11 @@ static ret_t pump_timer(const timer_info_t* timer) {
     chat_layout(&(a.chat));
     a.chat_dirty = FALSE;
   }
+  /* 滚到顶且还有更早的消息：自动加载下一页（加载后会把手位置往下推，不会连续触发） */
+  if (a.sv_chat != NULL && a.msg_start > 0 && !a.streaming &&
+      a.chat.total_h > a.sv_chat->h + 40 && SCROLL_VIEW(a.sv_chat)->yoffset <= 2) {
+    load_earlier();
+  }
   if (a.sidebar_dirty) refresh_sidebar_now();
   (void)timer;
   return RET_REPEAT;
@@ -2385,6 +2467,15 @@ static void scale_percent_write_file(int32_t pct) {
   TKMEM_FREE(dir);
 }
 
+/* 字号不写死像素：比例 = 当前屏 DPI × 用户倍数。跳屏（DPI 变）后重算。 */
+static void scale_compute(void) {
+  s_dpi = (a.win != NULL ? os_window_dpi_scale() : os_dpi_scale());
+  if (s_dpi < 0.5f) s_dpi = 1.0f;
+  s_scale = s_dpi * s_user_zoom;
+  if (s_scale < 0.5f) s_scale = 0.5f;
+  if (s_scale > 4.0f) s_scale = 4.0f;
+}
+
 static void scale_init(void) {
   float s = 0;
   char* v = env_get("PIGUI_SCALE");
@@ -2394,38 +2485,72 @@ static void scale_init(void) {
   }
   if (s <= 0) {
     int32_t pct = scale_percent_read_file();
-    if (pct >= 80 && pct <= 400) s = pct / 100.0f;
+    if (pct >= 50 && pct <= 400) s = pct / 100.0f;
   }
-  if (s <= 0) {
-    /* 没设环境/配置时：取系统 DPI；屏幕普遍偏大，给个不低于 1.25 的默认 */
-    s = os_dpi_scale();
-    if (s < 1.35f) s = 1.35f;
+  if (s <= 0) s = 1.35f; /* 用户默认倍数 */
+  s_user_zoom = s;
+  scale_compute();
+  log_debug("piGui: DPI=%.2f 用户倍数=%.2f 字号比例=%.2f\n", s_dpi, s_user_zoom, s_scale);
+}
+
+/* 重算尺标 + 切主题 + 重绘现有界面（不用重启） */
+static void scale_apply(void) {
+  widget_t* sv = a.sv_chat;
+  int32_t old_total = a.chat.total_h;
+  int32_t old_off = sv != NULL ? (int32_t)SCROLL_VIEW(sv)->yoffset : 0;
+
+  prepare_theme();
+  if (a.win == NULL) return;
+  chat_set_scale(s_scale);
+  /* widget_set_theme 会卸字体/图、重读 styles/default.xml 并通知所有控件重取样式 */
+  widget_set_theme(a.win, s_theme);
+  if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
+  chat_rebuild(&(a.chat));
+  /* 保持原来的阅读位置（按比例），不要一律跳到底 */
+  if (sv != NULL && old_total > 0 && a.chat.total_h > 0) {
+    int32_t off = (int32_t)(((int64_t)old_off * a.chat.total_h) / old_total);
+    scroll_view_set_offset(sv, 0, off);
   }
-  if (s < 0.8f) s = 0.8f;
-  if (s > 4.0f) s = 4.0f;
-  s_scale = s;
-  log_debug("piGui: 字号比例=%.2f\n", s_scale);
+  refresh_sidebar_now();
+  relayout_window();
+  update_side_foot();
+  update_header();
 }
 
 static void scale_zoom(float delta) {
   int32_t pct;
   if (delta == 0) return;
-  s_scale = s_scale + delta;
-  if (s_scale < 0.8f) s_scale = 0.8f;
-  if (s_scale > 4.0f) s_scale = 4.0f;
-  pct = (int32_t)(s_scale * 100.0f + 0.5f);
+  s_user_zoom = s_user_zoom + delta;
+  if (s_user_zoom < 0.5f) s_user_zoom = 0.5f;
+  if (s_user_zoom > 4.0f) s_user_zoom = 4.0f;
+  scale_compute();
+  pct = (int32_t)(s_user_zoom * 100.0f + 0.5f);
   scale_percent_write_file(pct);
-  add_system_item_f("字号已设为 %d%%，重启后生效（Ctrl+= 放大 / Ctrl+- 缩小 / Ctrl+0 跟随系统）",
-                    pct);
+  scale_apply();
+  add_system_item_f("字号 %d%%（屏幕 DPI %d%%）", pct, (int32_t)(s_dpi * 100.0f + 0.5f));
 }
 
 static void scale_reset(void) {
   int32_t pct;
-  s_scale = os_dpi_scale();
-  if (s_scale < 0.8f) s_scale = 0.8f;
-  pct = (int32_t)(s_scale * 100.0f + 0.5f);
+  s_user_zoom = 1.35f;
+  scale_compute();
+  pct = (int32_t)(s_user_zoom * 100.0f + 0.5f);
   scale_percent_write_file(pct);
-  add_system_item_f("字号已重置为系统比例 %d%%，重启后生效", pct);
+  scale_apply();
+  add_system_item_f("字号已重置：%d%%（屏幕 DPI %d%%）", pct, (int32_t)(s_dpi * 100.0f + 0.5f));
+}
+
+/* 跳屏 / 改系统缩放：DPI 变了就重算比例并重绘；重新最大化让客户区适配新屏 */
+static ret_t dpi_timer(const timer_info_t* info) {
+  float d = a.win != NULL ? os_window_dpi_scale() : 0;
+  (void)info;
+  if (d > 0.5f && (d - s_dpi > 0.01f || s_dpi - d > 0.01f)) {
+    log_debug("piGui: 屏幕 DPI 变 %.2f -> %.2f\n", s_dpi, d);
+    scale_compute();
+    scale_apply();
+    os_maximize_window();
+  }
+  return RET_REPEAT;
 }
 
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
@@ -2440,7 +2565,10 @@ static void prepare_theme(void) {
   char* rawDir = NULL;
   char* stylesDir = NULL;
   char* out = NULL;
-  if (s_res_root == NULL || pct == 100) return;
+  if (s_res_root == NULL || pct == 100) {
+    tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
+    return;
+  }
   tk_snprintf(name, sizeof(name), "pis%d", pct);
   assets = path_join(s_res_root, "assets");
   if (assets == NULL) return;
@@ -2473,6 +2601,7 @@ static void prepare_theme(void) {
     }
   }
   if (assets_managers_set_theme(name) == RET_OK) {
+    tk_strncpy(s_theme, name, sizeof(s_theme) - 1);
     log_debug("piGui: 已启用缩放主题 %s\n", name);
   } else {
     log_warn("piGui: 切换主题失败 %s\n", name);
@@ -2522,6 +2651,17 @@ static ret_t click_test_timer(const timer_info_t* timer) {
 
 static void app_mark_chat_dirty_hook(void) {
   mark_chat_dirty();
+}
+
+/* 开发用：PIGUI_TOP=1 几秒后把聊天区滚到顶，验证“自动加载更早消息” */
+static ret_t scroll_top_test_timer(const timer_info_t* timer) {
+  if (a.sv_chat != NULL) {
+    log_debug("piGui: 测试：滚到顶\n");
+    scroll_view_set_offset(a.sv_chat, 0, 0);
+    a.chat.follow = FALSE; /* 真实滚轮滚动会走 EVT_SCROLL 更新 follow，这里模拟一下 */
+  }
+  (void)timer;
+  return RET_REMOVE;
 }
 
 static ret_t on_jump_click(void* ctx, event_t* e) {
@@ -2603,6 +2743,8 @@ ret_t app_open(int argc, char* argv[]) {
   }
   widget_add_timer(a.win, pump_timer, PUMP_INTERVAL);
   widget_add_timer(a.win, maximize_timer, 120);
+  /* 轮询窗口 DPI：拖到另一块不同缩放的屏上时重算字号并重绘 */
+  widget_add_timer(a.win, dpi_timer, 800);
   update_attach_ui();
   {
     char* s = env_get("PIGUI_CLICK");
@@ -2621,6 +2763,7 @@ ret_t app_open(int argc, char* argv[]) {
       TKMEM_FREE(s);
     }
   }
+  if (env_get_bool("PIGUI_TOP")) widget_add_timer(a.win, scroll_top_test_timer, 5000);
 
   catalog_scan(&(a.catalog));
   refresh_sidebar_now();
@@ -2713,6 +2856,7 @@ void app_close(void) {
   TKMEM_FREE(a.pending_send);
   TKMEM_FREE(a.pending_ui_id);
   TKMEM_FREE(a.thinking_level);
+  TKMEM_FREE(a.msgs_json);
   pick_ctxs_free();
   memset(&a, 0, sizeof(a));
 }

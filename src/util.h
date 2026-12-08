@@ -65,6 +65,12 @@ bool_t env_get_bool(const char* name);
 /** 把当前进程的主窗口最大化（Windows）。 */
 bool_t os_maximize_window(void);
 
+/** 设成 DPI 感知（Per-Monitor V2，失败逐级降级）。必须在创建窗口前调。 */
+bool_t os_set_dpi_aware(void);
+
+/** 当前窗口所在显示器的 DPI 比例（96dpi = 1.0）。跨屏拖动后会变。 */
+float os_window_dpi_scale(void);
+
 /** 系统 DPI 缩放比例（>=1）。AWTK 只认像素字号，需要自己按比例放大。 */
 float os_dpi_scale(void);
 
