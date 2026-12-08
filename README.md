@@ -12,6 +12,8 @@
 - **会话区**：用户消息（右侧气泡）、助手消息（Markdown 分块 + 代码块等宽字体 + 保留缩进）、
   思考项（可点击展开）、工具调用（可点击展开看输入/结果、显示耗时与状态）、系统消息（压缩、错误等）。
 - **输入区**：多行输入，Enter 发送 / Shift+Enter 换行，模型与思考等级按钮（弹出带过滤的选择器），停止 / 发送。
+- **附件**：文件框多选、拖文件进窗口、**Ctrl+V 粘贴**（复制的文件直接拿路径；截图这种只在内存里的图片
+  自动存成临时 PNG）。附件只把路径交给 pi，pi 自己用工具读（见“输入框附件”）。
 - **不打断**：只有“停止”会中断正在跑的那一轮。点其他会话只换界面（原来那个转后台继续跑，
   侧栏标“（运行中）”，跑完弹提示）；在跑的时候再提交会自动排队（`follow_up`），本轮跑完接着跑。
 - **扩展 UI**（`extension_ui_request`）：`confirm` / `input` / `editor` / `select` 弹窗并回 `extension_ui_response`；
@@ -364,15 +366,29 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
   机器上有 `msyhbd.ttc` / `consolab.ttf` 就用；一张 Bold face 都找不到时链内容和普通链一样，只是标题不再“加粗”，不会缺字。
 - 代码块里的行首缩进保留（`code_text_keep_indent`），markdown 的缩进列表不会吃掉代码缩进。
 
-## 输入框附件（图片 / 文件）
+## 输入框附件（图片 / 文件）：只把路径交给 pi
 
-- pi 的 `prompt`（以及 `steer`/`follow_up`）支持 `images: [{type:"image", data:<base64>, mimeType:"image/png"}]`，见 `docs/rpc-commands.md`。
-- 输入区有 **附件** 按钮（`file_chooser_choose_file_for_open`）；也可以**把文件拖进窗口**（SDL 的 `EVT_DROP_FILE`）。
-- 处理规则：图片（png/jpg/gif/webp/bmp）→ 读文件 + base64 → 放进 `images`；
-  其它文件 → 把绝对路径追加到消息文本里（“附件文件（请用工具读取）：”），让 pi 用工具去读。
-- 限制：最多 8 个附件；图片 ≤ 5MB；同一个文件不会重复加。发送后附件自动清空。
-- 还没做：剪贴板粘贴图片、图片缩略图预览、非图片文件的行内内联。
-- 开发钩子：`PIGUI_ATTACH=D:/x/a.png ./pigui.exe <项目> --send "这是什么？"`。
+- **一律只传路径**：附件（图片也一样）只把绝对路径追加到消息文本里
+  （`附件（请用工具读这些文件）：\n- <路径>`），pi 自己用 `read` 工具去读 —— pi 的 `read` 本身认图片
+  （jpg/png/gif/webp/bmp，读出来当附件）。以前图片要客户端读文件 + base64 塞 `prompt.images`：
+  几 MB 进内存、卡在 5MB 上限，而且除图片以外的文件根本发不出去。
+- 三个入口（都在 `src/clip.c` + `src/app.c`）：
+  - **附件** 按钮 → 系统文件框，可多选（`GetOpenFileNameW`，`clip_pick`）。AWTK 自带的
+    `file_chooser` 在 MinGW 下不可靠，别用。
+  - **拖文件进窗口**（SDL 的 `EVT_DROP_FILE`）。
+  - **Ctrl+V 粘贴**（在 `on_input_key` 里拦，只拦“剪贴板里有附件”的情况）：
+    - 资源管理器里复制的文件（`CF_HDROP`）→ 直接取原路径；
+    - 只在内存里的图片（截图：`CF_DIBV5` / `CF_DIB` / `CF_BITMAP`）→ 自己把 DIB 解码成 RGBA8888
+      存成临时 PNG，把生成的路径当附件；
+    - 普通文字 → 不拦，交给输入框自己粘贴（别把 Ctrl+V 抢过来）。
+- 临时图片：目录 `%TEMP%\piGui`（`PIGUI_PASTE_DIR` 可换），文件名 `paste-YYYYMMDD-HHMMSS-NN.png`；
+  启动时 `clip_clean_temp(7)` 清掉 7 天前的 `paste-*`。
+- DIB 解码支持 1/4/8/16/24/32 bpp 与 `BI_BITFIELDS`；GDI 的 32 位位图 alpha 全是 0（不是真透明），
+  整张全 0 就强制当不透明，否则截图存出来一片空白。`CF_BITMAP`（HBITMAP）先 `GetDIBits` 转 DIB。
+- 限制：最多 8 个；同一个文件不重复加；发送后自动清空。图片不再判大小（不读文件内容）。
+- 开发钩子：`PIGUI_PASTE=1`（3 秒后模拟一次粘贴附件）、`PIGUI_ATTACH=<路径>`、
+  `PIGUI_KEY="ctrl+v,enter"`（往窗口发合成按键，见“测试辅助”）。
+  `tools/setclip.exe img [秒] | files <秒> <文件...> | text <秒> <文本>` 往剪贴板放东西。
 
 ## 测试辅助（tools/）
 
@@ -383,9 +399,34 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
 - `tools/keys.ps1`：往窗口里发快捷键，例：`-Keys "^=" -Repeat 2`（即 Ctrl+= 两次，验证即时字号缩放）。
 - `tools/fakemd.js`：假 pi，吐一段 markdown（标题/表格/列表/代码块/emoji）验证渲染；
   `PIGUI_PI_CMD="node tools/fakemd.js" PIGUI_FAKE_TEXT=$'...' ./pigui.exe` 可自定义文本。
+- `tools/setclip.c`（编成 `setclip.exe`）：往剪贴板放图片 / 文件（`CF_HDROP`）/ 文字，`img|files|text`，
+  第二个参数是“持有几秒”，用来自动测 Ctrl+V 粘贴附件。
+- **`SendKeys` 在这种环境送不进 SDL 窗口**（实测一条按键都收不到），所以键盘相关的回归用
+  `PIGUI_KEY="ctrl+v,enter,ctrl+="`：从窗口这层调 `widget_on_keydown`，走的还是真实链路。
+  配套 `PIGUI_KEYDEBUG=1`（打每个按键与 AWTK 读到的剪贴板文本）、`PIGUI_LAYOUT_DEBUG=1`（打按钮排怎么拆）。
 - `tools/ptest.c`：单独验证 `CreateProcessW` + 匿名管道启动子进程（排查启动失败时用）。
 
 ## 踩过的坑（改代码前先看）
+
+- **文字“溢出”不是布局错，是没开省略号**：XML 控件上写 `with_ellipses="true"` **没人认**（那是样式里的名字），
+  控件属性叫 `ellipses="true"`（`WIDGET_PROP_ELLIPSES`）。`widget_draw_icon_text`（按钮）和
+  `label_paint_text` 都是拿 `widget_get_prop_bool(widget, WIDGET_PROP_ELLIPSES, FALSE)` 的。
+  没开的话：文字照整条画，盖到旁边的按钮上（看上去就是“附件名从停止按钮后面接着出来”）。
+  现在 `lb_session/lb_usage/lb_state/lb_attach/lb_mode` 与 `model`/`thinking` 按钮都加了 `ellipses="true"`。
+- **Windows 剪贴板要让 SDL 编上 `UNICODE`**：SDL 2.0.x 的 `SDL_windowsclipboard.c` 里
+  `TEXT_FORMAT` 是 `#ifdef UNICODE ? CF_UNICODETEXT : CF_TEXT`，没定义就走 ANSI 码页，
+  粘中文进来就是一堆 U+FFFD（GBK 字节被当 UTF-8）。已在
+  `third_party/awtk/cmake/third_party_libs.cmake` 给自带的 SDL2 加 `-DUNICODE -D_UNICODE`
+  （官方 Windows 构建就是这么编的）。改了 SDL 的编译定义后记得重编 AWTK 并把新的
+  `SDL2.dll` 拷到 `build_ft/`（`cmake --build build_ft` 的 POST_BUILD 拷，但没重新链接 exe 时不会跑）。
+- **底下那排按钮（模型/思考/附件/清除/附件名）窄窗口 + 大缩放会钻到停止/发送底下**
+  （1280 宽 + 1.4 倍就撞上，2.0 倍连模型+思考都塞不下一排）。`relayout_window()` 现在算得出
+  须几排：模型/思考到自己那一排（再塞不下就一排变两排），附件那排和停止/发送同排，
+  composer 按排数加高（输入框高度不变）；实在塞不下就按“附件名 → 清除按钮 → 附件按钮”顺序隐身
+  （Ctrl+V 还能用）。看排数：`PIGUI_LAYOUT_DEBUG=1`。
+- **MSYS/MinGW 下的 `argv` 里的中文不是 UTF-8**（启动时按 ANSI 码页解的），`MultiByteToWideChar(CP_UTF8, ...)`
+  直接失败。pigui 自己用 `argv_utf8()`（`CommandLineToArgvW`），`tools/setclip.c` 也一样要重拿一遍
+  —— 不然测试工具看着“成功”，实际上剪贴板里是垃圾，白排查半天 SDL。
 
 - **别给自己写解析器**：以前自研的 `md_parse` 会把段内换行拼掉、表格当普通段落，列表和表格看着就是“内容全乱”。
   换 md4c 后要把旧的 `md_parse` 删干净 —— 它和 md4c 的 `md_parse(text, size, parser, ud)` **同名冲突**

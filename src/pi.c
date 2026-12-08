@@ -4,6 +4,7 @@
  */
 #include "pi.h"
 #include "util.h"
+#include "tkc/log.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -458,6 +459,21 @@ char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
   text = cJSON_PrintUnformatted(command);
   cJSON_Delete(command);
   if (text == NULL) return NULL;
+
+  /* 开发用：发出去的命令打出来（附件有没有把路径递到 pi 就靠这个看），截断到 500 字 */
+  {
+    char brief[512];
+    int32_t i;
+    for (i = 0; i < (int32_t)sizeof(brief) - 4 && text[i] != '\0'; i++) brief[i] = text[i];
+    brief[i] = '\0';
+    if (text[i] != '\0') {
+      brief[i++] = '.';
+      brief[i++] = '.';
+      brief[i++] = '.';
+      brief[i] = '\0';
+    }
+    log_debug("piGui: 发 → %s\n", brief);
+  }
 
   len = strlen(text);
 #ifdef _WIN32

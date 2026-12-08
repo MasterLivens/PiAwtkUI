@@ -4,6 +4,7 @@
  */
 #include "app.h"
 #include "chat.h"
+#include "clip.h"
 #include "coloremoji.h"
 #include "fonts.h"
 #include "model.h"
@@ -53,6 +54,8 @@ static void update_header(void);
 static widget_t* s_btnClip = NULL;
 static widget_t* s_btnClipX = NULL;
 static widget_t* s_lbAttach = NULL;
+static bool_t s_comp_two_row = FALSE; /* 底下那排按钮挤不下就拆排（见 relayout_window） */
+static int32_t s_comp_lines_a = 1;    /* 模型/思考占几排 */
 
 static void scale_zoom(float delta);
 static void scale_apply_now(void);
@@ -2219,7 +2222,7 @@ static void update_attach_ui(void) {
         sb_append(&s, a.attach[i].path == NULL ? "?" : dir_basename(a.attach[i].path));
       }
       if (a.n_attach > 3) sb_append(&s, " …");
-      sb_append(&s, "（图片直接发，其他文件发路径）");
+      sb_append(&s, "（只把路径交给 pi，pi 自己用工具读）");
       widget_set_text_utf8(s_lbAttach, sb_str(&s));
       sb_free(&s);
       widget_set_visible(s_lbAttach, TRUE);
@@ -2249,49 +2252,131 @@ static void attach_add(const char* path) {
     add_system_item("附件最多 8 个");
     return;
   }
-  if (ext_is_image(path)) {
-    int32_t sz = 0;
-    char* data = file_read_all(path, &sz);
-    if (data == NULL) {
-      add_system_item_f("读不到图片：%s", path);
-      return;
-    }
-    TKMEM_FREE(data);
-    if (sz > 5 * 1024 * 1024) {
-      add_system_item("图片超过 5MB，未添加");
-      return;
-    }
-  }
+  /* 附件一律只传路径，所以这里不读文件内容（以前图片要先读一遍判断大小，白读几 MB） */
   a.attach[a.n_attach].path = xstrdup(path);
   a.attach[a.n_attach].is_image = ext_is_image(path);
   a.n_attach++;
   update_attach_ui();
 }
 
-static ret_t on_btn_clip(void* ctx, event_t* e) {
-  file_chooser_t* chooser = file_chooser_create();
-  (void)ctx;
-  (void)e;
-  if (chooser == NULL) return RET_OK;
-  if (a.last_dir != NULL) file_chooser_set_init_dir(chooser, a.last_dir);
-  if (file_chooser_choose_file_for_open(chooser) == RET_OK) {
-    const char* f = file_chooser_get_filename(chooser);
-    const char* d = file_chooser_get_dir(chooser);
-    if (f != NULL && *f != '\0') {
-      if (strchr(f, '/') != NULL || strchr(f, '\\') != NULL) {
-        attach_add(f);
-      } else if (d != NULL && *d != '\0') {
-        char* full = path_join(d, f);
-        if (full != NULL) {
-          attach_add(full);
-          TKMEM_FREE(full);
-        }
-      } else {
-        attach_add(f);
-      }
+/* 把一组路径（clip_paste / clip_pick 返回的）参加附件并释放 */
+static void add_attachments(char** paths, int32_t n) {
+  int32_t i;
+  for (i = 0; i < n; i++) {
+    if (paths != NULL && paths[i] != NULL) attach_add(paths[i]);
+  }
+  for (i = 0; i < n; i++) {
+    if (paths != NULL) TKMEM_FREE(paths[i]);
+  }
+  TKMEM_FREE(paths);
+}
+
+/* Ctrl+V：剪贴板里是文件（资源管理器复制）或图片（截图，只在内存里）
+   就当附件；后者会被存成临时 PNG 再传路径 */
+static void paste_as_attachment(void) {
+  char** paths = NULL;
+  int32_t n = clip_paste(&paths);
+  if (n <= 0) return;
+  add_attachments(paths, n);
+  log_debug("piGui: 粘贴了 %d 个附件\n", n);
+}
+
+/* 开发用：PIGUI_PASTE=1 三秒后模拟一次“粘贴附件” */
+static ret_t paste_test_timer(const timer_info_t* timer) {
+  log_debug("piGui: 测试：模拟粘贴附件\n");
+  paste_as_attachment();
+  (void)timer;
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_KEY="ctrl+v,ctrl+=" 发合成按键。
+   SendKeys 在这种环境送不进 SDL 窗口，所以从窗口这一层调 widget_on_keydown，
+   走的是真实链路：窗口 before_children → 焦点控件 before_children → 控件自己。 */
+static char s_key_seq[256];
+static int32_t s_key_pos = 0;
+
+static int32_t key_code_of(const char* s) {
+  if (s == NULL || *s == '\0') return 0;
+  if (tk_str_eq(s, "enter") || tk_str_eq(s, "return")) return TK_KEY_RETURN;
+  if (tk_str_eq(s, "esc") || tk_str_eq(s, "escape")) return TK_KEY_ESCAPE;
+  if (tk_str_eq(s, "tab")) return TK_KEY_TAB;
+  if (tk_str_eq(s, "space")) return TK_KEY_SPACE;
+  if (s[1] == '\0') {
+    char c = s[0];
+    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return (int32_t)c;
+  }
+  return 0;
+}
+
+static ret_t key_seq_timer(const timer_info_t* timer) {
+  char tok[48];
+  char* parts[4];
+  int32_t npart = 0, i = 0;
+  bool_t more;
+  const char* p = s_key_seq + s_key_pos;
+  key_event_t evt;
+  (void)timer;
+
+  log_debug("piGui: 按键序列 tick 位置=%d\n", s_key_pos);
+  while (*p != '\0' && *p == ',') p++;
+  s_key_pos = (int32_t)(p - s_key_seq);
+  if (*p == '\0') return RET_REMOVE;
+
+  while (*p != '\0' && *p != ',' && i < (int32_t)sizeof(tok) - 1) tok[i++] = *p++;
+  tok[i] = '\0';
+  s_key_pos = (int32_t)(p - s_key_seq);
+
+  parts[npart++] = tok;
+  for (i = 0; tok[i] != '\0' && npart < 4; i++) {
+    if (tok[i] == '+') {
+      tok[i] = '\0';
+      parts[npart++] = tok + i + 1;
     }
   }
-  file_chooser_destroy(chooser);
+
+  /* 后面还有没有键：决定这次发完是继续还是收工（要在发之前判断，
+     否则最后一个键会被当成“序列已结束”而漏发） */
+  more = s_key_seq[s_key_pos] != '\0';
+  key_event_init(&evt, EVT_KEY_DOWN, a.win, 0);
+  evt.key = (uint32_t)key_code_of(parts[npart - 1]);
+  if (evt.key == 0) {
+    log_debug("piGui: 测试：不认的按键 %s\n", tok);
+    return more ? RET_REPEAT : RET_REMOVE;
+  }
+  for (i = 0; i + 1 < npart; i++) {
+    if (tk_str_icmp(parts[i], "ctrl") == 0) {
+      evt.ctrl = TRUE;
+      evt.lctrl = TRUE;
+    } else if (tk_str_icmp(parts[i], "alt") == 0) {
+      evt.alt = TRUE;
+      evt.lalt = TRUE;
+    } else if (tk_str_icmp(parts[i], "shift") == 0) {
+      evt.shift = TRUE;
+      evt.lshift = TRUE;
+    }
+  }
+  log_debug("piGui: 测试：按键 %s code=%u ctrl=%d\n", tok, evt.key, evt.ctrl);
+  widget_on_keydown(a.win, &evt);
+  return more ? RET_REPEAT : RET_REMOVE;
+}
+
+static ret_t on_btn_clip(void* ctx, event_t* e) {
+  char** paths = NULL;
+  int32_t n;
+  (void)ctx;
+  (void)e;
+  /* 用系统自带的文件框（可多选）：AWTK 自带的 file_chooser 在 MinGW 下不可靠 */
+  n = clip_pick(a.last_dir, &paths);
+  if (n <= 0) return RET_OK;
+  add_attachments(paths, n);
+  if (a.attach[0].path != NULL) {
+    char* dir = path_parent(a.attach[0].path);
+    if (dir != NULL) {
+      TKMEM_FREE(a.last_dir);
+      a.last_dir = dir;
+    }
+  }
   return RET_OK;
 }
 
@@ -2313,10 +2398,8 @@ static ret_t on_drop_file(void* ctx, event_t* e) {
 
 static void send_current_text(const char* text) {
   cJSON* cmd;
-  cJSON* images = NULL;
   sb_t msg;
   int32_t i;
-  int32_t n_files = 0;
   if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
   if (!pi_is_alive(a.pi)) {
     add_system_item("pi 未运行，无法发送");
@@ -2324,60 +2407,25 @@ static void send_current_text(const char* text) {
   }
   cmd = cJSON_CreateObject();
   if (cmd == NULL) return;
-  images = cJSON_CreateArray();
   sb_init(&msg);
   if (text != NULL) sb_append(&msg, text);
 
-  for (i = 0; i < a.n_attach; i++) {
-    const char* path = a.attach[i].path;
-    const char* mime = a.attach[i].is_image ? mime_from_ext(path) : NULL;
-    if (path == NULL) continue;
-    if (mime != NULL) {
-      int32_t sz = 0;
-      char* data = file_read_all(path, &sz);
-      if (data == NULL) {
-        add_system_item_f("读不到附件：%s", path);
-        continue;
-      }
-      {
-        char* b64 = base64_encode(data, sz);
-        TKMEM_FREE(data);
-        if (b64 == NULL) continue;
-        {
-          cJSON* o = cJSON_CreateObject();
-          if (o != NULL) {
-            cJSON_AddStringToObject(o, "type", "image");
-            cJSON_AddStringToObject(o, "data", b64);
-            cJSON_AddStringToObject(o, "mimeType", mime);
-            cJSON_AddItemToArray(images, o);
-          }
-          TKMEM_FREE(b64);
-        }
-      }
-    } else {
-      n_files++;
-    }
-  }
-
-  if (n_files > 0) {
+  if (a.n_attach > 0) {
+    /* 附件一律只把路径交给 pi（图片也一样，pi 自己用 read 工具读）：
+       以前图片要 base64 塞进 images，几 MB 进内存、还卡在 5MB 上限，而传路径什么文件都能发 */
     sb_append(&msg, msg.len == 0 ? "" : "\n\n");
-    sb_append(&msg, "附件文件（请用工具读取）：");
+    sb_append(&msg, "附件（请用工具读这些文件）：");
     for (i = 0; i < a.n_attach; i++) {
       const char* path = a.attach[i].path;
-      if (path == NULL || a.attach[i].is_image) continue;
+      if (path == NULL) continue;
       sb_appendf(&msg, "\n- %s", path);
     }
   }
-  if (msg.len == 0) sb_append(&msg, "（见附件）");
+  if (msg.len == 0) sb_append(&msg, "（空消息）");
 
   /* 上一轮还没结束：不打断，走 follow_up 排队（pi 在当前轮结束后自动开始这一轮） */
   cJSON_AddStringToObject(cmd, "type", a.streaming ? "follow_up" : "prompt");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
-  if (cJSON_GetArraySize(images) > 0) {
-    cJSON_AddItemToObject(cmd, "images", images);
-  } else {
-    cJSON_Delete(images);
-  }
   {
     char* id = pi_send(a.pi, cmd, a.streaming ? "followup" : "prompt");
     if (id == NULL) add_system_item("发送失败");
@@ -2415,6 +2463,9 @@ static ret_t on_input_key(void* ctx, event_t* e) {
   key_event_t* evt = key_event_cast(e);
   (void)ctx;
   if (evt == NULL) return RET_OK;
+  if (env_get_bool("PIGUI_KEYDEBUG"))
+    log_debug("piGui: 按键(输入框) key=%d ctrl=%d shift=%d alt=%d\n", evt->key, evt->ctrl,
+              evt->shift, evt->alt);
 
   if (evt->key == TK_KEY_RETURN) {
     if (evt->shift) return RET_OK; /* 插入换行 */
@@ -2430,6 +2481,18 @@ static ret_t on_input_key(void* ctx, event_t* e) {
   if (evt->key == TK_KEY_ESCAPE) {
     if (a.streaming) stop_run();
     return RET_STOP;
+  }
+  if (evt->key == TK_KEY_v && evt->ctrl && !evt->shift && !evt->alt) {
+    /* 剪贴板里是文件或图片 → 当附件；否则当普通文字粘贴（让输入框自己贴） */
+    if (clip_has_attachment()) {
+      paste_as_attachment();
+      return RET_STOP;
+    }
+    if (env_get_bool("PIGUI_KEYDEBUG")) {
+      const char* t = clip_board_get_text();
+      log_debug("piGui: 剪贴板文本（AWTK 读到）=%s\n", t == NULL ? "(null)" : t);
+    }
+    return RET_OK;
   }
   return RET_OK;
 }
@@ -2550,7 +2613,11 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
 static ret_t on_key_shortcut(void* ctx, event_t* e) {
   key_event_t* evt = key_event_cast(e);
   (void)ctx;
-  if (evt == NULL || !evt->ctrl) return RET_OK;
+  if (evt == NULL) return RET_OK;
+  if (env_get_bool("PIGUI_KEYDEBUG"))
+    log_debug("piGui: 按键(窗口) key=%d ctrl=%d shift=%d alt=%d\n", evt->key, evt->ctrl, evt->shift,
+              evt->alt);
+  if (!evt->ctrl) return RET_OK;
   switch (evt->key) {
     case TK_KEY_n:
       new_chat();
@@ -2747,6 +2814,7 @@ static void relayout_window(void) {
   int32_t cx;
   int32_t cw;
   int32_t comp_w;
+  int32_t comp_h;
   int32_t comp_y;
   int32_t row_y;
   int32_t in_w;
@@ -2806,13 +2874,36 @@ static void relayout_window(void) {
                        tk_max(60, cw - SC(236) - PAD_X - state_w - 12 - usage_w - 12), HEADER_H);
 
   comp_w = tk_max(320, cw - 2 * PAD_X);
-  comp_y = tk_max(HEADER_H + 80, wh - PAD_X - COMPOSER_H);
-  if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, COMPOSER_H);
   in_w = comp_w - 2 * SC(12);
-  row_y = COMPOSER_H - SC(46);
+
+  /* 底下那一排（模型/思考/附件/清除/附件名）在窗口窄或缩放大的时候会钻到“停止/发送”
+     底下（1280 宽 + 1.4 倍缩放就撞上了，2.0 倍连模型+思考都塞不下一排）。
+     塞不下就拆排：模型/思考搬到上头自己的排（这一排再塞不下就换行），
+     附件那一排和停止/发送同排；composer 按排数加高，输入框高度不变。 */
+  {
+    int32_t btn_w0 = SC(76);
+    int32_t limit0 = comp_w - SC(12) - btn_w0 - (SC(8) + btn_w0) - SC(22);
+    int32_t think_w0 = tk_max(SC(70), tk_min(SC(120), in_w / 8));
+    int32_t model_w0 = tk_min(SC(300), in_w / 3);
+    int32_t need = model_w0 + SC(8) + think_w0 + SC(8) + SC(64) + SC(6) + SC(64);
+    bool_t two = (SC(12) + need > limit0) ? TRUE : FALSE;
+    int32_t lines = 1;
+    if (two && model_w0 + SC(8) + think_w0 > in_w) lines = 2;
+    if (two != s_comp_two_row && env_get_bool("PIGUI_LAYOUT_DEBUG"))
+      log_debug("piGui: 排版：按钮排%s（一排可用 %d 需要 %d 模型思考占 %d 排 缩放=%.2f）\n",
+                two ? "拆成多排" : "一排放得下", (int)(limit0 - SC(12)), (int)need, lines,
+                app_scale());
+    s_comp_two_row = two;
+    s_comp_lines_a = lines;
+  }
+  comp_h = s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H;
+  comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
+  if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, comp_h);
+  row_y = comp_h - SC(46);
   if (a.input != NULL)
     widget_move_resize(a.input, SC(12), SC(8), in_w,
-                       tk_max(SC(40), COMPOSER_H - SC(8) - SC(46) - SC(6)));
+                       tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) -
+                                                  (s_comp_two_row ? s_comp_lines_a * SC(38) : 0)));
   btn_w = SC(76);
   btn_h = SC(38);
   send_x = comp_w - SC(12) - btn_w;
@@ -2820,25 +2911,63 @@ static void relayout_window(void) {
   if (a.btn_send != NULL) widget_move_resize(a.btn_send, send_x, row_y, btn_w, btn_h);
   if (s_btnStop != NULL) widget_move_resize(s_btnStop, stop_x, row_y, btn_w, btn_h);
 
-  model_w = tk_min(SC(300), in_w / 3);
-  if (a.cb_model != NULL) widget_move_resize(a.cb_model, SC(12), row_y + SC(4), model_w, SC(32));
   {
-    int32_t think_x = SC(12) + model_w + SC(8);
+    /* a_*：模型/思考那一排；b_*：和停止/发送同排的附件那一排 */
+    int32_t b_limit = stop_x - SC(22);
+    int32_t a_limit = s_comp_two_row ? (comp_w - SC(12)) : b_limit;
+    int32_t chip_y = s_comp_two_row ? (row_y - s_comp_lines_a * SC(38)) : (row_y + SC(4));
     int32_t think_w = tk_max(SC(70), tk_min(SC(120), in_w / 8));
-    int32_t clip_x = think_x + think_w + SC(8);
     int32_t clip_w = SC(64);
-    int32_t clipx_x = clip_x + clip_w + SC(6);
     int32_t clipx_w = SC(64);
-    int32_t att_x = clipx_x + clipx_w + SC(10);
-    int32_t att_w = stop_x - SC(12) - att_x;
-    int32_t mode_x = att_x;
-    int32_t mode_w = stop_x - SC(12) - mode_x;
+    int32_t think_x, think_y, clip_x, clipx_x, att_x, att_w, mode_x, mode_w;
+    int32_t show_clear = TRUE;
+
+    model_w = tk_min(SC(300), in_w / 3);
+    if (model_w > a_limit - SC(12)) model_w = a_limit - SC(12);
+    if (model_w < SC(60)) model_w = SC(60);
+    if (s_comp_lines_a == 2) {
+      /* 模型一排、思考一排 */
+      think_x = SC(12);
+      think_y = chip_y + SC(38);
+      think_w = tk_min(think_w, a_limit - think_x);
+    } else {
+      think_x = SC(12) + model_w + SC(8);
+      think_y = chip_y;
+      think_w = tk_min(think_w, a_limit - think_x);
+    }
+
+    clip_x = s_comp_two_row ? SC(12) : (think_x + think_w + SC(8));
+    clipx_x = clip_x + clip_w + SC(6);
+    if (clipx_x + clipx_w > b_limit) {
+      clip_w = SC(48);
+      clipx_w = SC(48);
+      clipx_x = clip_x + clip_w + SC(6);
+    }
+    if (clipx_x + clipx_w > b_limit) show_clear = FALSE; /* 窄到两个按钮塞不下：只留“附件” */
+    att_x = clipx_x + clipx_w + SC(10);
+    att_w = b_limit - att_x;
+    mode_x = att_x;
+    mode_w = b_limit - mode_x;
+
+    if (a.cb_model != NULL) widget_move_resize(a.cb_model, SC(12), chip_y, model_w, SC(32));
     if (a.cb_thinking != NULL)
-      widget_move_resize(a.cb_thinking, think_x, row_y + SC(4), think_w, SC(32));
-    if (s_btnClip != NULL)
-      widget_move_resize(s_btnClip, clip_x, row_y + SC(4), clip_w, SC(32));
-    if (s_btnClipX != NULL)
-      widget_move_resize(s_btnClipX, clipx_x, row_y + SC(4), clipx_w, SC(32));
+      widget_move_resize(a.cb_thinking, think_x, think_y, think_w, SC(32));
+    if (s_btnClip != NULL) {
+      if (clip_x + clip_w > b_limit) {
+        widget_set_visible(s_btnClip, FALSE);
+      } else {
+        widget_move_resize(s_btnClip, clip_x, row_y + SC(4), clip_w, SC(32));
+        widget_set_visible(s_btnClip, TRUE);
+      }
+    }
+    if (s_btnClipX != NULL) {
+      if (!show_clear || clipx_x + clipx_w > b_limit || a.n_attach == 0) {
+        widget_set_visible(s_btnClipX, FALSE);
+      } else {
+        widget_move_resize(s_btnClipX, clipx_x, row_y + SC(4), clipx_w, SC(32));
+        widget_set_visible(s_btnClipX, TRUE);
+      }
+    }
     if (s_lbAttach != NULL) {
       if (a.n_attach == 0 || att_w < SC(60)) {
         widget_set_visible(s_lbAttach, FALSE);
@@ -3422,6 +3551,7 @@ ret_t app_open(int argc, char* argv[]) {
   (void)argv;
   memset(&a, 0, sizeof(a));
   mem_probe("tk_init 之后");
+  clip_clean_temp(7); /* 粘贴图片用的临时目录，超过 7 天的自动清 */
   scale_init();
   /* 先检测内置字体缺不缺字形，缺就从系统字体目录注册一个覆盖更全的（名字 sys），
    * 这一步必须在生成主题前，样式里的 font_name 才能改指到它 */
@@ -3562,6 +3692,18 @@ ret_t app_open(int argc, char* argv[]) {
       TKMEM_FREE(ms);
       s_pending_send2 = s; /* 本函数接管 */
       widget_add_timer(a.win, send2_timer, d < 200 ? 200 : d);
+    }
+  }
+  {
+    if (env_get_bool("PIGUI_PASTE")) widget_add_timer(a.win, paste_test_timer, 3000);
+  }
+  {
+    char* s = env_get("PIGUI_KEY");
+    if (s != NULL) {
+      tk_strncpy(s_key_seq, s, sizeof(s_key_seq) - 1);
+      TKMEM_FREE(s);
+      log_debug("piGui: 测试钩子 按键序列=%s\n", s_key_seq);
+      widget_add_timer(a.win, key_seq_timer, 3000);
     }
   }
   {

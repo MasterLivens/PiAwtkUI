@@ -6,3 +6,5 @@ res/assets/pis*/
 tools/ptest.exe
 third_party/freetype/
 ce_dump_*.bmp
+
+tools/*.exe

@@ -78,6 +78,7 @@ add_executable(pigui
   src/chat.c
   src/sessions.c
   src/util.c
+  src/clip.c
   src/fonts.c
   src/style_scale.c
   src/coloremoji.c
@@ -94,7 +95,9 @@ if(PIGUI_DEMO)
 endif()
 
 if(WIN32)
-  target_link_libraries(pigui PRIVATE awtk ws2_32 ole32 shell32 "${FREETYPE_BUILD}/libfreetype.a")
+  # comdlg32：附件按钮的文件框（GetOpenFileNameW 多选）；user32/gdi32：剪贴板图片（Ctrl+V 截图存 PNG）
+  target_link_libraries(pigui PRIVATE awtk ws2_32 ole32 shell32 comdlg32 user32 gdi32
+    "${FREETYPE_BUILD}/libfreetype.a")
 else()
   target_link_libraries(pigui PRIVATE awtk pthread "${FREETYPE_BUILD}/libfreetype.a")
 endif()

@@ -25,9 +25,9 @@
   <view name="content" x="356" y="0" w="-356" h="100%" style="content">
     <view name="header" x="0" y="0" w="100%" h="52" style="header">
       <label name="lb_project" x="18" y="0" w="200" h="52" style="brand" text="未打开会话"/>
-      <label name="lb_session" x="236" y="0" w="300" h="52" style="t_dim" text="" with_ellipses="true"/>
-      <label name="lb_usage" x="620" y="0" w="300" h="52" style="status" text="" with_ellipses="true"/>
-      <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· 未连接" with_ellipses="true"/>
+      <label name="lb_session" x="236" y="0" w="300" h="52" style="t_dim" text="" ellipses="true"/>
+      <label name="lb_usage" x="620" y="0" w="300" h="52" style="status" text="" ellipses="true"/>
+      <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· 未连接" ellipses="true"/>
     </view>
 
     <scroll_view name="chat" x="0" y="52" w="100%" h="-240">
@@ -39,14 +39,16 @@
     <view name="composer" x="24" y="620" w="-48" h="132" style="composer">
       <mledit name="input" x="12" y="8" w="-24" h="70" style="default" focus="true"
               place_holder="输入消息  ·  Enter 发送  ·  Shift+Enter 换行" open_im_when_focused="false"/>
-      <button name="model" x="12" y="90" w="290" h="32" style="chip" text="模型" focusable="false"/>
-      <button name="thinking" x="310" y="90" w="112" h="32" style="chip" text="思考" focusable="false"/>
+      <button name="model" x="12" y="90" w="290" h="32" style="chip" text="模型" focusable="false"
+              ellipses="true"/>
+      <button name="thinking" x="310" y="90" w="112" h="32" style="chip" text="思考" focusable="false"
+               ellipses="true"/>
       <button name="btn_clip" x="430" y="90" w="64" h="32" style="chip" text="附件" focusable="false"/>
       <button name="btn_clip_x" x="500" y="90" w="64" h="32" style="chip" text="清除" focusable="false"
               visible="false"/>
       <label name="lb_attach" x="574" y="94" w="200" h="26" style="t_meta" text="" visible="false"
-             with_ellipses="true"/>
-      <label name="lb_mode" x="436" y="94" w="120" h="26" style="t_meta" text="空闲"/>
+             ellipses="true"/>
+      <label name="lb_mode" x="436" y="94" w="120" h="26" style="t_meta" text="空闲" ellipses="true"/>
       <button name="btn_stop" x="620" y="88" w="76" h="38" style="stop" text="停止" focusable="false"/>
       <button name="btn_send" x="704" y="88" w="76" h="38" style="send" text="发送" focusable="false"/>
     </view>
