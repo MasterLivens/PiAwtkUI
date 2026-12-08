@@ -255,6 +255,12 @@ typedef struct _md_state {
   widget_t* meas[RUN_N]; /* 量宽度用的隐藏 label，一种样式一个 */
 } md_state_t;
 
+static int32_t s_piece_debug = -1;
+static bool_t piece_debug_on(void) {
+  if (s_piece_debug < 0) s_piece_debug = env_get("PIGUI_PIECE_DEBUG") != NULL ? 1 : 0;
+  return s_piece_debug == 1;
+}
+
 static const char* md_code_style(void) {
   return env_get("PIGUI_CODE_FONT_DEFAULT") != NULL ? "t_code_default" : "t_code";
 }
@@ -412,27 +418,44 @@ static void md_line_flush(md_state_t* st, const char* base, int32_t x, int32_t m
   int32_t px = x;
   int32_t lh = 0;
   int32_t i = 0;
-  for (i = 0; i < np; i++) {
+  while (i < np) {
     const md_run_t* r = st->run + pc[i].run;
-    char* txt = (char*)TKMEM_ALLOC((size_t)pc[i].len + 1);
+    int32_t j = i;
     int32_t w = pc[i].w;
-    if (txt == NULL) continue;
-    memcpy(txt, sb_str(&r->s) + pc[i].off, (size_t)pc[i].len);
-    txt[pc[i].len] = '\0';
-    {
-      widget_t* lb = add_label(st->row, md_run_style(base, r->style), txt);
+    int32_t len = 0;
+    char* txt = NULL;
+    widget_t* lb = NULL;
+    int32_t ml = 0;
+    int32_t mr = 0;
+    int32_t avail = 0;
+    int32_t h = 0;
+    /* 相邻、同一样式的分段并成一个 label：中文一个字是一个分段，
+     * 不然一行中文要几百个 label（慢，也容易被宽度边界卡住）。 */
+    while (j + 1 < np && pc[j + 1].run == pc[i].run &&
+           pc[j + 1].off == pc[j].off + pc[j].len) {
+      j++;
+      w += pc[j].w;
+    }
+    len = pc[j].off + pc[j].len - pc[i].off;
+    txt = (char*)TKMEM_ALLOC((size_t)len + 1);
+    if (txt != NULL) {
+      memcpy(txt, sb_str(&r->s) + pc[i].off, (size_t)len);
+      txt[len] = '\0';
+      lb = add_label(st->row, md_run_style(base, r->style), txt);
       if (lb != NULL) {
-        int32_t ml = 0;
-        int32_t mr = 0;
-        int32_t h;
         md_label_margins(lb, &ml, &mr);
-        h = label_layout(lb, px - ml, st->y, x + maxw - px);
+        /* 剩余宽度放不下也要给够：label 的可用宽度小于它第一个字符的宽度时，
+         * AWTK 的行解析器会原地打转（已在上游修），所以这里按整段宽度兜底。 */
+        avail = x + maxw - px;
+        if (avail < w + ml + mr + 4) avail = w + ml + mr + 4;
+        h = label_layout(lb, px - ml, st->y, avail);
         if (h > lh) lh = h;
         if (st->out_body != NULL && *st->out_body == NULL) *st->out_body = lb;
       }
+      TKMEM_FREE(txt);
     }
-    TKMEM_FREE(txt);
     px += w;
+    i = j + 1;
   }
   if (lh > 0) st->y += lh;
 }

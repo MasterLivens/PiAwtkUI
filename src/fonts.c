@@ -963,6 +963,7 @@ static ret_t fb_destroy_glyph(void* g) {
 typedef struct _fb_run {
   uint32_t str_off;
   uint32_t str_len;
+  uint32_t nglyphs;
   int32_t member; /* -1 = 链上没人能画这几个字 */
   glyphs_t g;     /* 成员字体给的字模（整形后的） */
 } fb_run_t;
@@ -973,6 +974,9 @@ typedef struct _fb_run {
  * （这样 HarfBuzz 照常工作，代理对的 emoji 也能正确出字模），最后把各段结
  * 果拼到一起（坐标累加、字符/字模映射表重算、位图拷一份统一释放）。
  */
+static int32_t s_glyph_warn = 0;
+static int32_t s_glyph_check = 0;
+
 static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uint32_t len,
                             font_size_t font_size, font_raster_params_t* params) {
   fb_font_t* fb = (fb_font_t*)f;
@@ -987,6 +991,15 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   uint32_t k = 0;
 
   return_value_if_fail(f != NULL && glyphs != NULL && str != NULL && len > 0, RET_BAD_PARAMS);
+  /* glyphs_init 内部用的是 wcslen(str)，字符串里要夹了个 0，它会比 len 短；
+   * 我们后面按 len 写映射表就会写越界。这里先跟它对齐。 */
+  {
+    uint32_t z = 0;
+    for (; z < len && str[z] != 0; z++) {
+    }
+    if (z < len) len = z;
+  }
+  if (len == 0) return RET_BAD_PARAMS;
   if (params == NULL) {
     font_get_raster_params(f, &local);
     params = &local;
@@ -1037,8 +1050,10 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
       }
     }
     if (r->member >= 0) {
+      r->nglyphs = r->g.length;
       total += r->g.length;
     } else {
+      r->nglyphs = 0;
       total += fb_cp_count(str + r->str_off, r->str_len);
     }
   }
@@ -1131,6 +1146,90 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
     }
   }
   glyphs->length = gi;
+
+  /* 4) str_count 和映射表归一化。
+   * AWTK 的行解析器是按 str_count 走字符串下标的：Σ str_count 必须正好等于 str_length，
+   * 否则它会拿越界的下标去查 l2v_maps（只有 str_length 项）——直接崩。
+   * 实测确实有成员字体给出错的 str_count（比如 U+02F5 这种修饰字母给成 2），所以这里
+   * 按“每个字模占几个 UTF-16 单元”重算一遍，多余的截掉、少了的挂到最后一个字模上。 */
+  {
+    uint32_t sp = 0;
+    uint32_t sum = 0;
+    for (i = 0; i < gi; i++) {
+      glyph_t* g = glyphs->glyphs + i;
+      uint32_t sc = g->str_count;
+      /* str_count == 0 会让 AWTK 的行解析器原地不动（index += 0），一直realloc 行号数组，
+       * 内存从几百 MB 涨到几个 G 然后崩——实测就是这个（点开某个历史会话必现）。
+       * 只有“同一个字符的后续字模”（next_glyph 链上的）才允许 0，其余一律至少占 1 个单元。 */
+      if (sc == 0 && g->next_glyph == NULL) sc = 1;
+      sum += sc;
+      if (sp + sc > glyphs->str_length) {
+        sc = sp < glyphs->str_length ? glyphs->str_length - sp : 0;
+        g->str_count = (uint16_t)sc;
+      }
+      if (glyphs->v2l_maps != NULL) glyphs->v2l_maps[i] = (int32_t)sp;
+      if (glyphs->l2v_maps != NULL) {
+        uint32_t q = 0;
+        for (; q < sc; q++) glyphs->l2v_maps[sp + q] = (int32_t)i;
+      }
+      sp += sc;
+    }
+    if (sp < glyphs->str_length && gi > 0) {
+      uint32_t tail = glyphs->str_length - sp;
+      glyphs->glyphs[gi - 1].str_count = (uint16_t)(glyphs->glyphs[gi - 1].str_count + tail);
+      if (glyphs->l2v_maps != NULL) {
+        uint32_t q = 0;
+        for (; q < tail; q++) glyphs->l2v_maps[sp + q] = (int32_t)(gi - 1);
+      }
+      sum += tail;
+    } else if (sp > glyphs->str_length) {
+      glyphs->length = gi; /* 上面已经逐个夹过，这里不该再超 */
+    }
+  }
+
+  /* 4.5) 按 AWTK 行解析器的走法走一遍（PIGUI_GLYPH_CHECK=1）：
+   *      它按 l2v_maps[index] 取字模、按 str_count 前进；字模取不到（越界）或 str_count=0
+   *      都会让它原地打转，一路 realloc 行号数组直到内存爆掉。 */
+  if (s_glyph_check) {
+    uint32_t index = 0;
+    uint32_t guard = 0;
+    while (index < glyphs->str_length && guard <= glyphs->str_length + 4) {
+      int32_t ri = glyphs->l2v_maps != NULL ? glyphs->l2v_maps[index] : (int32_t)index;
+      const glyph_t* g = (ri >= 0 && (uint32_t)ri < glyphs->length) ? (glyphs->glyphs + ri) : NULL;
+      if (g == NULL) {
+        log_warn("piGui: 自检 l2v[%u]=%d 取不到字模（length=%d）\n", index, ri, (int32_t)glyphs->length);
+        break;
+      }
+      if (g->str_count == 0) {
+        log_warn("piGui: 自检 l2v[%u]=%d 的字模 str_count=0（行解析会卡死）\n", index, ri);
+        break;
+      }
+      index += g->str_count;
+      guard++;
+    }
+    if (guard > glyphs->str_length + 4) log_warn("piGui: 自检走不完 str=%d\n", (int32_t)glyphs->str_length);
+  }
+
+  /* 5) 只校验：归一化之后还不对就说明别处有问题 */
+  {
+    uint32_t sum = 0;
+    for (i = 0; i < gi; i++) sum += glyphs->glyphs[i].str_count;
+    if (sum != glyphs->str_length && s_glyph_warn < 12) {
+      sb_t d;
+      sb_init(&d);
+      for (i = 0; i < gi && i < 20; i++) {
+        sb_appendf(&d, " g%u:%04X/sc%u", i, glyphs->glyphs[i].chr, glyphs->glyphs[i].str_count);
+      }
+      for (k = 0; k < nr && k < 12; k++) {
+        sb_appendf(&d, " |r%u m%d off%u len%u ng%u", k, runs[k].member, runs[k].str_off,
+                   runs[k].str_len, runs[k].nglyphs);
+      }
+      s_glyph_warn++;
+      log_warn("piGui: 字模映射对不齐 glyph=%d str=%d sum(str_count)=%d nr=%d%s\n", (int32_t)gi,
+               (int32_t)glyphs->str_length, (int32_t)sum, nr, sb_str(&d));
+      sb_free(&d);
+    }
+  }
   TKMEM_FREE(runs);
   return RET_OK;
 }
@@ -1232,6 +1331,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
   int32_t text_total = cp_count(s_probe_text);
   int64_t t0 = now_ms();
   bool_t no_chain = env_get("PIGUI_NO_FALLBACK") != NULL;
+  s_glyph_check = env_get("PIGUI_GLYPH_CHECK") != NULL ? 1 : 0;
 
   if (g_installed) return &g_info;
   g_installed = TRUE;

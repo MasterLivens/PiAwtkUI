@@ -199,6 +199,22 @@ piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+271
 - 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）；
   `PIGUI_TOP=1` 会在 5s 后把聊天区滚到顶（验证自动加载更早消息）。
 
+## 排版踩过的坑（都是真崩过 / 真错位过的）
+
+- **点历史记录窗口就没了**（内存从 270MB 涨到几个 G 再崩）：AWTK `line_parser_next_impl`
+  在「可用宽度比本行第一个字符还窄」时一次都不前进，`line_size` 恒为 0，
+  外层 `line_parser_init` 的 `while (index < size)` 死循环，每轮还往行号数组 `realloc` 追加一个元素。
+  行内排版把笔迹推到接近右边缘时正好踩到（剩余宽度只剩 1~2px）。
+  上游修：解析器保证每行至少前进一个字符（AWTK `a217577`）；
+  本地也兜底：`md_line_flush` 里分段可用宽度不够时按整段实测宽度给足。
+- **字模映射对不齐**（例：`glyph=9 str=9 sum(str_count)=11 nr=6`）：回退链拼接各成员 `init_glyphs`
+  的结果时 `Σ glyph.str_count` 和 `glyphs->str_length` 会不一致（HarfBuzz 整形、代理对、彩色 emoji 都会改）。现在先把 `len` 按 `glyphs_init` 自己的算法截到第一个 `\0`，再把 `str_count` / `v2l_maps` / `l2v_maps` 归一化；`PIGUI_GLYPH_CHECK=1` 会按行解析器的走法自检（缺字 / 越界会打日志）。
+- **每个中文字之间白空一格**：label 的自适应宽度 = 文本宽 + 左右 margin（默认各 2）+ 1，
+  拿它当“这段文字占多宽”就多 5px；中文一个字一个分段就看着一字一散。
+  分段 advance 用 `w - margin_left - margin_right - 1`，放置时再补偿左边距（表格列宽同理）。
+- **一行中文要几百个 label**（慢）：相邻且同一样式的分段现在合并成一个 label。
+- 表格单元格**不做行内样式**：列对齐靠实测像素宽，换样式会让对齐估计不稳。
+
 ## 缺字形 / 乱码怎么处理
 
 AWTK 一个 `font_t` 只用一张 face，缺字形直接画成空白（现象就是“有些字不见了”）。
