@@ -420,7 +420,8 @@ bool_t chat_at_bottom(chat_view_t* cv) {
   widget_t* sv;
   if (cv == NULL || cv->scroll == NULL) return TRUE;
   sv = cv->scroll;
-  return (SCROLL_VIEW(sv)->yoffset + cv->total_h) <= (sv->h + 24) ? TRUE : FALSE;
+  /* AWTK 约定：scroll_view 的 yoffset 是“往下滚了多少”，范围 0..virtual_h-h（正数）。 */
+  return (SCROLL_VIEW(sv)->yoffset + sv->h) >= (cv->total_h - 24) ? TRUE : FALSE;
 }
 
 void chat_scroll_to_bottom(chat_view_t* cv) {
@@ -428,7 +429,7 @@ void chat_scroll_to_bottom(chat_view_t* cv) {
   if (cv == NULL || cv->scroll == NULL) return;
   sv = cv->scroll;
   if (cv->total_h > sv->h) {
-    scroll_view_set_offset(sv, 0, sv->h - cv->total_h);
+    scroll_view_set_offset(sv, 0, cv->total_h - sv->h);
   } else {
     scroll_view_set_offset(sv, 0, 0);
   }
