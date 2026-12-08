@@ -2098,6 +2098,15 @@ static void cache_layout_widgets(void) {
   s_lbJump = widget_lookup(a.win, "lb_jump", TRUE);
 }
 
+/* 滚动条是 XML 建的子控件，改变滚动区大小后它不会跟着走（会跑到左边把图标栏压住） */
+static void relayout_scroll_bar(widget_t* sv) {
+  widget_t* bar = NULL;
+  if (sv == NULL) return;
+  bar = widget_lookup(sv, "scroll_bar", FALSE);
+  if (bar == NULL) return;
+  widget_move_resize(bar, sv->w - bar->w, 0, bar->w, sv->h);
+}
+
 static void relayout_window(void) {
   int32_t ww = a.win == NULL ? 0 : a.win->w;
   int32_t wh = a.win == NULL ? 0 : a.win->h;
@@ -2140,8 +2149,10 @@ static void relayout_window(void) {
   if (s_wSidebar != NULL) widget_move_resize(s_wSidebar, RAIL_W, 0, side_w, wh);
   if (s_edFilter != NULL)
     widget_move_resize(s_edFilter, SC(14), SC(46), side_w - SC(28), SC(34));
-  if (a.sv_sessions != NULL)
-    widget_move_resize(a.sv_sessions, 0, SC(90), side_w, tk_max(SC(60), wh - SC(90) - SC(38)));
+  if (a.sv_sessions != NULL) {
+    widget_move_resize(a.sv_sessions, 0, SC(90), side_w, tk_max(SC(60), wh - SC(90) - SC(52)));
+    relayout_scroll_bar(a.sv_sessions);
+  }
   if (a.lb_side_foot != NULL)
     widget_move_resize(a.lb_side_foot, SC(16), wh - SC(30), tk_max(SC(60), side_w - SC(32)),
                        SC(24));
@@ -2213,8 +2224,10 @@ static void relayout_window(void) {
     }
   }
 
-  if (a.sv_chat != NULL)
+  if (a.sv_chat != NULL) {
     widget_move_resize(a.sv_chat, 0, HEADER_H, cw, tk_max(80, comp_y - HEADER_H - PAD_X));
+    relayout_scroll_bar(a.sv_chat);
+  }
   if (s_lbJump != NULL)
     widget_move_resize(s_lbJump, tk_max(0, cw - 174),
                        tk_max(HEADER_H + 8, comp_y - PAD_X - 44), 150, 30);
