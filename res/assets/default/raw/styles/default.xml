@@ -88,6 +88,58 @@
             text_align_v="top" line_gap="4"/>
   </style>
 
+  <!-- 行内样式：一段 markdown 里的 **粗体** / `代码` / 链接 / ~~删除~~ 各切一个 label，
+       所以每种样式都要有；引用块（t_dim）另配一套暗色版本。字号会被缩放主题等比放大。 -->
+  <style name="t_md_bold">
+    <normal text_color="#F1F1F1" font_name="default_bold" font_size="18" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
+  </style>
+
+  <style name="t_md_em">
+    <normal text_color="#C6D2E2" font_name="default" font_size="18" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
+  </style>
+
+  <style name="t_md_code">
+    <normal text_color="#E4C79B" font_name="mono" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
+  </style>
+
+  <style name="t_md_link">
+    <normal text_color="#6FB3F2" font_name="default" font_size="18" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
+  </style>
+
+  <style name="t_md_strike">
+    <normal text_color="#8B8B8B" font_name="default" font_size="18" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
+  </style>
+
+  <style name="t_dim_bold">
+    <normal text_color="#D2D2D2" font_name="default_bold" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_dim_em">
+    <normal text_color="#A6B4C6" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_dim_code">
+    <normal text_color="#D5BB93" font_name="mono" font_size="15" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_dim_link">
+    <normal text_color="#79A9DE" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
+  <style name="t_dim_strike">
+    <normal text_color="#7E7E7E" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="4"/>
+  </style>
+
   <!-- 保留样式名：字体回退已由运行时“回退链”逐字做（mono/default 都是链），
        所以这里直接指向链名即可。 -->
   <style name="t_code_cjk">
