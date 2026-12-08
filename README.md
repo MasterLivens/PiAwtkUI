@@ -20,26 +20,42 @@
 ## 构建
 
 依赖：CMake + Ninja + w64devkit（gcc）。AWTK 现在是**项目子模块** `third_party/awtk`。
+彩色 emoji 还需要一份**新版 FreeType**（AWTK 自带的单头版是 2.4.11，没有 COLR/CPAL 接口）。
 
 ```sh
 git submodule update --init --depth 1        # 拉 AWTK（https://github.com/MasterLivens/awtk）
 
-# AWTK 子模块的 CMake 原本写死了 stb、也没有排版开关，先打上我们的补丁（已存在就跳过）
-git -C third_party/awtk apply --check third_party/awtk-cmake-font-shaping.patch && \
-  git -C third_party/awtk apply third_party/awtk-cmake-font-shaping.patch
+# AWTK 子模块的本地补丁（CMake 开关 + 彩色字模绘制），已存在就跳过
+for p in awtk-cmake-font-shaping awtk-rgba-glyph; do
+  git -C third_party/awtk apply --check third_party/$p.patch && \
+    git -C third_party/awtk apply third_party/$p.patch
+done
 
-# 编 AWTK：用 FreeType + HarfBuzz（推荐；字体质量、TTC、 shaping 都比 stb 好）
+# 新版 FreeType：只要轮廓光栅 + COLRv0/CPAL，外部依赖全关，编成静态库
+git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git third_party/freetype
+cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
+  -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release \
+  -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON \
+  -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON -DSKIP_TESTS=ON -DSKIP_INSTALL=ON
+cmake --build third_party/freetype/build -j8          # → libfreetype.a
+
+# 编 AWTK：用 FreeType + HarfBuzz（推荐；字体质量、TTC、shaping 都比 stb 好）
+# 用 third_party/ft-shim 把 AWTK 自带的 2.4.11 换成上面那份（不改 AWTK 源码）
 cmake -S third_party/awtk -B third_party/awtk/build_ft -G Ninja \
   -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
   -DCMAKE_BUILD_TYPE=Release \
   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+  -DAWTK_FREETYPE_SHIM=$PWD/third_party/ft-shim \
+  -DAWTK_FREETYPE_INC=$PWD/third_party/freetype/include \
+  -DAWTK_FREETYPE_LIB=$PWD/third_party/freetype/build/libfreetype.a \
   -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
 cmake --build third_party/awtk/build_ft -j8
 
 # piGui
 cmake -S . -B build_ft -G Ninja -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release \
   -DAWTK_DIR=$PWD/third_party/awtk -DAWTK_BUILD=$PWD/third_party/awtk/build_ft \
-  -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz
+  -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+  -DFREETYPE_DIR=$PWD/third_party/freetype
 cmake --build build_ft
 ```
 
@@ -48,9 +64,26 @@ cmake --build build_ft
 - `AWTK_FONT_LOADER` / `AWTK_TEXT_SHAPING` 在编 AWTK 和编 piGui 时**必须一致**（piGui 会 include AWTK 的
   `cmake/awtk_compile_defs.cmake`，定义不一致结构体布局/可用接口就对不上）。
 - `-DDIRECTX=OFF`：新版自带的 SDL2 在 Ninja+MinGW 下会误判需要 DXSDK，关掉即可。
+- `third_party/ft-shim/freetype_single_header/freetype.h` 是转接头：AWTK 源码里那句
+  `#include "freetype_single_header/freetype.h"` 不动，靠 include 顺序指到新版 FreeType。
+  不设这三个 shim 变量就用 AWTK 自带的 2.4.11（能跑，但彩色 emoji 用不了）。
 - 也可以用老的 stb 版（`-DAWTK_FONT_LOADER=stb`，默认值），但逐字回退链用的是**新版 `font_t.init_glyphs`
   接口**（旧版叫 `create_glyphs`），所以必须用 `third_party/awtk` 这份 AWTK。
 - 构建会把 `awtk.dll`、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
+
+## 字体 / 彩色 emoji
+
+- 字体**运行时从系统读**（`C:/Windows/Fonts` 与 `%LOCALAPPDATA%/Microsoft/Windows/Fonts`），不打包微软字体。
+  正文链 `default`、代码链 `mono` 各挂多张 face，按 `cmap` 覆盖**逐码点**挑 face（`src/fonts.c`）。
+- 彩色 emoji：`res/assets/default/raw/fonts/twemoji.ttf`（Twemoji Mozilla，**COLRv0 + CPAL**，约 1.4MB）。
+  `src/coloremoji.c` 用 FreeType 枚举图层 → 逐层 8bit 光栅 → 按 CPAL 颜色 over 合成 → 预乘 RGBA 字模
+  （`GLYPH_FMT_RGBA`）；AWTK 那半边由 `awtk-rgba-glyph.patch` 在 vgcanvas 里按贴图绘制。按 (码点, 字号) 缓存。
+  它只接 emoji 码点，不会抢走 `✓ ★ ─ ①` 这类普通符号（黑白走微软雅黑/系统字体）。
+- Twemoji 图形版权 **CC-BY 4.0**（X Inc.），字体文件见 https://github.com/mozilla/twemoji-colr 。
+- 系统 `C:/Windows/Fonts/seguiemj.ttf` 的 COLRv1 是 Win11 26300 的早期草案，公开解析器读不出（CPAL/paint 偏移全是乱值），
+  新版 FreeType 也没有最终 COLRv1 paint 接口——所以不用它做彩色，只当黑白 emoji 兜底。
+- 相关环境变量：`PIGUI_NO_COLOR_EMOJI=1` 关掉彩色；`PIGUI_CE_DUMP=<目录>` 把合成出的位图存成 BMP 查问题；
+  `PIGUI_FONT_DEBUG=1` 打每码点覆盖与链里整形出的字模。
 
 ## 运行
 

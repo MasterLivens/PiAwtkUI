@@ -53,6 +53,21 @@ include("${AWTK_DIR}/cmake/awtk_compile_defs.cmake")
 
 set(JSON_SRC "${AWTK_DIR}/3rd/cjson/cJSON.c")
 
+# 彩色 emoji（src/coloremoji.c）要用新版 FreeType 的 COLRv0/CPAL 接口，
+# 所以项目现在硬依赖 third_party/freetype（2.13.3）。
+# 先单独编一份静态库：
+#   cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
+#     -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release \
+#     -DBUILD_SHARED_LIBS=OFF -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON \
+#     -DFT_DISABLE_PNG=ON -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON
+#   cmake --build third_party/freetype/build
+set(FREETYPE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/freetype" CACHE PATH "FreeType source root")
+set(FREETYPE_BUILD "${FREETYPE_DIR}/build" CACHE PATH "FreeType cmake build dir")
+if(NOT EXISTS "${FREETYPE_BUILD}/libfreetype.a")
+  message(FATAL_ERROR "libfreetype.a not found in ${FREETYPE_BUILD}. Build FreeType first:
+    cmake -S ${FREETYPE_DIR} -B ${FREETYPE_BUILD} -G Ninja -DBUILD_SHARED_LIBS=OFF")
+endif()
+
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
 
 add_executable(pigui
@@ -64,8 +79,10 @@ add_executable(pigui
   src/sessions.c
   src/util.c
   src/fonts.c
+  src/coloremoji.c
   "${JSON_SRC}")
-target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson")
+target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson"
+  "${FREETYPE_DIR}/include")
 awtk_apply_common_compile_definitions(pigui)
 
 if(PIGUI_DEMO)
@@ -73,9 +90,9 @@ if(PIGUI_DEMO)
 endif()
 
 if(WIN32)
-  target_link_libraries(pigui PRIVATE awtk ws2_32 ole32 shell32)
+  target_link_libraries(pigui PRIVATE awtk ws2_32 ole32 shell32 "${FREETYPE_BUILD}/libfreetype.a")
 else()
-  target_link_libraries(pigui PRIVATE awtk pthread)
+  target_link_libraries(pigui PRIVATE awtk pthread "${FREETYPE_BUILD}/libfreetype.a")
 endif()
 
 set(EXE_DIR $<TARGET_FILE_DIR:pigui>)

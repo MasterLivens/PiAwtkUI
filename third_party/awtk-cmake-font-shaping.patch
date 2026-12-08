@@ -48,10 +48,10 @@ index e630ed9..c3928bf 100644
    endif()
  endfunction()
 diff --git a/cmake/awtk_options.cmake b/cmake/awtk_options.cmake
-index 37be0ac..b82b4f1 100644
+index 37be0ac..344241e 100644
 --- a/cmake/awtk_options.cmake
 +++ b/cmake/awtk_options.cmake
-@@ -31,6 +31,14 @@ option(AWTK_WITH_NFD "Build nativefiledialog (off if SDL_VIDEODRIVER set in env)
+@@ -31,6 +31,20 @@ option(AWTK_WITH_NFD "Build nativefiledialog (off if SDL_VIDEODRIVER set in env)
  set(AWTK_BIDI_BACKEND "sheenbidi" CACHE STRING "Unicode bidi backend: sheenbidi (default) or fribidi")
  set_property(CACHE AWTK_BIDI_BACKEND PROPERTY STRINGS sheenbidi fribidi)
  
@@ -60,6 +60,12 @@ index 37be0ac..b82b4f1 100644
 +set(AWTK_FONT_LOADER "stb" CACHE STRING "Font loader: stb (default), freetype or bitmap")
 +set_property(CACHE AWTK_FONT_LOADER PROPERTY STRINGS stb freetype bitmap)
 +
++# 用外部（新版）FreeType 取代 3rd/freetype_single_header 里的 2.4.11 amalgamation。
++# SHIM 目录里要有 freetype_single_header/freetype.h（转接头文件），它必须排在 3rd 之前。
++set(AWTK_FREETYPE_SHIM "" CACHE PATH "Dir containing freetype_single_header/freetype.h for an external FreeType")
++set(AWTK_FREETYPE_INC "" CACHE PATH "External FreeType public include dir (contains ft2build.h)")
++set(AWTK_FREETYPE_LIB "" CACHE FILEPATH "External FreeType static lib (libfreetype.a / freetype.lib)")
++
 +set(AWTK_TEXT_SHAPING "no_text_shaping" CACHE STRING "Text shaping: no_text_shaping (default), harfbuzz or harfbuzz_data")
 +set_property(CACHE AWTK_TEXT_SHAPING PROPERTY STRINGS no_text_shaping harfbuzz harfbuzz_data)
 +
@@ -67,10 +73,27 @@ index 37be0ac..b82b4f1 100644
  
  set(AWTK_SDL_VERSION "2" CACHE STRING "SDL backend: 2 (bundled 3rd/SDL) or 3 (find_package SDL3)")
 diff --git a/cmake/src_libs.cmake b/cmake/src_libs.cmake
-index 17a3adf..b995053 100644
+index 17a3adf..5bda750 100644
 --- a/cmake/src_libs.cmake
 +++ b/cmake/src_libs.cmake
-@@ -234,5 +234,20 @@ list(APPEND AWTK_CORE_STATIC_LIBS
+@@ -33,6 +33,16 @@ set(AWTK_SRC_INCLUDES
+   ${_cw_inc}
+ )
+ 
++# 外部 FreeType：转接头目录必须排在 3rd 之前，font_loader_*.c 里的
++#   #include "freetype_single_header/freetype.h"
++# 才会命中我们的转接头而不是 2.4.11 amalgamation。
++if(AWTK_FONT_LOADER STREQUAL "freetype" AND AWTK_FREETYPE_SHIM)
++  list(PREPEND AWTK_SRC_INCLUDES "${AWTK_FREETYPE_SHIM}")
++  if(AWTK_FREETYPE_INC)
++    list(PREPEND AWTK_SRC_INCLUDES "${AWTK_FREETYPE_INC}")
++  endif()
++endif()
++
+ if(AWTK_SDL_VERSION STREQUAL "2")
+   list(APPEND AWTK_SRC_INCLUDES
+     "${CMAKE_SOURCE_DIR}/3rd/SDL/src"
+@@ -234,5 +244,28 @@ list(APPEND AWTK_CORE_STATIC_LIBS
    awtk_nanovg_plus
  )
  
@@ -87,6 +110,14 @@ index 17a3adf..b995053 100644
 +    target_compile_options(awtk_harfbuzz PRIVATE -O3 -std=gnu++11 -fno-rtti -fno-exceptions)
 +  endif()
 +  list(APPEND AWTK_CORE_STATIC_LIBS awtk_harfbuzz)
++endif()
++
++# 外部 FreeType：awtk_base 里的 font_loader 目标需要新版 FT 的符号
++# （FT_Get_Color_Glyph_Layer / FT_Palette_Select 等 2.4.11 里没有）。
++if(AWTK_FONT_LOADER STREQUAL "freetype" AND AWTK_FREETYPE_LIB)
++  if(TARGET awtk_base)
++    target_link_libraries(awtk_base PUBLIC "${AWTK_FREETYPE_LIB}")
++  endif()
 +endif()
 +
  # Passed to cmake/awtk_link_bundle.cmake:awtk_link_whole_archive_static_libs (see awtk_config_common.genDllLinkFlags).

@@ -22,6 +22,7 @@
 #include "font_loader/font_loader_stb.h"
 #endif
 #include "base/bidi.h"
+#include "coloremoji.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -840,7 +841,7 @@ static font_t* load_font_file(const char* name, const char* path, uint32_t face)
  * （用我们自己解析的 cmap 覆盖表判断，避免命中 .notdef 的方框）。
  * 于是“一行里混排 中文(雅黑) + ASCII(Consolas) + 符号(宋体/Seg UI Symbol)”都正常。
  */
-#define FB_MAX 8
+#define FB_MAX 10
 
 typedef struct _fb_font_t {
   font_t base;
@@ -864,12 +865,21 @@ static font_vmetrics_t fb_get_vmetrics(font_t* f, font_size_t font_size) {
   return v;
 }
 
+/* 这个成员能不能画这个码点。彩色 emoji 那张只接 emoji，
+ * 否则连 ✓ ★ ─ 这类普通符号也会被抢走。 */
+static bool_t fb_member_covers(fb_font_t* fb, int32_t i, uint32_t cp) {
+  if (fb->covs[i] == NULL) return FALSE;
+  if (!font_cov_has(fb->covs[i], cp)) return FALSE;
+  if (fb->members[i] == ce_font() && !ce_accept(cp)) return FALSE;
+  return TRUE;
+}
+
 /* 第一个能画这个码点的成员下标；-1 = 都没有 */
 static int32_t fb_find(fb_font_t* fb, uint32_t cp) {
   int32_t i = 0;
   for (i = 0; i < fb->n; i++) {
-    if (fb->members[i] == NULL || fb->covs[i] == NULL) continue;
-    if (font_cov_has(fb->covs[i], cp)) return i;
+    if (fb->members[i] == NULL) continue;
+    if (fb_member_covers(fb, i, cp)) return i;
   }
   for (i = 0; i < fb->n; i++) {
     if (fb->members[i] != NULL && fb->covs[i] == NULL) return i;
@@ -1177,6 +1187,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
   char mono_path[MAX_PATH + 1] = {0};
   char monocjk_path[MAX_PATH + 1] = {0};
   char sym_path[MAX_PATH + 1] = {0};
+  char cemoji_path[MAX_PATH + 1] = {0};
   font_t* ui = NULL;
   font_t* mono = NULL;
   font_t* mono_cjk = NULL;
@@ -1196,6 +1207,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
   if (res_root != NULL) {
     tk_snprintf(bundled, sizeof(bundled), "%s/assets/default/raw/fonts/default.ttf", res_root);
     tk_snprintf(bundled_full, sizeof(bundled_full), "%s/assets/default/raw/fonts/default_full.ttf",
+                res_root);
+    tk_snprintf(cemoji_path, sizeof(cemoji_path), "%s/assets/default/raw/fonts/twemoji.ttf",
                 res_root);
   }
 
@@ -1419,6 +1432,18 @@ const fonts_info_t* fonts_install(const char* res_root) {
     }
   }
 
+  /* 6b）彩色 emoji：res 里那张 COLRv0 字体（twemoji）。
+   *     要放在第 6 步后面，否则它的 cmap 会先填进并集，导致黑白 emoji
+   *     字体“没用了”而不装，非 emoji 的 BMP 外字符就没字形了。 */
+  font_t* cemoji = NULL;
+  font_cov_t* cemoji_cov = NULL;
+  if (!no_chain && env_get("PIGUI_NO_COLOR_EMOJI") == NULL && ce_init(cemoji_path)) {
+    cemoji = ce_font();
+    cemoji_cov = ce_cov();
+    cov_add(cemoji_cov);
+    if (cemoji_cov != NULL && n_union < FB_MAX) union_covs[n_union++] = cemoji_cov;
+  }
+
   if (no_chain) {
     /* A/B 用：不做回退链，直接把成员注册成样式名（老行为） */
     font_manager_add_font(font_manager(), ui);
@@ -1440,6 +1465,11 @@ const fonts_info_t* fonts_install(const char* res_root) {
         if (extra[k] == NULL) continue;
         m[n] = extra[k];
         c[n] = extra_cov[k];
+        n++;
+      }
+      if (cemoji != NULL && n < FB_MAX) {
+        m[n] = cemoji;
+        c[n] = cemoji_cov;
         n++;
       }
       if (emoji != NULL && n < FB_MAX) {
@@ -1468,6 +1498,11 @@ const fonts_info_t* fonts_install(const char* res_root) {
         c[n] = extra_cov[k];
         n++;
       }
+      if (cemoji != NULL && n < FB_MAX) {
+        m[n] = cemoji;
+        c[n] = cemoji_cov;
+        n++;
+      }
       if (emoji != NULL && n < FB_MAX) {
         m[n] = emoji;
         c[n] = g_cov_emoji;
@@ -1484,17 +1519,19 @@ const fonts_info_t* fonts_install(const char* res_root) {
   if (mono_cjk != NULL) tk_strncpy(g_info.mono_cjk_name, "piMonoCjk", sizeof(g_info.mono_cjk_name) - 1);
   if (sym != NULL) tk_strncpy(g_info.sym_name, "piSym", sizeof(g_info.sym_name) - 1);
   if (emoji != NULL) tk_strncpy(g_info.emoji_name, "piEmoji", sizeof(g_info.emoji_name) - 1);
+  if (cemoji != NULL)
+    tk_strncpy(g_info.color_name, CE_EMOJI_NAME, sizeof(g_info.color_name) - 1);
 
   g_info.bundled_cov = g_cov_ui != NULL ? font_cov_covered(g_cov_ui, s_probe_text) : 0;
   fb_debug_report();
   g_info.ui_cov = g_info.bundled_cov;
   g_info.ui_total = text_total;
 
-  log_debug("piGui: 字体就绪（用时 %lldms）正文=%s 等宽=%s 等宽CJK=%s 符号=%s emoji=%s 回退=%s\n",
+  log_debug("piGui: 字体就绪（用时 %lldms）正文=%s 等宽=%s 等宽CJK=%s 符号=%s emoji=%s 彩色=%s 回退=%s\n",
             (long long)(now_ms() - t0), ui != NULL ? ui_path : "-",
             mono != NULL ? mono_path : "-", mono_cjk != NULL ? monocjk_path : "-",
             sym != NULL ? sym_path : "-", emoji != NULL ? g_info.emoji_name : "-",
-            no_chain ? "关" : "开");
+            cemoji != NULL ? ce_file() : "-", no_chain ? "关" : "开");
 
   return &g_info;
 }
