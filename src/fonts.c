@@ -36,8 +36,16 @@ static uint32_t be32(const uint8_t* p) {
   return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* 覆盖区间上限：够 CJK/符号字体用（真超了就退回“当作都能画”） */
+#define COV_RANGE_MAX 24000
+
 struct _font_cov {
   uint8_t* data;
+  /* 压缩后的覆盖区间（[lo,hi] 成对）。有了它就可以把整个字体文件字节放掉——
+   * 否则回退链常驻，等于每张字体在内存里存两遍（FreeType 一份 + 覆盖表一份）。 */
+  uint32_t* ranges;
+  int32_t nrange;
+  int32_t rcap;
   uint32_t size;
   const uint8_t* end;
   const uint8_t* fmt0;
@@ -46,6 +54,7 @@ struct _font_cov {
   const uint8_t* fmt6;
   const uint8_t* fmt12;
   bool_t unknown; /* 没解析出任何 cmap：当作“都能画”，免得把好字删掉 */
+  bool_t overflow; /* 区间太多装不下：压缩不可靠 */
   char path[MAX_PATH + 1];
 };
 
@@ -165,6 +174,7 @@ font_cov_t* font_cov_open(const char* path) {
 
 void font_cov_close(font_cov_t* fc) {
   if (fc == NULL) return;
+  TKMEM_FREE(fc->ranges);
   TKMEM_FREE(fc->data);
   TKMEM_FREE(fc);
 }
@@ -275,6 +285,162 @@ static bool_t cov_has0(font_cov_t* fc, uint32_t cp) {
 }
 
 /* 取码点的 glyph id（只支持 format 4 / 12，其余格式不做度量推断） */
+static int32_t cov_range_cmp(const void* a, const void* b) {
+  const uint32_t* x = (const uint32_t*)a;
+  const uint32_t* y = (const uint32_t*)b;
+  if (*x != *y) return (int32_t)(*x < *y ? -1 : 1);
+  if (x[1] != y[1]) return (int32_t)(x[1] < y[1] ? -1 : 1);
+  return 0;
+}
+
+static void cov_add_range(font_cov_t* fc, uint32_t lo, uint32_t hi) {
+  if (lo > hi || fc == NULL) return;
+  if (fc->nrange >= COV_RANGE_MAX) {
+    fc->overflow = TRUE; /* 区间太多：压缩不可靠，保持“什么都能画”的判断 */
+    return;
+  }
+  if (fc->nrange + 1 > fc->rcap) {
+    int32_t cap = fc->rcap == 0 ? 64 : fc->rcap * 2;
+    uint32_t* tmp = NULL;
+    if (cap > COV_RANGE_MAX) cap = COV_RANGE_MAX;
+    tmp = (uint32_t*)TKMEM_REALLOC(fc->ranges, (size_t)cap * 2 * sizeof(uint32_t));
+    if (tmp == NULL) {
+      fc->overflow = TRUE;
+      return;
+    }
+    fc->ranges = tmp;
+    fc->rcap = cap;
+  }
+  fc->ranges[fc->nrange * 2] = lo;
+  fc->ranges[fc->nrange * 2 + 1] = hi;
+  fc->nrange++;
+}
+
+/* cmap 格式 12（UTF-32 分组）：分组本身就是区间 */
+static void cov_collect12(font_cov_t* fc) {
+  const uint8_t* p = fc->fmt12;
+  uint32_t n = 0;
+  uint32_t i = 0;
+  if (p == NULL || p + 16 > fc->end) return;
+  n = be32(p + 12);
+  for (i = 0; i < n; i++) {
+    const uint8_t* g = p + 16 + i * 12;
+    if (g + 12 > fc->end) break;
+    cov_add_range(fc, be32(g), be32(g + 4));
+  }
+}
+
+/* 格式 4 / 6 / 0 逐码点问一遍（装一次，几万次判断不算什么），连续的字形并成区间 */
+static void cov_collect_scan(font_cov_t* fc, uint32_t lo, uint32_t hi, bool_t (*has)(font_cov_t*, uint32_t)) {
+  uint32_t cp = 0;
+  int32_t run = -1;
+  if (hi > 0xFFFF) hi = 0xFFFF;
+  for (cp = lo; cp <= hi; cp++) {
+    if (has(fc, cp)) {
+      if (run < 0) run = (int32_t)cp;
+    } else if (run >= 0) {
+      cov_add_range(fc, (uint32_t)run, cp - 1);
+      run = -1;
+    }
+    if (fc->overflow) return;
+  }
+  if (run >= 0) cov_add_range(fc, (uint32_t)run, hi);
+}
+
+static void cov_collect4(font_cov_t* fc) {
+  const uint8_t* s = fc->fmt4;
+  uint32_t segx2 = 0;
+  uint32_t seg = 0;
+  uint32_t i = 0;
+  if (s == NULL || s + 14 > fc->end) return;
+  segx2 = be16(s + 6);
+  seg = segx2 / 2;
+  if (seg == 0 || seg > 0x10000) return;
+  for (i = 0; i < seg; i++) {
+    const uint8_t* e = s + 14 + i * 2;
+    const uint8_t* st = s + 14 + segx2 + 2 + i * 2;
+    uint32_t hi = 0;
+    uint32_t lo = 0;
+    if (e + 2 > fc->end || st + 2 > fc->end) break;
+    hi = be16(e);
+    lo = be16(st);
+    if (lo == 0xFFFF || lo > hi) continue;
+    cov_collect_scan(fc, lo, hi > 0xFFFE ? 0xFFFE : hi, cov_has4);
+  }
+}
+
+static void cov_collect6(font_cov_t* fc) {
+  const uint8_t* s = fc->fmt6;
+  uint32_t first = 0;
+  uint32_t cnt = 0;
+  if (s == NULL || s + 10 > fc->end) return;
+  first = be16(s + 6);
+  cnt = be16(s + 8);
+  if (cnt == 0) return;
+  cov_collect_scan(fc, first, first + cnt - 1, cov_has6);
+}
+
+static void cov_collect0(font_cov_t* fc) {
+  const uint8_t* s = fc->fmt0;
+  uint32_t len = 0;
+  if (s == NULL || s + 6 > fc->end) return;
+  len = be16(s + 2);
+  if (len < 6) return;
+  len -= 6;
+  if (s + 6 + len > fc->end) return;
+  if (len > 256) len = 256;
+  cov_collect_scan(fc, 0, len - 1, cov_has0);
+}
+
+/* 把 cmap 的覆盖情况收成一张小表，然后放掉整个字体文件字节（每张 CJK 字体 18MB 级别） */
+void font_cov_shrink(font_cov_t* fc) {
+  int32_t i = 0;
+  int32_t k = 0;
+  if (fc == NULL || fc->ranges != NULL) return;
+  if (fc->data == NULL) return;
+
+  if (!fc->unknown) {
+    cov_collect12(fc);
+    cov_collect4(fc);
+    cov_collect6(fc);
+    cov_collect0(fc);
+  }
+  if (fc->unknown || fc->overflow || fc->nrange == 0 || fc->fmt2 != NULL) {
+    /* 收不出可靠的区间就别放判断依据：保持“当作都能画”（宁可多画也别把好字删掉） */
+    fc->unknown = TRUE;
+  }
+  if (fc->unknown) {
+    TKMEM_FREE(fc->ranges);
+    fc->ranges = NULL;
+    fc->nrange = 0;
+    fc->rcap = 0;
+  } else {
+    qsort(fc->ranges, (size_t)fc->nrange, 2 * sizeof(uint32_t), cov_range_cmp);
+    /* 合并重叠区间 */
+    for (i = 1; i < fc->nrange; i++) {
+      uint32_t lo = fc->ranges[i * 2];
+      uint32_t hi = fc->ranges[i * 2 + 1];
+      if (lo <= fc->ranges[k * 2 + 1] + 1) {
+        if (hi > fc->ranges[k * 2 + 1]) fc->ranges[k * 2 + 1] = hi;
+      } else {
+        k++;
+        fc->ranges[k * 2] = lo;
+        fc->ranges[k * 2 + 1] = hi;
+      }
+    }
+    fc->nrange = k + 1;
+  }
+  TKMEM_FREE(fc->data);
+  fc->data = NULL;
+  fc->size = 0;
+  fc->end = NULL;
+  fc->fmt0 = NULL;
+  fc->fmt2 = NULL;
+  fc->fmt4 = NULL;
+  fc->fmt6 = NULL;
+  fc->fmt12 = NULL;
+}
+
 static uint32_t cov_gid(font_cov_t* fc, uint32_t cp) {
   if (fc->fmt12 != NULL) {
     const uint8_t* s = fc->fmt12;
@@ -354,6 +520,23 @@ bool_t font_cov_has(font_cov_t* fc, uint32_t cp) {
   if (fc == NULL) return TRUE;
   if (cp == 0) return TRUE;
   if (fc->unknown) return TRUE;
+  if (fc->ranges != NULL) {
+    int32_t lo = 0;
+    int32_t hi = fc->nrange - 1;
+    while (lo <= hi) {
+      int32_t mid = lo + (hi - lo) / 2;
+      uint32_t a = fc->ranges[mid * 2];
+      uint32_t b = fc->ranges[mid * 2 + 1];
+      if (cp < a) {
+        hi = mid - 1;
+      } else if (cp > b) {
+        lo = mid + 1;
+      } else {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
   if (fc->fmt12 != NULL && cov_has12(fc, cp)) return TRUE;
   if (cp <= 0xFFFF) {
     if (fc->fmt4 != NULL && cov_has4(fc, cp)) return TRUE;
@@ -481,7 +664,7 @@ static const char* s_bold_mono_candidates[] = {
   "consolab.ttf", "CascadiaCode-Bold.ttf", "Cascadia-Bold.ttf", "DejaVuSansMono-Bold.ttf",
   "UbuntuMono-B.ttf", "IBMPlexMono-Bold.ttf", "Cousine-Bold.ttf",
 };
-static const char s_probe_bold_mono[] = "ABCDEFabcdef0123456789(){}[]|/\+-=<>!?_%$#&*,";
+static const char s_probe_bold_mono[] = "ABCDEFabcdef0123456789(){}[]|/+-=<>!?_%$#&*,";
 
 static const char* s_more_candidates[] = {
   "NotoSansSC-VF.ttf", "NotoSerifSC-VF.ttf", "NotoSansCJK-Regular.ttc", "Deng.ttf", "simhei.ttf",
@@ -506,6 +689,13 @@ static font_cov_t* g_cov_emoji = NULL;
 #define COV_MAX 8
 static font_cov_t* g_all_cov[COV_MAX];
 static int32_t g_all_n = 0;
+
+/* 常驻用的覆盖表：开完立刻压成小区间表，整份字体字节当场放掉 */
+static font_cov_t* cov_open_keep(const char* path) {
+  font_cov_t* fc = font_cov_open(path);
+  if (fc != NULL) font_cov_shrink(fc);
+  return fc;
+}
 
 static void cov_add(font_cov_t* cov) {
   if (cov == NULL || g_all_n >= COV_MAX) return;
@@ -867,10 +1057,63 @@ static font_t* load_font_file(const char* name, const char* path, uint32_t face)
 
 typedef struct _fb_font_t {
   font_t base;
-  font_t* members[FB_MAX];
+  font_t* members[FB_MAX]; /* 没读过的成员先为 NULL（slots >= 0 时可以懒加载） */
   font_cov_t* covs[FB_MAX]; /* 可空：空的成员只当“最后试一次”的兜底 */
+  int16_t slots[FB_MAX];    /* s_faces 下标，-1 = 只能用 members 里现成的 */
+  uint8_t color[FB_MAX];    /* 彩色 emoji 那张：只接 emoji 码点，别抢 ✓ ★ ─ */
   int32_t n;
 } fb_font_t;
+
+/* 常驻 face 的登记表：只记路径，读文件推迟到“真要用这张 face”的时候。
+   * 两条链（正文/粗体）引用同一路径时共用同一张，不会各读一份。 */
+#define FACE_MAX 24
+typedef struct _fb_face_t {
+  char name[32];
+  char path[MAX_PATH + 1];
+  uint32_t face;
+  font_t* font;
+  bool_t failed;
+} fb_face_t;
+
+static fb_face_t s_faces[FACE_MAX];
+static int32_t s_face_n = 0;
+
+static int32_t face_slot(const char* name, const char* path, uint32_t face) {
+  int32_t i = 0;
+  if (path == NULL || path[0] == '\0') return -1;
+  for (i = 0; i < s_face_n; i++) {
+    if (s_faces[i].face == face && tk_str_eq(s_faces[i].path, path)) return i;
+  }
+  if (s_face_n >= FACE_MAX) return -1;
+  i = s_face_n++;
+  tk_strncpy(s_faces[i].name, name == NULL ? "piFace" : name, sizeof(s_faces[i].name) - 1);
+  tk_strncpy(s_faces[i].path, path, MAX_PATH);
+  s_faces[i].face = face;
+  s_faces[i].font = NULL;
+  s_faces[i].failed = FALSE;
+  return i;
+}
+
+/* 用到才读：第一次真需要这张 face 时读文件（几十毫秒），之后一直缓存着 */
+static font_t* face_get(int32_t slot) {
+  if (slot < 0 || slot >= s_face_n) return NULL;
+  if (s_faces[slot].font != NULL) return s_faces[slot].font;
+  if (s_faces[slot].failed) return NULL;
+  s_faces[slot].font = load_font_file(s_faces[slot].name, s_faces[slot].path, s_faces[slot].face);
+  if (s_faces[slot].font == NULL) {
+    s_faces[slot].failed = TRUE;
+    log_warn("piGui: 懒加载字体失败 %s\n", s_faces[slot].path);
+  } else {
+    log_warn("piGui: 用到才读字体 %s\n", s_faces[slot].path);
+  }
+  return s_faces[slot].font;
+}
+
+static font_t* fb_member_font(fb_font_t* fb, int32_t i) {
+  if (fb == NULL || i < 0 || i >= fb->n) return NULL;
+  if (fb->members[i] == NULL && fb->slots[i] >= 0) fb->members[i] = face_get(fb->slots[i]);
+  return fb->members[i];
+}
 
 static font_t* s_fb_fonts[FB_MAX * 2]; /* 链对象，常驻 */
 static int32_t s_fb_n = 0;
@@ -883,7 +1126,12 @@ static bool_t fb_match(font_t* f, const char* name, font_size_t font_size) {
 static font_vmetrics_t fb_get_vmetrics(font_t* f, font_size_t font_size) {
   fb_font_t* fb = (fb_font_t*)f;
   font_vmetrics_t v = {font_size, 0, 0, 0, 0, 0};
-  if (fb->n > 0 && fb->members[0] != NULL) return font_get_vmetrics(fb->members[0], font_size);
+  int32_t i = 0;
+  /* 按链顺序取第一个能用的（链头就是正文/等宽主字体，通常第一个就中） */
+  for (i = 0; i < fb->n; i++) {
+    font_t* m = fb_member_font(fb, i);
+    if (m != NULL) return font_get_vmetrics(m, font_size);
+  }
   return v;
 }
 
@@ -892,7 +1140,7 @@ static font_vmetrics_t fb_get_vmetrics(font_t* f, font_size_t font_size) {
 static bool_t fb_member_covers(fb_font_t* fb, int32_t i, uint32_t cp) {
   if (fb->covs[i] == NULL) return FALSE;
   if (!font_cov_has(fb->covs[i], cp)) return FALSE;
-  if (fb->members[i] == ce_font() && !ce_accept(cp)) return FALSE;
+  if (fb->color[i] && !ce_accept(cp)) return FALSE;
   return TRUE;
 }
 
@@ -901,11 +1149,11 @@ static int32_t fb_find(fb_font_t* fb, uint32_t cp) {
   if (cp < 0x20 || cp == 0x7f) return -1; /* 控制字符：换行/制表之类，别让字体用 .notdef 画个框 */
   int32_t i = 0;
   for (i = 0; i < fb->n; i++) {
-    if (fb->members[i] == NULL) continue;
+    if (fb->members[i] == NULL && fb->slots[i] < 0) continue; /* 既没加载也不能加载 */
     if (fb_member_covers(fb, i, cp)) return i;
   }
   for (i = 0; i < fb->n; i++) {
-    if (fb->members[i] != NULL && fb->covs[i] == NULL) return i;
+    if ((fb->members[i] != NULL || fb->slots[i] >= 0) && fb->covs[i] == NULL) return i;
   }
   return -1;
 }
@@ -913,8 +1161,11 @@ static int32_t fb_find(fb_font_t* fb, uint32_t cp) {
 static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t* g) {
   fb_font_t* fb = (fb_font_t*)f;
   int32_t idx = fb_find(fb, (uint32_t)(uint16_t)chr);
+  font_t* m = NULL;
   if (idx < 0 || g == NULL) return RET_NOT_FOUND;
-  return font_get_glyph(fb->members[idx], chr, font_size, g);
+  m = fb_member_font(fb, idx);
+  if (m == NULL) return RET_NOT_FOUND;
+  return font_get_glyph(m, chr, font_size, g);
 }
 
 /* UTF-16 码点解码（Windows 上 wchar_t 只有 16 位，emoji 是代理对） */
@@ -1051,7 +1302,7 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   for (k = 0; k < nr; k++) {
     fb_run_t* r = runs + k;
     if (r->member >= 0) {
-      font_t* m = fb->members[r->member];
+      font_t* m = fb_member_font(fb, r->member);
       if (m == NULL || m->init_glyphs == NULL ||
           m->init_glyphs(m, &(r->g), str + r->str_off, r->str_len, font_size, params) != RET_OK ||
           !(r->g.valid)) {
@@ -1261,11 +1512,22 @@ static ret_t fb_destroy(font_t* f) {
 }
 
 /* 建一个链字体并注册到 font_manager（name 就是样式里用的字体名） */
-static font_t* fb_install(const char* name, font_t** members, font_cov_t** covs, int32_t n) {
+/* 链成员描述：face 可以先不读，记着路径，真碰到那个码点才读文件 */
+typedef struct _fb_src_t {
+  const char* name;
+  const char* path; /* 可空：空表示 font 已经现成 */
+  uint32_t face;
+  font_t* font;
+  font_cov_t* cov;
+  bool_t color;
+} fb_src_t;
+
+static font_t* fb_install(const char* name, const fb_src_t* srcs, int32_t n) {
   fb_font_t* fb = NULL;
   int32_t i = 0;
   int32_t k = 0;
-  if (name == NULL || n <= 0) return NULL;
+  int32_t lazy = 0;
+  if (name == NULL || srcs == NULL || n <= 0) return NULL;
   fb = (fb_font_t*)TKMEM_ZALLOC(fb_font_t);
   if (fb == NULL) return NULL;
 
@@ -1279,9 +1541,17 @@ static font_t* fb_install(const char* name, font_t** members, font_cov_t** covs,
   tk_strncpy(fb->base.name, name, MAX_PATH);
 
   for (i = 0; i < n && k < FB_MAX; i++) {
-    if (members[i] == NULL) continue;
-    fb->members[k] = members[i];
-    fb->covs[k] = covs[i];
+    const fb_src_t* src = srcs + i;
+    if (src->font == NULL && (src->path == NULL || src->cov == NULL)) continue;
+    fb->covs[k] = src->cov;
+    fb->members[k] = src->font;
+    fb->color[k] = src->color ? 1 : 0;
+    fb->slots[k] = -1;
+    if (src->font == NULL) {
+      fb->slots[k] = (int16_t)face_slot(src->name, src->path, src->face);
+      if (fb->slots[k] < 0) continue;
+      lazy++;
+    }
     k++;
   }
   fb->n = k;
@@ -1296,31 +1566,39 @@ static font_t* fb_install(const char* name, font_t** members, font_cov_t** covs,
   if (s_fb_n < (int32_t)(sizeof(s_fb_fonts) / sizeof(s_fb_fonts[0]))) {
     s_fb_fonts[s_fb_n++] = &(fb->base);
   }
-  log_debug("piGui: 回退链 %s：%d 张 face\n", name, fb->n);
+  log_debug("piGui: 回退链 %s：%d 张 face（其中 %d 张用到才读）\n", name, fb->n, lazy);
   return &(fb->base);
 }
 
-/* 在已有链前面加一张 face 做成新链（成员共用，不重复释放）：粗体链就是这么来的 */
-static font_t* fb_chain_with_head(const char* name, font_t* head, font_cov_t* hcov, font_t* base) {
-  font_t* m[FB_MAX];
-  font_cov_t* c[FB_MAX];
+/* 在已有链前面加一张 Bold face 做成新链（成员共用同一张 face，不重复读文件） */
+static font_t* fb_chain_with_head(const char* name, const char* head_name, const char* head_path,
+                                  font_cov_t* hcov, font_t* base) {
+  fb_src_t srcs[FB_MAX];
   int32_t n = 0;
   int32_t i = 0;
-  if (head == NULL && base == NULL) return NULL;
-  if (head != NULL) {
-    m[n] = head;
-    c[n] = hcov;
+  memset(srcs, 0, sizeof(srcs));
+  if (head_path != NULL && head_path[0] != '\0' && hcov != NULL) {
+    srcs[n].name = head_name;
+    srcs[n].path = head_path;
+    srcs[n].cov = hcov;
     n++;
   }
   if (base != NULL) {
     fb_font_t* fb = (fb_font_t*)base;
     for (i = 0; i < fb->n && n < FB_MAX; i++) {
-      m[n] = fb->members[i];
-      c[n] = fb->covs[i];
+      srcs[n].font = fb->members[i];
+      srcs[n].cov = fb->covs[i];
+      srcs[n].color = fb->color[i] ? TRUE : FALSE;
+      if (fb->members[i] == NULL && fb->slots[i] >= 0) {
+        srcs[n].name = s_faces[fb->slots[i]].name;
+        srcs[n].path = s_faces[fb->slots[i]].path;
+        srcs[n].face = s_faces[fb->slots[i]].face;
+      }
       n++;
     }
   }
-  return fb_install(name, m, c, n);
+  if (n == 0) return NULL;
+  return fb_install(name, srcs, n);
 }
 
 static void fb_debug_report(void);
@@ -1334,9 +1612,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
   char sym_path[MAX_PATH + 1] = {0};
   char cemoji_path[MAX_PATH + 1] = {0};
   font_t* ui = NULL;
-  font_t* mono = NULL;
-  font_t* mono_cjk = NULL;
-  font_t* sym = NULL;
+  font_t* mono = NULL; /* 这两张先读（几乎所有文字都要） */
   font_t* chain_def = NULL;
   font_t* chain_mono = NULL;
   int32_t text_total = cp_count(s_probe_text);
@@ -1394,7 +1670,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
                   (uint32_t)(sizeof(s_monocjk_candidates) / sizeof(s_monocjk_candidates[0])),
                   s_probe_mono, TRUE, monocjk_path, sizeof(monocjk_path), 0);
     if (best >= total && monocjk_path[0] != '\0') {
-      mono_cjk = load_font_file("piMonoCjk", monocjk_path, 0);
+      /* 代码块里真出现中文/制表符才读（宋体 18MB） */
     } else {
       monocjk_path[0] = '\0';
       log_debug("piGui: 没找到既等宽又含中日韩的字体（最好的覆盖 %d/%d）\n", best, total);
@@ -1441,32 +1717,28 @@ const fonts_info_t* fonts_install(const char* res_root) {
     }
 
     if (best_gain > 0 && sym_path[0] != '\0') {
-      sym = load_font_file("piSym", sym_path, 0);
-      if (sym == NULL) {
-        sym_path[0] = '\0';
-      } else {
-        log_warn("piGui: 正文字体缺 %d/%d 个符号，补上符号字体 %s\n", total - mine, total, sym_path);
-      }
+      log_warn("piGui: 正文字体缺 %d/%d 个符号，补上符号字体 %s（用到才读）\n", total - mine, total,
+               sym_path);
     } else {
       sym_path[0] = '\0';
     }
   }
 
   /* 覆盖表（成员顺序要和上面一致） */
-  g_cov_ui = font_cov_open(ui != NULL ? ui_path : bundled);
-  g_cov_mono = mono != NULL ? font_cov_open(mono_path) : NULL;
-  g_mono_cjk = mono_cjk != NULL ? font_cov_open(monocjk_path) : NULL;
-  g_cov_sym = sym != NULL ? font_cov_open(sym_path) : NULL;
+  g_cov_ui = cov_open_keep(ui != NULL ? ui_path : bundled);
+  g_cov_mono = mono != NULL ? cov_open_keep(mono_path) : NULL;
+  g_mono_cjk = monocjk_path[0] != '\0' ? cov_open_keep(monocjk_path) : NULL;
+  g_cov_sym = sym_path[0] != '\0' ? cov_open_keep(sym_path) : NULL;
   cov_add(g_cov_ui);
   cov_add(g_cov_mono);
   cov_add(g_mono_cjk);
   cov_add(g_cov_sym);
 
   /* 5) 再补 1~2 个“补缺”字体：能补上整条链都画不出来的字符才要 */
-  font_t* extra[2];
+  char extra_path[2][MAX_PATH + 1];
   font_cov_t* extra_cov[2];
   int32_t n_extra = 0;
-  font_t* emoji = NULL;
+  char emoji_path[MAX_PATH + 1] = {0};
   font_cov_t* union_covs[FB_MAX];
   int32_t n_union = 0;
   char used[8][MAX_PATH + 1];
@@ -1517,18 +1789,14 @@ const fonts_info_t* fonts_install(const char* res_root) {
         }
       }
       if (best_gain < 3 || best_path[0] == '\0') break;
-      {
-        char nm[32] = {0};
-        tk_snprintf(nm, sizeof(nm), "piExtra%d", k);
-        extra[k] = load_font_file(nm, best_path, 0);
-      }
-      if (extra[k] == NULL) break;
-      extra_cov[k] = font_cov_open(best_path);
+      /* 只补缺字形的那几张（比如 Noto 可变字体 18MB）：真碰到才读 */
+      extra_cov[n_extra] = cov_open_keep(best_path);
+      tk_strncpy(extra_path[n_extra], best_path, MAX_PATH);
       cov_add(extra_cov[k]);
-      if (n_union < FB_MAX && extra_cov[k] != NULL) union_covs[n_union++] = extra_cov[k];
+      if (n_union < FB_MAX && extra_cov[n_extra] != NULL) union_covs[n_union++] = extra_cov[n_extra];
       if (n_used < 8) tk_strncpy(used[n_used++], best_path, MAX_PATH);
       n_extra++;
-      log_warn("piGui: 补入回退字体 %s（能补 %d 个字符）\n", best_path, best_gain);
+      log_warn("piGui: 补入回退字体 %s（能补 %d 个字符，用到才读）\n", best_path, best_gain);
     }
   }
 
@@ -1568,15 +1836,13 @@ const fonts_info_t* fonts_install(const char* res_root) {
       }
     }
     if (best_gain >= 3 && best_path[0] != '\0') {
-      emoji = load_font_file("piEmoji", best_path, 0);
-      if (emoji != NULL) {
+      g_cov_emoji = cov_open_keep(best_path);
+      if (g_cov_emoji != NULL) {
+        tk_strncpy(emoji_path, best_path, MAX_PATH);
         tk_strncpy(g_info.emoji_file, best_path, MAX_PATH);
-        g_cov_emoji = font_cov_open(best_path);
         cov_add(g_cov_emoji);
-        if (g_cov_emoji != NULL && n_union < FB_MAX) union_covs[n_union++] = g_cov_emoji;
-        log_warn("piGui: 补上 emoji 字体 %s（能补 %d 个）\n", best_path, best_gain);
-      } else {
-        g_cov_emoji = NULL;
+        if (n_union < FB_MAX) union_covs[n_union++] = g_cov_emoji;
+        log_warn("piGui: 补上 emoji 字体 %s（能补 %d 个，用到才读）\n", best_path, best_gain);
       }
     }
   }
@@ -1600,33 +1866,58 @@ const fonts_info_t* fonts_install(const char* res_root) {
     tk_strncpy(g_info.ui_name, "default", sizeof(g_info.ui_name) - 1);
     log_warn("piGui: 已按 PIGUI_NO_FALLBACK 关闭逐字回退\n");
   } else {
+    char extra_nm[2][32] = {{0}};
+    int32_t ek = 0;
+    for (ek = 0; ek < 2; ek++) tk_snprintf(extra_nm[ek], sizeof(extra_nm[ek]), "piExtra%d", ek);
+
     /* 正文链：雅黑 -> 符号 -> 等宽中文 -> 等宽（前面的没有才用后面的） */
     {
-      font_t* m[FB_MAX];
-      font_cov_t* c[FB_MAX];
+      fb_src_t srcs[FB_MAX];
       int32_t n = 0;
       int32_t k = 0;
-      m[n] = ui; c[n] = g_cov_ui; n++;
-      if (sym != NULL) { m[n] = sym; c[n] = g_cov_sym; n++; }
-      if (mono_cjk != NULL) { m[n] = mono_cjk; c[n] = g_mono_cjk; n++; }
-      if (mono != NULL) { m[n] = mono; c[n] = g_cov_mono; n++; }
+      memset(srcs, 0, sizeof(srcs));
+      srcs[n].name = "piUi";
+      srcs[n].font = ui;
+      srcs[n].cov = g_cov_ui;
+      n++;
+      if (sym_path[0] != '\0') {
+        srcs[n].name = "piSym";
+        srcs[n].path = sym_path;
+        srcs[n].cov = g_cov_sym;
+        n++;
+      }
+      if (monocjk_path[0] != '\0') {
+        srcs[n].name = "piMonoCjk";
+        srcs[n].path = monocjk_path;
+        srcs[n].cov = g_mono_cjk;
+        n++;
+      }
+      if (mono != NULL) {
+        srcs[n].name = "piMono";
+        srcs[n].font = mono;
+        srcs[n].cov = g_cov_mono;
+        n++;
+      }
       for (k = 0; k < n_extra && n < FB_MAX; k++) {
-        if (extra[k] == NULL) continue;
-        m[n] = extra[k];
-        c[n] = extra_cov[k];
+        if (extra_cov[k] == NULL) continue;
+        srcs[n].name = extra_nm[k];
+        srcs[n].path = extra_path[k];
+        srcs[n].cov = extra_cov[k];
         n++;
       }
       if (cemoji != NULL && n < FB_MAX) {
-        m[n] = cemoji;
-        c[n] = cemoji_cov;
+        srcs[n].font = cemoji;
+        srcs[n].cov = cemoji_cov;
+        srcs[n].color = TRUE;
         n++;
       }
-      if (emoji != NULL && n < FB_MAX) {
-        m[n] = emoji;
-        c[n] = g_cov_emoji;
+      if (g_cov_emoji != NULL && n < FB_MAX) {
+        srcs[n].name = "piEmoji";
+        srcs[n].path = emoji_path;
+        srcs[n].cov = g_cov_emoji;
         n++;
       }
-      chain_def = fb_install("default", m, c, n);
+      chain_def = fb_install("default", srcs, n);
       if (chain_def == NULL) {
         font_manager_add_font(font_manager(), ui);
         log_warn("piGui: 正文回退链创建失败，只用正文字体\n");
@@ -1634,31 +1925,52 @@ const fonts_info_t* fonts_install(const char* res_root) {
     }
     /* 代码链：Consolas -> 等宽中文 -> 正文字体 */
     {
-      font_t* m[FB_MAX];
-      font_cov_t* c[FB_MAX];
+      fb_src_t srcs[FB_MAX];
       int32_t n = 0;
       int32_t k = 0;
-      m[n] = mono != NULL ? mono : ui; c[n] = mono != NULL ? g_cov_mono : g_cov_ui; n++;
-      if (mono_cjk != NULL) { m[n] = mono_cjk; c[n] = g_mono_cjk; n++; }
-      if (sym != NULL) { m[n] = sym; c[n] = g_cov_sym; n++; }
-      if (ui != NULL) { m[n] = ui; c[n] = g_cov_ui; n++; }
+      memset(srcs, 0, sizeof(srcs));
+      srcs[n].name = "piMono";
+      srcs[n].font = mono != NULL ? mono : ui;
+      srcs[n].cov = mono != NULL ? g_cov_mono : g_cov_ui;
+      n++;
+      if (monocjk_path[0] != '\0') {
+        srcs[n].name = "piMonoCjk";
+        srcs[n].path = monocjk_path;
+        srcs[n].cov = g_mono_cjk;
+        n++;
+      }
+      if (sym_path[0] != '\0') {
+        srcs[n].name = "piSym";
+        srcs[n].path = sym_path;
+        srcs[n].cov = g_cov_sym;
+        n++;
+      }
+      if (ui != NULL && mono != NULL) {
+        srcs[n].name = "piUi";
+        srcs[n].font = ui;
+        srcs[n].cov = g_cov_ui;
+        n++;
+      }
       for (k = 0; k < n_extra && n < FB_MAX; k++) {
-        if (extra[k] == NULL) continue;
-        m[n] = extra[k];
-        c[n] = extra_cov[k];
+        if (extra_cov[k] == NULL) continue;
+        srcs[n].name = extra_nm[k];
+        srcs[n].path = extra_path[k];
+        srcs[n].cov = extra_cov[k];
         n++;
       }
       if (cemoji != NULL && n < FB_MAX) {
-        m[n] = cemoji;
-        c[n] = cemoji_cov;
+        srcs[n].font = cemoji;
+        srcs[n].cov = cemoji_cov;
+        srcs[n].color = TRUE;
         n++;
       }
-      if (emoji != NULL && n < FB_MAX) {
-        m[n] = emoji;
-        c[n] = g_cov_emoji;
+      if (g_cov_emoji != NULL && n < FB_MAX) {
+        srcs[n].name = "piEmoji";
+        srcs[n].path = emoji_path;
+        srcs[n].cov = g_cov_emoji;
         n++;
       }
-      chain_mono = fb_install("mono", m, c, n);
+      chain_mono = fb_install("mono", srcs, n);
       if (chain_mono == NULL) {
         log_warn("piGui: 代码回退链创建失败\n");
       }
@@ -1666,12 +1978,11 @@ const fonts_info_t* fonts_install(const char* res_root) {
 
     /* 粗体链：前面挂真 Bold face（雅黑粗体 / Consolas Bold…），后面接同一条链的全部成员，
      * 所以粗体里出现没粗体版的字形（emoji、生僻符号）也不会缺字。
-     * 一张 Bold face 都找不到时，链内容和普通链一样 —— 样式里照旧写 default_bold，不会画不出。 */
+     * 一张 Bold face 都找不到时，链内容和普通链一样 —— 样式里照旧写 default_bold，不会画不出。
+     * Bold face 也走懒加载：界面里第一次真画粗体才读（雅黑粗体 17MB）。 */
     {
       char bpath[MAX_PATH + 1] = {0};
       char mbpath[MAX_PATH + 1] = {0};
-      font_t* bui = NULL;
-      font_t* bmono = NULL;
       font_cov_t* bcov = NULL;
       font_cov_t* bmcov = NULL;
       int32_t total = cp_count(s_probe_text);
@@ -1681,8 +1992,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
                     s_probe_text, FALSE, bpath, sizeof(bpath), 0);
       /* 不用“全覆盖”：粗体 face 少几个生僻字形很正常，缺的交给链上后面的成员 */
       if (best * 100 >= total * 95 && bpath[0] != '\0') {
-        bui = load_font_file("piBoldUi", bpath, 0);
-        bcov = bui != NULL ? font_cov_open(bpath) : NULL;
+        bcov = cov_open_keep(bpath);
+        if (bcov == NULL) bpath[0] = '\0';
       } else {
         bpath[0] = '\0';
         log_debug("piGui: 没找到正文的 Bold face（%d/%d），粗体只能不加粗\n", best, total);
@@ -1691,49 +2002,69 @@ const fonts_info_t* fonts_install(const char* res_root) {
                        (uint32_t)(sizeof(s_bold_mono_candidates) / sizeof(s_bold_mono_candidates[0])),
                        s_probe_bold_mono, TRUE, mbpath, sizeof(mbpath), 0);
       if (best >= total_m && mbpath[0] != '\0') {
-        bmono = load_font_file("piBoldMono", mbpath, 0);
-        bmcov = bmono != NULL ? font_cov_open(mbpath) : NULL;
+        bmcov = cov_open_keep(mbpath);
+        if (bmcov == NULL) mbpath[0] = '\0';
       } else {
         mbpath[0] = '\0';
       }
-      if (fb_chain_with_head("default_bold", bui, bcov, chain_def) == NULL && chain_def != NULL) {
-        fb_chain_with_head("default_bold", NULL, NULL, chain_def);
-      }
-      if (fb_chain_with_head("mono_bold", bmono, bmcov, chain_mono != NULL ? chain_mono : chain_def) ==
-          NULL &&
+      if (fb_chain_with_head("default_bold", "piBoldUi", bpath, bcov, chain_def) == NULL &&
           chain_def != NULL) {
-        fb_chain_with_head("mono_bold", NULL, NULL, chain_def);
+        fb_chain_with_head("default_bold", NULL, NULL, NULL, chain_def);
+      }
+      if (fb_chain_with_head("mono_bold", "piBoldMono", mbpath, bmcov,
+                             chain_mono != NULL ? chain_mono : chain_def) == NULL &&
+          chain_def != NULL) {
+        fb_chain_with_head("mono_bold", NULL, NULL, NULL, chain_def);
       }
       tk_strncpy(g_info.bold_name, "default_bold", sizeof(g_info.bold_name) - 1);
       tk_strncpy(g_info.bold_mono_name, "mono_bold", sizeof(g_info.bold_mono_name) - 1);
-      tk_strncpy(g_info.bold_file, bui != NULL ? bpath : "", MAX_PATH);
-      tk_strncpy(g_info.bold_mono_file, bmono != NULL ? mbpath : "", MAX_PATH);
-      g_info.has_bold = bui != NULL;
-      if (bui != NULL) log_warn("piGui: 粗体字体 %s\n", bpath);
+      tk_strncpy(g_info.bold_file, bpath, MAX_PATH);
+      tk_strncpy(g_info.bold_mono_file, mbpath, MAX_PATH);
+      g_info.has_bold = bpath[0] != '\0';
+      if (bpath[0] != '\0') log_warn("piGui: 粗体字体 %s（用到才读）\n", bpath);
     }
     tk_strncpy(g_info.ui_name, "default", sizeof(g_info.ui_name) - 1);
     tk_strncpy(g_info.mono_name, "mono", sizeof(g_info.mono_name) - 1);
   }
 
-  if (mono_cjk != NULL) tk_strncpy(g_info.mono_cjk_name, "piMonoCjk", sizeof(g_info.mono_cjk_name) - 1);
-  if (sym != NULL) tk_strncpy(g_info.sym_name, "piSym", sizeof(g_info.sym_name) - 1);
-  if (emoji != NULL) tk_strncpy(g_info.emoji_name, "piEmoji", sizeof(g_info.emoji_name) - 1);
+  if (monocjk_path[0] != '\0')
+    tk_strncpy(g_info.mono_cjk_name, "piMonoCjk", sizeof(g_info.mono_cjk_name) - 1);
+  if (sym_path[0] != '\0') tk_strncpy(g_info.sym_name, "piSym", sizeof(g_info.sym_name) - 1);
+  if (emoji_path[0] != '\0') tk_strncpy(g_info.emoji_name, "piEmoji", sizeof(g_info.emoji_name) - 1);
   if (cemoji != NULL)
     tk_strncpy(g_info.color_name, CE_EMOJI_NAME, sizeof(g_info.color_name) - 1);
 
   g_info.bundled_cov = g_cov_ui != NULL ? font_cov_covered(g_cov_ui, s_probe_text) : 0;
+  /* 常驻的覆盖表压缩成小区间表，放掉整份字体文件字节（一张 CJK 字体 18MB 级别）。
+   * 彩色 emoji 那张不压：它还要按 cmap 取字形画彩色图。 */
+  {
+    int32_t i = 0;
+    uint64_t before = 0;
+    uint64_t after = 0;
+    for (i = 0; i < g_all_n; i++) {
+      if (g_all_cov[i] == NULL || g_all_cov[i] == ce_cov()) continue;
+      before += g_all_cov[i]->size;
+      font_cov_shrink(g_all_cov[i]);
+    }
+    for (i = 0; i < g_all_n; i++) {
+      if (g_all_cov[i] == NULL) continue;
+      after += (uint64_t)g_all_cov[i]->nrange * 8;
+    }
+    log_debug("piGui: 覆盖表压缩 %lluKB -> %lluKB\n", (unsigned long long)(before >> 10),
+              (unsigned long long)(after >> 10));
+  }
   fb_debug_report();
   g_info.ui_cov = g_info.bundled_cov;
   g_info.ui_total = text_total;
 
   tk_strncpy(g_info.mono_file, mono != NULL ? mono_path : "", MAX_PATH);
-  tk_strncpy(g_info.mono_cjk_file, mono_cjk != NULL ? monocjk_path : "", MAX_PATH);
-  tk_strncpy(g_info.sym_file, sym != NULL ? sym_path : "", MAX_PATH);
+  tk_strncpy(g_info.mono_cjk_file, monocjk_path, MAX_PATH);
+  tk_strncpy(g_info.sym_file, sym_path, MAX_PATH);
 
   log_debug("piGui: 字体就绪（用时 %lldms）正文=%s 等宽=%s 等宽CJK=%s 符号=%s emoji=%s 彩色=%s 回退=%s\n",
             (long long)(now_ms() - t0), ui != NULL ? ui_path : "-",
-            mono != NULL ? mono_path : "-", mono_cjk != NULL ? monocjk_path : "-",
-            sym != NULL ? sym_path : "-", emoji != NULL ? g_info.emoji_name : "-",
+            mono != NULL ? mono_path : "-", monocjk_path[0] != '\0' ? monocjk_path : "-",
+            sym_path[0] != '\0' ? sym_path : "-", emoji_path[0] != '\0' ? emoji_path : "-",
             cemoji != NULL ? ce_file() : "-", no_chain ? "关" : "开");
 
   return &g_info;
@@ -1794,7 +2125,10 @@ bool_t fonts_text_covers(const char* utf8) {
 
 /* 开发用：把每条链对几个代表码点选中哪张 face 打出来，证明逐字回退真的在走 */
 static void fb_debug_report(void) {
-  /* 一条混排样本，跑完整的“切段 -> 成员整形 -> 合并”流程，看每个字模是不是真出了位图 */
+  /* 一条混排样本，跑完整的“切段 -> 成员整形 -> 合并”流程，看每个字模是不是真出了位图。
+   * 注意：这会真的把链上每张 face 读进来，所以只在 PIGUI_FONT_DEBUG=1 时跑，
+   * 否则“用到才读”就白做了（启动就把所有字体读光）。 */
+  if (env_get("PIGUI_FONT_DEBUG") == NULL) return;
   static const wchar_t s_w[] = {0x4E2D, L' ',  0x2713, L' ',  0x2605, L' ',
                                 0x2500, L' ',  0x2460, L' ',  0xD83D, 0xDE00, 0}; /* 中 ✓ ★ ─ ① 😀 */
   int32_t c = 0;

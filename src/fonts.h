@@ -17,6 +17,8 @@ typedef struct _font_cov font_cov_t;
 
 font_cov_t* font_cov_open(const char* path);
 void font_cov_close(font_cov_t* fc);
+/** 把 cmap 覆盖收成小区间表并放掉整份字体字节（回退链常驻，不然每张字体存两遍） */
+void font_cov_shrink(font_cov_t* fc);
 bool_t font_cov_has(font_cov_t* fc, uint32_t cp);
 /** 文本里有多少码点这个字体能画（按字符数）。 */
 int32_t font_cov_covered(font_cov_t* fc, const char* utf8);
