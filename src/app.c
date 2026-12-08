@@ -10,6 +10,7 @@
 #include "pi.h"
 #include "sessions.h"
 #include "util.h"
+#include "style_scale.h"
 
 #include <cJSON.h>
 #include <stdarg.h>
@@ -23,13 +24,14 @@
 
 /* AWTK 的 font_size 只有像素（没有 point/pt，nanovg 直接按 px 加载 TTF），
  * 也没有内建 DPI 缩放。所以这里自己做比例缩放：
- * 1) 把 styles/default.xml 里的尺寸数值按比例重写到一个生成主题 pis<N>；
- * 2) 代码里的度量（行高/内边距/列宽）同比例放大。
- * 缩放比例：< 启动时取 PIGUI_SCALE / %LOCALAPPDATA%\piGui\scale.txt / 系统 DPI > */
+ * 1) 样式里的字号/行距按比例覆盖到每个控件（style_scale.h，不换主题）；
+ * 2) 代码里的度量（行高/内边距/列宽）同比例放大；对话框开窗时几何尺寸一起放大。
+ * 缩放比例 = 屏幕 DPI × 用户倍数（持久化在 %LOCALAPPDATA%\piGui\scale.txt，或 PIGUI_SCALE） */
 static float s_scale = 1.0f;
 static float s_user_zoom = 1.0f;  /* 用户自己调的倍数（持久化）；屏幕比例另算 */
-static float s_dpi = 1.0f;        /* 当前窗口所在屏的 DPI 比例 */
-static char s_theme[32] = "default";
+static float s_dpi = 1.0f;
+static uint64_t s_scale_at = 0;   /* 缩放后隔 150ms 没人再按才真重排 */
+static bool_t s_scale_pending = FALSE;
 static char* s_res_root = NULL;
 
 float app_scale(void) {
@@ -41,6 +43,7 @@ float app_scale(void) {
 static void relayout_window(void);
 static void update_attach_ui(void);
 static void attach_add(const char* path);
+static widget_t* open_dialog(const char* name);
 static void refresh_sidebar_now(void);
 static void update_side_foot(void);
 static void update_header(void);
@@ -50,14 +53,13 @@ static widget_t* s_btnClipX = NULL;
 static widget_t* s_lbAttach = NULL;
 
 static void scale_zoom(float delta);
+static void scale_apply_now(void);
 static void scale_reset(void);
 static void scale_init(void);
 static void scale_compute(void);
 static void scale_apply(void);
 static ret_t on_scroll_view_wheel(void* ctx, event_t* e);
 static ret_t dpi_timer(const timer_info_t* info);
-static void prepare_theme(void);
-static char* make_scaled_style_xml(void);
 
 void app_set_res_root(const char* root) {
   TKMEM_FREE(s_res_root);
@@ -540,7 +542,7 @@ static ret_t on_pick_cancel(void* ctx, event_t* e) {
 
 static void picker_show(const char* title, char** items, int32_t n, pick_kind_t kind,
                         const char* ext_id) {
-  widget_t* dlg = window_open("dlg_select");
+  widget_t* dlg = open_dialog("dlg_select");
   if (dlg == NULL) return;
   pick_ctxs_free();
   disable_im_recursive(dlg);
@@ -1390,7 +1392,7 @@ static void show_ext_ui(cJSON* rec) {
   if (id == NULL) return;
 
   if (tk_str_eq(method, "confirm")) {
-    widget_t* dlg = window_open("dlg_confirm");
+    widget_t* dlg = open_dialog("dlg_confirm");
     if (dlg == NULL) {
       respond_confirmed(id, FALSE);
       return;
@@ -1411,7 +1413,7 @@ static void show_ext_ui(cJSON* rec) {
 
   if (tk_str_eq(method, "input") || tk_str_eq(method, "editor")) {
     bool_t is_editor = tk_str_eq(method, "editor");
-    widget_t* dlg = window_open(is_editor ? "dlg_editor" : "dlg_input");
+    widget_t* dlg = open_dialog(is_editor ? "dlg_editor" : "dlg_input");
     if (dlg == NULL) {
       respond_value(id, NULL);
       return;
@@ -1667,6 +1669,7 @@ static void refresh_sidebar_now(void) {
     }
   }
 
+  style_scale_apply_tree(sv); /* 侧栏行是动态建的，字号得按当前比例盖一遍 */
   widget_invalidate_force(sv, NULL);
   a.sidebar_dirty = FALSE;
 }
@@ -2019,7 +2022,7 @@ static ret_t on_btn_refresh(void* ctx, event_t* e) {
 }
 
 static ret_t on_btn_about(void* ctx, event_t* e) {
-  widget_t* dlg = window_open("dlg_about");
+  widget_t* dlg = open_dialog("dlg_about");
   (void)ctx;
   (void)e;
   if (dlg != NULL) {
@@ -2495,6 +2498,11 @@ static ret_t pump_timer(const timer_info_t* timer) {
     chat_layout(&(a.chat));
     a.chat_dirty = FALSE;
   }
+  /* 缩放攒了一会儿没人再按了，才真去重排（见 scale_apply） */
+  if (s_scale_pending && get_time_ms64() >= s_scale_at) {
+    s_scale_pending = FALSE;
+    scale_apply_now();
+  }
   /* 滚到顶且还有更早的消息：自动加载下一页（加载后会把手位置往下推，不会连续触发） */
   if (a.sv_chat != NULL && a.msg_start > 0 && !a.streaming &&
       a.chat.total_h > a.sv_chat->h + 40 && SCROLL_VIEW(a.sv_chat)->yoffset <= 2) {
@@ -2509,42 +2517,10 @@ static ret_t pump_timer(const timer_info_t* timer) {
 
 /* ------------------------------------------------------------ 字号缩放 */
 
-static const char* s_scale_attrs[] = {"font_size", "line_gap",  "spacer",   "margin", "margin_top",
-                                      "margin_bottom", "margin_left", "margin_right", "bar_size",
-                                      "x_offset", "y_offset"};
+/* 以前这里是"把 default.xml 按比例改写成 pis<N> 主题、再 assets_managers_set_theme()"。
+ * 别再走那条路：换主题会 clear_all_cache（样式数据被释放、字体还 unload_all），
+ * 活着的控件手里的旧样式指针全成野指针，连续缩放必崩。缩放走 style_scale.h。 */
 
-static bool_t is_scale_attr(const char* name, int32_t len) {
-  int32_t i;
-  for (i = 0; i < (int32_t)(sizeof(s_scale_attrs) / sizeof(s_scale_attrs[0])); i++) {
-    if ((int32_t)strlen(s_scale_attrs[i]) == len && strncmp(s_scale_attrs[i], name, len) == 0)
-      return TRUE;
-  }
-  return FALSE;
-}
-
-static char* read_text_file(const char* path) {
-  FILE* fp = NULL;
-  long sz = 0;
-  char* buf = NULL;
-  if (path == NULL) return NULL;
-  fp = fopen(path, "rb");
-  if (fp == NULL) return NULL;
-  fseek(fp, 0, SEEK_END);
-  sz = ftell(fp);
-  fseek(fp, 0, SEEK_SET);
-  if (sz <= 0) {
-    fclose(fp);
-    return NULL;
-  }
-  buf = (char*)TKMEM_ALLOC(sz + 1);
-  if (buf != NULL && fread(buf, 1, sz, fp) != (size_t)sz) {
-    TKMEM_FREE(buf);
-    buf = NULL;
-  }
-  if (buf != NULL) buf[sz] = '\0';
-  fclose(fp);
-  return buf;
-}
 
 static bool_t is_name_ch(char c) {
   return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
@@ -2552,43 +2528,6 @@ static bool_t is_name_ch(char c) {
              : FALSE;
 }
 
-/* 把 XML 里白名单属性的整数值按比例放大（font_size/line_gap/margin…） */
-static char* scale_xml(const char* src, float s) {
-  sb_t out;
-  const char* p = src;
-  char* ret = NULL;
-  if (src == NULL) return NULL;
-  sb_init(&out);
-  while (*p != '\0') {
-    if (*p == '"' && p > src && *(p - 1) == '=') {
-      /* 属性名在 '=' 左边：从 '=' 往左退到名字开头（名字区间 = [s2, eq)） */
-      const char* eq = p - 1;
-      const char* s2 = eq;
-      while (s2 > src && is_name_ch(*(s2 - 1))) s2--;
-      if (eq > s2 && is_scale_attr(s2, (int32_t)(eq - s2))) {
-        const char* v = p + 1;
-        char* endp = NULL;
-        long num = strtol(v, &endp, 10);
-        if (endp != v) {
-          int32_t scaled = (int32_t)((double)num * s + (num >= 0 ? 0.5 : -0.5));
-          sb_appendf(&out, "\"%d", scaled);
-          p = endp;
-          continue;
-        }
-      }
-    }
-    {
-      char c[2];
-      c[0] = *p;
-      c[1] = '\0';
-      sb_append(&out, c);
-    }
-    p++;
-  }
-  ret = xstrdup(sb_str(&out));
-  sb_free(&out);
-  return ret;
-}
 
 static char* scale_dir(void) {
   return app_state_dir();
@@ -2655,8 +2594,47 @@ static void scale_init(void) {
   log_debug("piGui: DPI=%.2f 用户倍数=%.2f 字号比例=%.2f\n", s_dpi, s_user_zoom, s_scale);
 }
 
-/* 重算尺标 + 切主题 + 重绘现有界面（不用重启） */
-static void scale_apply(void) {
+/* 对话框是运行时才建的（开机那次扫不到）：字号按当前比例盖，几何尺寸也一起放大。
+ * XML 里的相对写法（w="-48"、h="-104"、x="m"）在开窗时已经按设计尺寸算成像素了，
+ * 而这些写法对尺寸是线性的，所以整体乘比例 == 按缩放后的设计尺寸重算一遍，结果一致。 */
+static ret_t dlg_scale_geom_visit(void* ctx, const void* data) {
+  widget_t* w = (widget_t*)data;
+  float k = *(const float*)ctx;
+  if (w == NULL) return RET_OK;
+  w->x = (int32_t)((float)w->x * k + 0.5f);
+  w->y = (int32_t)((float)w->y * k + 0.5f);
+  w->w = (int32_t)((float)w->w * k + 0.5f);
+  w->h = (int32_t)((float)w->h * k + 0.5f);
+  return RET_OK;
+}
+
+static widget_t* open_dialog(const char* name) {
+  widget_t* dlg = window_open(name);
+  if (dlg != NULL) {
+    style_scale_apply_tree(dlg);
+    if (s_scale > 0.01f && s_scale != 1.0f) {
+      widget_foreach(dlg, dlg_scale_geom_visit, (void*)&s_scale);
+      {
+        int32_t dw = (int32_t)((float)dlg->w * s_scale + 0.5f);
+        int32_t dh = (int32_t)((float)dlg->h * s_scale + 0.5f);
+        dlg->w = dw;
+        dlg->h = dh;
+        if (dlg->parent != NULL) {
+          dlg->x = (dlg->parent->w - dw) / 2;
+          dlg->y = (dlg->parent->h - dh) / 2;
+        }
+      }
+    }
+    widget_invalidate_force(dlg, NULL);
+  }
+  return dlg;
+}
+
+/* 重算尺标 + 改字号 + 重绘现有界面（不用重启）。
+ * 千万别换主题：assets_manager_set_theme() 会 clear_all_cache（样式数据被释放、
+ * font_manager 还 unload_all 把回退链摘掉），活着控件手里的旧样式指针全成野指针，
+ * 实测连续缩放二十来次必崩。这里只往控件身上覆盖字号（见 style_scale.h）。 */
+static void scale_apply_now(void) {
   static bool_t s_in_apply = FALSE;
   widget_t* sv = a.sv_chat;
   int32_t old_total = a.chat.total_h;
@@ -2665,44 +2643,14 @@ static void scale_apply(void) {
   if (s_in_apply) return; /* 快捷键和 DPI 轮询可能碰一起，不可重入 */
   s_in_apply = TRUE;
 
-  prepare_theme();
   if (a.win == NULL) {
-    assets_managers_set_theme(s_theme);
+    style_scale_set(s_scale);
     s_in_apply = FALSE;
     return;
   }
-  /* 先把旧行摧毁：它们绑的是旧主题里的样式，换主题后那些内存会被释放 */
+  style_scale_set(s_scale);
   if (sv != NULL) chat_destroy_rows(sv);
   chat_set_scale(s_scale);
-  /* 运行时只换“主题对象”，呸不用 widget_set_theme：
-   * 它会 font_managers_unload_all + 清资源缓存，正在用的字体/样式变成野指针（实测必崩） */
-  {
-    theme_change_event_t ev;
-    event_t* e = NULL;
-    char* xml = NULL;
-    theme_t* t = NULL;
-    /* 关键：控件取样式走的是“窗口自己的主题对象”（window_base->default_theme_obj，
-     * 开窗时按当时的主题名加载并缓存），只调 theme_set() 换全局主题是不生效的 ——
-     * 表现就是“控件按代码里的 SC() 缩放了，字号纹丝不动”。
-     * 正确做法：换主题名 → 让窗口按新名字重载主题对象（EVT_THEME_CHANGED 就是干这个的），
-     * 再递归刷新样式。不能图省事用 widget_set_theme()：它会 font_managers_unload_all()，
-     * 把运行时注册的字体回退链释放掉 → 野指针必崩。 */
-    assets_managers_set_theme(s_theme);
-    e = theme_change_event_init(&ev, EVT_THEME_CHANGED, s_theme);
-    if (e != NULL) {
-      e->target = a.win;
-      widget_dispatch(a.win, e);
-    }
-    xml = make_scaled_style_xml();
-    t = xml != NULL ? theme_load_from_data("piGuiScaled", (const uint8_t*)xml, strlen(xml)) : NULL;
-    if (t != NULL) {
-      theme_set(t); /* 兜底：没有窗口主题对象的控件（比如还没开窗的对话框）走全局主题 */
-    } else {
-      log_warn("piGui: 生成缩放样式失败，字号未变\n");
-    }
-    widget_update_style_recursive(a.win);
-    TKMEM_FREE(xml);
-  }
   if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
   chat_rebuild(&(a.chat));
   /* 保持原来的阅读位置（按比例），不要一律跳到底 */
@@ -2714,7 +2662,30 @@ static void scale_apply(void) {
   relayout_window();
   update_side_foot();
   update_header();
+  /* 动态建的控件已经按新比例盖过了，这里把静态控件（按钮、输入框、标题…）也盖一遍 */
+  style_scale_apply_tree(a.win);
+  widget_invalidate_force(a.win, NULL);
+  {
+    static int32_t s_n = 0;
+    char tag[40];
+    s_n++;
+    tk_snprintf(tag, sizeof(tag), "第%d次缩放后", s_n);
+    mem_probe(tag); /* PIGUI_MEM=1：看不停缩放是不是一路涨 */
+  }
   s_in_apply = FALSE;
+}
+
+/* 重活（销毁重建全部消息行）不在按键栈里干：记个待办，泵里等手停了再做。
+ * 连按 Ctrl+= 时只重排一次，不然每按一次都要把几百行重新排一遍，手都点不动。 */
+static void scale_apply(void) {
+  if (a.win == NULL) {
+    style_scale_set(s_scale);
+    return;
+  }
+  style_scale_set(s_scale);
+  chat_set_scale(s_scale);
+  s_scale_pending = TRUE;
+  s_scale_at = get_time_ms64() + 150;
 }
 
 static void scale_zoom(float delta) {
@@ -2755,89 +2726,7 @@ static ret_t dpi_timer(const timer_info_t* info) {
 
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
 
-/* 把基础主题按比例缩放，返回新主题 XML 文本（调用方释放） */
-static char* make_scaled_style_xml(void) {
-  char* assets = NULL;
-  char* in = NULL;
-  char* src = NULL;
-  char* scaled = NULL;
-  if (s_res_root == NULL) return NULL;
-  assets = path_join(s_res_root, "assets");
-  if (assets == NULL) return NULL;
-  in = path_join(assets, "default/raw/styles/default.xml");
-  TKMEM_FREE(assets);
-  src = read_text_file(in);
-  TKMEM_FREE(in);
-  if (src == NULL) {
-    log_warn("piGui: 读不到 styles/default.xml，字号缩放未生效\n");
-    return NULL;
-  }
-  scaled = scale_xml(src, s_scale);
-  TKMEM_FREE(src);
-  if (scaled != NULL) {
-  }
-  return scaled;
-}
 
-/* 生成缩放后的主题文件（res/assets/pis<N>/…）并记下主题名；切主题由调用方做 */
-static void prepare_theme(void) {
-  int32_t pct = (int32_t)(s_scale * 100.0f + 0.5f);
-  char name[32];
-  char* scaled = NULL;
-  char* themeDir = NULL;
-  char* rawDir = NULL;
-  char* stylesDir = NULL;
-  char* out = NULL;
-  char* assets = NULL;
-  bool_t wrote = FALSE;
-  if (s_res_root == NULL || pct == 100) {
-    tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
-    return;
-  }
-  scaled = make_scaled_style_xml();
-  if (scaled == NULL) return;
-  tk_snprintf(name, sizeof(name), "pis%d", pct);
-  assets = path_join(s_res_root, "assets");
-  if (assets == NULL) {
-    TKMEM_FREE(scaled);
-    return;
-  }
-  themeDir = path_join(assets, name);
-  rawDir = path_join(themeDir, "raw");
-  stylesDir = path_join(rawDir, "styles");
-  out = path_join(stylesDir, "default.xml");
-  path_ensure_dir(themeDir);
-  path_ensure_dir(rawDir);
-  path_ensure_dir(stylesDir);
-  {
-    FILE* fp = out == NULL ? NULL : fopen(out, "wb");
-    wrote = fp != NULL;
-    if (fp != NULL) {
-      wrote = fwrite(scaled, 1, strlen(scaled), fp) == strlen(scaled);
-      fclose(fp);
-    }
-  }
-  if (!wrote) {
-    /* 写不进去（只读目录之类）：主题名保持 default，字号退回代码里的 SC() 缩放 */
-    log_warn("piGui: 写不进 %s，字号缩放退化为仅控件尺寸\n", out == NULL ? "?" : out);
-    tk_strncpy(s_theme, "default", sizeof(s_theme) - 1);
-    TKMEM_FREE(scaled);
-    TKMEM_FREE(out);
-    TKMEM_FREE(stylesDir);
-    TKMEM_FREE(rawDir);
-    TKMEM_FREE(themeDir);
-    TKMEM_FREE(assets);
-    return;
-  }
-  tk_strncpy(s_theme, name, sizeof(s_theme) - 1);
-  log_debug("piGui: 已生成缩放主题 %s\n", name);
-  TKMEM_FREE(scaled);
-  TKMEM_FREE(out);
-  TKMEM_FREE(stylesDir);
-  TKMEM_FREE(rawDir);
-  TKMEM_FREE(themeDir);
-  TKMEM_FREE(assets);
-}
 
 /* 开发用：PIGUI_CLICK=N 自动“点击”侧栏第 N 个会话行，验证打开历史会话链路 */
 static int32_t s_test_click = -1;
@@ -2922,8 +2811,10 @@ static ret_t zoom_at_timer(const timer_info_t* timer) {
 
 static ret_t zoom_test_timer(const timer_info_t* timer) {
   if (s_test_zoom_left > 0) {
+    float before = s_user_zoom;
+    /* 整个区间来回扫（和真人一直按 Ctrl+= 到底再往回一样），不是 1.0/1.1 来回切 */
     scale_zoom(0.1f * s_test_zoom_sign);
-    s_test_zoom_sign = -s_test_zoom_sign;
+    if (s_user_zoom == before) s_test_zoom_sign = -s_test_zoom_sign;
     s_test_zoom_left--;
     if (s_test_zoom_left == 0) scale_percent_write_file(100); /* 测完把设置恢复，别污染环境 */
     return RET_REPEAT;
@@ -2951,8 +2842,6 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   mem_probe("字体加载完");
-  prepare_theme();
-  assets_managers_set_theme(s_theme);
   chat_set_scale(s_scale);
   s_app_started_ms = now_ms();
   tr_init(&(a.tr));
@@ -2983,6 +2872,8 @@ ret_t app_open(int argc, char* argv[]) {
 
   mem_probe("窗口打开");
   cache_layout_widgets();
+  style_scale_set(s_scale);
+  style_scale_apply_tree(a.win); /* 先把静态控件的字号按比例盖好，再做布局 */
   relayout_window();
   disable_im_recursive(a.win);
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
@@ -3081,9 +2972,16 @@ ret_t app_open(int argc, char* argv[]) {
     }
     char* s = env_get("PIGUI_ZOOM");
     if (s != NULL) {
+      int32_t ms = 1200;
+      char* sms = env_get("PIGUI_ZOOM_MS");
       s_test_zoom_left = (int32_t)atoi(s);
+      if (sms != NULL) {
+        ms = (int32_t)atoi(sms);
+        if (ms < 30) ms = 30;
+        TKMEM_FREE(sms);
+      }
       TKMEM_FREE(s);
-      widget_add_timer(a.win, zoom_test_timer, 1200);
+      widget_add_timer(a.win, zoom_test_timer, (uint32_t)ms);
     }
   }
 

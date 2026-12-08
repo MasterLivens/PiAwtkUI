@@ -2,6 +2,7 @@
  * \file chat.c
  */
 #include "chat.h"
+#include "style_scale.h"
 #include "fonts.h"
 #include "util.h"
 
@@ -79,6 +80,7 @@ static widget_t* add_label(widget_t* parent, const char* style, const char* text
   /* 字体回退现在由 src/fonts.c 的“回退链”逐字做（default / mono 都是链），
    * 这里不再按内容切样式；只把“任何字体都画不出来”的码点剔掉，免得出现空白/方框。 */
   widget_use_style(lb, style);
+  style_scale_visit(lb); /* 字号按当前比例覆盖（不换主题，见 style_scale.h） */
   widget_set_prop_bool(lb, WIDGET_PROP_WORD_WRAP, TRUE);
   widget_set_prop_bool(lb, WIDGET_PROP_LINE_WRAP, TRUE);
   if (text == NULL) {

@@ -191,21 +191,25 @@ piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+271
 ## 字号缩放（AWTK 没有 point/DPI）
 
 - **AWTK 的 `font_size` 只有像素**（nanovg 按 px 加载 TTF），没有 point/pt，也没有内建 DPI 缩放。
-- 本项目自己做了**比例缩放**（`src/app.c`）：
-  - 启动时把 `res/assets/default/raw/styles/default.xml` 里的 `font_size / line_gap / spacer / margin* / bar_size / *_offset`
-    按比例重写，生成一份主题 `res/assets/pis<N>/raw/styles/default.xml`（例：1.25 → `pis125`），然后 `assets_managers_set_theme("pis125")`。
-  - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天内边距 `chat.c` 的 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
+- 现在的做法（`src/style_scale.c`）：**不换主题，直接往控件身上覆盖字号**。
+  - 开机（以及每次新建一行 label）时 `style_scale_remember(w)` 把每个样式用过的 `font_size`/`line_gap`
+    按**样式名**记下原始值（只记一次），并清掉控件上那个不可变样式里的数字。
+  - `style_scale_visit(w)` 按当前比例用 `widget_set_style_int()` 把 `font_size`/`line_gap` 写进控件的可变样式
+    （`widget_set_style_int` 内部走 `widget_ensure_style(w, FALSE)`，每个控件一份可变副本，不碰共享样式）。
+  - `style_scale_apply_tree(win)` 扫整棵树；侧栏行、聊天行是动态建的，建完各自补一遍。
+  - 对话框开窗时除了字号，几何尺寸（x/y/w/h）也按同比例放大：XML 里的相对写法（`w="-48"`、`h="-104"`、`x="m"`）
+    对尺寸是线性的，开窗时已按设计尺寸算成像素，整体乘比例 == 按缩放后的设计尺寸重算，结果一致。
+  - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
 - 比例不是写死的像素，而是 **屏幕 DPI × 用户倍数**：
   - 进程开头调 `os_set_dpi_aware()`（`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，失败降级），
     必须在 `tk_init` 之前 —— 否则 Windows 会把窗口拉伸虚掉，也拿不到真实 DPI。
-  - 启动时 `scale_compute()`：`s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 4)`；
+  - `scale_compute()`：`s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 2.5)`；
     `os_window_dpi_scale()` 用 `GetDpiForWindow(hwnd)/96`（窗口所在屏的 DPI，不是系统 DPI）。
   - `dpi_timer`（800ms）轮询窗口 DPI：**拖到另一块不同缩放的屏上 / 改系统缩放 → 自动重算比例 + 重绘 + 重新最大化**。
-  - 用户倍数持久化：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 默认 **1.35**。
-- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.0；**即时生效**（`scale_apply()`：
-  `make_scaled_style_xml()` 按比例重写样式 → `theme_set(theme_load_from_data(...))` →
-  `widget_update_style_recursive(win)` → `chat_rebuild` + `refresh_sidebar_now` + `relayout_window`，并按比例保住阅读位置。
-  用户倍数范围 0.6–2.0，最终比例封顶 2.5（再大窗口就摆不下了）。
+  - 用户倍数持久化：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 默认 **1.0**。
+- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.0；用户倍数范围 0.6–2.0，最终比例封顶 2.5（再大窗口摆不下）。
+  `scale_apply()` 只记账（`s_scale_pending` + 150ms 时间戳），真正销毁重建聊天行的重活由 `pump_timer` 在
+  「手停下来 150ms 后」做一次 —— 连按快捷键不会每按一次就把几百行重排一遍。重排后按比例恢复阅读位置。
 
 ## 打开历史会话
 
@@ -344,18 +348,17 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
   （链接期不报，编译期直接 conflicting types）。
 - **表格里的空格补齐别按字符数**：见“Markdown 渲染（md4c）”，用实测像素宽。
 
-- **改 XML 里的数字时注意扫描边界**：`font_size="18"` 这种，属性名在 `=` 左边 —— 以前从 `=` 往左退时
-  先把 `=` 当成了名字的一部分（`is_name_ch('=')` 为假，一步都没退），于是一个属性都没匹配上，
-  **字号缩放从来没生效过**（生成的 `pis<N>` 主题和原文件一模一样），只有代码里的 `SC()` 度量在变 →
-  表现就是“控件变大了，字没变大”。
-- **运行时改字号必须让“窗口”重载主题对象，只 `theme_set()` 没用**：控件取样式走
-  `widget_get_window_theme()` —— 优先用开窗时缓存的 `window_base->default_theme_obj`，全局 `theme()` 只是兜底。
-  所以 `Ctrl+=` 当时只有代码里 `SC()` 算的控件尺寸在变，字号纹丝不动（重启后又“好了”，因为启动时
-  `assets_managers_set_theme()` 在开窗之前，窗口加载的就是缩放后的主题）。
-  正确顺序：销毁旧控件 → `prepare_theme()`（写出 `assets/pis<N>/raw/styles/default.xml`）→
-  `assets_managers_set_theme(名字)` → 给窗口发 `EVT_THEME_CHANGED`（`window_base` 收到就 unload+reload 主题对象）
-  → `widget_update_style_recursive(win)`。`assets_manager_set_theme` 会清资源缓存，但**不会** `font_managers_unload_all()`，
-  所以运行注册的字体回退链不会被释放。写不进 `pis<N>`（只读目录）时主题名退回 `default`，别切一个不存在的主题名。
+- **运行时缩放绝对不能换主题**（`assets_managers_set_theme()` / `assets_manager_set_theme()` / `widget_set_theme()`）：
+  它们都会 `assets_manager_clear_all_cache()`（连 style 缓存一起清），`assets_manager_set_theme` 还会
+  `font_managers_unload_all()`。样式数据被释放、字体回退链被摘掉，而活着的控件 `widget->style_data`
+  还指着旧对象 → **连续缩放二十来次必崩**（`0xC0000005`，栈在 `widget_get_style_int ← theme_str_value_from
+  ← theme_str_int ← widget_update_style`，即某个控件的 `style` 名已经解析不到样式了）。
+  `PIGUI_ZOOM=60 PIGUI_MEM=1` 能稳定复现；现在的 `style_scale` 方案连打 81 次、还开着 352 条历史，不崩、内存不涨。
+- **`widget_set_style_int()` 走的是不可变样式表**：如果那个 style 名（我们的 `t_md`/`default`…）不在 AWTK 的
+  可变样式表里，`style_set_int` 找不到对象就什么都不做（表现：改了没反应）。所以别改共享样式，
+  用 `widget_set_style_int(w, ...)`（内部 `widget_ensure_style(w, FALSE)` 给控件建可变副本）或 `widget_set_style(w, s)`。
+- **每个控件一份可变样式是有代价的**：`widget_load_style_data` 会把整份样式数组复制一份，所以
+  `style_scale_remember` 只记 `font_size`/`line_gap` 两个真正要缩的数值，别把所有数值属性都搬上去。
 - **运行时换主题别用 `widget_set_theme()`**：它会 `font_managers_unload_all()` + 清空资源缓存，
   正在使用的字体/样式指针变成野指针 —— 实测几次缩放来回切必崩（段错误在 `load asset default` 之后）。
   正确做法：先销毁绑定旧样式的控件（聊天行），再 `theme_set(theme_load_from_data(xml))`，
