@@ -70,6 +70,10 @@ endif()
 
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
 
+# 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
+# 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
+set(PIGUI_VERSION "0.0.1" CACHE STRING "piGui version (About page / exe resource / package name)")
+
 add_executable(pigui
   src/main.c
   src/app.c
@@ -87,8 +91,17 @@ add_executable(pigui
 target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson"
   "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
 # Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
-target_compile_definitions(pigui PRIVATE WITH_MD4C=1)
+target_compile_definitions(pigui PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
 awtk_apply_common_compile_definitions(pigui)
+
+if(WIN32)
+  # exe 属性里的版本号（version.rc → windres）
+  enable_language(RC)
+  string(REPLACE "." "," PIGUI_VERSION_CSV "${PIGUI_VERSION}")
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.rc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
+  target_sources(pigui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
+endif()
 
 if(PIGUI_DEMO)
   target_compile_definitions(pigui PRIVATE PIGUI_DEMO_BUILT)

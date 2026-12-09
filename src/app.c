@@ -18,6 +18,11 @@
 #include <stdio.h>
 #include <string.h>
 
+/* 版本号由 CMake 定过来（CMakeLists 里的 PIGUI_VERSION），万一手工编也要能编过 */
+#ifndef PIGUI_VERSION
+#define PIGUI_VERSION "0.0.0-dev"
+#endif
+
 #define PUMP_INTERVAL 30
 #define MAX_MODELS 400
 #define MAX_LEVELS 8
@@ -2575,10 +2580,11 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     widget_t* w = widget_lookup(dlg, "lb_info", TRUE);
     sb_t s;
     sb_init(&s);
-    sb_appendf(&s, "piGui · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n\n"
-                   "快捷键：\n  Enter 发送（运行中则转向）\n  Shift+Enter 换行\n  Esc 停止\n"
+    sb_appendf(&s, "piGui %s · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n\n"
+                   "快捷键：\n  Enter 发送（正在跑就自动排队，不抢当前那轮）\n  Shift+Enter 换行\n"
+                   "  Ctrl+V 粘贴附件（复制的文件 / 截图）\n  Esc 停止\n"
                    "  Ctrl+= / Ctrl+- / Ctrl+0 缩放字号\n\n",
-               sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
+               PIGUI_VERSION, sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
                pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi));
     {
       const fonts_info_t* fi = fonts_info();
@@ -2605,6 +2611,10 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
                "内置回退字体：AWTK default.ttf / default_full.ttf\n");
     if (w != NULL) widget_set_text_utf8(w, sb_str(&s));
     sb_free(&s);
+    {
+      widget_t* t = widget_lookup(dlg, "lb_title", TRUE);
+      if (t != NULL) widget_set_text_utf8(t, "piGui " PIGUI_VERSION " · pi 代理的图形界面");
+    }
     widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_close_dialog, NULL);
   }
   return RET_OK;

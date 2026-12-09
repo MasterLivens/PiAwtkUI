@@ -1,0 +1,26 @@
+/* exe 的文件属性里带版本号（右键 pigui.exe → 属性 → 详细信息）。
+   注意：这里只用 ASCII，windres 读非 ASCII 要走代码页，别给自己找麻烦。 */
+1 VERSIONINFO
+FILEVERSION @PIGUI_VERSION_CSV@
+PRODUCTVERSION @PIGUI_VERSION_CSV@
+FILEOS 0x40004
+FILETYPE 0x1
+{
+  BLOCK "StringFileInfo"
+  {
+    BLOCK "040904B0"
+    {
+      VALUE "FileDescription", "piGui - graphical client for the pi coding agent"
+      VALUE "FileVersion", "@PIGUI_VERSION@"
+      VALUE "InternalName", "pigui"
+      VALUE "LegalCopyright", "piGui (c) 2026 MasterLivens. Third-party notices: THIRD-PARTY.md"
+      VALUE "OriginalFilename", "pigui.exe"
+      VALUE "ProductName", "piGui"
+      VALUE "ProductVersion", "@PIGUI_VERSION@"
+    }
+  }
+  BLOCK "VarFileInfo"
+  {
+    VALUE "Translation", 0x0409, 1200
+  }
+}

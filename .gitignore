@@ -8,3 +8,4 @@ third_party/freetype/
 ce_dump_*.bmp
 
 tools/*.exe
+dist/

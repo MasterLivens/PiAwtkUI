@@ -75,6 +75,22 @@ cmake --build build_ft
   接口**（旧版叫 `create_glyphs`），所以必须用 `third_party/awtk` 这份 AWTK。
 - 构建会把 `awtk.dll`、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
 
+## 打包 portable 版（当前 0.0.1）
+
+- 版本号只有一处：`CMakeLists.txt` 里的 `PIGUI_VERSION`。关于页、exe 属性、包名、git tag 全用它。
+- 打包：`powershell -File tools/pack.ps1`（版本从 CMakeLists 读，也可 `-Version 0.0.2`）
+  → `dist\piGui-<版本>-win-x64\` 加同名 zip（约 6MB）。脚本会顺手核对 exe 里的文件版本跟包名对不对得上。
+- 包里就三 Binary：`pigui.exe`（md4c 静态在里面）、`awtk.dll`（AWTK + FreeType + HarfBuzz + cJSON 全静态）、
+  `SDL2.dll`；加 `res\assets\default\raw\{ui,styles,fonts}`、`README.md`、`THIRD-PARTY.md`。
+  `objdump -p` 核对过：除了这三个 dll 只剩系统 dll（没有 libgcc / winpthread 之类要塞）。
+- 便携：资源找的是“exe 旁边的 `res`”（`setup_res_root()` 依次试 cwd/res → exe 旁 res → exe 上一级 res → …），
+  整个目录拨到哪都能跑（实测从别的 cwd 跑包里那份没问题）。不带微软字体（运行时读系统的），也不带 pi。
+- exe 属性里的版本号来自 `version.rc.in`（windres 编进 exe）。**别在里面写中文**，windres 的代码页会翻车；
+  同理 `tools/*.ps1` 里有中文就得存成 **带 BOM 的 UTF-8**，否则 PowerShell 5.1 当 GBK 读，直接解析错误。
+- 发版四步：改 `PIGUI_VERSION` → 重新 configure + build（RC 里的版本必须重新 configure 才会进 exe）
+  → `tools/pack.ps1` → `git tag -a v<版本> -m "..." && git push origin v<版本>`，
+  再把 `dist\piGui-<版本>-win-x64.zip` 传到那个 tag 的 Release 上（zip 不进 git，`dist/` 已 gitignore）。
+
 ## 字体 / 彩色 emoji
 
 - 字体**运行时从系统读**（`C:/Windows/Fonts` 与 `%LOCALAPPDATA%/Microsoft/Windows/Fonts`），不打包微软字体。
