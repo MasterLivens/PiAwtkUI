@@ -108,15 +108,17 @@ const char* app_log_path(void);
 void app_log_flush(void);
 
 /* 探一下这台机器的 OpenGL 版本（没显卡驱动时 Windows 只给 GDI Generic 1.1）。
- * 成功返回 TRUE，并把主次版本和“渲染器 / 厂商 / 版本串”填进去。 */
+ * 成功返回 TRUE，并把主次版本和“渲染器 / 厂商 / 版本串”填进去。
+ * 只是写日志用：真正决定走不走 GPU 的是 AWTK 的 GL 后端（它自己也会探一次，
+ * 探不过就换 awtk_be_soft.dll）。 */
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
 /* 弹个窗（PIGUI_NO_MSGBOX=1 不弹），给双击启动的人看错误用 */
 void os_message_box(const char* text_utf8, const char* title_utf8);
 
 /**
  * 某个 dll 是不是真的加载了；加载了就把它的路径写进 out。
- * GPU 版和软件渲染版是两份 dll（awtk.dll / awtk_soft.dll），拿混了症状很隐蔽
- * （软件渲染版其实在用 GPU 渲染器），所以启动时查一下写进日志。
+ * 启动时查一下写进日志：打包缺文件、或者机器上别处有一份同名 awtk.dll 被先加载了，
+ * 症状都很隐蔽，看这一行就知道加载的是哪一份。
  */
 bool_t os_module_file(const char* name_utf8, char* out, int32_t cap);
 
@@ -124,7 +126,6 @@ bool_t os_module_file(const char* name_utf8, char* out, int32_t cap);
  * 换成同目录里的另一个 exe 重启自己（参数原样带过去）。
  * wait_ms 内对面没退出就算成功。
  */
-bool_t os_relaunch_sibling(const char* exe_name_utf8, int32_t wait_ms);
 
 int64_t now_ms(void);
 /* "刚刚" / "3 分钟前" / "昨天" / "2026-11-22" */

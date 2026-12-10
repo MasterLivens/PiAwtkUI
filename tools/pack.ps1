@@ -1,8 +1,10 @@
 ﻿# 打 portable 包：dist\piGui-<版本>-win-x64\ 加同名 zip。
 #   powershell -File tools/pack.ps1                 # 版本从 CMakeLists 里读
 #   powershell -File tools/pack.ps1 -Version 0.0.2  # 指定版本
-# 包里只放：pigui.exe + awtk.dll + SDL2.dll + res/assets/default + 说明文件。
+# 包里只放：pigui.exe + awtk.dll + awtk_be_gl3.dll + awtk_be_soft.dll + SDL2.dll + res/assets/default + 说明文件。
 # 微软字体一律不带（运行时从系统字体目录读），pi 本体也不带。
+# 注意：这个文件必须是带 BOM 的 UTF-8；而且普通字符串里别用弯引号（“ ”）——
+# PowerShell 5.1 把它们当引号 token，会解析错误（here-string 里没事）。
 param(
   [string]$Version = "",
   [string]$Build = "build_ft",
@@ -33,11 +35,15 @@ foreach ($f in @("pigui.exe", "awtk.dll", "SDL2.dll")) {
   if (-not (Test-Path $src)) { throw "缺 $src（AWTK 没编好？）" }
   Copy-Item $src $stage
 }
-# 软件渲染版（没显卡驱动 / 远程桌面 / 虚拟机的机器用）：没编就只发 GPU 版，但要提醒
-foreach ($f in @("pigui-soft.exe", "awtk_soft.dll")) {
+# 渲染后端 dll：gl3 = 有 OpenGL 的机器，soft = 没有 OpenGL 的机器（远程桌面 / 虚拟机 / 没驱动）。
+# 缺哪个就少一条路，能跑但要提醒。
+foreach ($f in @("awtk_be_gl3.dll", "awtk_be_soft.dll")) {
   $src = Join-Path $Build $f
   if (Test-Path $src) { Copy-Item $src $stage }
-  else { Write-Warning ("没有 " + $f + "：这个包在没有 OpenGL 的机器上只能弹提示，跑不起来") }
+  else {
+    Write-Warning ("没有 " + $f + "：这一条渲染路没了。软渲染那份在「没 OpenGL 的机器」上是唯一的出路。")
+    Write-Warning "  AWTK 要用 -DAWTK_BACKEND_PLUGINS=ON 配，详见 README 里「自己编」那一节。"
+  }
 }
 # 资源：只要 default 主题（pis* 是老的缩放主题产物，现在不用了）
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "res\assets") | Out-Null
@@ -57,10 +63,12 @@ piGui $Version（Windows x64 免安装版）
 没装也能开界面，但会提示“找不到 pi”。
 
 没有 OpenGL 的机器（没装显卡驱动、远程桌面、只有“基本显示适配器”、虚拟机）：
-pigui.exe 会先探一下 OpenGL，不够就自动换成同目录的 pigui-soft.exe（软件渲染，CPU 画）。
-两个进程写同一份 pigui.log，看“步骤：”那几行就知道走的哪条路。
-两条路都有彩色 emoji（软渲染那份也画彩色字模）。
-想强制走软件渲染：设环境变量 PIGUI_SOFT=1；只想试 GPU：PIGUI_FORCE_GL=1。
+不用换程序——pigui.exe 启动时自己挑渲染后端 dll：先试 awtk_be_gl3.dll（要 OpenGL >= 3.0），
+挑不上就用 awtk_be_soft.dll（CPU 画）。两个后端都有彩色 emoji。
+强制走软件渲染：PIGUI_SOFT=1（等价于 AWTK_BACKEND=soft）；
+AWTK_BACKEND=gl3|soft|完整 dll 路径，AWTK_BACKEND_DIR=后端 dll 所在目录；
+AWTK_GL_MIN=4.5 改 GPU 后端的 OpenGL 版本要求（AWTK_GL_MIN=9.9 能逼自己走软渲染测新路）。
+看 pigui.log 里“步骤：渲染后端 = …”那行就知道走的哪条路。
 
 打不开 / 闪退 / 界面空白时：把 pigui.exe 旁边的 pigui.log 整个发给开发者。
 里面记了命令行、系统版本、资源目录、字体来源、会话目录、pi 找没找到；
@@ -75,10 +83,6 @@ Set-Content -Path (Join-Path $stage "README.txt") -Value $readme -Encoding UTF8
 # exe 属性里的版本号（version.rc）——打出来的包要能看见版本，不然标 0.0.1 是空口白话
 $vi = (Get-Item $exe).VersionInfo
 Write-Output ("pigui.exe 文件版本 = " + $vi.FileVersion + "  产品版本 = " + $vi.ProductVersion)
-$vi2 = (Get-Item (Join-Path $stage "pigui-soft.exe") -ErrorAction SilentlyContinue).VersionInfo
-if ($null -ne $vi2 -and $vi2.FileVersion -notlike "$Version*") {
-  Write-Warning ("pigui-soft.exe 里的版本(" + $vi2.FileVersion + ") 和包名(" + $Version + ") 对不上")
-}
 if ($vi.FileVersion -notlike "$Version*") {
   $w = "exe 里的版本(" + $vi.FileVersion + ") 和包名(" + $Version + ") 对不上。"
   $w = $w + "CACHE 里会留着旧版本号：cmake -S . -B build_ft -DPIGUI_VERSION=" + $Version + " 然后重新 build。"

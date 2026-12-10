@@ -656,72 +656,6 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
   return TRUE;
 }
 
-/* 换成同目录里的另一个 exe 重启自己，参数原样带过去。
-   没 OpenGL 的机器上 pigui.exe（GPU 版）就是这么把活儿交给 pigui-soft.exe（软件渲染版）的。
-   wait_ms：等这么久，看对面是不是真撑住了（没立刻死）。 */
-bool_t os_relaunch_sibling(const char* exe_name_utf8, int32_t wait_ms) {
-  wchar_t path[MAX_PATH + 2];
-  wchar_t child[MAX_PATH + 2];
-  wchar_t name[128];
-  wchar_t* cmd = NULL;
-  LPWSTR* av = NULL;
-  int n = 0;
-  int i;
-  int cmdlen;
-  bool_t ok = FALSE;
-  STARTUPINFOW si;
-  PROCESS_INFORMATION pi;
-  DWORD t0;
-
-  GetModuleFileNameW(NULL, path, MAX_PATH);
-  MultiByteToWideChar(CP_UTF8, 0, exe_name_utf8, -1, name, 120);
-  {
-    wchar_t* slash = wcsrchr(path, L'\\');
-    if (slash != NULL) *slash = L'\0';
-    wsprintfW(child, L"%s\\%s", path, name);
-  }
-
-  av = CommandLineToArgvW(GetCommandLineW(), &n);
-  if (av == NULL || n < 1) return FALSE;
-  cmdlen = 4;
-  for (i = 1; i < n; i++) cmdlen += (int)wcslen(av[i]) + 3;
-  cmd = (wchar_t*)TKMEM_ALLOC(sizeof(wchar_t) * (cmdlen + (int)wcslen(child) + 4));
-  if (cmd == NULL) {
-    LocalFree(av);
-    return FALSE;
-  }
-  cmd[0] = L'\0';
-  wsprintfW(cmd, L"\"%s\" ", child);
-  for (i = 1; i < n; i++) wsprintfW(cmd + wcslen(cmd), L"\"%s\" ", av[i]);
-  LocalFree(av);
-
-  memset(&si, 0, sizeof(si));
-  si.cb = sizeof(si);
-  memset(&pi, 0, sizeof(pi));
-  app_logf("步骤：转交给 %s 重启（参数照搬）", exe_name_utf8);
-  if (!CreateProcessW(child, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-    app_logf("步骤：转交失败（CreateProcessW 错 %u）", (unsigned)GetLastError());
-    TKMEM_FREE(cmd);
-    return FALSE;
-  }
-  TKMEM_FREE(cmd);
-
-  t0 = GetTickCount();
-  ok = TRUE;
-  while ((int32_t)(GetTickCount() - t0) < wait_ms) {
-    if (WaitForSingleObject(pi.hProcess, 100) != WAIT_TIMEOUT) {
-      DWORD code = 0;
-      GetExitCodeProcess(pi.hProcess, &code);
-      app_logf("步骤：对面很快就退了（代码 %u）", (unsigned)code);
-      ok = FALSE;
-      break;
-    }
-  }
-  CloseHandle(pi.hThread);
-  CloseHandle(pi.hProcess);
-  return ok;
-}
-
 bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
   wchar_t* w;
   HMODULE h;
@@ -761,12 +695,6 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
   (void)minor;
   (void)renderer;
   (void)cap;
-  return FALSE;
-}
-
-bool_t os_relaunch_sibling(const char* exe_name_utf8, int32_t wait_ms) {
-  (void)exe_name_utf8;
-  (void)wait_ms;
   return FALSE;
 }
 

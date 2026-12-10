@@ -45,43 +45,49 @@ cmake --build third_party/freetype/build -j8          # → libfreetype.a
 
 # 编 AWTK：用 FreeType + HarfBuzz（推荐；字体质量、TTC、shaping 都比 stb 好）
 # 用 third_party/ft-shim 把 AWTK 自带的 2.4.11 换成上面那份（不改 AWTK 源码）
-cmake -S third_party/awtk -B third_party/awtk/build_ft -G Ninja \
+# AWTK_BACKEND_PLUGINS=ON：内核 awtk.dll 不带渲染器，另外编两个后端 dll（awtk_be_gl3 / awtk_be_soft）
+cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
   -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
   -DCMAKE_BUILD_TYPE=Release \
+  -DAWTK_BACKEND_PLUGINS=ON -DAWTK_BACKEND_LIST="gl3;soft" \
+  -DAWTK_VGCANVAS=NANOVG_PLUS -DAWTK_OPENGL_ANTIALIAS=SW \
   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
   -DAWTK_FREETYPE_SHIM=$PWD/third_party/ft-shim \
   -DAWTK_FREETYPE_INC=$PWD/third_party/freetype/include \
   -DAWTK_FREETYPE_LIB=$PWD/third_party/freetype/build/libfreetype.a \
   -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
-cmake --build third_party/awtk/build_ft -j8
+cmake --build third_party/awtk/build_be -j8
 
 # piGui
 cmake -S . -B build_ft -G Ninja -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release \
-  -DAWTK_DIR=$PWD/third_party/awtk -DAWTK_BUILD=$PWD/third_party/awtk/build_ft \
-  -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+  -DAWTK_DIR=$PWD/third_party/awtk -DAWTK_BUILD=$PWD/third_party/awtk/build_be \
+  -DAWTK_BACKEND_PLUGINS=ON -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
   -DFREETYPE_DIR=$PWD/third_party/freetype
 cmake --build build_ft
 ```
 
 要点：
 
-- `AWTK_FONT_LOADER` / `AWTK_TEXT_SHAPING` 在编 AWTK 和编 piGui 时**必须一致**（piGui 会 include AWTK 的
-  `cmake/awtk_compile_defs.cmake`，定义不一致结构体布局/可用接口就对不上）。
+- `AWTK_BACKEND_PLUGINS` / `AWTK_FONT_LOADER` / `AWTK_TEXT_SHAPING` 在编 AWTK 和编 piGui 时**必须一致**
+  （piGui 会 include AWTK 的 `cmake/awtk_compile_defs.cmake`，定义不一致结构体布局/可用接口就对不上）。
+  不对一致会在启动时被后端 ABI 指纹拦住，而不是运行到一半乱画。
 - `-DDIRECTX=OFF`：新版自带的 SDL2 在 Ninja+MinGW 下会误判需要 DXSDK，关掉即可。
 - `third_party/ft-shim/freetype_single_header/freetype.h` 是转接头：AWTK 源码里那句
   `#include "freetype_single_header/freetype.h"` 不动，靠 include 顺序指到新版 FreeType。
   不设这三个 shim 变量就用 AWTK 自带的 2.4.11（能跑，但彩色 emoji 用不了）。
 - 也可以用老的 stb 版（`-DAWTK_FONT_LOADER=stb`，默认值），但逐字回退链用的是**新版 `font_t.init_glyphs`
   接口**（旧版叫 `create_glyphs`），所以必须用 `third_party/awtk` 这份 AWTK。
-- 构建会把 `awtk.dll`、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
+- 构建会把 `awtk.dll`、两个渲染后端 dll、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
 
-## 打包 portable 版（当前 0.0.2）
+## 打包 portable 版
 
 - 版本号只有一处：`CMakeLists.txt` 里的 `PIGUI_VERSION`。关于页、exe 属性、包名、git tag 全用它。
 - 打包：`powershell -File tools/pack.ps1`（版本从 CMakeLists 读，也可 `-Version 0.0.2`）
   → `dist\piGui-<版本>-win-x64\` 加同名 zip（约 6MB）。脚本会顺手核对 exe 里的文件版本跟包名对不对得上。
-- 包里就三 Binary：`pigui.exe`（md4c 静态在里面）、`awtk.dll`（AWTK + FreeType + HarfBuzz + cJSON 全静态）、
-  `SDL2.dll`；加 `res\assets\default\raw\{ui,styles,fonts}`、`README.md`、`THIRD-PARTY.md`。
+- 包里的 Binary：`pigui.exe`（md4c 静态在里面）、`awtk.dll`（AWTK 内核 + FreeType + HarfBuzz + cJSON 全静态）、
+  `awtk_be_gl3.dll`（GPU 渲染后端）、`awtk_be_soft.dll`（软件渲染后端）、`SDL2.dll`；
+  加 `res\assets\default\raw\{ui,styles,fonts}`、`README.md`、`THIRD-PARTY.md`。
+  少了哪个后端 dll 就少一条渲染路（`tools/pack.ps1` 会提）。
   `objdump -p` 核对过：除了这三个 dll 只剩系统 dll（没有 libgcc / winpthread 之类要塞）。
 - 便携：资源找的是“exe 旁边的 `res`”（`setup_res_root()` 依次试 cwd/res → exe 旁 res → exe 上一级 res → …），
   整个目录拨到哪都能跑（实测从别的 cwd 跑包里那份没问题）。不带微软字体（运行时读系统的），也不带 pi。
@@ -122,9 +128,10 @@ cd build && ./pigui.exe                      # 打开上次的项目
 | `PIGUI_DEBUG=1` | 打开 debug 日志（含每条 RPC 记录类型、扩展方法名） |
 | `PIGUI_LOG=<路径>` | 启动日志写到指定文件（见下一节） |
 | `PIGUI_NOLOG=1` | 不写启动日志文件（只往屏幕打） |
-| `PIGUI_FORCE_GL=1` | 跳过 OpenGL 检查，硬试一次（见下面“没有 OpenGL 的机器”） |
-| `PIGUI_SOFT=1` | 明明有 OpenGL 也强制转交给软件渲染版 `pigui-soft.exe` |
-| `PIGUI_NO_SOFT=1` | 关掉“自动转交软件渲染”，OpenGL 不够就直接报错退出 |
+| `PIGUI_SOFT=1` | 明明有 OpenGL 也强制走软件渲染后端（等价于 `AWTK_BACKEND=soft`） |
+| `AWTK_BACKEND=gl3\|soft\|完整 dll 路径` | 选哪个渲染后端（见下面“渲染后端拆成 dll”）；OpenGL 很菜但想硬试 GPU 就 `gl3` + `AWTK_GL_MIN=0` |
+| `AWTK_BACKEND_DIR=<目录>` | 渲染后端 dll 不在 exe 旁边时指位 |
+| `AWTK_GL_MIN=x.y` | GPU 后端要求的最低 OpenGL（默认 3.0；`=9.9` 用来逼自己走软渲染） |
 | `PIGUI_NO_MSGBOX=1` | 不弹错误弹窗（双击启动时用来提示的那种） |
 | `PIGUI_DEMO=1` | 填充演示会话（需要 CMake 选项 `-DPIGUI_DEMO=ON`） |
 | `PIGUI_NO_MAX=1` | 启动不最大化（等价于 `--no-max`） |
@@ -139,8 +146,8 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
 - 位置：优先 `pigui.exe` 旁边的 `pigui.log`；那个目录不可写就退到 `%LOCALAPPDATA%\piGui\pigui.log`，
   再退到 `%TEMP%\piGui\pigui.log`。「关于」页顶部也写着当前用的路径。
 - 里面有什么：命令行参数、Windows 版本、CPU、DPI、资源目录、**实际加载的是哪份 AWTK**
-  （`步骤：实际加载的 AWTK = ...\awtk.dll` 或 `...\awtk_soft.dll`，两份渲染器拿混时只有这行能看出来）、
-  探到的 OpenGL 版本、字体从哪几个文件来、
+  （`步骤：实际加载的 AWTK = ...\awtk.dll`，两边渲染器拿混时只有这行能看出来）、
+  **走的哪个渲染后端**（`步骤：渲染后端 = gl3（GPU/OpenGL）`）、探到的 OpenGL 版本、字体从哪几个文件来、
   会话目录和会话数、pi 找没找到（没找到会写清楚为什么）、pi 启动命令、AWTK 自己打的日志
   （GL 初始化、字体加载等）——因为钩了 `log_set_hook`，AWTK 内部的也进来。
 - 崩了会额外写：异常代码 + 中文解释、读/写/执行和目标地址、出事指令所在 `模块 + 偏移`，
@@ -173,82 +180,110 @@ GDI Generic 的 OpenGL 1.1，上下文能建起来，但 GL3 那批函数（`glG
 
 现在：`tk_init` 之前先用裸 WGL 探一下 OpenGL，把版本 + 显卡串写进日志
 （`步骤：这台机器的 OpenGL = 4.6（Intel(R) UHD Graphics / Intel…）`），
-低于要求（默认 2.0）就不进 AWTK，而是换同目录的软件渲染版（见下面一节）；
-换不过去才弹窗 + 日志退出，不再崩。
-相关开关：`PIGUI_FORCE_GL=1` 硬试；`PIGUI_GL_MIN=x.y` 改要求（调试用，比如 `=9.9` 能强迫走报错分支）；
-`PIGUI_NO_MSGBOX=1` 不弹窗。代码在 `src/util.c` 的 `os_gl_probe` / `os_message_box`。
+然后交给渲染后端：GL 后端自己再探一遍，不够就不用它，直接上软件后端（见下一节）。
+两个后端 dll 都不在才弹窗 + 日志退出，不再崩。
+相关开关：`AWTK_GL_MIN=x.y` 改 GL 后端的要求（`=9.9` 逼自己走软渲染，`=0` 则拿到 GL 1.1 也硬试 GPU）；
+`AWTK_BACKEND=gl3` 只允许 GPU 后端（探不过就报错退出，不会默默换 CPU）；
+`PIGUI_NO_MSGBOX=1` 不弹窗。代码在 `src/util.c` 的 `os_gl_probe` / `os_message_box`，
+以及 AWTK 子模块 `src/base/awtk_backend.c` 的 `awtk_backend_gl_probe`。
 
-## 两条渲染路：GPU（OpenGL）和软件渲染（没有 OpenGL 的机器）
+## 渲染后端拆成 dll：只有一个 exe，运行时挑后端
 
-上面那种机器真要跑只有一条路：软件渲染。所以现在是**两个 exe + 两份 AWTK**，自动挑：
+产品形状：`pigui.exe` + **一份** `awtk.dll`（不含任何光栅化代码）+ 两个渲染后端 dll。
 
-| 可执行文件 | 链的库 | AWTK 编译配置 | 什么时候用 |
-|---|---|---|---|
-| `pigui.exe` | `awtk.dll` | `AWTK_VGCANVAS=NANOVG_PLUS` + `AWTK_NANOVG_BACKEND=GL3` | 默认（有 OpenGL） |
-| `pigui-soft.exe` | `awtk_soft.dll` | `AWTK_VGCANVAS=NANOVG` + `AWTK_NANOVG_BACKEND=AGGE`（`WITH_NANOVG_SOFT`，SDL 帧缓存 + `lcd_sdl2.c`） | 没显卡驱动 / 远程桌面 / 虚拟机；也可以直接双击它 |
+| 文件 | 里面是什么 | 何时用 |
+|---|---|---|
+| `pigui.exe` | 应用本体 + md4c（静态） | 唯一入口（没有第二个 exe） |
+| `awtk.dll` | AWTK 内核：tkc / widgets / lcd 基类 / native_window / 字体（FreeType + HarfBuzz）/ cJSON / vgcanvas 接口层 | 永远加载 |
+| `awtk_be_gl3.dll` | nanovg_plus + glad/OpenGL + `lcd_nanovg.c` | 有 OpenGL（默认） |
+| `awtk_be_soft.dll` | nanovg + AGGE + `lcd_sdl2.c` + 内存帧缓存 | 没 OpenGL：没驱动 / 远程桌面 / 虚拟机 |
+| `SDL2.dll` | 窗口 + 输入 | 永远加载 |
 
-自动切换在 `src/main.c`：GPU 版探到 OpenGL 不够（或设了 `PIGUI_SOFT=1`）就调
-`os_relaunch_sibling("pigui-soft.exe", 3000)`（`src/util.c`，`CreateProcessW` + 参数原样带过去），
-等 3 秒确认对面活着，然后自己退 0。对面起不来才弹窗报错。`PIGUI_NO_SOFT=1` 关掉这个转交。
+`awtk_be_*.dll` 反过来链 `awtk.dll`：字体状态、分配器、控件状态只有一份。
+换后端只是换加载哪个 dll —— 只发 `awtk_be_soft.dll` 的机器上，鼠标键盘、字体加载、Markdown、
+控件逻辑和 GPU 版一字不差。
 
-编译（多编一份 AWTK，库名改掉免得两个 `awtk.dll` 打架）：
+实现在 AWTK 子模块里（`src/base/awtk_backend.h` / `.c`、`src/backend/awtk_backend_be_gl3.c` /
+`src/backend/awtk_backend_be_soft.c`）：
+
+- **在建原生窗口之前**加载后端：要不要给 SDL 提 OpenGL 属性、要不要加 `SDL_WINDOW_OPENGL` 标志，
+  得先知道走哪条路。默认顺序 `gl3` → `soft`；`AWTK_BACKEND=gl3|soft|完整 dll 路径` 强制指定，
+  `AWTK_BACKEND_DIR=目录` 指 dll 位置（默认在 exe 旁边）。
+- 每条候选先 `LoadLibraryExW`（带 `LOAD_WITH_ALTERED_SEARCH_PATH`，让它优先抓同目录的 `awtk.dll`），
+  取 `awtk_backend_entry`，先验 `abi` 魔数和 `awtk_backend_abi_fingerprint()`，再 `probe()`：
+  GPU 后端自己用裸 WGL 探 OpenGL 版本（`AWTK_GL_MIN=x.y` 改门槛，默认 3.0），软渲染永远可用。
+  建上下文、开窗口都排在 `probe()` 之后 —— 不会出现"为试探把窗口都开出来"。
+- 指纹里带跨界结构体的尺寸（`awtk_backend_t` / `lcd_t` / `native_window_t` / `canvas_t` / `glyph_t` /
+  `glyphs_t` / `font_t` / `font_vmetrics_t`）加几个会改结构体或字体尺寸约定的宏
+  （`WITH_GPU`、`WITH_VGCANVAS`、`WITH_BITMAP_BGRA`、`WITH_FS_RES`、`WITH_FAST_LCD_PORTRAIT`、
+  `WITH_LCD_CLEAR_ALPHA`）。两边宏对不上会在启动时写明白错在哪，而不是运行时乱画或崩。
+  （字体引擎 / shaping 那套宏不影响跨界结构体，但它们是编在**核心**里的，两边不一样也没办法用 ——
+  所以还是要一致。）
+- `WITH_GPU` 这个宏会影响 `font.c` 里字模尺寸要不要乘 `device_pixel_ratio`，所以插件模式下
+  `types_def.h` 不再让 `WITH_NANOVG_GPU` 自动定义它 —— 内核和后端必须对同一套字模尺寸约定达成一致。
+  GPU 后端自己的渲染器代码用 `WITH_NANOVG_PLUS_GPU`（`vgcanvas_nanovg_plus.inc` 里该判的两处都放宽成
+  `#if defined(WITH_GPU) || defined(WITH_NANOVG_PLUS_GPU)`）。
+- LCD 实例、GL 上下文、SDL renderer 都住在后端 dll 里，所以后端模块加载后不再 `FreeLibrary`（进程活多久它活多久）。
+- 画在帧缓存上的 vgcanvas（`vgcanvas_create`，内存 LCD 要用）在插件模式下由后端提供：
+  软渲染那份给，GPU 那份返回 NULL 并打一行警告（`lcd_mem` 只出现在软渲染那条路）。
+
+piGui 侧（`src/main.c`）只做三件事：把探到的 OpenGL 版本写进日志、把 `PIGUI_SOFT=1` 翻译成
+`AWTK_BACKEND=soft`、调 `awtk_backend_load()` 并把结果写日志（`步骤：渲染后端 = gl3（GPU/OpenGL）`）。
+两个后端 dll 都找不到就弹窗 + 日志说清缺文件，退出码 1，不会崩在 AWTK 里。
+
+编 AWTK（插件模式，一次产出 `awtk.dll` + 两个后端）：
 
 ```sh
-cmake -S third_party/awtk -B third_party/awtk/build_soft -G Ninja \
+cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
   -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
   -DCMAKE_BUILD_TYPE=Release \
-  -DAWTK_VGCANVAS=NANOVG -DAWTK_NANOVG_BACKEND=AGGE -DAWTK_OUTPUT_NAME=awtk_soft \
+  -DAWTK_BACKEND_PLUGINS=ON -DAWTK_BACKEND_LIST="gl3;soft" \
+  -DAWTK_VGCANVAS=NANOVG_PLUS -DAWTK_OPENGL_ANTIALIAS=SW \
   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
   -DAWTK_FREETYPE_SHIM=$PWD/third_party/ft-shim -DAWTK_FREETYPE_INC=$PWD/third_party/freetype/include \
   -DAWTK_FREETYPE_LIB=$PWD/third_party/freetype/build/libfreetype.a \
   -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
-cmake --build third_party/awtk/build_soft -j8
+cmake --build third_party/awtk/build_be -j8
 ```
 
-piGui 这边不用多做：`CMakeLists.txt` 看见 `third_party/awtk/build_soft/libawtk_soft.dll.a` 就自动多出一个
-`pigui-soft.exe` 目标（同一套源码，只是编译宏换成软渲染那套 + `PIGUI_SOFT_RENDER=1`，
-否则头文件里的结构体布局和 `awtk_soft.dll` 对不上）。
+piGui 默认就用 `third_party/awtk/build_be`（`-DAWTK_BUILD=...` 可换）。
+⚠ piGui 的 `CMakeLists.txt` 里同样开着 `AWTK_BACKEND_PLUGINS=ON`，两边宏必须一致，
+否则同一份头文件在 exe 和 dll 里得出的结构体布局、内联函数行为不一样。
+构建把 `awtk.dll` + 两个后端 dll + `SDL2.dll` 一起复制（`pigui_runtime` 自定义目标：
+只重编后端 dll 时也拷，别指望 exe 的 POST_BUILD）。
 
-区别和代价：
+两条路的差别（实测同一负载：打开 178 条历史 + 滚轮 25 次 + 缩放 25 次，跑 35 秒取数）：
+GPU 16.3 CPU 秒 / 工作集 170MB；软渲染 11.1 CPU 秒 / 工作集 178MB。都保持可响应，
+CPU 时间主要花在排版不在光栅化。字体、Markdown、彩色主题、缩放完全一样。
 
-- 彩色 emoji **两条路都有**（之前只有 GPU 有）。GPU 走 `vgcanvas_nanovg_plus.inc` 里那条
-  `GLYPH_FMT_RGBA` 贴图；软渲染这条路的**文字根本不经过 vgcanvas** —— 内存 LCD 自己把字模贴进
-  帧缓存（`src/lcd/lcd_mem.inc` 的 `lcd_mem_draw_glyph8` / `lcd_mem_draw_glyph4`），彩色字模走到
-  那儿原来直接 `RET_FAIL`，所以现象是"emoji 什么都不显示"，不是黑白剪影。
-  现在补了 `lcd_mem_draw_glyph_rgba`：预乘 RGBA → 还原成直通 alpha → 走各像素格式自己的
-  `blend_pixel`。AWTK 这边以只改了 `src/lcd/lcd_mem.inc`（+74）。
-  `ce_supported()` 不再按编译宏返回 `FALSE`（`src/coloremoji.c`）。
+彩色 emoji **两条路都有**：GPU 走 `vgcanvas_nanovg_plus.inc` 里那条 `GLYPH_FMT_RGBA` 贴图；
+软渲染这条路的**文字根本不经过 vgcanvas** —— 内存 LCD 自己把字模贴进帧缓存
+（`src/lcd/lcd_mem.inc` 的 `lcd_mem_draw_glyph8` / `lcd_mem_draw_glyph4`），彩色字模走到那儿
+原来直接 `RET_FAIL`，现象是"emoji 什么都不显示"而不是黑白剪影。现在补了
+`lcd_mem_draw_glyph_rgba`：预乘 RGBA → 还原成直通 alpha → 走各像素格式自己的 `blend_pixel`。
+`ce_supported()` 不再按编译宏返回 `FALSE`（`src/coloremoji.c`）。
+
 - **踩过的弯路（改错了地方）**：一开始按常理去改软渲染那份 vgcanvas（`vgcanvas_nanovg.inc` 的
-  `fill_text_by_glyphs` 和 `vgcanvas_nanovg_soft_text.inc` 的文字缓存路 —— 它们确实会被编进
-  `awtk_soft.dll`，因为 `vgcanvas_nanovg_soft.inc` 开头就 `#include "vgcanvas_nanovg.inc"`），
-  加了日志探针后发现**这两条路一次都没被调用**，改动已撤回。
+  `fill_text_by_glyphs` 和 `vgcanvas_nanovg_soft_text.inc`），加了日志探针后发现
+  **这两条路一次都没被调用**，改动已撤回。这套配置下内存 LCD 完全不调 `vgcanvas_fill_text*`，
+  文字走 `base->draw_glyph = lcd_mem_draw_glyph`，vgcanvas 只画图形和图片。
+  想改文字渲染就只应该改 `lcd_mem.inc`；另一种 LCD 实现 `lcd_vgcanvas.inc` 才会调
+  `vgcanvas_fill_text` —— 真哪天换成它，彩色字模就得在那边再补一份。
 - **坑**：`color_to_pixel(c)` 这类宏展开成 `{r,g,b}` 初始化列表，只能写在声明的初始化里；
   `px = color_to_pixel(c);` 或当函数实参都编不过（`lcd_mem.inc` 每个像素格式都要编一遍，
   报错点还跳到 `src/base/pixel.h`）。
-- **坑**：这套配置下内存 LCD 完全不调 `vgcanvas_fill_text*`（`lcd_mem.inc` 里 0 次），
-  文字走 `base->draw_glyph = lcd_mem_draw_glyph`，vgcanvas 只用来画图形和图片（17 处调用）。
-  想改文字渲染就只应该改 `lcd_mem.inc`；另一种 LCD 实现 `lcd_vgcanvas.inc` 才会调
-  `vgcanvas_fill_text` —— 真哪天换成它，彩色字模就得在那边再补一份（我在这儿绕了一圈）。
-- 字体、Markdown、彩色主题、缩放这些完全一样（字体走 FreeType + HarfBuzz，跟渲染后端无关）。
-- 实测同一份工作负载（打开 178 条历史 + 连续滚轮 25 次 + 缩放 25 次，跑 35 秒时取数，
-  两边都带彩色 emoji）：软渲染 11.1 CPU 秒 / 工作集 178MB；GPU 16.3 CPU 秒 / 工作集 170MB。
-  都保持可响应，软渲染并不慢（CPU 时间主要花在排版，不在光栅化），内存也就差十几 MB；
-  彩色字模补进软渲染这条路前后，这两个数没变（10.8→11.1）。
-- **坑（真踩过）**：`.def` 里的 `LIBRARY` 行决定导入库里记的 dll 名。`dllexports/awtk.def` 写死
-  `LIBRARY awtk`，所以 `AWTK_OUTPUT_NAME=awtk_soft` 那份生成的 `libawtk_soft.dll.a` 里还是
-  `awtk.dll` —— `pigui-soft.exe` 其实加载的是 GPU 那份，日志却写着"走软件渲染"，
-  在没有 OpenGL 的机器上照崩不误（崩溃现场和 0.0.1 一模一样：`awtk.dll + 0x33EF88`）。
-  现在 `CMakeLists.txt` 会在 `AWTK_OUTPUT_NAME != awtk` 时把 `LIBRARY` 行改写，
-  `objdump -p pigui-soft.exe` 能看到 `DLL Name: awtk_soft.dll`。
-  为防再犯，两个 exe 启动时都会写一行 `步骤：实际加载的 AWTK = <完整路径>`；
-  软件渲染版发现加载的是 `awtk.dll` 就直接退出并说清"两份拿混了"（`PIGUI_FORCE_GL=1` 可强试）。
-- AWTK 那边为此加的东西（已提交进子模块）：`cmake/awtk_options.cmake`（`AWTK_SOFT_RENDER` /
-  `AWTK_OUTPUT_NAME`）、`cmake/awtk_compile_defs.cmake`（AGGE 分支：`WITH_NANOVG_SOFT` +
-  `WITH_NANOVG_AGGE` + `WITH_BITMAP_BGRA`，32 位帧缓存）、`cmake/src_libs.cmake` 和
-  `cmake/third_party_libs.cmake`（nanovg base + nanovg/agge + agge 三个静态库，替换 nanovg_plus）、
-  `src/vgcanvas/vgcanvas_nanovg_gl_stub.c`（`awtk.def` 是从头文件扫的，里面列了
-  `vgcanvas_create_gl2/gl3`，软渲染版不编 GL 后端就得给两个返回 NULL 的占位实现，不然链接不过）。
-- 两份进程写同一份 `pigui.log`：`CreateFileW` 用的是 `FILE_APPEND_DATA`，两进程各写各的行不会互相盖。
+- **坑（历史）**：MinGW 生成的 `.def` 里 `LIBRARY` 行决定导入库里记的 dll 名。以前搞过两个 exe +
+  两份 AWTK（`pigui-soft.exe` + `awtk_soft.dll`），`.def` 写死 `LIBRARY awtk` 导致
+  `pigui-soft.exe` 其实加载的是 GPU 那份，日志却写着"走软件渲染"，在没有 OpenGL 的机器上照崩不误。
+  现在 `CMakeLists.txt` 会按输出名改写 `LIBRARY` 行；后端 dll 的导入名也跟着走。
+  为防再犯，启动时都会写一行 `步骤：实际加载的 AWTK = <完整路径>`。
+- **以前是两套 exe / 两份 AWTK**（`pigui.exe + pigui-soft.exe`、`awtk.dll + awtk_soft.dll`）：
+  字体链、控件、日志、崩溃处理各自一份，改一处要记得改两份，包也大一份。现在这些都只剩一份。
+- AWTK 那边为这套结构加的东西（已提交进子模块）：`cmake/awtk_options.cmake`（`AWTK_BACKEND_PLUGINS` /
+  `AWTK_BACKEND_LIST`）、`cmake/awtk_compile_defs.cmake`（插件模式下内核不带渲染宏）、
+  `cmake/src_libs.cmake` 和 `cmake/third_party_libs.cmake`（两种渲染器各编一份静态库，分别喂给两个后端 dll）、
+  `src/vgcanvas/vgcanvas_nanovg_gl_stub.c`（`awtk.def` 是从头文件扫的，里面列了 `vgcanvas_create_gl2/gl3`，
+  内核不编 GL 就得给两个返回 NULL 的占位实现，不然链接不过）。
 
 ## 手工验收注意
 

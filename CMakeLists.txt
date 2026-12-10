@@ -7,15 +7,20 @@ project(pigui LANGUAGES C)
 # ---------------------------------------------------------------------------
 
 set(AWTK_DIR "D:/Work/AWTK/awtk-master" CACHE PATH "AWTK source root")
-set(AWTK_BUILD "${AWTK_DIR}/build_mingw" CACHE PATH "AWTK cmake build dir")
+set(AWTK_BUILD "${AWTK_DIR}/build_be" CACHE PATH "AWTK cmake build dir")
 
 # 必须和编译 AWTK 时用的开关一致（否则结构体布局 / 可用字体接口不对）。
-# freetype + harfbuzz 版本：
-#   cmake -S third_party/awtk -B third_party/awtk/build_ft -G Ninja \
+#
+# 渲染后端做成 dll（AWTK_BACKEND_PLUGINS=ON）：产品里只有一个 pigui.exe + 一份 awtk.dll，
+# GL 在 awtk_be_gl3.dll、软件渲染在 awtk_be_soft.dll，运行时由核心挑。
+#   cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
 #     -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
-#     -DCMAKE_BUILD_TYPE=Release -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+#     -DCMAKE_BUILD_TYPE=Release -DAWTK_VGCANVAS=NANOVG_PLUS -DAWTK_BACKEND_PLUGINS=ON \
+#     -DAWTK_OPENGL_ANTIALIAS=SW -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+#     -DAWTK_FREETYPE_SHIM=$PWD/third_party/ft-shim -DAWTK_FREETYPE_INC=$PWD/third_party/freetype/include \
+#     -DAWTK_FREETYPE_LIB=$PWD/third_party/freetype/build/libfreetype.a \
 #     -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
-# 然后 pigui 这边：-DAWTK_DIR=.../third_party/awtk -DAWTK_BUILD=.../build_ft \
+# 然后 pigui 这边：-DAWTK_DIR=.../third_party/awtk -DAWTK_BUILD=.../build_be \
 #   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz
 set(AWTK_FONT_LOADER "stb" CACHE STRING "AWTK font loader used in that build: stb|freetype|bitmap")
 set(AWTK_TEXT_SHAPING "no_text_shaping" CACHE STRING "AWTK text shaping used in that build: no_text_shaping|harfbuzz|harfbuzz_data")
@@ -39,34 +44,31 @@ target_include_directories(awtk INTERFACE
   "${AWTK_DIR}/3rd/nanovg"
   "${AWTK_DIR}/3rd/nanovg_plus")
 
-# 软件渲染那份 AWTK（third_party/awtk/build_soft：-DAWTK_VGCANVAS=NANOVG
-# -DAWTK_NANOVG_BACKEND=AGGE -DAWTK_OUTPUT_NAME=awtk_soft）。
-# 有它就多编一个 pigui-soft.exe：没 OpenGL 的机器（没显卡驱动 / 远程桌面 / 虚拟机）上，
-# pigui.exe 探到 OpenGL 不够就自动换成它；也可以直接双击 pigui-soft.exe。
-set(AWTK_SOFT_BUILD "${AWTK_DIR}/build_soft" CACHE PATH "AWTK software-render (AGGE) build dir")
-if(EXISTS "${AWTK_SOFT_BUILD}/libawtk_soft.dll.a")
-  add_library(awtk_soft SHARED IMPORTED GLOBAL)
-  set_target_properties(awtk_soft PROPERTIES
-    IMPORTED_IMPLIB "${AWTK_SOFT_BUILD}/libawtk_soft.dll.a"
-    IMPORTED_LOCATION "${AWTK_SOFT_BUILD}/awtk_soft.dll")
-  target_include_directories(awtk_soft INTERFACE
-    "${AWTK_DIR}"
-    "${AWTK_DIR}/src"
-    "${AWTK_DIR}/src/ext_widgets"
-    "${AWTK_DIR}/3rd"
-    "${AWTK_DIR}/3rd/SDL/include"
-    "${AWTK_DIR}/3rd/nanovg"
-    "${AWTK_DIR}/3rd/nanovg/agge"
-    "${AWTK_DIR}/3rd/agge")
+# 渲染后端 dll（核心 awtk.dll 旁边）：没 OpenGL 的机器上核心会自动挑 awtk_be_soft.dll，
+# 所以这里不再出第二个 exe。AWTK 那边 -DAWTK_BACKEND_PLUGINS=ON 才会生成它们。
+set(AWTK_BACKEND_DLLS "")
+foreach(_be gl3 soft)
+  if(EXISTS "${AWTK_BUILD}/awtk_be_${_be}.dll")
+    list(APPEND AWTK_BACKEND_DLLS "${AWTK_BUILD}/awtk_be_${_be}.dll")
+  endif()
+endforeach()
+if(NOT AWTK_BACKEND_DLLS)
+  message(WARNING "在 ${AWTK_BUILD} 里没找到 awtk_be_gl3.dll / awtk_be_soft.dll：
+    AWTK 那边要用 -DAWTK_BACKEND_PLUGINS=ON 重新配置编译，否则这个 exe 起不来")
 endif()
 
 # The same compile definitions AWTK itself was built with, so that the widget
 # struct layouts seen by this program match the ones inside awtk.dll.
 set(AWTK_SDL_VERSION "2")
 set(AWTK_BIDI_BACKEND "sheenbidi")
+
+# ⚠ 这一组必须和编 AWTK 时一模一样，否则两边对同一份头文件里的内联函数、
+# 结构体大小、字体尺寸约定理解不一样。
+# AWTK_BACKEND_PLUGINS=ON：渲染后端在 awtk_be_*.dll 里，exe 这边和 awtk.dll 一样不带渲染宏。
+set(AWTK_BACKEND_PLUGINS ON CACHE BOOL "AWTK 那边是不是把渲染后端拆成 dll 了（必须一致）")
 set(AWTK_VGCANVAS "NANOVG_PLUS")
 set(AWTK_NANOVG_BACKEND "GL3")
-set(AWTK_OPENGL_ANTIALIAS "HW")
+set(AWTK_OPENGL_ANTIALIAS "SW")
 set(AWTK_INPUT_ENGINE "pinyin")
 set(AWTK_NATIVE_WINDOW_BORDERLESS OFF)
 set(AWTK_NATIVE_WINDOW_NOT_RESIZABLE OFF)
@@ -93,7 +95,7 @@ option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debu
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.3" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.4" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 set(PIGUI_SRC
   src/main.c
@@ -119,7 +121,6 @@ if(WIN32)
   set(PIGUI_RC "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 endif()
 
-# GPU 版和软件渲染版共用同一套源码、同一套编译选项，只有链的 AWTK 不同。
 function(pigui_target name awtk_lib out_name)
   add_executable(${name} ${PIGUI_SRC})
   if(NOT "${out_name}" STREQUAL "${name}")
@@ -152,24 +153,16 @@ endfunction()
 pigui_target(pigui awtk pigui)
 awtk_apply_common_compile_definitions(pigui)
 
+# 运行时要的文件（awtk.dll + 两个后端 dll + SDL2.dll + res/）：
+# 用 ALL 的自定义目标拷，不用 POST_BUILD —— POST_BUILD 只在重新链接 exe 时跑，
+# 只改了 AWTK（后端 dll）的话 exe 不重链，跑起来还是旧 dll（踩过）。
 set(EXE_DIR $<TARGET_FILE_DIR:pigui>)
-add_custom_command(TARGET pigui POST_BUILD
+add_custom_target(pigui_runtime ALL
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_BUILD}/awtk.dll" ${EXE_DIR}
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_BUILD}/third_party/SDL2/SDL2.dll" ${EXE_DIR}
-  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/res" ${EXE_DIR}/../res)
-
-# ---- 软件渲染版 pigui-soft.exe ----
-if(TARGET awtk_soft)
-  # 这一份要用软渲染那套宏（WITH_NANOVG_SOFT / WITH_NANOVG_AGGE / WITH_BITMAP_BGRA），
-  # 否则头文件里看到的结构体布局和 awtk_soft.dll 里的对不上。
-  set(AWTK_VGCANVAS "NANOVG")
-  set(AWTK_NANOVG_BACKEND "AGGE")
-  set(AWTK_OPENGL_ANTIALIAS "SW")
-  set(AWTK_SOFT_RENDER ON)
-  pigui_target(pigui_soft awtk_soft pigui-soft)
-  awtk_apply_common_compile_definitions(pigui_soft)
-  target_compile_definitions(pigui_soft PRIVATE PIGUI_SOFT_RENDER=1)
-  add_custom_command(TARGET pigui_soft POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_SOFT_BUILD}/awtk_soft.dll" $<TARGET_FILE_DIR:pigui_soft>
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_SOFT_BUILD}/third_party/SDL2/SDL2.dll" $<TARGET_FILE_DIR:pigui_soft>)
-endif()
+  COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/res" ${EXE_DIR}/../res
+  DEPENDS pigui)
+foreach(_be_dll IN LISTS AWTK_BACKEND_DLLS)
+  add_custom_command(TARGET pigui_runtime PRE_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_be_dll}" ${EXE_DIR})
+endforeach()

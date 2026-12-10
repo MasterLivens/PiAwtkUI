@@ -3,6 +3,7 @@
  * \brief piGui 入口：初始化 AWTK、定位资源目录、打开主窗口。
  */
 #include "awtk.h"
+#include "base/awtk_backend.h"
 #include "app.h"
 #include "util.h"
 #include "ext_widgets/ext_widgets.h"
@@ -150,88 +151,61 @@ int main(int argc, char* argv[]) {
   os_set_dpi_aware();
   app_logf("步骤：piGui 启动，已声明 DPI 感知");
   {
-    /* 先确认加载的是哪一份 AWTK：GPU 版（awtk.dll）和软件渲染版（awtk_soft.dll）
-       是两个 dll，拿混了症状很隐蔽——软件渲染版其实偷偷在用 GPU 渲染器，
-       在没有 OpenGL 的机器上照崩不误（真实踩过：导入库里记的 dll 名没跟着改）。 */
+    /* 渲染后端是 dll：awtk_be_gl3.dll（GPU/OpenGL）和 awtk_be_soft.dll（CPU 光栅化）。
+       在建 AWTK 之前先挑一次：GL 后端自己探 OpenGL，探不过就换 CPU 那份 ——
+       以前靠"探不到就换另一个 exe"，现在一个 exe 就够。
+       挑不到就说人话退出，别让 AWTK 在建窗口的时候崩在里面。 */
     char mod[512];
+    char rend[256];
+    const char* want = NULL;
+    const awtk_backend_t* be = NULL;
+    int32_t gmaj = 0;
+    int32_t gmin = 0;
+
     mod[0] = '\0';
-#ifdef PIGUI_SOFT_RENDER
-    if (os_module_file("awtk_soft.dll", mod, sizeof(mod))) {
-      app_logf("步骤：实际加载的 AWTK = %s", mod);
-    } else if (os_module_file("awtk.dll", mod, sizeof(mod))) {
-      app_logf("步骤：!!! 加载的是 GPU 那份（%s），不是 awtk_soft.dll —— 两份拿混了。", mod);
-      app_logf("步骤：!!! 这样在没有 OpenGL 的机器上必崩（崩在 nanovg_plus 的 GL 函数指针上），所以这里退出。");
-      app_log_flush();
-      if (!env_get_bool("PIGUI_FORCE_GL")) {
-        os_message_box(
-            "piGui（软件渲染版）加载成了 GPU 那份 awtk.dll，不是 awtk_soft.dll。\n\n"
-            "说明包里的文件不对/缺文件：awtk_soft.dll 必须和 pigui-soft.exe 放在同一个目录。\n"
-            "（日志：%s）",
-            app_log_path());
-        return 1;
-      }
-    } else {
-      app_logf("步骤：!!! 已加载模块里没有 awtk_soft.dll，也没有 awtk.dll");
-    }
-#else
+    rend[0] = '\0';
+    /* 实际加载的是哪份 awtk.dll：换机器/打包时最容易拿混的就是这个 */
     if (os_module_file("awtk.dll", mod, sizeof(mod))) {
       app_logf("步骤：实际加载的 AWTK = %s", mod);
-    } else if (os_module_file("awtk_soft.dll", mod, sizeof(mod))) {
-      app_logf("步骤：!!! 这个 exe 是 GPU 版，但加载的是软件渲染那份（%s）——两份拿混了，行为不可靠。", mod);
     } else {
-      app_logf("步骤：!!! 已加载模块里没有 awtk.dll，也没有 awtk_soft.dll");
+      app_logf("步骤：!!! 已加载模块里没有 awtk.dll（包里没有/文件名不对？）");
     }
-#endif
-  }
-#ifdef PIGUI_SOFT_RENDER
-  app_logf("步骤：这一版走软件渲染（awtk_soft.dll，CPU 光栅化），不用 OpenGL");
-#else
-  {
-    /* 先探 OpenGL：没显卡驱动 / 远程桌面 / “基本显示适配器”时，Windows 只给 OpenGL 1.1，
-       而 AWTK 这条 GPU 路（nanovg_plus/GL3）那些函数指针是 0 —— 直接跑就是“调空指针”崩，
-       界面上什么都看不见。所以这里先探一下：不行就换同目录的软件渲染版 pigui-soft.exe。 */
-    int32_t gmaj = 0, gmin = 0;
-    char rend[256];
-    rend[0] = '\0';
     if (os_gl_probe(&gmaj, &gmin, rend, sizeof(rend))) {
       app_logf("步骤：这台机器的 OpenGL = %d.%d（%s）", gmaj, gmin, rend);
     } else {
-      app_logf("步骤：这台机器连 OpenGL 上下文都建不起来（没显卡驱动 / 远程桌面？）");
+      app_logf("步骤：这台机器连 OpenGL 上下文都建不起来（没显卡驱动 / 远程桌面 / 虚拟机）");
     }
-    if (!env_get_bool("PIGUI_FORCE_GL")) {
-      int32_t need_maj = 2, need_min = 0;
-      const char* smin = getenv("PIGUI_GL_MIN"); /* 调试用：PIGUI_GL_MIN=9.9 可强制走报错分支 */
-      if (smin != NULL) sscanf(smin, "%d.%d", &need_maj, &need_min);
-      if (gmaj < need_maj || (gmaj == need_maj && gmin < need_min) || env_get_bool("PIGUI_SOFT")) {
-        char msg[900];
-        if (!env_get_bool("PIGUI_NO_SOFT") && os_relaunch_sibling("pigui-soft.exe", 3000)) {
-          app_logf("步骤：已换软件渲染版（pigui-soft.exe）跑起来了，这个 GPU 版就此退出");
-          app_log_flush();
-          return 0;
-        }
-        if (env_get_bool("PIGUI_SOFT")) {
-          app_logf("步骤：PIGUI_SOFT=1 想换软件渲染版，但没换成（同目录没有 pigui-soft.exe？或它起不来）");
-        }
-        app_logf("步骤：OpenGL 只有 %d.%d，不够（界面靠 GPU 渲染）——现在就退出，免得一进去就崩",
-                 gmaj, gmin);
-        snprintf(msg, sizeof(msg),
-                 "piGui 的界面需要 OpenGL（AWTK 用 GPU 渲染）。\n"
-                 "这台机器上探到的 OpenGL：%s\n\n"
-                 "常见原因：没装显卡驱动、远程桌面、只有“基本显示适配器”、或者在虚拟机里。\n"
-                 "装好显卡驱动再开就行。过程写在日志里：%s\n\n"
-                 "（本来会自动换成同目录的软件渲染版 pigui-soft.exe，但它没能起来：\n"
-                 "  检查一下 pigui-soft.exe 和 awtk_soft.dll 是不是和 pigui.exe 放在了一起。）\n\n"
-                 "（确实要硬试一次 GPU：设环境变量 PIGUI_FORCE_GL=1）",
-                 rend[0] != '\0' ? rend : "没有（连 OpenGL 上下文都建不起来）", app_log_path());
-        app_log_flush();
-        os_message_box(msg, "piGui：这台机器跑不了（没有可用的 OpenGL）");
-        app_logf("步骤：已退出（没启动界面）");
-        app_log_flush();
-        return 1;
-      }
+    if (env_get_bool("PIGUI_SOFT")) {
+      want = "soft"; /* 老开关留着：等价于 AWTK_BACKEND=soft */
+    } else {
+      want = getenv("AWTK_BACKEND");
     }
+    if (want != NULL && want[0] != '\0') {
+      app_logf("步骤：按指定挑渲染后端：%s", want);
+    }
+    if (awtk_backend_load(want) != RET_OK) {
+      char msg[900];
+      app_logf("步骤：没有可用的渲染后端：%s", awtk_backend_error());
+      snprintf(msg, sizeof(msg),
+               "piGui 起不来：这台机器上没有可用的渲染后端。\n\n"
+               "原因：%s\n\n"
+               "检查 awtk.dll 旁边有没有这两个文件（缺一个就可能跑不了）：\n"
+               "  awtk_be_gl3.dll（GPU）\n"
+               "  awtk_be_soft.dll（CPU 渲染，没显卡驱动的机器靠它）\n\n"
+               "过程写在日志里：%s\n\n"
+               "（想强制用某一个：设环境变量 AWTK_BACKEND=soft 或 AWTK_BACKEND=gl3）",
+               awtk_backend_error(), app_log_path());
+      app_log_flush();
+      os_message_box(msg, "piGui：没有可用的渲染后端");
+      app_logf("步骤：已退出（没启动界面）");
+      app_log_flush();
+      return 1;
+    }
+    be = awtk_backend_current();
+    app_logf("步骤：渲染后端 = %s（%s）%s", be->name == NULL ? "?" : be->name,
+             tk_str_eq(be->name, "soft") ? "CPU 光栅化，不用 OpenGL" : "GPU/OpenGL",
+             be->awtk_version == NULL ? "" : be->awtk_version);
   }
-#endif
   app_logf("步骤：开始初始化 AWTK");
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
   app_logf("步骤：AWTK 初始化完成（显卡/字体后面几行是 AWTK 自己打的）");
