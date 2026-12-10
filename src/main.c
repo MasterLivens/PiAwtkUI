@@ -149,8 +149,42 @@ int main(int argc, char* argv[]) {
    * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
   os_set_dpi_aware();
   app_logf("步骤：piGui 启动，已声明 DPI 感知");
+  {
+    /* 先确认加载的是哪一份 AWTK：GPU 版（awtk.dll）和软件渲染版（awtk_soft.dll）
+       是两个 dll，拿混了症状很隐蔽——软件渲染版其实偷偷在用 GPU 渲染器，
+       在没有 OpenGL 的机器上照崩不误（真实踩过：导入库里记的 dll 名没跟着改）。 */
+    char mod[512];
+    mod[0] = '\0';
 #ifdef PIGUI_SOFT_RENDER
-  app_logf("步骤：这一版走软件渲染（awtk_soft.dll，CPU 光栅化），不用 OpenGL；彩色 emoji 在这条路上没有");
+    if (os_module_file("awtk_soft.dll", mod, sizeof(mod))) {
+      app_logf("步骤：实际加载的 AWTK = %s", mod);
+    } else if (os_module_file("awtk.dll", mod, sizeof(mod))) {
+      app_logf("步骤：!!! 加载的是 GPU 那份（%s），不是 awtk_soft.dll —— 两份拿混了。", mod);
+      app_logf("步骤：!!! 这样在没有 OpenGL 的机器上必崩（崩在 nanovg_plus 的 GL 函数指针上），所以这里退出。");
+      app_log_flush();
+      if (!env_get_bool("PIGUI_FORCE_GL")) {
+        os_message_box(
+            "piGui（软件渲染版）加载成了 GPU 那份 awtk.dll，不是 awtk_soft.dll。\n\n"
+            "说明包里的文件不对/缺文件：awtk_soft.dll 必须和 pigui-soft.exe 放在同一个目录。\n"
+            "（日志：%s）",
+            app_log_path());
+        return 1;
+      }
+    } else {
+      app_logf("步骤：!!! 已加载模块里没有 awtk_soft.dll，也没有 awtk.dll");
+    }
+#else
+    if (os_module_file("awtk.dll", mod, sizeof(mod))) {
+      app_logf("步骤：实际加载的 AWTK = %s", mod);
+    } else if (os_module_file("awtk_soft.dll", mod, sizeof(mod))) {
+      app_logf("步骤：!!! 这个 exe 是 GPU 版，但加载的是软件渲染那份（%s）——两份拿混了，行为不可靠。", mod);
+    } else {
+      app_logf("步骤：!!! 已加载模块里没有 awtk.dll，也没有 awtk_soft.dll");
+    }
+#endif
+  }
+#ifdef PIGUI_SOFT_RENDER
+  app_logf("步骤：这一版走软件渲染（awtk_soft.dll，CPU 光栅化），不用 OpenGL");
 #else
   {
     /* 先探 OpenGL：没显卡驱动 / 远程桌面 / “基本显示适配器”时，Windows 只给 OpenGL 1.1，

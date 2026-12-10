@@ -97,7 +97,8 @@ cmake --build build_ft
   正文链 `default`、代码链 `mono` 各挂多张 face，按 `cmap` 覆盖**逐码点**挑 face（`src/fonts.c`）。
 - 彩色 emoji：`res/assets/default/raw/fonts/twemoji.ttf`（Twemoji Mozilla，**COLRv0 + CPAL**，约 1.4MB）。
   `src/coloremoji.c` 用 FreeType 枚举图层 → 逐层 8bit 光栅 → 按 CPAL 颜色 over 合成 → 预乘 RGBA 字模
-  （`GLYPH_FMT_RGBA`）；AWTK 那半边在 `vgcanvas_nanovg_plus.inc` 里按贴图绘制（已在子模块里）。按 (码点, 字号) 缓存。
+  （`GLYPH_FMT_RGBA`）；AWTK 那半边两条渲染路都画：GPU 在 `vgcanvas_nanovg_plus.inc` 里按贴图绘制，
+  软件渲染在 `src/lcd/lcd_mem.inc` 的 `lcd_mem_draw_glyph_rgba` 里逐像素混合（都在子模块里）。按 (码点, 字号) 缓存。
   它只接 emoji 码点，不会抢走 `✓ ★ ─ ①` 这类普通符号（黑白走微软雅黑/系统字体）。
 - Twemoji 图形版权 **CC-BY 4.0**（X Inc.），字体文件见 https://github.com/mozilla/twemoji-colr 。
 - 系统 `C:/Windows/Fonts/seguiemj.ttf` 的 COLRv1 是 Win11 26300 的早期草案，公开解析器读不出（CPAL/paint 偏移全是乱值），
@@ -137,7 +138,9 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
 
 - 位置：优先 `pigui.exe` 旁边的 `pigui.log`；那个目录不可写就退到 `%LOCALAPPDATA%\piGui\pigui.log`，
   再退到 `%TEMP%\piGui\pigui.log`。「关于」页顶部也写着当前用的路径。
-- 里面有什么：命令行参数、Windows 版本、CPU、DPI、资源目录、字体从哪几个文件来、
+- 里面有什么：命令行参数、Windows 版本、CPU、DPI、资源目录、**实际加载的是哪份 AWTK**
+  （`步骤：实际加载的 AWTK = ...\awtk.dll` 或 `...\awtk_soft.dll`，两份渲染器拿混时只有这行能看出来）、
+  探到的 OpenGL 版本、字体从哪几个文件来、
   会话目录和会话数、pi 找没找到（没找到会写清楚为什么）、pi 启动命令、AWTK 自己打的日志
   （GL 初始化、字体加载等）——因为钩了 `log_set_hook`，AWTK 内部的也进来。
 - 崩了会额外写：异常代码 + 中文解释、读/写/执行和目标地址、出事指令所在 `模块 + 偏移`，
@@ -208,12 +211,37 @@ piGui 这边不用多做：`CMakeLists.txt` 看见 `third_party/awtk/build_soft/
 
 区别和代价：
 
-- 软件渲染**没有真彩色 emoji**：`GLYPH_FMT_RGBA` 那条绘制路只在 `vgcanvas_nanovg_plus.inc` 里，
-  AGGE 那条只认 8 位 alpha。所以 `ce_supported()` 在软渲染版返回 `FALSE`，emoji 退回
-  Segoe UI Emoji 的黑白轮廓（`src/coloremoji.c`、`src/fonts.c`）。
+- 彩色 emoji **两条路都有**（之前只有 GPU 有）。GPU 走 `vgcanvas_nanovg_plus.inc` 里那条
+  `GLYPH_FMT_RGBA` 贴图；软渲染这条路的**文字根本不经过 vgcanvas** —— 内存 LCD 自己把字模贴进
+  帧缓存（`src/lcd/lcd_mem.inc` 的 `lcd_mem_draw_glyph8` / `lcd_mem_draw_glyph4`），彩色字模走到
+  那儿原来直接 `RET_FAIL`，所以现象是"emoji 什么都不显示"，不是黑白剪影。
+  现在补了 `lcd_mem_draw_glyph_rgba`：预乘 RGBA → 还原成直通 alpha → 走各像素格式自己的
+  `blend_pixel`。AWTK 这边以只改了 `src/lcd/lcd_mem.inc`（+74）。
+  `ce_supported()` 不再按编译宏返回 `FALSE`（`src/coloremoji.c`）。
+- **踩过的弯路（改错了地方）**：一开始按常理去改软渲染那份 vgcanvas（`vgcanvas_nanovg.inc` 的
+  `fill_text_by_glyphs` 和 `vgcanvas_nanovg_soft_text.inc` 的文字缓存路 —— 它们确实会被编进
+  `awtk_soft.dll`，因为 `vgcanvas_nanovg_soft.inc` 开头就 `#include "vgcanvas_nanovg.inc"`），
+  加了日志探针后发现**这两条路一次都没被调用**，改动已撤回。
+- **坑**：`color_to_pixel(c)` 这类宏展开成 `{r,g,b}` 初始化列表，只能写在声明的初始化里；
+  `px = color_to_pixel(c);` 或当函数实参都编不过（`lcd_mem.inc` 每个像素格式都要编一遍，
+  报错点还跳到 `src/base/pixel.h`）。
+- **坑**：这套配置下内存 LCD 完全不调 `vgcanvas_fill_text*`（`lcd_mem.inc` 里 0 次），
+  文字走 `base->draw_glyph = lcd_mem_draw_glyph`，vgcanvas 只用来画图形和图片（17 处调用）。
+  想改文字渲染就只应该改 `lcd_mem.inc`；另一种 LCD 实现 `lcd_vgcanvas.inc` 才会调
+  `vgcanvas_fill_text` —— 真哪天换成它，彩色字模就得在那边再补一份（我在这儿绕了一圈）。
 - 字体、Markdown、彩色主题、缩放这些完全一样（字体走 FreeType + HarfBuzz，跟渲染后端无关）。
-- 实测同一份工作负载（打开 178 条历史 + 连续滚轮 40 次）：软渲染 6.1 CPU 秒 / GPU 5.8 CPU 秒，
-  窗口都保持可响应——CPU 时间主要花在排版，不在光栅化。
+- 实测同一份工作负载（打开 178 条历史 + 连续滚轮 25 次 + 缩放 25 次，跑 35 秒时取数，
+  两边都带彩色 emoji）：软渲染 11.1 CPU 秒 / 工作集 178MB；GPU 16.3 CPU 秒 / 工作集 170MB。
+  都保持可响应，软渲染并不慢（CPU 时间主要花在排版，不在光栅化），内存也就差十几 MB；
+  彩色字模补进软渲染这条路前后，这两个数没变（10.8→11.1）。
+- **坑（真踩过）**：`.def` 里的 `LIBRARY` 行决定导入库里记的 dll 名。`dllexports/awtk.def` 写死
+  `LIBRARY awtk`，所以 `AWTK_OUTPUT_NAME=awtk_soft` 那份生成的 `libawtk_soft.dll.a` 里还是
+  `awtk.dll` —— `pigui-soft.exe` 其实加载的是 GPU 那份，日志却写着"走软件渲染"，
+  在没有 OpenGL 的机器上照崩不误（崩溃现场和 0.0.1 一模一样：`awtk.dll + 0x33EF88`）。
+  现在 `CMakeLists.txt` 会在 `AWTK_OUTPUT_NAME != awtk` 时把 `LIBRARY` 行改写，
+  `objdump -p pigui-soft.exe` 能看到 `DLL Name: awtk_soft.dll`。
+  为防再犯，两个 exe 启动时都会写一行 `步骤：实际加载的 AWTK = <完整路径>`；
+  软件渲染版发现加载的是 `awtk.dll` 就直接退出并说清"两份拿混了"（`PIGUI_FORCE_GL=1` 可强试）。
 - AWTK 那边为此加的东西（已提交进子模块）：`cmake/awtk_options.cmake`（`AWTK_SOFT_RENDER` /
   `AWTK_OUTPUT_NAME`）、`cmake/awtk_compile_defs.cmake`（AGGE 分支：`WITH_NANOVG_SOFT` +
   `WITH_NANOVG_AGGE` + `WITH_BITMAP_BGRA`，32 位帧缓存）、`cmake/src_libs.cmake` 和

@@ -80,11 +80,9 @@ static char s_file[MAX_PATH + 1] = {0};
 static font_t s_font;
 
 bool_t ce_supported(void) {
-#ifdef PIGUI_SOFT_RENDER
-  return FALSE;
-#else
+  /* GPU（nanovg_plus 的 GLYPH_FMT_RGBA 贴图）和软件渲染（AGGE 的 NVG_TEXTURE_RGBA）
+     两条路都能画彩色字模了，所以这里不再有编译期的差别。 */
   return TRUE;
-#endif
 }
 
 bool_t ce_ready(void) {

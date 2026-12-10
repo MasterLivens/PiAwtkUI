@@ -2592,7 +2592,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
 #ifdef PIGUI_SOFT_RENDER
     sb_appendf(&s,
                "渲染：软件（awtk_soft.dll，CPU 光栅化）。没显卡驱动 / 远程桌面 / 虚拟机的机器走这条路，\n"
-               "  代价：emoji 只有黑白的（真彩色 emoji 那条路要 OpenGL）。\n\n");
+               "  界面一样（彩色 emoji 也走 AGGE 的 RGBA 贴图）。\n\n");
 #else
     sb_appendf(&s,
                "渲染：GPU（awtk.dll，OpenGL）。这台机器 OpenGL 不够时会自动换成同目录的\n"

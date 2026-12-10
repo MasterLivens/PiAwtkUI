@@ -114,6 +114,13 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
 void os_message_box(const char* text_utf8, const char* title_utf8);
 
 /**
+ * 某个 dll 是不是真的加载了；加载了就把它的路径写进 out。
+ * GPU 版和软件渲染版是两份 dll（awtk.dll / awtk_soft.dll），拿混了症状很隐蔽
+ * （软件渲染版其实在用 GPU 渲染器），所以启动时查一下写进日志。
+ */
+bool_t os_module_file(const char* name_utf8, char* out, int32_t cap);
+
+/**
  * 换成同目录里的另一个 exe 重启自己（参数原样带过去）。
  * wait_ms 内对面没退出就算成功。
  */

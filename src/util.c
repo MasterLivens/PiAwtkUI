@@ -722,6 +722,26 @@ bool_t os_relaunch_sibling(const char* exe_name_utf8, int32_t wait_ms) {
   return ok;
 }
 
+bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
+  wchar_t* w;
+  HMODULE h;
+  wchar_t path[MAX_PATH + 2];
+  char* u8;
+  if (name_utf8 == NULL || out == NULL || cap < 1) return FALSE;
+  out[0] = '\0';
+  w = win_utf8_to_utf16(name_utf8);
+  if (w == NULL) return FALSE;
+  h = GetModuleHandleW((const wchar_t*)w);
+  TKMEM_FREE(w);
+  if (h == NULL) return FALSE;
+  if (GetModuleFileNameW(h, path, MAX_PATH) == 0) return FALSE;
+  u8 = win_utf16_to_utf8(path);
+  if (u8 == NULL) return FALSE;
+  snprintf(out, cap, "%s", u8);
+  TKMEM_FREE(u8);
+  return TRUE;
+}
+
 void os_message_box(const char* text_utf8, const char* title_utf8) {
   wchar_t* wtext;
   wchar_t* wtitle;
@@ -747,6 +767,12 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
 bool_t os_relaunch_sibling(const char* exe_name_utf8, int32_t wait_ms) {
   (void)exe_name_utf8;
   (void)wait_ms;
+  return FALSE;
+}
+
+bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
+  (void)name_utf8;
+  if (out != NULL && cap > 0) out[0] = '\0';
   return FALSE;
 }
 

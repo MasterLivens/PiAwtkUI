@@ -59,7 +59,7 @@ piGui $Version（Windows x64 免安装版）
 没有 OpenGL 的机器（没装显卡驱动、远程桌面、只有“基本显示适配器”、虚拟机）：
 pigui.exe 会先探一下 OpenGL，不够就自动换成同目录的 pigui-soft.exe（软件渲染，CPU 画）。
 两个进程写同一份 pigui.log，看“步骤：”那几行就知道走的哪条路。
-软件渲染这条路没有真彩色 emoji（emoji 是黑白的）。
+两条路都有彩色 emoji（软渲染那份也画彩色字模）。
 想强制走软件渲染：设环境变量 PIGUI_SOFT=1；只想试 GPU：PIGUI_FORCE_GL=1。
 
 打不开 / 闪退 / 界面空白时：把 pigui.exe 旁边的 pigui.log 整个发给开发者。
