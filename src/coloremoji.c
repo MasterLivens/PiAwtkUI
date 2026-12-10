@@ -79,6 +79,14 @@ static uint32_t s_tick = 0;
 static char s_file[MAX_PATH + 1] = {0};
 static font_t s_font;
 
+bool_t ce_supported(void) {
+#ifdef PIGUI_SOFT_RENDER
+  return FALSE;
+#else
+  return TRUE;
+#endif
+}
+
 bool_t ce_ready(void) {
   return s_ready;
 }

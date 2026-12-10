@@ -122,6 +122,8 @@ cd build && ./pigui.exe                      # 打开上次的项目
 | `PIGUI_LOG=<路径>` | 启动日志写到指定文件（见下一节） |
 | `PIGUI_NOLOG=1` | 不写启动日志文件（只往屏幕打） |
 | `PIGUI_FORCE_GL=1` | 跳过 OpenGL 检查，硬试一次（见下面“没有 OpenGL 的机器”） |
+| `PIGUI_SOFT=1` | 明明有 OpenGL 也强制转交给软件渲染版 `pigui-soft.exe` |
+| `PIGUI_NO_SOFT=1` | 关掉“自动转交软件渲染”，OpenGL 不够就直接报错退出 |
 | `PIGUI_NO_MSGBOX=1` | 不弹错误弹窗（双击启动时用来提示的那种） |
 | `PIGUI_DEMO=1` | 填充演示会话（需要 CMake 选项 `-DPIGUI_DEMO=ON`） |
 | `PIGUI_NO_MAX=1` | 启动不最大化（等价于 `--no-max`） |
@@ -166,16 +168,59 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
 GDI Generic 的 OpenGL 1.1，上下文能建起来，但 GL3 那批函数（`glGenVertexArrays` 之类）
 指针是 0 —— 一调用就是“执行地址 0”的访问违规。所以不是 pi 没装（根本还没走到 pi）。
 
-现在（0.0.3 起）：`tk_init` 之前先用裸 WGL 探一下 OpenGL，把版本 + 显卡串写进日志
+现在：`tk_init` 之前先用裸 WGL 探一下 OpenGL，把版本 + 显卡串写进日志
 （`步骤：这台机器的 OpenGL = 4.6（Intel(R) UHD Graphics / Intel…）`），
-低于要求（默认 2.0）就不进 AWTK，直接弹窗 + 日志退出，不再崩。
+低于要求（默认 2.0）就不进 AWTK，而是换同目录的软件渲染版（见下面一节）；
+换不过去才弹窗 + 日志退出，不再崩。
 相关开关：`PIGUI_FORCE_GL=1` 硬试；`PIGUI_GL_MIN=x.y` 改要求（调试用，比如 `=9.9` 能强迫走报错分支）；
 `PIGUI_NO_MSGBOX=1` 不弹窗。代码在 `src/util.c` 的 `os_gl_probe` / `os_message_box`。
 
-真想在这类机器上跑只有一条路：**软件渲染版**（`WITH_NANOVG_SOFT` + SDL 帧缓存，AWTK 的
-`native_window_sdl.c` / `lcd_sdl2.c` 本来就支持，不需要 OpenGL）。代价：彩色 emoji 得退回黑白
-（我们的 `GLYPH_FMT_RGBA` 彩色字模只补在 `vgcanvas_nanovg_plus.inc` 里），CPU 渲染比 GPU 慢。
-还没做。
+## 两条渲染路：GPU（OpenGL）和软件渲染（没有 OpenGL 的机器）
+
+上面那种机器真要跑只有一条路：软件渲染。所以现在是**两个 exe + 两份 AWTK**，自动挑：
+
+| 可执行文件 | 链的库 | AWTK 编译配置 | 什么时候用 |
+|---|---|---|---|
+| `pigui.exe` | `awtk.dll` | `AWTK_VGCANVAS=NANOVG_PLUS` + `AWTK_NANOVG_BACKEND=GL3` | 默认（有 OpenGL） |
+| `pigui-soft.exe` | `awtk_soft.dll` | `AWTK_VGCANVAS=NANOVG` + `AWTK_NANOVG_BACKEND=AGGE`（`WITH_NANOVG_SOFT`，SDL 帧缓存 + `lcd_sdl2.c`） | 没显卡驱动 / 远程桌面 / 虚拟机；也可以直接双击它 |
+
+自动切换在 `src/main.c`：GPU 版探到 OpenGL 不够（或设了 `PIGUI_SOFT=1`）就调
+`os_relaunch_sibling("pigui-soft.exe", 3000)`（`src/util.c`，`CreateProcessW` + 参数原样带过去），
+等 3 秒确认对面活着，然后自己退 0。对面起不来才弹窗报错。`PIGUI_NO_SOFT=1` 关掉这个转交。
+
+编译（多编一份 AWTK，库名改掉免得两个 `awtk.dll` 打架）：
+
+```sh
+cmake -S third_party/awtk -B third_party/awtk/build_soft -G Ninja \
+  -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DAWTK_VGCANVAS=NANOVG -DAWTK_NANOVG_BACKEND=AGGE -DAWTK_OUTPUT_NAME=awtk_soft \
+  -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz \
+  -DAWTK_FREETYPE_SHIM=$PWD/third_party/ft-shim -DAWTK_FREETYPE_INC=$PWD/third_party/freetype/include \
+  -DAWTK_FREETYPE_LIB=$PWD/third_party/freetype/build/libfreetype.a \
+  -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
+cmake --build third_party/awtk/build_soft -j8
+```
+
+piGui 这边不用多做：`CMakeLists.txt` 看见 `third_party/awtk/build_soft/libawtk_soft.dll.a` 就自动多出一个
+`pigui-soft.exe` 目标（同一套源码，只是编译宏换成软渲染那套 + `PIGUI_SOFT_RENDER=1`，
+否则头文件里的结构体布局和 `awtk_soft.dll` 对不上）。
+
+区别和代价：
+
+- 软件渲染**没有真彩色 emoji**：`GLYPH_FMT_RGBA` 那条绘制路只在 `vgcanvas_nanovg_plus.inc` 里，
+  AGGE 那条只认 8 位 alpha。所以 `ce_supported()` 在软渲染版返回 `FALSE`，emoji 退回
+  Segoe UI Emoji 的黑白轮廓（`src/coloremoji.c`、`src/fonts.c`）。
+- 字体、Markdown、彩色主题、缩放这些完全一样（字体走 FreeType + HarfBuzz，跟渲染后端无关）。
+- 实测同一份工作负载（打开 178 条历史 + 连续滚轮 40 次）：软渲染 6.1 CPU 秒 / GPU 5.8 CPU 秒，
+  窗口都保持可响应——CPU 时间主要花在排版，不在光栅化。
+- AWTK 那边为此加的东西（已提交进子模块）：`cmake/awtk_options.cmake`（`AWTK_SOFT_RENDER` /
+  `AWTK_OUTPUT_NAME`）、`cmake/awtk_compile_defs.cmake`（AGGE 分支：`WITH_NANOVG_SOFT` +
+  `WITH_NANOVG_AGGE` + `WITH_BITMAP_BGRA`，32 位帧缓存）、`cmake/src_libs.cmake` 和
+  `cmake/third_party_libs.cmake`（nanovg base + nanovg/agge + agge 三个静态库，替换 nanovg_plus）、
+  `src/vgcanvas/vgcanvas_nanovg_gl_stub.c`（`awtk.def` 是从头文件扫的，里面列了
+  `vgcanvas_create_gl2/gl3`，软渲染版不编 GL 后端就得给两个返回 NULL 的占位实现，不然链接不过）。
+- 两份进程写同一份 `pigui.log`：`CreateFileW` 用的是 `FILE_APPEND_DATA`，两进程各写各的行不会互相盖。
 
 ## 手工验收注意
 

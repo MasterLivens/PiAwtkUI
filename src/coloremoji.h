@@ -22,6 +22,10 @@
 /** 载入彩色 emoji 字体（内部常驻）。失败返回 FALSE，界面上退回黑白 emoji。 */
 bool_t ce_init(const char* font_path);
 
+/** 这一版能不能上真彩色 emoji：软件渲染那条路（AGGE）只认 8 位 alpha，
+    GLYPH_FMT_RGBA 的彩色字模画不出来，所以软件渲染版直接不上这条路。 */
+bool_t ce_supported(void);
+
 /** 彩色 emoji 是否可用。 */
 bool_t ce_ready(void);
 

@@ -2589,6 +2589,15 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
                    "  Ctrl+= / Ctrl+- / Ctrl+0 缩放字号\n\n",
                PIGUI_VERSION, sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
                pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi), app_log_path());
+#ifdef PIGUI_SOFT_RENDER
+    sb_appendf(&s,
+               "渲染：软件（awtk_soft.dll，CPU 光栅化）。没显卡驱动 / 远程桌面 / 虚拟机的机器走这条路，\n"
+               "  代价：emoji 只有黑白的（真彩色 emoji 那条路要 OpenGL）。\n\n");
+#else
+    sb_appendf(&s,
+               "渲染：GPU（awtk.dll，OpenGL）。这台机器 OpenGL 不够时会自动换成同目录的\n"
+               "  pigui-soft.exe（软件渲染版）；想强制走软件渲染：设环境变量 PIGUI_SOFT=1。\n\n");
+#endif
     {
       const fonts_info_t* fi = fonts_info();
       if (fi != NULL) {

@@ -12,7 +12,9 @@ piGui 自己写的代码：© 2026 MasterLivens，仓库 <https://github.com/Mas
 | FreeType | 2.13.3，`third_party/freetype`（`VER-2-13-3`） | FTL or Zlib（双许可） | 静态进 `awtk.dll` |
 | HarfBuzz（文本排版） | `third_party/awtk/3rd/harfbuzz` | 老式 MIT/X11 | 静态进 `awtk.dll` |
 | cJSON | `third_party/awtk/3rd/cjson` | MIT | 静态进 `awtk.dll` |
-| nanovg / nanovg_plus（AWTK 的绘图后端） | `third_party/awtk/3rd/nanovg*` | zlib / Apache-2.0（AWTK 内） | 静态进 `awtk.dll` |
+| nanovg_plus（GPU 版绘图后端，OpenGL） | `third_party/awtk/3rd/nanovg_plus` | Apache-2.0（AWTK 内） | 静态进 `awtk.dll` |
+| nanovg（软件渲染版的绘图层） | `third_party/awtk/3rd/nanovg/base` | zlib（Mikko Mononen） | 静态进 `awtk_soft.dll` |
+| AGGE（Anti-Grain Evolution，软件渲染版的光栅化器） | `third_party/awtk/3rd/agge` | AWTK 随附；上游 https://github.com/zlgopen/agge （那份拷贝里没有 LICENSE 文件，用前请核对上游许可） | 静态进 `awtk_soft.dll` |
 | glad（OpenGL 装载） | `third_party/awtk/3rd/glad` | MIT | 静态进 `awtk.dll` |
 | md4c（Markdown 解析） | `third_party/md4c`，钉 `v0.6.0`（`7fc1815`）→ <https://github.com/mity/md4c> | MIT | 静态进 `pigui.exe` |
 

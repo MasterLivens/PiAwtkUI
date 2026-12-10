@@ -149,10 +149,13 @@ int main(int argc, char* argv[]) {
    * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
   os_set_dpi_aware();
   app_logf("步骤：piGui 启动，已声明 DPI 感知");
+#ifdef PIGUI_SOFT_RENDER
+  app_logf("步骤：这一版走软件渲染（awtk_soft.dll，CPU 光栅化），不用 OpenGL；彩色 emoji 在这条路上没有");
+#else
   {
     /* 先探 OpenGL：没显卡驱动 / 远程桌面 / “基本显示适配器”时，Windows 只给 OpenGL 1.1，
-       而 AWTK 是 GPU 渲染（nanovg_plus/GL3），那些函数指针是 0 —— 直接跑就是“调空指针”崩，
-       界面上什么都看不见。所以这里先报清楚（日志 + 弹窗）。 */
+       而 AWTK 这条 GPU 路（nanovg_plus/GL3）那些函数指针是 0 —— 直接跑就是“调空指针”崩，
+       界面上什么都看不见。所以这里先探一下：不行就换同目录的软件渲染版 pigui-soft.exe。 */
     int32_t gmaj = 0, gmin = 0;
     char rend[256];
     rend[0] = '\0';
@@ -165,8 +168,16 @@ int main(int argc, char* argv[]) {
       int32_t need_maj = 2, need_min = 0;
       const char* smin = getenv("PIGUI_GL_MIN"); /* 调试用：PIGUI_GL_MIN=9.9 可强制走报错分支 */
       if (smin != NULL) sscanf(smin, "%d.%d", &need_maj, &need_min);
-      if (gmaj < need_maj || (gmaj == need_maj && gmin < need_min)) {
-        char msg[700];
+      if (gmaj < need_maj || (gmaj == need_maj && gmin < need_min) || env_get_bool("PIGUI_SOFT")) {
+        char msg[900];
+        if (!env_get_bool("PIGUI_NO_SOFT") && os_relaunch_sibling("pigui-soft.exe", 3000)) {
+          app_logf("步骤：已换软件渲染版（pigui-soft.exe）跑起来了，这个 GPU 版就此退出");
+          app_log_flush();
+          return 0;
+        }
+        if (env_get_bool("PIGUI_SOFT")) {
+          app_logf("步骤：PIGUI_SOFT=1 想换软件渲染版，但没换成（同目录没有 pigui-soft.exe？或它起不来）");
+        }
         app_logf("步骤：OpenGL 只有 %d.%d，不够（界面靠 GPU 渲染）——现在就退出，免得一进去就崩",
                  gmaj, gmin);
         snprintf(msg, sizeof(msg),
@@ -174,7 +185,9 @@ int main(int argc, char* argv[]) {
                  "这台机器上探到的 OpenGL：%s\n\n"
                  "常见原因：没装显卡驱动、远程桌面、只有“基本显示适配器”、或者在虚拟机里。\n"
                  "装好显卡驱动再开就行。过程写在日志里：%s\n\n"
-                 "（确实要硬试一次：设环境变量 PIGUI_FORCE_GL=1）",
+                 "（本来会自动换成同目录的软件渲染版 pigui-soft.exe，但它没能起来：\n"
+                 "  检查一下 pigui-soft.exe 和 awtk_soft.dll 是不是和 pigui.exe 放在了一起。）\n\n"
+                 "（确实要硬试一次 GPU：设环境变量 PIGUI_FORCE_GL=1）",
                  rend[0] != '\0' ? rend : "没有（连 OpenGL 上下文都建不起来）", app_log_path());
         app_log_flush();
         os_message_box(msg, "piGui：这台机器跑不了（没有可用的 OpenGL）");
@@ -184,6 +197,7 @@ int main(int argc, char* argv[]) {
       }
     }
   }
+#endif
   app_logf("步骤：开始初始化 AWTK");
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
   app_logf("步骤：AWTK 初始化完成（显卡/字体后面几行是 AWTK 自己打的）");

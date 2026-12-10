@@ -1852,7 +1852,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
    *     字体“没用了”而不装，非 emoji 的 BMP 外字符就没字形了。 */
   font_t* cemoji = NULL;
   font_cov_t* cemoji_cov = NULL;
-  if (!no_chain && env_get("PIGUI_NO_COLOR_EMOJI") == NULL && ce_init(cemoji_path)) {
+  if (!no_chain && ce_supported() && env_get("PIGUI_NO_COLOR_EMOJI") == NULL &&
+      ce_init(cemoji_path)) {
     cemoji = ce_font();
     cemoji_cov = ce_cov();
     cov_add(cemoji_cov);

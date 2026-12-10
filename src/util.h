@@ -113,6 +113,12 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
 /* 弹个窗（PIGUI_NO_MSGBOX=1 不弹），给双击启动的人看错误用 */
 void os_message_box(const char* text_utf8, const char* title_utf8);
 
+/**
+ * 换成同目录里的另一个 exe 重启自己（参数原样带过去）。
+ * wait_ms 内对面没退出就算成功。
+ */
+bool_t os_relaunch_sibling(const char* exe_name_utf8, int32_t wait_ms);
+
 int64_t now_ms(void);
 /* "刚刚" / "3 分钟前" / "昨天" / "2026-11-22" */
 void format_relative_time(int64_t epoch_ms, char* out, size_t size);

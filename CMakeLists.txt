@@ -39,6 +39,27 @@ target_include_directories(awtk INTERFACE
   "${AWTK_DIR}/3rd/nanovg"
   "${AWTK_DIR}/3rd/nanovg_plus")
 
+# 软件渲染那份 AWTK（third_party/awtk/build_soft：-DAWTK_VGCANVAS=NANOVG
+# -DAWTK_NANOVG_BACKEND=AGGE -DAWTK_OUTPUT_NAME=awtk_soft）。
+# 有它就多编一个 pigui-soft.exe：没 OpenGL 的机器（没显卡驱动 / 远程桌面 / 虚拟机）上，
+# pigui.exe 探到 OpenGL 不够就自动换成它；也可以直接双击 pigui-soft.exe。
+set(AWTK_SOFT_BUILD "${AWTK_DIR}/build_soft" CACHE PATH "AWTK software-render (AGGE) build dir")
+if(EXISTS "${AWTK_SOFT_BUILD}/libawtk_soft.dll.a")
+  add_library(awtk_soft SHARED IMPORTED GLOBAL)
+  set_target_properties(awtk_soft PROPERTIES
+    IMPORTED_IMPLIB "${AWTK_SOFT_BUILD}/libawtk_soft.dll.a"
+    IMPORTED_LOCATION "${AWTK_SOFT_BUILD}/awtk_soft.dll")
+  target_include_directories(awtk_soft INTERFACE
+    "${AWTK_DIR}"
+    "${AWTK_DIR}/src"
+    "${AWTK_DIR}/src/ext_widgets"
+    "${AWTK_DIR}/3rd"
+    "${AWTK_DIR}/3rd/SDL/include"
+    "${AWTK_DIR}/3rd/nanovg"
+    "${AWTK_DIR}/3rd/nanovg/agge"
+    "${AWTK_DIR}/3rd/agge")
+endif()
+
 # The same compile definitions AWTK itself was built with, so that the widget
 # struct layouts seen by this program match the ones inside awtk.dll.
 set(AWTK_SDL_VERSION "2")
@@ -74,7 +95,7 @@ option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debu
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
 set(PIGUI_VERSION "0.0.3" CACHE STRING "piGui version (About page / exe resource / package name)")
 
-add_executable(pigui
+set(PIGUI_SRC
   src/main.c
   src/app.c
   src/pi.c
@@ -88,19 +109,6 @@ add_executable(pigui
   src/coloremoji.c
   third_party/md4c/src/md4c.c
   "${JSON_SRC}")
-target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson"
-  "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
-# Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
-target_compile_definitions(pigui PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
-
-# 崩溃日志里只有“模块 + 偏移”（见 src/util.c 的崩溃现场）：发布版也带上符号和行号，
-# 出问题时拿日志里的偏移 addr2line 就能落到源码行。代价只是 exe 大一点。
-if (MSVC)
-  target_compile_options(pigui PRIVATE /Zi)
-else()
-  target_compile_options(pigui PRIVATE -g)
-endif()
-awtk_apply_common_compile_definitions(pigui)
 
 if(WIN32)
   # exe 属性里的版本号（version.rc → windres）
@@ -108,23 +116,60 @@ if(WIN32)
   string(REPLACE "." "," PIGUI_VERSION_CSV "${PIGUI_VERSION}")
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.rc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
-  target_sources(pigui PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
+  set(PIGUI_RC "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 endif()
 
-if(PIGUI_DEMO)
-  target_compile_definitions(pigui PRIVATE PIGUI_DEMO_BUILT)
-endif()
+# GPU 版和软件渲染版共用同一套源码、同一套编译选项，只有链的 AWTK 不同。
+function(pigui_target name awtk_lib out_name)
+  add_executable(${name} ${PIGUI_SRC})
+  if(NOT "${out_name}" STREQUAL "${name}")
+    set_target_properties(${name} PROPERTIES OUTPUT_NAME "${out_name}")
+  endif()
+  target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AWTK_DIR}/3rd/cjson"
+    "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
+  # Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
+  target_compile_definitions(${name} PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
+  # 崩溃日志里只有"模块 + 偏移"（见 src/util.c 的崩溃现场）：发布版也带上符号和行号，
+  # 出问题时拿日志里的偏移 addr2line 就能落到源码行。代价只是 exe 大一点。
+  if (MSVC)
+    target_compile_options(${name} PRIVATE /Zi)
+  else()
+    target_compile_options(${name} PRIVATE -g)
+  endif()
+  if(WIN32)
+    target_sources(${name} PRIVATE "${PIGUI_RC}")
+    # comdlg32：附件按钮的文件框（GetOpenFileNameW 多选）；user32/gdi32：剪贴板图片（Ctrl+V 截图存 PNG）
+    target_link_libraries(${name} PRIVATE ${awtk_lib} ws2_32 ole32 shell32 comdlg32 user32 gdi32
+      "${FREETYPE_BUILD}/libfreetype.a")
+  else()
+    target_link_libraries(${name} PRIVATE ${awtk_lib} pthread "${FREETYPE_BUILD}/libfreetype.a")
+  endif()
+  if(PIGUI_DEMO)
+    target_compile_definitions(${name} PRIVATE PIGUI_DEMO_BUILT)
+  endif()
+endfunction()
 
-if(WIN32)
-  # comdlg32：附件按钮的文件框（GetOpenFileNameW 多选）；user32/gdi32：剪贴板图片（Ctrl+V 截图存 PNG）
-  target_link_libraries(pigui PRIVATE awtk ws2_32 ole32 shell32 comdlg32 user32 gdi32
-    "${FREETYPE_BUILD}/libfreetype.a")
-else()
-  target_link_libraries(pigui PRIVATE awtk pthread "${FREETYPE_BUILD}/libfreetype.a")
-endif()
+pigui_target(pigui awtk pigui)
+awtk_apply_common_compile_definitions(pigui)
 
 set(EXE_DIR $<TARGET_FILE_DIR:pigui>)
 add_custom_command(TARGET pigui POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_BUILD}/awtk.dll" ${EXE_DIR}
   COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_BUILD}/third_party/SDL2/SDL2.dll" ${EXE_DIR}
   COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/res" ${EXE_DIR}/../res)
+
+# ---- 软件渲染版 pigui-soft.exe ----
+if(TARGET awtk_soft)
+  # 这一份要用软渲染那套宏（WITH_NANOVG_SOFT / WITH_NANOVG_AGGE / WITH_BITMAP_BGRA），
+  # 否则头文件里看到的结构体布局和 awtk_soft.dll 里的对不上。
+  set(AWTK_VGCANVAS "NANOVG")
+  set(AWTK_NANOVG_BACKEND "AGGE")
+  set(AWTK_OPENGL_ANTIALIAS "SW")
+  set(AWTK_SOFT_RENDER ON)
+  pigui_target(pigui_soft awtk_soft pigui-soft)
+  awtk_apply_common_compile_definitions(pigui_soft)
+  target_compile_definitions(pigui_soft PRIVATE PIGUI_SOFT_RENDER=1)
+  add_custom_command(TARGET pigui_soft POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_SOFT_BUILD}/awtk_soft.dll" $<TARGET_FILE_DIR:pigui_soft>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AWTK_SOFT_BUILD}/third_party/SDL2/SDL2.dll" $<TARGET_FILE_DIR:pigui_soft>)
+endif()
