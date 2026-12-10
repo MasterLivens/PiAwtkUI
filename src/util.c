@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/stat.h>
 
 #ifdef _WIN32
@@ -337,6 +339,414 @@ char* app_state_dir(void) {
   if (base == NULL) base = user_profile_dir();
   if (base == NULL) return xstrdup(".");
   return path_join(base, "piGui");
+}
+
+/* ==================== 启动日志（每次都写；崩了也留现场） ==================== */
+/*
+ * 没装 pi 的机器、DPI 不一样的机器、显卡驱动不一样的机器……出问题光看屏幕上一闪而过没用，
+ * 所以每次启动都写一个日志文件：
+ *   1) 钩住 AWTK 的 log_debug/log_info/log_warn/log_error（AWTK 内部打的也进来）；
+ *   2) 自己这边用 app_logf 记关键步骤（资源目录、字体、pi 找没找到、窗口、会话扫描）；
+ *   3) 崩了记下异常代码 + 指令地址 + 所在模块和偏移 + 栈上扫出来的返回地址偏移，
+ *      回来用 addr2line 就能定位到源码行。
+ * 路径：优先 exe 旁边 pigui.log，其次 %LOCALAPPDATA%\piGui\pigui.log，再次 %TEMP%\piGui\pigui.log。
+ * PIGUI_LOG=<路径> 可以指定；PIGUI_NOLOG=1 不写文件。
+ */
+#ifndef PIGUI_VERSION
+#define PIGUI_VERSION "0.0.0-dev"
+#endif
+
+#define LOG_PATH_MAX (MAX_PATH * 3)
+#define LOG_LINE_MAX 4096
+
+static char s_log_path[LOG_PATH_MAX];
+static HANDLE s_logf = INVALID_HANDLE_VALUE;
+static CRITICAL_SECTION s_log_lock;
+static bool_t s_log_lock_ok = FALSE;
+
+static void log_lock(void) {
+  if (s_log_lock_ok) EnterCriticalSection(&s_log_lock);
+}
+
+static void log_unlock(void) {
+  if (s_log_lock_ok) LeaveCriticalSection(&s_log_lock);
+}
+
+static void log_write_raw(const char* s, int32_t n) {
+  if (s_logf == INVALID_HANDLE_VALUE || s == NULL || n <= 0) return;
+  WriteFile(s_logf, s, (DWORD)n, NULL, NULL);
+  FlushFileBuffers(s_logf);
+}
+
+static void log_stamp(char* out, int32_t cap) {
+  /* 不能用 AWTK 的 time_now_ms()：日志在 tk_init 之前就开，那时它的计时模块还没装好，
+     调用会打空指针（实测就是双击闪退的那个原因）。所以时间戳自己拿。 */
+#ifdef _WIN32
+  SYSTEMTIME st;
+  GetLocalTime(&st);
+  snprintf(out, cap, "%04d-%02d-%02d %02d:%02d:%02d.%03d", (int)st.wYear, (int)st.wMonth,
+           (int)st.wDay, (int)st.wHour, (int)st.wMinute, (int)st.wSecond, (int)st.wMilliseconds);
+#else
+  time_t t = time(NULL);
+  struct tm tmv;
+  tmv = *localtime(&t);
+  snprintf(out, cap, "%04d-%02d-%02d %02d:%02d:%02d.000", tmv.tm_year + 1900, tmv.tm_mon + 1,
+           tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+#endif
+}
+
+static const char* log_level_name(tk_log_level_t level) {
+  switch (level) {
+    case LOG_LEVEL_DEBUG:
+      return "DEBUG";
+    case LOG_LEVEL_INFO:
+      return "INFO";
+    case LOG_LEVEL_WARN:
+      return "WARN";
+    case LOG_LEVEL_ERROR:
+      return "ERROR";
+    default:
+      return "OTHER";
+  }
+}
+
+/* AWTK 的宏里是 log_notify(...) 然后 printf(...)，所以钩子只负责写文件，屏幕上照旧。 */
+static ret_t log_hook(void* ctx, tk_log_level_t level, const char* format, va_list ap) {
+  char stamp[40];
+  char msg[LOG_LINE_MAX];
+  char line[LOG_LINE_MAX + 64];
+  va_list ap2;
+  int32_t n, m, total;
+  (void)ctx;
+  va_copy(ap2, ap);
+  n = vsnprintf(msg, sizeof(msg), format, ap2);
+  va_end(ap2);
+  if (n < 0) return RET_OK;
+  n = (int32_t)strlen(msg);
+  while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) msg[--n] = '\0';
+  log_stamp(stamp, sizeof(stamp));
+  m = (int32_t)snprintf(line, sizeof(line), "%s [%-5s] %s\r\n", stamp, log_level_name(level), msg);
+  if (m < 0 || m >= (int32_t)sizeof(line)) m = (int32_t)strlen(line);
+  total = m;
+  log_lock();
+  log_write_raw(line, total);
+  log_unlock();
+  return RET_OK;
+}
+
+const char* app_log_path(void) {
+  return s_log_path[0] == '\0' ? "(没写成文件)" : s_log_path;
+}
+
+static bool_t log_try_open(const char* path) {
+  wchar_t* w;
+  HANDLE h;
+  if (path == NULL || path[0] == '\0') return FALSE;
+  w = win_utf8_to_utf16(path);
+  if (w == NULL) return FALSE;
+  h = CreateFileW(w, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                  FILE_ATTRIBUTE_NORMAL, NULL);
+  TKMEM_FREE(w);
+  if (h == INVALID_HANDLE_VALUE) {
+    fprintf(stderr, "piGui: 日志写不了 %s（错误 %lu）\n", path, (unsigned long)GetLastError());
+    return FALSE;
+  }
+  SetFilePointer(h, 0, NULL, FILE_END);
+  s_logf = h;
+  snprintf(s_log_path, sizeof(s_log_path), "%s", path);
+  return TRUE;
+}
+
+static void log_puts_raw(const char* s) {
+  log_lock();
+  log_write_raw(s, (int32_t)strlen(s));
+  log_unlock();
+}
+
+void app_log_open(const char* argv0) {
+  char exe[MAX_PATH * 2];
+  DWORD n;
+  (void)argv0;
+  if (s_logf != INVALID_HANDLE_VALUE) return;
+  InitializeCriticalSection(&s_log_lock);
+  s_log_lock_ok = TRUE;
+  if (getenv("PIGUI_NOLOG") != NULL) return;
+
+  {
+    const char* env = getenv("PIGUI_LOG");
+    if (env != NULL && env[0] != '\0' && log_try_open(env)) goto ok;
+  }
+  exe[0] = '\0';
+  n = GetModuleFileNameA(NULL, exe, sizeof(exe) - 1);
+  if (n > 0 && n < sizeof(exe) - 1) {
+    char* slash = strrchr(exe, '\\');
+    if (slash == NULL) slash = strrchr(exe, '/');
+    if (slash != NULL) {
+      char* dir;
+      *slash = '\0';
+      dir = path_join(exe, "pigui.log");
+      if (log_try_open(dir)) {
+        TKMEM_FREE(dir);
+        goto ok;
+      }
+      TKMEM_FREE(dir);
+    }
+  }
+  {
+    char* base = app_state_dir();
+    if (base != NULL) {
+      char* p = path_join(base, "pigui.log");
+      path_ensure_dir(base);
+      if (log_try_open(p)) {
+        TKMEM_FREE(p);
+        TKMEM_FREE(base);
+        goto ok;
+      }
+      TKMEM_FREE(p);
+      TKMEM_FREE(base);
+    }
+  }
+  {
+    const char* tv = getenv("TEMP");
+    char* tmp = tv == NULL ? NULL : xstrdup(tv);
+    if (tmp != NULL) {
+      char* p = path_join(tmp, "piGui");
+      char* q = path_join(p, "pigui.log");
+      path_ensure_dir(p);
+      if (log_try_open(q)) {
+        TKMEM_FREE(q);
+        TKMEM_FREE(p);
+        TKMEM_FREE(tmp);
+        goto ok;
+      }
+      TKMEM_FREE(q);
+      TKMEM_FREE(p);
+      TKMEM_FREE(tmp);
+    }
+  }
+  fprintf(stderr, "piGui: 日志文件写不了，只能往屏幕上打\n");
+  return;
+
+ok: {
+  char stamp[40];
+  char line[256];
+  log_stamp(stamp, sizeof(stamp));
+  snprintf(line, sizeof(line), "\n%s [STEP ] ===== piGui %s 启动 =====\r\n", stamp, PIGUI_VERSION);
+  log_puts_raw(line);
+  log_info("piGui: 日志文件 %s\n", app_log_path());
+}
+}
+
+void app_logf(const char* fmt, ...) {
+  char stamp[40];
+  char msg[LOG_LINE_MAX];
+  char line[LOG_LINE_MAX + 64];
+  va_list ap;
+  int32_t n, m;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  log_stamp(stamp, sizeof(stamp));
+  n = (int32_t)strlen(msg);
+  while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) msg[--n] = '\0';
+  m = (int32_t)snprintf(line, sizeof(line), "%s [STEP ] %s\r\n", stamp, msg);
+  if (m < 0 || m >= (int32_t)sizeof(line)) m = (int32_t)strlen(line);
+  log_lock();
+  log_write_raw(line, m);
+  log_unlock();
+  printf("%s\n", msg);
+  fflush(stdout);
+}
+
+void app_log_flush(void) {
+  if (s_logf != INVALID_HANDLE_VALUE) FlushFileBuffers(s_logf);
+}
+
+/* ---------------- 崩溃现场 ---------------- */
+
+typedef struct _log_mod_t {
+  uintptr_t base;
+  uintptr_t end;
+  char name[64];
+} log_mod_t;
+
+#define LOG_MOD_MAX 48
+static log_mod_t s_mods[LOG_MOD_MAX];
+static int32_t s_nmods = 0;
+
+typedef BOOL(WINAPI* fn_enum_mods)(HANDLE, HMODULE*, DWORD, DWORD*);
+typedef DWORD(WINAPI* fn_mod_name)(HANDLE, HMODULE, char*, DWORD);
+typedef struct {
+  LPVOID base_of_dll;
+  DWORD size_of_image;
+  LPVOID entry_point;
+} log_moduleinfo;
+typedef BOOL(WINAPI* fn_mod_info)(HANDLE, HMODULE, log_moduleinfo*, DWORD);
+
+/* 崩溃时不依赖编译期链接：psapi 现场取 */
+static void log_mods_refresh(void) {
+  HMODULE ps = LoadLibraryA("psapi.dll");
+  fn_enum_mods p_enum;
+  fn_mod_name p_name;
+  fn_mod_info p_info;
+  HMODULE mods[LOG_MOD_MAX];
+  DWORD need = 0, cnt;
+  int32_t i;
+  s_nmods = 0;
+  if (ps == NULL) return;
+  p_enum = (fn_enum_mods)GetProcAddress(ps, "EnumProcessModules");
+  p_name = (fn_mod_name)GetProcAddress(ps, "GetModuleFileNameExA");
+  p_info = (fn_mod_info)GetProcAddress(ps, "GetModuleInformation");
+  if (p_enum == NULL || p_name == NULL || p_info == NULL) return;
+  if (!p_enum(GetCurrentProcess(), mods, sizeof(mods), &need)) return;
+  cnt = need / sizeof(HMODULE);
+  if (cnt > LOG_MOD_MAX) cnt = LOG_MOD_MAX;
+  for (i = 0; i < (int32_t)cnt; i++) {
+    log_moduleinfo mi;
+    char path[MAX_PATH * 2];
+    const char* base_name;
+    if (!p_info(GetCurrentProcess(), mods[i], &mi, sizeof(mi))) continue;
+    if (p_name(GetCurrentProcess(), mods[i], path, sizeof(path) - 1) == 0) continue;
+    base_name = path;
+    {
+      char* s = strrchr(path, '\\');
+      if (s != NULL) base_name = s + 1;
+      s = strrchr((char*)base_name, '/');
+      if (s != NULL) base_name = s + 1;
+    }
+    s_mods[s_nmods].base = (uintptr_t)mi.base_of_dll;
+    s_mods[s_nmods].end = (uintptr_t)mi.base_of_dll + mi.size_of_image;
+    snprintf(s_mods[s_nmods].name, sizeof(s_mods[s_nmods].name), "%s", base_name);
+    s_nmods++;
+  }
+}
+
+/* 地址 -> "awtk.dll + 0x1a2b3"，回来 addr2line -f -e awtk.dll 0x1a2b3 */
+static void log_mod_of(uintptr_t addr, char* out, int32_t cap) {
+  int32_t i;
+  out[0] = '\0';
+  for (i = 0; i < s_nmods; i++) {
+    if (addr >= s_mods[i].base && addr < s_mods[i].end) {
+      snprintf(out, cap, "%s + 0x%llX", s_mods[i].name, (unsigned long long)(addr - s_mods[i].base));
+      return;
+    }
+  }
+  snprintf(out, cap, "未知模块（绝对地址 0x%llX）", (unsigned long long)addr);
+}
+
+static const char* log_exc_name(DWORD code) {
+  switch (code) {
+    case 0xC0000005:
+      return "访问违规（读到/写到不该碰的内存，最常见是野指针）";
+    case 0xC00000FD:
+      return "栈溢出（递归太深或局部变量太大）";
+    case 0xC0000374:
+      return "堆被写坏（之前某处越界写了内存）";
+    case 0xC0000017:
+      return "堆里参数不对";
+    case 0x80000003:
+      return "断点/断言";
+    case 0xC0000094:
+      return "除以 0";
+    case 0xC0000096:
+      return "整数溢出";
+    case 0xC000001D:
+      return "这条机器不支持的指令（比如 CPU/显卡驱动太老）";
+    case 0xC0000006:
+      return "读文件页面失败（文件被删/杀软拦）";
+    default:
+      return "未知异常";
+  }
+}
+
+static void log_stack_scan(uintptr_t sp, uintptr_t rip) {
+  MEMORY_BASIC_INFORMATION mbi;
+  uintptr_t shown = 0;
+  uintptr_t last = 0;
+  uintptr_t cur;
+  char where[128];
+
+  if (sp == 0) return;
+  /* 不碰丌得读的内存：一region 一region 用 VirtualQuery 筛，崩在栈上时也不会再崩一次 */
+  cur = sp & ~(uintptr_t)7;
+  while (shown < 20 && cur != 0) {
+    if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0) break;
+    if (mbi.State != MEM_COMMIT || mbi.Protect == PAGE_NOACCESS ||
+        (mbi.Protect & PAGE_GUARD) != 0) {
+      break;
+    } else {
+      uintptr_t p = (uintptr_t)mbi.BaseAddress;
+      uintptr_t end = p + mbi.RegionSize;
+      if (p < cur) p = cur;
+      p = (p + 7) & ~(uintptr_t)7;
+      if (end > p + 64 * 1024) end = p + 64 * 1024; /* 只看够用的那一段 */
+      for (; p + sizeof(uintptr_t) <= end; p += sizeof(uintptr_t)) {
+        uintptr_t v = *(const uintptr_t*)p;
+        int32_t i;
+        bool_t hit = FALSE;
+        if (v == 0 || v == last || v == rip) continue;
+        for (i = 0; i < s_nmods; i++) {
+          if (v >= s_mods[i].base && v < s_mods[i].end) {
+            hit = TRUE;
+            break;
+          }
+        }
+        if (!hit) continue;
+        log_mod_of(v, where, sizeof(where));
+        app_logf("!!! 栈里第 %d 个可能是返回地址：%s", (int)(shown + 1), where);
+        last = v;
+        shown++;
+        if (shown >= 20) break;
+      }
+      cur = (uintptr_t)mbi.BaseAddress + mbi.RegionSize; /* 往上走（栈向低地址长，所以往回看） */
+    }
+  }
+}
+
+static LONG WINAPI log_exc_filter(EXCEPTION_POINTERS* ep) {
+  EXCEPTION_RECORD* r;
+  CONTEXT* c;
+  char where[128];
+  if (ep == NULL) return EXCEPTION_EXECUTE_HANDLER;
+  r = ep->ExceptionRecord;
+  c = ep->ContextRecord;
+  app_logf("!!! 崩了：异常代码 0x%08X（%s）", (unsigned)r->ExceptionCode,
+           log_exc_name(r->ExceptionCode));
+  if (r->ExceptionCode == 0xC0000005 && r->NumberParameters >= 2) {
+    app_logf("!!! 操作=%s 目标地址=0x%llX", r->ExceptionInformation[0] == 0 ? "读" :
+             (r->ExceptionInformation[0] == 1 ? "写" : "执行"),
+             (unsigned long long)r->ExceptionInformation[1]);
+  }
+  log_mods_refresh();
+  if (c != NULL) {
+    log_mod_of((uintptr_t)c->Rip, where, sizeof(where));
+    app_logf("!!! 出事的指令位置：%s", where);
+    app_logf("!!! 回去查：addr2line -f -e <那个 dll/exe> <偏移>");
+    log_stack_scan((uintptr_t)c->Rsp, (uintptr_t)c->Rip);
+  } else if (r != NULL) {
+    log_mod_of((uintptr_t)r->ExceptionAddress, where, sizeof(where));
+    app_logf("!!! 出事的指令位置：%s", where);
+  }
+  app_logf("!!! 把这整个日志文件发给开发者（日志：%s）", app_log_path());
+  app_log_flush();
+  return EXCEPTION_EXECUTE_HANDLER;
+}
+
+static void log_on_signal(int sig) {
+  app_logf("!!! 收到信号 %d（断言/中止）", sig);
+  app_log_flush();
+}
+
+void app_log_install(void) {
+  if (s_logf == INVALID_HANDLE_VALUE) return;
+  log_set_hook(log_hook, NULL);
+  log_mods_refresh();
+  SetUnhandledExceptionFilter(log_exc_filter);
+  signal(SIGSEGV, log_on_signal);
+  signal(SIGABRT, log_on_signal);
+  signal(SIGFPE, log_on_signal);
+  signal(SIGILL, log_on_signal);
+  signal(SIGTERM, log_on_signal);
 }
 
 int64_t now_ms(void) {

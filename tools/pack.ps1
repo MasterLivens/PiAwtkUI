@@ -42,11 +42,31 @@ Copy-Item README.md $stage
 Copy-Item THIRD-PARTY.md $stage
 if (Test-Path LICENSE) { Copy-Item LICENSE $stage }
 
+# 包里带一份简短说明（含日志位置）：出问题时知道把哪个文件发回来
+$readme = @"
+piGui $Version（Windows x64 免安装版）
+
+跑法：pigui.exe <项目目录>（或双击打开后在左边点“打开”选项目）
+前提：这台机器装了 pi（~\.pi\agent\bin\pi-launcher.js 或 PATH 里有 pi）和 Node.js；
+没装也能开界面，但会提示“找不到 pi”。
+
+打不开 / 闪退 / 界面空白时：把 pigui.exe 旁边的 pigui.log 整个发给开发者。
+里面记了命令行、系统版本、资源目录、字体来源、会话目录、pi 找没找到；
+崩了还会记异常代码和“模块 + 偏移”。日志路径在程序“关于”页顶部也写着。
+（不想写日志：PIGUI_NOLOG=1；想换个位置：PIGUI_LOG=完整路径）
+
+彩色 emoji 图形：Twemoji © X Inc.，CC-BY 4.0（github.com/mozilla/twemoji-colr）
+内置回退字体：AWTK default.ttf / default_full.ttf（不打包微软字体，运行时读系统的）
+"@
+Set-Content -Path (Join-Path $stage "README.txt") -Value $readme -Encoding UTF8
+
 # exe 属性里的版本号（version.rc）——打出来的包要能看见版本，不然标 0.0.1 是空口白话
 $vi = (Get-Item $exe).VersionInfo
 Write-Output ("pigui.exe 文件版本 = " + $vi.FileVersion + "  产品版本 = " + $vi.ProductVersion)
 if ($vi.FileVersion -notlike "$Version*") {
-  Write-Warning "exe 里的版本($($vi.FileVersion))和包名($Version)对不上：CMakeLists 里改了版本要重新 configure+build"
+  $w = "exe 里的版本(" + $vi.FileVersion + ") 和包名(" + $Version + ") 对不上。"
+  $w = $w + "CACHE 里会留着旧版本号：cmake -S . -B build_ft -DPIGUI_VERSION=" + $Version + " 然后重新 build。"
+  Write-Warning $w
 }
 
 Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zip -CompressionLevel Optimal

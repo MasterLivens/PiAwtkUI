@@ -75,7 +75,7 @@ cmake --build build_ft
   接口**（旧版叫 `create_glyphs`），所以必须用 `third_party/awtk` 这份 AWTK。
 - 构建会把 `awtk.dll`、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
 
-## 打包 portable 版（当前 0.0.1）
+## 打包 portable 版（当前 0.0.2）
 
 - 版本号只有一处：`CMakeLists.txt` 里的 `PIGUI_VERSION`。关于页、exe 属性、包名、git tag 全用它。
 - 打包：`powershell -File tools/pack.ps1`（版本从 CMakeLists 读，也可 `-Version 0.0.2`）
@@ -119,11 +119,35 @@ cd build && ./pigui.exe                      # 打开上次的项目
 | `PIGUI_SEND` | 状态就绪后自动发送的一条提示词 |
 | `PIGUI_PI_CMD` | 覆盖 pi 启动命令（默认找 `~/.pi/agent/bin/pi-launcher.js`，再退回 `node`/`pi`） |
 | `PIGUI_DEBUG=1` | 打开 debug 日志（含每条 RPC 记录类型、扩展方法名） |
+| `PIGUI_LOG=<路径>` | 启动日志写到指定文件（见下一节） |
+| `PIGUI_NOLOG=1` | 不写启动日志文件（只往屏幕打） |
 | `PIGUI_DEMO=1` | 填充演示会话（需要 CMake 选项 `-DPIGUI_DEMO=ON`） |
 | `PIGUI_NO_MAX=1` | 启动不最大化（等价于 `--no-max`） |
 
 日志级别默认 INFO；`log_debug` 只在 `PIGUI_DEBUG=1` 时输出。
 pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
+
+## 出问题先看日志（每次启动都会写）
+
+双击打不开、一闪而退、换台机器不行……屏幕上什么都落不下，所以**每次启动都往文件里写一份日志**：
+
+- 位置：优先 `pigui.exe` 旁边的 `pigui.log`；那个目录不可写就退到 `%LOCALAPPDATA%\piGui\pigui.log`，
+  再退到 `%TEMP%\piGui\pigui.log`。「关于」页顶部也写着当前用的路径。
+- 里面有什么：命令行参数、Windows 版本、CPU、DPI、资源目录、字体从哪几个文件来、
+  会话目录和会话数、pi 找没找到（没找到会写清楚为什么）、pi 启动命令、AWTK 自己打的日志
+  （GL 初始化、字体加载等）——因为钩了 `log_set_hook`，AWTK 内部的也进来。
+- 崩了会额外写：异常代码 + 中文解释、读/写/执行和目标地址、出事指令所在 `模块 + 偏移`，
+  再把栈上扫到的返回地址逐条列成 `模块 + 偏移`（最多 20 条）。
+  把整个日志发回来就能定位：`sh tools/resolve.sh pigui.log`。
+  发布版编译时带 `-g`（CMakeLists 里），所以 `pigui.exe` 的偏移能直接落到 `文件:行`；
+  没有行号信息的（比如 `awtk.dll`）退到最近的符号名。
+- 开关：`PIGUI_NOLOG=1` 不写文件；`PIGUI_LOG=<路径>` 指定路径；
+  `PIGUI_CRASH_TEST=1` 故意崩一次，用来看崩溃现场全不全（只有开发者会用）。
+- 每行写完就 `FlushFileBuffers`，所以崩在下一步也留得住前一步。
+- 代码在 `src/util.c`：`app_log_open` / `app_log_install` / `log_hook` / `log_exc_filter` / `log_stack_scan`。
+  它们在 `tk_init()` **之前**就装好，所以别在里调用 AWTK 的时间/文件系统接口——
+  实测 `time_now_ms()`（`stm_now_ms`）在 tk_init 前调会打空指针，现象就是双击闪退（`0xC0000409`）。
+  日志时间戳是自己 `GetLocalTime()` 取的。
 
 ## 手工验收注意
 

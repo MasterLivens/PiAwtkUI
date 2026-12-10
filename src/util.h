@@ -100,6 +100,13 @@ bool_t ascii_ieq(const char* a, const char* b);
 char* user_profile_dir(void);
 char* app_state_dir(void);   /* %LOCALAPPDATA%/piGui */
 
+/* 启动日志：每次都写一个文件（AWTK 的日志也钩进去），崩了记异常代码和模块偏移 */
+void app_log_open(const char* argv0);
+void app_log_install(void);
+void app_logf(const char* fmt, ...);
+const char* app_log_path(void);
+void app_log_flush(void);
+
 int64_t now_ms(void);
 /* "刚刚" / "3 分钟前" / "昨天" / "2026-11-22" */
 void format_relative_time(int64_t epoch_ms, char* out, size_t size);

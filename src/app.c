@@ -1819,6 +1819,7 @@ static bool_t start_process(const char* dir) {
   }
   w = worker_slot(dir, NULL);
   if (w == NULL) {
+    app_logf("步骤：启动 pi 失败：进程位已满（%d 个）", (int)worker_alive_count());
     add_system_item_f("已经有 %d 个会话在跑，先停一个再开新的", (int)worker_alive_count());
     return FALSE;
   }
@@ -1845,6 +1846,7 @@ static bool_t start_process(const char* dir) {
   }
   worker_close(w);
   set_state("· 启动失败");
+  app_logf("步骤：在 %s 启动 pi 失败：%s", dir, err == NULL ? "未知原因" : err);
   add_system_item(err == NULL ? "启动 pi 失败" : err);
   TKMEM_FREE(err);
   return FALSE;
@@ -2580,12 +2582,13 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     widget_t* w = widget_lookup(dlg, "lb_info", TRUE);
     sb_t s;
     sb_init(&s);
-    sb_appendf(&s, "piGui %s · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n\n"
+    sb_appendf(&s, "piGui %s · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n"
+                   "日志（打不开/闪退时发这份文件）：%s\n\n"
                    "快捷键：\n  Enter 发送（正在跑就自动排队，不抢当前那轮）\n  Shift+Enter 换行\n"
                    "  Ctrl+V 粘贴附件（复制的文件 / 截图）\n  Esc 停止\n"
                    "  Ctrl+= / Ctrl+- / Ctrl+0 缩放字号\n\n",
                PIGUI_VERSION, sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
-               pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi));
+               pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi), app_log_path());
     {
       const fonts_info_t* fi = fonts_info();
       if (fi != NULL) {
@@ -2607,9 +2610,14 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
       }
     }
     sb_appendf(&s,
+               "\n下面看不完可以用鼠标滚轮继续滚。\n"
                "\n彩色 emoji 图形：Twemoji © X Inc.，CC-BY 4.0（github.com/mozilla/twemoji-colr）\n"
                "内置回退字体：AWTK default.ttf / default_full.ttf\n");
-    if (w != NULL) widget_set_text_utf8(w, sb_str(&s));
+    if (w != NULL) {
+      widget_set_text_utf8(w, sb_str(&s));
+      /* mledit 设完文本会把光标到末尾、画面滚到最后一屏；关于页应该从头看起 */
+      mledit_scroll_to_offset(w, 0);
+    }
     sb_free(&s);
     {
       widget_t* t = widget_lookup(dlg, "lb_title", TRUE);
@@ -3561,6 +3569,8 @@ ret_t app_open(int argc, char* argv[]) {
   (void)argv;
   memset(&a, 0, sizeof(a));
   mem_probe("tk_init 之后");
+  app_logf("步骤：开始准备字体和会话目录（资源目录 %s）",
+           s_res_root == NULL ? "(没找到)" : s_res_root);
   clip_clean_temp(7); /* 粘贴图片用的临时目录，超过 7 天的自动清 */
   scale_init();
   /* 先检测内置字体缺不缺字形，缺就从系统字体目录注册一个覆盖更全的（名字 sys），
@@ -3575,6 +3585,7 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   mem_probe("字体加载完");
+  app_logf("步骤：字体准备完（系统字体里拿到的字体名会在上面几行里）");
   chat_set_scale(s_scale);
   s_app_started_ms = now_ms();
   tr_init(&(a.tr));
@@ -3587,6 +3598,7 @@ ret_t app_open(int argc, char* argv[]) {
   a.win = window_open("main");
   if (a.win == NULL) {
     log_error("无法打开主窗口 main.xml");
+    app_logf("步骤：main.xml 打不开（res\\assets\\default\\raw\\ui\\main.xml 是不是没带齐？）");
     return RET_FAIL;
   }
 
@@ -3667,6 +3679,14 @@ ret_t app_open(int argc, char* argv[]) {
   widget_add_timer(a.win, maximize_timer, 120);
   /* 轮询窗口 DPI：拖到另一块不同缩放的屏上时重算字号并重绘 */
   widget_add_timer(a.win, dpi_timer, 800);
+  app_logf("步骤：主窗口控件/事件/定时器都接好了");
+  if (env_get_bool("PIGUI_CRASH_TEST")) {
+    /* 开发者用：看看崩了时日志里能不能留下现场（只有设了这个环境变量才会故意崩） */
+    volatile int* p = NULL;
+    app_logf("步骤：PIGUI_CRASH_TEST：故意崩一下，看日志里的现场");
+    app_log_flush();
+    *p = 1;
+  }
   update_attach_ui();
   {
     /* 开发用：自动打开“关于”，看字体来源与署名行 */
@@ -3772,6 +3792,9 @@ ret_t app_open(int argc, char* argv[]) {
   }
 
   catalog_scan(&(a.catalog));
+  app_logf("步骤：会话目录 %s，找到 %d 个项目 / %d 个会话",
+           a.catalog.root == NULL ? "(读不到用户目录)" : a.catalog.root, (int)a.catalog.n,
+           (int)a.catalog.total);
   refresh_sidebar_now();
   add_system_item("点击左侧 ⟳ 刷新会话，点击 ＋ 选择项目文件夹开始。");
   update_header();
@@ -3796,6 +3819,7 @@ ret_t app_open(int argc, char* argv[]) {
       project = project_env = env_get("PIGUI_PROJECT");
     }
     if (project != NULL && *project != '\0') {
+      app_logf("步骤：项目目录 = %s", project);
       if (str_ends_with(project, ".jsonl")) {
         session_info_t* s = session_info_load(project);
         if (s != NULL) {
@@ -3814,6 +3838,8 @@ ret_t app_open(int argc, char* argv[]) {
       }
     }
     TKMEM_FREE(project_env);
+    if (project == NULL || *project == '\0')
+      app_logf("步骤：没给项目目录：左边选一个文件夹才会启动 pi");
   }
 
 #ifdef PIGUI_DEMO_BUILT

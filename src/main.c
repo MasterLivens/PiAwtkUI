@@ -12,6 +12,29 @@
 #include <shellapi.h>
 #endif
 #include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+/* 机器环境也记一份：显卡驱动/CPU/系统版本不一样时，崩溃原因往往就在这里 */
+static void log_os_info(void) {
+  HMODULE nt = GetModuleHandleA("ntdll.dll");
+  typedef LONG(WINAPI* fn_rtl)(OSVERSIONINFOEXW*);
+  fn_rtl p = nt == NULL ? NULL : (fn_rtl)GetProcAddress(nt, "RtlGetVersion");
+  OSVERSIONINFOEXW v;
+  SYSTEM_INFO si;
+  memset(&v, 0, sizeof(v));
+  v.dwOSVersionInfoSize = sizeof(v);
+  if (p != NULL && p(&v) == 0) {
+    app_logf("步骤：系统 Windows %lu.%lu 构建 %lu（64 位程序）", (unsigned long)v.dwMajorVersion,
+             (unsigned long)v.dwMinorVersion, (unsigned long)v.dwBuildNumber);
+  } else {
+    app_logf("步骤：系统版本读不出来");
+  }
+  memset(&si, 0, sizeof(si));
+  GetSystemInfo(&si);
+  app_logf("步骤：CPU %d 个逻辑处理器", (int)si.dwNumberOfProcessors);
+}
+#endif
 
 static char* exe_dir(void) {
   char path[MAX_PATH + 1] = {0};
@@ -70,7 +93,10 @@ static void setup_res_root(void) {
       TKMEM_FREE(probe);
     }
   }
-  if (n == 0) log_warn("piGui: 未找到资源目录，请从项目根目录启动");
+  if (n == 0) {
+    app_logf("步骤：没找到资源目录（exe 旁边应该有 res\\assets）——界面会打不开");
+    log_warn("piGui: 未找到资源目录，请从项目根目录启动");
+  }
 
   TKMEM_FREE(root_cwd);
   TKMEM_FREE(root_res);
@@ -116,10 +142,16 @@ int main(int argc, char* argv[]) {
   setvbuf(stderr, NULL, _IONBF, 0);
   /* 默认只输出 info 及以上级别日志；设 PIGUI_DEBUG=1 可打开 debug 日志。 */
   if (getenv("PIGUI_DEBUG") == NULL) log_set_log_level(LOG_LEVEL_INFO);
+  /* 日志文件先开，再把 AWTK 的日志和崩溃现场钩上：双击就打不开、闪退那种也有记录可查 */
+  app_log_open(argv == NULL ? NULL : argv[0]);
+  app_log_install();
   /* 必须在建窗口前：让进程声明 DPI 感知，Windows 才不会把窗口拉伸虚掉，
    * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
   os_set_dpi_aware();
+  app_logf("步骤：piGui 启动，已声明 DPI 感知");
+  app_logf("步骤：开始初始化 AWTK");
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
+  app_logf("步骤：AWTK 初始化完成（显卡/字体后面几行是 AWTK 自己打的）");
   tk_ext_widgets_init();
   setup_res_root();
 #ifdef _WIN32
@@ -128,17 +160,37 @@ int main(int argc, char* argv[]) {
     if (av != NULL) argv = av;
   }
   dump_argv_utf8(argc, argv);
+  if (argv != NULL) {
+    int i;
+    char buf[512];
+    size_t used = 0;
+    buf[0] = '\0';
+    for (i = 1; i < argc && i < 8; i++) {
+      int n = snprintf(buf + used, sizeof(buf) - used, "%s%s", argv[i],
+                       i + 1 < argc ? " " : "");
+      if (n < 0 || used + (size_t)n >= sizeof(buf) - 1) break;
+      used += (size_t)n;
+    }
+    app_logf("步骤：命令行参数 = %s", buf[0] == '\0' ? "(没给)" : buf);
+  }
 #endif
 
+  app_logf("步骤：准备打开主窗口");
   if (app_open(argc, argv) != RET_OK) {
+    app_logf("步骤：主窗口没打开成功，退出");
+    app_log_flush();
     tk_exit();
         return 2;
   }
+  app_logf("步骤：主窗口已打开，进入主循环");
+  app_log_flush();
   win = window_manager();
   (void)win;
 
   main_loop_run(main_loop());
 
+  app_logf("步骤：主循环结束（关窗口）");
+  app_log_flush();
   app_close();
   tk_exit();
   return 0;

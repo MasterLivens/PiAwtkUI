@@ -72,7 +72,7 @@ option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debu
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.1" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.2" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 add_executable(pigui
   src/main.c
@@ -92,6 +92,14 @@ target_include_directories(pigui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src" "${AW
   "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
 # Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
 target_compile_definitions(pigui PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
+
+# 崩溃日志里只有“模块 + 偏移”（见 src/util.c 的崩溃现场）：发布版也带上符号和行号，
+# 出问题时拿日志里的偏移 addr2line 就能落到源码行。代价只是 exe 大一点。
+if (MSVC)
+  target_compile_options(pigui PRIVATE /Zi)
+else()
+  target_compile_options(pigui PRIVATE -g)
+endif()
 awtk_apply_common_compile_definitions(pigui)
 
 if(WIN32)

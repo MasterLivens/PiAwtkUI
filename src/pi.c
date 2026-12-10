@@ -114,6 +114,10 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
         return cmdline;
       }
     }
+    /* 托管安装的启动脚本在，但机器上没有 node：这个原因要说清楚，不然界面里只看到“启动失败” */
+    log_warn("piGui: 找到 %s，但 PATH 里找不到 node（装 Node.js，或把 node 所在目录加进 PATH）\n",
+             launcher);
+    app_logf("步骤：找 pi：有启动脚本 %s，但没找到 node", launcher);
     TKMEM_FREE(node);
     TKMEM_FREE(launcher);
   }
@@ -121,7 +125,12 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
   /* 3. 通过 cmd.exe 调用 pi */
   {
     char* pi_cmd = find_in_path("pi");
-    if (pi_cmd == NULL) return NULL;
+    if (pi_cmd == NULL) {
+      log_warn("piGui: 没找到 pi：~\\.pi\\agent\\bin\\pi-launcher.js 不在，PATH 里也没有 pi。"
+               "先装 pi（或设置 PIGUI_PI_CMD 指定启动命令）\n");
+      app_logf("步骤：找 pi：PATH 里没有 pi，~\\.pi\\agent\\bin 里也没有启动脚本 —— 这台机器没装 pi");
+      return NULL;
+    }
     {
       char* sys = env_get("SystemRoot");
       char* cmd_exe = path_join(sys == NULL ? "C:\\Windows\\System32" : sys, "cmd.exe");
