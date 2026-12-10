@@ -1,7 +1,7 @@
 ﻿# 打 portable 包：dist\piGui-<版本>-win-x64\ 加同名 zip。
 #   powershell -File tools/pack.ps1                 # 版本从 CMakeLists 里读
 #   powershell -File tools/pack.ps1 -Version 0.0.2  # 指定版本
-# 包里只放：pigui.exe + awtk.dll + awtk_be_gl3.dll + awtk_be_soft.dll + SDL2.dll + res/assets/default + 说明文件。
+# 包里只放：pigui.exe + awtk.dll + awtk_be_gl3.dll + awtk_be_soft.dll + SDL2.dll + res/assets/default + res/i18n + 说明文件。
 # 微软字体一律不带（运行时从系统字体目录读），pi 本体也不带。
 # 注意：这个文件必须是带 BOM 的 UTF-8；而且普通字符串里别用弯引号（“ ”）——
 # PowerShell 5.1 把它们当引号 token，会解析错误（here-string 里没事）。
@@ -45,12 +45,20 @@ foreach ($f in @("awtk_be_gl3.dll", "awtk_be_soft.dll")) {
     Write-Warning "  AWTK 要用 -DAWTK_BACKEND_PLUGINS=ON 配，详见 README 里「自己编」那一节。"
   }
 }
-# 资源：只要 default 主题（pis* 是老的缩放主题产物，现在不用了）
+# 资源：只要 default 主题（pis* 是老的缩放主题产物，现在不用了）+ 语言表（res\i18n）
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "res\assets") | Out-Null
 Copy-Item -Recurse "res\assets\default" (Join-Path $stage "res\assets\default")
 Get-ChildItem -Path (Join-Path $stage "res\assets") -Directory | Where-Object { $_.Name -like "pis*" } |
   Remove-Item -Recurse -Force
+# 语言表不带就只会显示英文（res\i18n\zh.txt 这种）
+if (Test-Path "res\i18n") {
+  New-Item -ItemType Directory -Force -Path (Join-Path $stage "res\i18n") | Out-Null
+  Copy-Item -Recurse -Force "res\i18n\*" (Join-Path $stage "res\i18n")
+} else {
+  Write-Warning "没有 res\i18n：包里只有英文界面（跑一下 python tools/gen_i18n.py）"
+}
 Copy-Item README.md $stage
+if (Test-Path README.zh-CN.md) { Copy-Item README.zh-CN.md $stage } else { Write-Warning "没有 README.zh-CN.md（中文说明没进包）" }
 Copy-Item THIRD-PARTY.md $stage
 if (Test-Path LICENSE) { Copy-Item LICENSE $stage }
 
@@ -58,7 +66,7 @@ if (Test-Path LICENSE) { Copy-Item LICENSE $stage }
 $readme = @"
 piGui $Version（Windows x64 免安装版）
 
-跑法：pigui.exe <项目目录>（或双击打开后在左边点“打开”选项目）
+跑法：pigui.exe <项目目录>（或双击打开后点左栏最上面的 📂 图标选项目）
 前提：这台机器装了 pi（~\.pi\agent\bin\pi-launcher.js 或 PATH 里有 pi）和 Node.js；
 没装也能开界面，但会提示“找不到 pi”。
 

@@ -4,6 +4,7 @@
  */
 #include "app.h"
 #include "chat.h"
+#include "i18n.h"
 #include "clip.h"
 #include "coloremoji.h"
 #include "fonts.h"
@@ -44,6 +45,10 @@ static char* s_res_root = NULL;
 
 float app_scale(void) {
   return s_scale;
+}
+
+const char* app_res_root(void) {
+  return s_res_root;
 }
 
 #define SC(v) ((int32_t)((v) * app_scale()))
@@ -244,7 +249,7 @@ static void add_system_item_f(const char* fmt, ...) {
 static void update_header(void) {
   if (a.lb_project != NULL) {
     widget_set_text_utf8(a.lb_project,
-                         a.cwd == NULL ? "未打开会话" : dir_basename(a.cwd));
+                         a.cwd == NULL ? TR("No session open") : dir_basename(a.cwd));
   }
   if (a.lb_session != NULL) {
     sb_t s;
@@ -258,7 +263,7 @@ static void update_header(void) {
     sb_free(&s);
   }
   if (a.lb_state != NULL) {
-    widget_set_text_utf8(a.lb_state, a.state_text == NULL ? "· 未连接" : a.state_text);
+    widget_set_text_utf8(a.lb_state, a.state_text == NULL ? TR("· not connected") : a.state_text);
   }
   if (a.lb_usage != NULL) {
     widget_set_text_utf8(a.lb_usage, a.usage_text == NULL ? "" : a.usage_text);
@@ -267,9 +272,9 @@ static void update_header(void) {
     sb_t s;
     sb_init(&s);
     if (a.streaming) {
-      sb_appendf(&s, a.queue_count > 0 ? "运行中 · 排队 %d" : "运行中…", a.queue_count);
+      sb_appendf(&s, a.queue_count > 0 ? TR("running · %d queued") : TR("running…"), a.queue_count);
     } else if (a.n_commands > 0) {
-      sb_appendf(&s, "%d 条命令", a.n_commands);
+      sb_appendf(&s, TR("%d commands"), a.n_commands);
     }
     widget_set_text_utf8(a.lb_mode, sb_str(&s));
     sb_free(&s);
@@ -330,7 +335,7 @@ static void content_to_text(cJSON* content, sb_t* out) {
       } else if (tk_str_eq(type->valuestring, "image")) {
         if (!first) sb_append(out, "\n\n");
         first = FALSE;
-        sb_append(out, "[图片]");
+        sb_append(out, TR("[image]"));
       }
     }
   }
@@ -422,7 +427,12 @@ static void levels_free(void) {
 
 /* 选择弹窗（模型 / 思考等级 / 扩展 select） */
 
-typedef enum _pick_kind_t { PICK_MODEL = 0, PICK_THINKING = 1, PICK_EXT = 2 } pick_kind_t;
+typedef enum _pick_kind_t {
+  PICK_MODEL = 0,
+  PICK_THINKING = 1,
+  PICK_EXT = 2,
+  PICK_LANG = 3
+} pick_kind_t;
 
 typedef struct _pick_ctx_t {
   pick_kind_t kind;
@@ -465,13 +475,116 @@ static void pick_ctxs_free(void) {
 
 static void update_model_button(void) {
   if (a.cb_model == NULL) return;
-  widget_set_text_utf8(a.cb_model, a.model_label == NULL ? "模型" : a.model_label);
+  widget_set_text_utf8(a.cb_model, a.model_label == NULL ? TR("Model") : a.model_label);
 }
 
 static void update_thinking_button(void) {
   if (a.cb_thinking == NULL) return;
   widget_set_text_utf8(a.cb_thinking,
-                       a.thinking_level == NULL ? "思考等级" : a.thinking_level);
+                       a.thinking_level == NULL ? TR("Thinking level") : a.thinking_level);
+}
+
+/* ---------------- 界面语言 ----------------
+ * XML 里写的固定文案一律是英文（英文就是 key），窗口/弹窗刚建好时换成当前语言；
+ * 代码里动态设的那些走各自的刷新函数（都是 TR(...)）。
+ * 缺翻译就显示英文原文，不会出空白。 */
+static ret_t i18n_tree_visit(void* ctx, const void* data) {
+  char buf[512];
+  widget_t* w = (widget_t*)data;
+  (void)ctx;
+  if (w == NULL || w->vt == NULL) return RET_OK;
+  if (widget_get_text_utf8(w, buf, sizeof(buf)) == RET_OK && buf[0] != '\0') {
+    const char* t = TR(buf);
+    if (!tk_str_eq(t, buf)) widget_set_text_utf8(w, t);
+  }
+  if (tk_str_eq(w->vt->type, WIDGET_TYPE_EDIT)) {
+    edit_t* ed = EDIT(w);
+    if (ed->tips != NULL && ed->tips[0] != '\0') {
+      const char* t = TR(ed->tips);
+      if (!tk_str_eq(t, ed->tips)) edit_set_tips(w, t);
+    }
+  } else if (tk_str_eq(w->vt->type, WIDGET_TYPE_MLEDIT)) {
+    mledit_t* me = MLEDIT(w);
+    if (me->tips != NULL && me->tips[0] != '\0') {
+      const char* t = TR(me->tips);
+      if (!tk_str_eq(t, me->tips)) mledit_set_tips(w, t);
+    }
+  }
+  return RET_OK;
+}
+
+static void i18n_apply_tree(widget_t* root) {
+  if (root != NULL) widget_foreach(root, i18n_tree_visit, NULL);
+}
+
+/* 左侧竖栏全用通用图标，不写字：
+ *   1）图标不跟着语言走 —— 万一换成了看不懂的语言，还能认得出入口换回来；
+ *   2）竖栏不用为拉丁/西里尔字母拉长。
+ * 写成 \x 转义的 UTF-8，免得编辑器改了源文件编码就把图标弄坏（彩色 emoji 走 Twemoji 回退）。
+ * main.xml 里也写了同样的图标，这边再设一次是保险。 */
+static const struct {
+  const char* name;
+  const char* icon;
+} s_rail_icons[] = {
+    {"btn_folder", "\xf0\x9f\x93\x82"}, /* 📂 选项目文件夹 */
+    {"btn_refresh", "\xf0\x9f\x94\x84"}, /* 🔄 重扫会话 */
+    {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
+    {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
+};
+#define RAIL_ICON_FONT 20 /* 图标比文字大一号才看得清（在 style_scale 扫之前设，会被当原始字号记住） */
+
+static void rail_apply_icons(widget_t* win) {
+  int32_t i = 0;
+  if (win == NULL) return;
+  for (i = 0; i < (int32_t)(sizeof(s_rail_icons) / sizeof(s_rail_icons[0])); i++) {
+    widget_t* w = widget_lookup(win, s_rail_icons[i].name, TRUE);
+    if (w != NULL) widget_set_text_utf8(w, s_rail_icons[i].icon);
+  }
+}
+
+static void rail_icon_fonts(widget_t* win) {
+  int32_t i = 0;
+  if (win == NULL) return;
+  for (i = 0; i < (int32_t)(sizeof(s_rail_icons) / sizeof(s_rail_icons[0])); i++) {
+    widget_t* w = widget_lookup(win, s_rail_icons[i].name, TRUE);
+    if (w != NULL) widget_set_style_int(w, "font_size", RAIL_ICON_FONT);
+  }
+}
+
+/* 换语言后要重设的固定文案（名字对 main.xml）。左侧那四个是图标，不在这儿。
+ * 主窗口不能重跑 i18n_apply_tree（里面的文案已经被代码换成当前语言了），所以手工点名。 */
+static const struct {
+  const char* name;
+  const char* key;
+} s_static_texts[] = {
+    {"lb_side_title", "Sessions"}, {"btn_clip", "Attach"},
+    {"btn_clip_x", "Clear"},      {"btn_stop", "Stop"},
+    {"btn_send", "Send"},         {"lb_jump", "Back to bottom"},
+};
+
+static void i18n_refresh_ui(void) {
+  int32_t i = 0;
+  const int32_t n = (int32_t)(sizeof(s_static_texts) / sizeof(s_static_texts[0]));
+  if (a.win == NULL) return;
+  for (i = 0; i < n; i++) {
+    widget_t* w = widget_lookup(a.win, s_static_texts[i].name, TRUE);
+    if (w != NULL) widget_set_text_utf8(w, TR(s_static_texts[i].key));
+  }
+  rail_apply_icons(a.win); /* 四个竖栏图标不跟着语言变（换错了也能找到） */
+  if (a.input != NULL)
+    mledit_set_tips(a.input, TR("Type a message  ·  Enter sends  ·  Shift+Enter newline"));
+  {
+    widget_t* f = widget_lookup(a.win, "filter", TRUE);
+    if (f != NULL) edit_set_tips(f, TR("Filter sessions…"));
+  }
+  update_model_button();
+  update_thinking_button();
+  update_header();
+  update_side_foot();
+  update_attach_ui();
+  relayout_window();
+  refresh_sidebar_now();
+  add_system_item_f(TR("Interface language switched to %s"), i18n_current_label());
 }
 
 static ret_t on_pick_item(void* ctx, event_t* e) {
@@ -504,6 +617,16 @@ static ret_t on_pick_item(void* ctx, event_t* e) {
       TKMEM_FREE(a.thinking_level);
       a.thinking_level = xstrdup(c->text);
       update_thinking_button();
+    } break;
+    case PICK_LANG: {
+      const lang_info_t* l = i18n_lang_by_label(c->text);
+      log_debug("piGui: 选语言 %s\n", c->text == NULL ? "?" : c->text);
+      if (l != NULL && !tk_str_eq(l->code, i18n_lang())) {
+        if (!i18n_set_and_save_lang(l->code))
+          add_system_item_f(TR("Language file missing: %s"), l->code);
+        else
+          i18n_refresh_ui();
+      }
     } break;
     case PICK_EXT:
     default:
@@ -575,6 +698,36 @@ static void picker_show(const char* title, char** items, int32_t n, pick_kind_t 
     widget_on(s_pick_filter, EVT_VALUE_CHANGED, on_pick_filter_changed, NULL);
   }
   picker_rebuild();
+}
+
+/* 「语言」按钮：弹一个列表，选完就换（存到 %LOCALAPPDATA%\piGui\lang.txt，下次启动照用）。
+ * 列表项用该语言自己写的名字（简体中文 / English / 日本語 …）。 */
+static char* s_lang_items[16];
+static int32_t s_lang_items_n = 0;
+
+static ret_t on_btn_lang(void* ctx, event_t* e) {
+  int32_t i = 0;
+  int32_t n = 0;
+  int32_t cap = (int32_t)(sizeof(s_lang_items) / sizeof(s_lang_items[0]));
+  const lang_info_t* langs = i18n_langs(&n);
+  (void)ctx;
+  (void)e;
+  if (s_lang_items_n == 0) {
+    for (i = 0; i < n && i < cap; i++) {
+      s_lang_items[i] = xstrdup(i18n_lang_label(langs + i));
+      if (s_lang_items[i] != NULL) s_lang_items_n = i + 1;
+    }
+  }
+  if (s_lang_items_n <= 0) return RET_OK;
+  log_debug("piGui: 按了「语言」（当前=%s）\n", i18n_lang());
+  /* 标题带上当前语言代码：就算现在处在看不懂的语言里，也能认出 (de) 这种代码 */
+  {
+    char* title = xstrdupf(TR("Interface language (%s)"), i18n_lang());
+    picker_show(title == NULL ? TR("Interface language") : title, s_lang_items, s_lang_items_n,
+                PICK_LANG, NULL);
+    TKMEM_FREE(title);
+  }
+  return RET_OK;
 }
 
 static void update_model_label(const char* provider, const char* id, const char* name) {
@@ -858,7 +1011,7 @@ static void render_from(cJSON* messages, int32_t start) {
   if (start > 0) {
     item_t* it = tr_append(&(a.tr), IT_SYSTEM, NULL);
     if (it != NULL) {
-      sb_appendf(&(it->text), "（上面还有 %d 条更早的消息，继续往上滚可加载）", start);
+      sb_appendf(&(it->text), TR("(%d earlier messages; scroll up to load them)"), start);
       it->settled = TRUE;
     }
   }
@@ -977,6 +1130,19 @@ static worker_t* worker_find(const char* session_path) {
   if (session_path == NULL) return NULL;
   for (i = 0; i < s_wk_n; i++) {
     if (s_wk[i].pi != NULL && path_same(s_wk[i].session_path, session_path)) return s_wk + i;
+  }
+  return NULL;
+}
+
+/* 这个目录下有没有还活着的进程（前台后台都算）——「在这个文件夹下新建会话」要用 */
+static worker_t* worker_for_cwd(const char* dir) {
+  int32_t i;
+  if (dir == NULL) return NULL;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) && s_wk[i].cwd != NULL &&
+        path_same(s_wk[i].cwd, dir)) {
+      return s_wk + i;
+    }
   }
   return NULL;
 }
@@ -1143,7 +1309,7 @@ static const char* bg_session_label(worker_t* w) {
     one_line(buf, sizeof(buf), got->title);
     return buf;
   }
-  if (w->session_path == NULL) return "新会话";
+  if (w->session_path == NULL) return TR("New session");
   tk_strncpy(buf, dir_basename(w->session_path), sizeof(buf) - 1);
   buf[sizeof(buf) - 1] = '\0';
   return buf;
@@ -1161,8 +1327,8 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
   if (tk_str_eq(type, "extension_ui_request")) {
     cJSON* t = cJSON_GetObjectItemCaseSensitive(rec, "title");
     char buf[320];
-    tk_snprintf(buf, sizeof(buf), "（后台会话 %s）%s", w->session_path == NULL ? "?" : dir_basename(w->session_path),
-                (t != NULL && cJSON_IsString(t)) ? t->valuestring : "扩展请求");
+    tk_snprintf(buf, sizeof(buf), TR("(background session %s) %s"), w->session_path == NULL ? "?" : dir_basename(w->session_path),
+                (t != NULL && cJSON_IsString(t)) ? t->valuestring : TR("Extension request"));
     if (t != NULL) cJSON_DeleteItemFromObjectCaseSensitive(rec, "title");
     cJSON_AddStringToObject(rec, "title", buf);
     s_ui_pi = w->pi;
@@ -1174,14 +1340,14 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
   } else if (tk_str_eq(type, "agent_settled")) {
     if (w->streaming) {
       char tip[300];
-      tk_snprintf(tip, sizeof(tip), "后台会话跑完了：%s", bg_session_label(w));
+      tk_snprintf(tip, sizeof(tip), TR("Background session finished: %s"), bg_session_label(w));
       dialog_toast(tip, 3000);
     }
     w->streaming = FALSE;
   } else if (tk_str_eq(type, "__process_exit")) {
     if (w->streaming) {
       char tip[300];
-      tk_snprintf(tip, sizeof(tip), "后台会话的进程退出了：%s", bg_session_label(w));
+      tk_snprintf(tip, sizeof(tip), TR("Background session process exited: %s"), bg_session_label(w));
       dialog_toast(tip, 3000);
     }
     w->streaming = FALSE;
@@ -1236,7 +1402,7 @@ static void worker_promote(worker_t* w) {
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
   chat_rebuild(&(a.chat));
-  set_state(w->streaming ? "· 工作中" : "· 就绪");
+  set_state(w->streaming ? TR("· working") : TR("· ready"));
   update_header();
   log_debug("piGui: 切到后台进程 会话=%s 还在跑=%d\n", a.session_path == NULL ? "?" : a.session_path,
             (int)a.streaming);
@@ -1300,7 +1466,7 @@ static void on_record(void* ctx, cJSON* rec) {
       a.streaming = streaming;
       worker_fg_sync();
       a.state_ready = TRUE;
-      set_state(streaming ? "· 工作中" : "· 就绪");
+      set_state(streaming ? TR("· working") : TR("· ready"));
       update_header();
     } else if (tk_str_eq(command, "get_available_models")) {
       cJSON* models = JGET(data, "models");
@@ -1342,12 +1508,12 @@ static void on_record(void* ctx, cJSON* rec) {
         double used = jnum(ctx, "tokens", 0);
         double win = jnum(ctx, "contextWindow", 0);
         double pct = jnum(ctx, "percent", 0);
-        if (win > 0) sb_appendf(&s, "上下文 %.0f%% (%.0fk/%.0fk)", pct, used / 1000.0, win / 1000.0);
+        if (win > 0) sb_appendf(&s, TR("context %.0f%% (%.0fk/%.0fk)"), pct, used / 1000.0, win / 1000.0);
       }
       if (cJSON_IsObject(tokens)) {
         double total = jnum(tokens, "total", 0);
         if (s.len > 0) sb_append(&s, "  ");
-        sb_appendf(&s, "累计 %.0fk", total / 1000.0);
+        sb_appendf(&s, TR("total %.0fk"), total / 1000.0);
       }
       TKMEM_FREE(a.usage_text);
       a.usage_text = xstrdup(sb_str(&s));
@@ -1360,7 +1526,7 @@ static void on_record(void* ctx, cJSON* rec) {
     } else if (tk_str_eq(command, "get_messages")) {
       load_messages(JGET(data, "messages"));
     } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
-      if (data != NULL && jbool(data, "cancelled")) add_system_item("会话切换被扩展取消");
+      if (data != NULL && jbool(data, "cancelled")) add_system_item(TR("Session switch cancelled by an extension"));
       cmd_get_messages();
       cmd_get_state();
       cmd_get_models();
@@ -1371,10 +1537,10 @@ static void on_record(void* ctx, cJSON* rec) {
     } else if (tk_str_eq(command, "abort")) {
       a.streaming = FALSE;
       worker_fg_sync();
-      set_state("· 就绪");
+      set_state(TR("· ready"));
     } else if (tk_str_eq(command, "follow_up")) {
       const char* disp = data == NULL ? NULL : jstr(data, "disposition");
-      if (disp != NULL && tk_str_eq(disp, "queued")) add_system_item("已排队：当前这轮结束后自动开始");
+      if (disp != NULL && tk_str_eq(disp, "queued")) add_system_item(TR("Queued: starts after the current turn"));
     }
     return;
   }
@@ -1387,11 +1553,11 @@ static void on_record(void* ctx, cJSON* rec) {
 
   if (tk_str_eq(type, "__process_exit")) {
     char buf[128];
-    tk_snprintf(buf, sizeof(buf), "pi 进程已退出（代码 %d）", (int)jnum(rec, "exitCode", 0));
+    tk_snprintf(buf, sizeof(buf), TR("pi exited (code %d)"), (int)jnum(rec, "exitCode", 0));
     add_system_item(buf);
     a.streaming = FALSE;
     worker_fg_sync();
-    set_state("· 已断开");
+    set_state(TR("· disconnected"));
     return;
   }
 
@@ -1400,7 +1566,7 @@ static void on_record(void* ctx, cJSON* rec) {
     a.streaming = TRUE;
     worker_fg_sync();
     a.run_started_ms = now_ms();
-    set_state("· 工作中");
+    set_state(TR("· working"));
   } else if (tk_str_eq(type, "agent_settled")) {
     item_t* th = tr_last(&(a.tr), IT_THINKING);
     a.streaming = FALSE;
@@ -1417,7 +1583,7 @@ static void on_record(void* ctx, cJSON* rec) {
       th->end_ms = now_ms();
       th->dirty = TRUE;
     }
-    set_state(jbool(rec, "aborted") ? "· 已停止" : "· 就绪");
+    set_state(jbool(rec, "aborted") ? TR("· stopped") : TR("· ready"));
     cmd_get_stats();
   } else if (tk_str_eq(type, "message_start")) {
     {
@@ -1458,29 +1624,29 @@ static void on_record(void* ctx, cJSON* rec) {
                     (cJSON_IsArray(follow) ? cJSON_GetArraySize(follow) : 0);
     update_header();
   } else if (tk_str_eq(type, "compaction_start")) {
-    add_system_item("正在压缩上下文…");
+    add_system_item(TR("Compacting context…"));
   } else if (tk_str_eq(type, "compaction_end")) {
     cJSON* result = JGET(rec, "result");
     char buf[160];
     if (jbool(rec, "aborted")) {
-      tk_snprintf(buf, sizeof(buf), "压缩已取消");
+      tk_snprintf(buf, sizeof(buf), TR("Compaction cancelled"));
     } else if (result != NULL) {
-      tk_snprintf(buf, sizeof(buf), "已压缩上下文：%dk -> 约 %dk",
+      tk_snprintf(buf, sizeof(buf), TR("Compacted context: %dk -> about %dk"),
                   (int)(jnum(result, "tokensBefore", 0) / 1000.0),
                   (int)(jnum(result, "estimatedTokensAfter", 0) / 1000.0));
     } else {
       const char* err = jstr(rec, "errorMessage");
-      tk_snprintf(buf, sizeof(buf), "压缩失败：%s", err == NULL ? "未知错误" : err);
+      tk_snprintf(buf, sizeof(buf), TR("Compaction failed: %s"), err == NULL ? TR("unknown error") : err);
     }
     add_system_item(buf);
     cmd_get_stats();
   } else if (tk_str_eq(type, "auto_retry_start")) {
     char buf[200];
-    tk_snprintf(buf, sizeof(buf), "自动重试 %d/%d：%s", (int)jnum(rec, "attempt", 0),
+    tk_snprintf(buf, sizeof(buf), TR("Auto retry %d/%d: %s"), (int)jnum(rec, "attempt", 0),
                 (int)jnum(rec, "maxAttempts", 0), jstr(rec, "errorMessage"));
     add_system_item(buf);
   } else if (tk_str_eq(type, "auto_retry_end")) {
-    add_system_item(jbool(rec, "success") ? "重试成功" : "重试失败");
+    add_system_item(jbool(rec, "success") ? TR("Retry succeeded") : TR("Retry failed"));
   } else if (tk_str_eq(type, "session_info_changed")) {
     const char* name = jstr(rec, "name");
     TKMEM_FREE(a.session_name);
@@ -1495,7 +1661,7 @@ static void on_record(void* ctx, cJSON* rec) {
     }
   } else if (tk_str_eq(type, "extension_error")) {
     char buf[300];
-    tk_snprintf(buf, sizeof(buf), "扩展错误：%s", jstr(rec, "error"));
+    tk_snprintf(buf, sizeof(buf), TR("Extension error: %s"), jstr(rec, "error"));
     add_system_item(buf);
   } else if (tk_str_eq(type, "turn_start") || tk_str_eq(type, "turn_end") ||
              tk_str_eq(type, "agent_end") || tk_str_eq(type, "entry_appended")) {
@@ -1625,15 +1791,18 @@ static void update_side_foot(void) {
   {
     /* 后台还有会话在跑就一直带上这个提示（扩展的 setStatus 会占脚注，不能把它挤掉） */
     int32_t n_bg = bg_running();
-    const char* bg = n_bg > 0 ? (n_bg == 1 ? "  ·  后台 1 个会话在跑" : "  ·  后台 2 个会话在跑") : "";
-    if (n_bg > 2) bg = "  ·  后台多个会话在跑";
+    char bg[128] = "";
+    if (n_bg > 0) {
+      tk_snprintf(bg, sizeof(bg), "  ·  ");
+      tk_snprintf(bg + strlen(bg), sizeof(bg) - strlen(bg), TR("%d background sessions running"), n_bg);
+    }
     if (s.len > 0) {
       sb_append(&s, bg);
       widget_set_text_utf8(a.lb_side_foot, sb_str(&s));
     } else {
       char foot[200];
-      tk_snprintf(foot, sizeof(foot), "%d 个项目 · %d 个会话%s", (int)a.catalog.n, (int)a.catalog.total,
-                  bg);
+      tk_snprintf(foot, sizeof(foot), TR("%d projects · %d sessions%s"), (int)a.catalog.n,
+                  (int)a.catalog.total, bg);
       widget_set_text_utf8(a.lb_side_foot, foot);
     }
   }
@@ -1744,7 +1913,7 @@ static void show_ext_ui(cJSON* rec) {
     message = jstr(rec, "message");
     set_dialog_text(dlg, "lb_title", title);
     set_dialog_text(dlg, "lb_msg", message);
-    widget_set_text_utf8(dlg, title == NULL ? "确认" : title);
+    widget_set_text_utf8(dlg, title == NULL ? TR("Confirm") : title);
     {
       char* idcopy = dup_id(id);
       widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_ext_confirm_ok, idcopy);
@@ -1798,7 +1967,7 @@ static void show_ext_ui(cJSON* rec) {
       respond_value(id, NULL);
       return;
     }
-    picker_show(title == NULL ? "选择" : title, items, n, PICK_EXT, id);
+    picker_show(title == NULL ? TR("Choose") : title, items, n, PICK_EXT, id);
     TKMEM_FREE(items);
   }
 }
@@ -1822,7 +1991,7 @@ static bool_t start_process(const char* dir) {
   w = worker_slot(dir, NULL);
   if (w == NULL) {
     app_logf("步骤：启动 pi 失败：进程位已满（%d 个）", (int)worker_alive_count());
-    add_system_item_f("已经有 %d 个会话在跑，先停一个再开新的", (int)worker_alive_count());
+    add_system_item_f(TR("Already %d sessions running; stop one before starting another"), (int)worker_alive_count());
     return FALSE;
   }
   if (worker_launch(w, &err)) {
@@ -1836,8 +2005,8 @@ static bool_t start_process(const char* dir) {
     a.cur_assistant = NULL;
     a.streaming = FALSE;
     chat_rebuild(&(a.chat));
-    add_system_item_f("已在 %s 启动 pi", dir_basename(dir));
-    set_state("· 启动中");
+    add_system_item_f(TR("Started pi in %s"), dir_basename(dir));
+    set_state(TR("· starting"));
     update_header();
     cmd_get_state();
     cmd_get_models();
@@ -1847,9 +2016,9 @@ static bool_t start_process(const char* dir) {
     return TRUE;
   }
   worker_close(w);
-  set_state("· 启动失败");
+  set_state(TR("· start failed"));
   app_logf("步骤：在 %s 启动 pi 失败：%s", dir, err == NULL ? "未知原因" : err);
-  add_system_item(err == NULL ? "启动 pi 失败" : err);
+  add_system_item(err == NULL ? TR("Failed to start pi") : err);
   TKMEM_FREE(err);
   return FALSE;
 }
@@ -1889,7 +2058,7 @@ static void open_session(session_info_t* s) {
     TKMEM_FREE(a.session_name);
     a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
     update_header();
-    set_state("· 打开会话…");
+    set_state(TR("· opening session…"));
     refresh_sidebar_now();
     return;
   }
@@ -1919,7 +2088,7 @@ static void open_session(session_info_t* s) {
       tr_clear(&(a.tr));
       a.cur_assistant = NULL;
       chat_rebuild(&(a.chat));
-      set_state("· 就绪");
+      set_state(TR("· ready"));
       update_header();
       cmd_get_state();
       cmd_get_models();
@@ -1931,9 +2100,9 @@ static void open_session(session_info_t* s) {
       return;
     }
     if (nw == NULL && err == NULL) {
-      add_system_item("同时在跑的会话已经满了（4 个）：先停掉一个，或先点停止");
+      add_system_item(TR("Too many sessions running at once (max 4): stop one first"));
     } else {
-      add_system_item(err == NULL ? "起新会话进程失败" : err);
+      add_system_item(err == NULL ? TR("Failed to start the session process") : err);
     }
     TKMEM_FREE(err);
     if (nw != NULL) worker_close(nw);
@@ -1959,7 +2128,7 @@ static void open_session(session_info_t* s) {
   TKMEM_FREE(a.session_name);
   a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
   update_header();
-  set_state("· 打开会话…");
+  set_state(TR("· opening session…"));
   refresh_sidebar_now();
 }
 
@@ -1968,7 +2137,7 @@ static void new_chat(void) {
   worker_t* fg = fg_worker();
   if (!pi_is_alive(a.pi)) {
     if (a.cwd == NULL) {
-      add_system_item("请先选择一个项目文件夹");
+      add_system_item(TR("Pick a project folder first"));
       return;
     }
     if (!start_process(a.cwd)) return;
@@ -1989,7 +2158,7 @@ static void new_chat(void) {
       tr_clear(&(a.tr));
       a.cur_assistant = NULL;
       chat_rebuild(&(a.chat));
-      set_state("· 启动中");
+      set_state(TR("· starting"));
       update_header();
       cmd_get_state();
       cmd_get_models();
@@ -1999,7 +2168,7 @@ static void new_chat(void) {
       TKMEM_FREE(err);
       return;
     }
-    add_system_item(err == NULL ? "起新会话进程失败" : err);
+    add_system_item(err == NULL ? TR("Failed to start the session process") : err);
     TKMEM_FREE(err);
     if (nw != NULL) worker_close(nw);
     worker_promote(fg);
@@ -2015,19 +2184,47 @@ static void new_chat(void) {
   update_header();
 }
 
-static void pick_folder_and_open(void) {
-  file_chooser_t* chooser = file_chooser_create();
-  if (chooser == NULL) return;
-  if (a.last_dir != NULL) file_chooser_set_init_dir(chooser, a.last_dir);
-  if (file_chooser_choose_folder(chooser) == RET_OK) {
-    const char* dir = file_chooser_get_dir(chooser);
-    if (dir != NULL && *dir != '\0') {
-      catalog_add_project(&(a.catalog), dir);
-      start_process(dir);
-      refresh_sidebar_now();
-    }
+/* 在指定文件夹下新建一个会话（侧栏项目行右边的「+」）。
+ * 规则和别处一样：正在跑的那个进程不能被打断。
+ * 1) 就是当前项目 → 在当前进程上发 new_session；
+ * 2) 这个文件夹已经有活着的进程 → 先升前台，再在它上面 new_session；
+ * 3) 还没有 → 起一个不绑会话文件的进程（pi 自己新建会话文件），前台照旧转后台继续跑。 */
+static void new_chat_in_folder(const char* dir) {
+  worker_t* w;
+  if (dir == NULL) return;
+  catalog_add_project(&(a.catalog), dir); /* 手动添加的项目/刚打开的项目都要保证侧栏里有这一组 */
+  a.sidebar_dirty = TRUE;
+  if (a.cwd != NULL && path_same(a.cwd, dir) && pi_is_alive(a.pi)) {
+    new_chat();
+    return;
   }
-  file_chooser_destroy(chooser);
+  w = worker_for_cwd(dir);
+  if (w != NULL) {
+    worker_promote(w);
+    new_chat();
+    return;
+  }
+  start_process(dir);
+}
+
+/* 「打开」：弹一个系统“选文件夹”对话框，选了就在里面起 pi + 开新会话。
+ * 左边竖栏只有这一个“开”的按钮（以前还有个「新建」，干的是一样的事，多了反而让人迷）。
+ * 以前用 AWTK 的 file_chooser，但本项目没带 folder_chooser 这套界面资源：
+ * window_open 失败，file_chooser_choose_folder 却仍然返 RET_OK + 空路径，
+ * 于是点按钮什么反应都没（“新建”按下去不会报错也不会弹框）。现在走原生对话框。 */
+static void pick_folder_and_open(void) {
+  char* dir;
+  log_debug("piGui: 弹系统「选文件夹」框（初始=%s）\n", a.last_dir == NULL ? "(无)" : a.last_dir);
+  dir = os_pick_folder(a.last_dir);
+  if (dir == NULL) {
+    log_debug("piGui: 没选文件夹（用户取消，或系统弹框失败）\n");
+    return;
+  }
+  log_debug("piGui: 选了项目文件夹 %s\n", dir);
+  catalog_add_project(&(a.catalog), dir);
+  start_process(dir);
+  refresh_sidebar_now();
+  TKMEM_FREE(dir);
 }
 
 /* ------------------------------------------------------------ 侧栏 */
@@ -2037,8 +2234,21 @@ static ret_t on_project_row_click(void* ctx, event_t* e) {
   (void)e;
   if (p == NULL) return RET_OK;
   p->collapsed = p->collapsed ? FALSE : TRUE;
+  log_debug("piGui: 点了项目名 %s：折叠=%d\n", p->name, (int)p->collapsed);
   refresh_sidebar_now();
   return RET_OK;
+}
+
+/* 项目行右边的「+」：在这个文件夹下新建一个会话。
+ * 返回 RET_STOP 很关键：按下/抬起都落在子按钮身上，不挡住的话 list_item
+ * 自己还会补发一次 EVT_CLICK，项目会顺手被折叠/展开。 */
+static ret_t on_project_row_new(void* ctx, event_t* e) {
+  project_t* p = (project_t*)ctx;
+  (void)e;
+  if (p == NULL) return RET_OK;
+  log_debug("piGui: 项目行「+」：%s 下新建会话\n", p->dir == NULL ? "?" : p->dir);
+  new_chat_in_folder(p->dir);
+  return RET_STOP;
 }
 
 static ret_t on_session_row_click(void* ctx, event_t* e) {
@@ -2062,18 +2272,45 @@ static void set_text_safe(widget_t* w, const char* text) {
   sb_free(&clean);
 }
 
-static void sidebar_add_row(widget_t* sv, int32_t* y, const char* style, const char* text,
-                            int32_t x, int32_t w, int32_t h, event_func_t on_click, void* ctx) {
-  /* 普通 view 不发 EVT_CLICK；用 list_item 才能点（且拖动滚动不会误触） */
-  widget_t* row = list_item_create(sv, x, *y, w, h);
-  widget_t* lb = label_create(row, 4, 0, w - 8, h);
+/* 折叠标记：画得出三角就用三角（“+”现在只表示“新建会话”），画不出就退回以前的 +/-。
+   结果缓存：侧栏每次刷新都要用，不要每次都去查 cmap。 */
+static const char* project_mark(bool_t collapsed) {
+  static int32_t cached = -1;
+  if (cached < 0) cached = fonts_text_covers("\xe2\x96\xb8") ? 1 : 0; /* U+25B8 */
+  if (!cached) return collapsed ? "+" : "-";
+  return collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe"; /* U+25B8 / U+25BE */
+}
+
+static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
+  /* 普通 view 不发 EVT_CLICK；用 list_item 才能点（且拖动滚动不会误触）。
+     行右边再加一个「+」子按钮：在它身上点 = 在这个文件夹下新建会话。 */
+  int32_t row_w = sv->w - 12;
+  int32_t btn = SC(28);
+  widget_t* row = list_item_create(sv, 10, *y, row_w, SIDEBAR_HEAD_H);
+  widget_t* lb;
+  widget_t* plus;
+  char head[256];
+
+  if (row == NULL) return;
+  tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed), p->name,
+              p->n == 0 ? TR("(no sessions)") : "");
+  lb = label_create(row, 4, 0, row_w - btn - 14, SIDEBAR_HEAD_H);
   widget_set_name(row, "srow");
   widget_use_style(row, "default");
-  widget_use_style(lb, style);
+  widget_use_style(lb, "side_project");
   widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
-  set_text_safe(lb, text);
-  if (on_click != NULL) widget_on(row, EVT_CLICK, on_click, ctx);
-  *y += h;
+  set_text_safe(lb, head);
+  widget_on(row, EVT_CLICK, on_project_row_click, p);
+
+  plus = button_create(row, row_w - btn - 4, (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
+  if (plus != NULL) {
+    widget_set_name(plus, "pnew");
+    widget_use_style(plus, "side");
+    widget_set_prop_bool(plus, WIDGET_PROP_FOCUSABLE, FALSE);
+    widget_set_text_utf8(plus, "+");
+    widget_on(plus, EVT_CLICK, on_project_row_new, p);
+  }
+  *y += SIDEBAR_HEAD_H;
 }
 
 static void refresh_sidebar_now(void) {
@@ -2097,14 +2334,10 @@ static void refresh_sidebar_now(void) {
     project_t* p = a.catalog.v[i];
     int32_t j;
     {
-      char head[256];
-      tk_snprintf(head, sizeof(head), "%s %s%s", p->collapsed ? "+" : "-", p->name,
-                  p->n == 0 ? "（无会话）" : "");
-      sidebar_add_row(sv, &y, "side_project", head, 10, sv->w - 12, SIDEBAR_HEAD_H,
-                      on_project_row_click, p);
+      sidebar_add_project_row(sv, &y, p);
       if (env_get_bool("PIGUI_ROWS"))
         log_debug("piGui: 侧栏行 %d = 项目 %s 会话数=%d 目录=%s%s\n", row_no++, p->name, p->n,
-                  p->dir == NULL ? "?" : p->dir, p->added ? "（手动添加）" : "");
+                  p->dir == NULL ? "?" : p->dir, p->added ? TR("(added)") : "");
     }
     if (p->collapsed) continue;
     for (j = 0; j < p->n; j++) {
@@ -2113,18 +2346,24 @@ static void refresh_sidebar_now(void) {
       if (a.filter_text != NULL && *a.filter_text != '\0' &&
           (s->title == NULL || !str_contains_ci(s->title, a.filter_text))) continue;
       char when[64];
-      const char* title = (s->title != NULL && *s->title != '\0') ? s->title : "(无标题会话)";
+      const char* title = (s->title != NULL && *s->title != '\0') ? s->title : TR("(untitled session)");
       /* 这个会话在后台跑着（它的进程还在，没被打断）→ 标出来，点它是去看，不是去打断 */
       if (worker_busy_session(s->path)) {
-        tk_snprintf(when, sizeof(when), "运行中");
+        tk_snprintf(when, sizeof(when), TR("running"));
       } else {
         format_relative_time(s->mtime_ms, when, sizeof(when));
       }
       tk_snprintf(label, sizeof(label), "%s", title);
       {
         widget_t* row = list_item_create(sv, 18, y, sv->w - 20, SIDEBAR_ROW_H);
-        widget_t* lb = label_create(row, 2, 0, sv->w - 20 - 76, SIDEBAR_ROW_H);
-        widget_t* lb2 = label_create(row, sv->w - 20 - 70, 0, 66, SIDEBAR_ROW_H);
+        /* 右边那列是时间：中文“3 天前”很短，但“2026-11-20”和德/俄的
+           “vor 3 Tagen”/“5 мин назад”很长，列宽得跟着字号走。
+           另外还要给右侧滚动条（scroll_bar_d w=10）让位 —— 不让就压在滚动条上，
+           看起来像时间字“出界”了。 */
+        int32_t tw = SC(112);
+        int32_t bar = SC(14); /* 滚动条宽度 + 一点呼吸 */
+        widget_t* lb = label_create(row, 2, 0, sv->w - 20 - tw - bar - SC(10), SIDEBAR_ROW_H);
+        widget_t* lb2 = label_create(row, sv->w - 20 - tw - bar, 0, tw, SIDEBAR_ROW_H);
         widget_set_name(row, "srow");
         widget_use_style(row, "default");
         widget_use_style(lb, "side_session");
@@ -2143,8 +2382,8 @@ static void refresh_sidebar_now(void) {
         widget_set_text_utf8(lb2, when);
         widget_on(row, EVT_CLICK, on_session_row_click, s);
         if (env_get_bool("PIGUI_ROWS"))
-          log_debug("piGui: 侧栏行 %d = 会话 %s（%s）\n", row_no++, title,
-                    worker_busy_session(s->path) ? "运行中" : "空闲");
+          log_debug("piGui: 侧栏行 %d = 会话 %s（%s）时间=%s\n", row_no++, title,
+                    worker_busy_session(s->path) ? TR("running") : TR("idle"), when);
         y += SIDEBAR_ROW_H;
       }
     }
@@ -2225,13 +2464,13 @@ static void update_attach_ui(void) {
       int32_t i;
       sb_t s;
       sb_init(&s);
-      sb_appendf(&s, "附件 %d：", a.n_attach);
+      sb_appendf(&s, TR("Attachments %d:"), a.n_attach);
       for (i = 0; i < a.n_attach && i < 3; i++) {
         if (i > 0) sb_append(&s, ", ");
         sb_append(&s, a.attach[i].path == NULL ? "?" : dir_basename(a.attach[i].path));
       }
       if (a.n_attach > 3) sb_append(&s, " …");
-      sb_append(&s, "（只把路径交给 pi，pi 自己用工具读）");
+      sb_append(&s, TR("(only the paths go to pi; pi reads them itself)"));
       widget_set_text_utf8(s_lbAttach, sb_str(&s));
       sb_free(&s);
       widget_set_visible(s_lbAttach, TRUE);
@@ -2258,7 +2497,7 @@ static void attach_add(const char* path) {
     if (a.attach[i].path != NULL && tk_str_eq(a.attach[i].path, path)) return;
   }
   if (a.n_attach >= MAX_ATTACH) {
-    add_system_item("附件最多 8 个");
+    add_system_item(TR("At most 8 attachments"));
     return;
   }
   /* 附件一律只传路径，所以这里不读文件内容（以前图片要先读一遍判断大小，白读几 MB） */
@@ -2411,7 +2650,7 @@ static void send_current_text(const char* text) {
   int32_t i;
   if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
   if (!pi_is_alive(a.pi)) {
-    add_system_item("pi 未运行，无法发送");
+    add_system_item(TR("pi is not running; cannot send"));
     return;
   }
   cmd = cJSON_CreateObject();
@@ -2423,21 +2662,21 @@ static void send_current_text(const char* text) {
     /* 附件一律只把路径交给 pi（图片也一样，pi 自己用 read 工具读）：
        以前图片要 base64 塞进 images，几 MB 进内存、还卡在 5MB 上限，而传路径什么文件都能发 */
     sb_append(&msg, msg.len == 0 ? "" : "\n\n");
-    sb_append(&msg, "附件（请用工具读这些文件）：");
+    sb_append(&msg, TR("Attachments (read these files with tools):"));
     for (i = 0; i < a.n_attach; i++) {
       const char* path = a.attach[i].path;
       if (path == NULL) continue;
       sb_appendf(&msg, "\n- %s", path);
     }
   }
-  if (msg.len == 0) sb_append(&msg, "（空消息）");
+  if (msg.len == 0) sb_append(&msg, TR("(empty message)"));
 
   /* 上一轮还没结束：不打断，走 follow_up 排队（pi 在当前轮结束后自动开始这一轮） */
   cJSON_AddStringToObject(cmd, "type", a.streaming ? "follow_up" : "prompt");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
   {
     char* id = pi_send(a.pi, cmd, a.streaming ? "followup" : "prompt");
-    if (id == NULL) add_system_item("发送失败");
+    if (id == NULL) add_system_item(TR("Send failed"));
     TKMEM_FREE(id);
   }
   sb_free(&msg);
@@ -2454,7 +2693,7 @@ static void stop_run(void) {
     pi_send(a.pi, cmd, "clearq");
   }
   pi_send_simple(a.pi, "abort");
-  set_state("· 停止中");
+  set_state(TR("· stopping…"));
 }
 
 static ret_t on_send_click(void* ctx, event_t* e) {
@@ -2512,14 +2751,14 @@ static ret_t on_btn_model(void* ctx, event_t* e) {
   (void)e;
   if (a.n_models <= 0) {
     cmd_get_models();
-    add_system_item("模型列表尚未取得，请稍后再试");
+    add_system_item(TR("Model list not ready yet; try again in a moment"));
     return RET_OK;
   }
   {
     char** items = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)a.n_models);
     if (items == NULL) return RET_OK;
     for (i = 0; i < a.n_models; i++) items[i] = a.models[i].label;
-    picker_show(xstrdupf("模型（%d）", (int)a.n_models), items, a.n_models, PICK_MODEL, NULL);
+    picker_show(xstrdupf(TR("Model (%d)"), (int)a.n_models), items, a.n_models, PICK_MODEL, NULL);
     TKMEM_FREE(items);
   }
   return RET_OK;
@@ -2530,10 +2769,10 @@ static ret_t on_btn_thinking(void* ctx, event_t* e) {
   (void)e;
   if (a.n_levels <= 0) {
     cmd_get_thinking_levels();
-    add_system_item("该模型没有可用的思考等级");
+    add_system_item(TR("This model has no thinking levels"));
     return RET_OK;
   }
-  picker_show("思考等级", a.levels, a.n_levels, PICK_THINKING, NULL);
+  picker_show(TR("Thinking level"), a.levels, a.n_levels, PICK_THINKING, NULL);
   return RET_OK;
 }
 
@@ -2551,20 +2790,12 @@ static ret_t on_filter_changed(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static ret_t on_btn_new(void* ctx, event_t* e) {
-  (void)ctx;
-  (void)e;
-  if (pi_is_alive(a.pi)) {
-    new_chat();
-  } else {
-    pick_folder_and_open();
-  }
-  return RET_OK;
-}
-
+/* 「打开」（左边竖栏最上）= 选一个新的文件夹，在那个文件夹里开会话。
+ * 要在已经打开的项目里新建会话，用侧栏项目行右边的「+」（或 Ctrl+N）。 */
 static ret_t on_btn_folder(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
+  log_debug("piGui: 按了「打开」（左边最上那个）：选一个文件夹，在那个文件夹里开 pi\n");
   pick_folder_and_open();
   return RET_OK;
 }
@@ -2584,50 +2815,51 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     widget_t* w = widget_lookup(dlg, "lb_info", TRUE);
     sb_t s;
     sb_init(&s);
-    sb_appendf(&s, "piGui %s · AWTK + pi RPC\n\n会话目录：%s\n当前项目：%s\npi 启动方式：%s\n"
-                   "日志（打不开/闪退时发这份文件）：%s\n\n"
-                   "快捷键：\n  Enter 发送（正在跑就自动排队，不抢当前那轮）\n  Shift+Enter 换行\n"
-                   "  Ctrl+V 粘贴附件（复制的文件 / 截图）\n  Esc 停止\n"
-                   "  Ctrl+= / Ctrl+- / Ctrl+0 缩放字号\n\n",
-               PIGUI_VERSION, sessions_root_dir(), a.cwd == NULL ? "(未打开)" : a.cwd,
-               pi_last_error(a.pi) == NULL ? "(未启动)" : pi_last_error(a.pi), app_log_path());
+    sb_appendf(&s, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
+    sb_appendf(&s, "\n\n%s: %s\n", TR("Sessions folder"), sessions_root_dir());
+    sb_appendf(&s, "%s: %s\n", TR("Current project"), a.cwd == NULL ? TR("(none)") : a.cwd);
+    sb_appendf(&s, "%s: %s\n", TR("How pi starts"),
+               pi_last_error(a.pi) == NULL ? TR("(none)") : pi_last_error(a.pi));
+    sb_appendf(&s, "%s: %s\n\n", TR("Log file (send this if it will not open)"), app_log_path());
+    sb_appendf(&s, "%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n\n", TR("Shortcuts:"),
+               TR("  Enter sends (queued while a turn is running)"),
+               TR("  Shift+Enter newline  ·  Esc stops"),
+               TR("  Ctrl+V pastes attachments (files / screenshots)"),
+               TR("  Ctrl+= / Ctrl+- / Ctrl+0 zoom the text"),
+               TR("  The folder button (top of the left column) or Ctrl+O picks a project folder"),
+               TR("  Left column, top to bottom: folder, rescan sessions, language, about"),
+               TR("  Ctrl+N starts a new chat in the current project"),
+               TR("  Sidebar: + on a project row = new chat in that folder; click a project name to collapse"));
     {
       /* 渲染后端是运行时挑的，这里读已经加载的那一个（启动日志里同一行） */
       const awtk_backend_t* be = awtk_backend_current();
       if (be != NULL && be->name != NULL && strcmp(be->name, "soft") == 0) {
-        sb_appendf(&s,
-                   "渲染：软件后端（awtk_be_soft.dll，CPU 光栅化）。没显卡驱动 / 远程桌面 / 虚机就走这条路，\n"
-                   "  界面一样（彩色 emoji 也画）。想换回 GPU：设环境变量 AWTK_BACKEND=gl3。\n\n");
+        sb_appendf(&s, "%s\n\n", TR("Rendering: software backend (awtk_be_soft.dll, CPU raster). Used when there is no GPU driver, on remote desktop or in a VM; the UI is the same (color emoji included). To force GPU: set AWTK_BACKEND=gl3."));
       } else {
-        sb_appendf(&s,
-                   "渲染：GPU 后端（awtk_be_gl3.dll，OpenGL）。OpenGL 不够时自动换 awtk_be_soft.dll（CPU 画）；\n"
-                   "  想强制走软件渲染：设环境变量 PIGUI_SOFT=1。\n\n");
+        sb_appendf(&s, "%s\n\n", TR("Rendering: GPU backend (awtk_be_gl3.dll, OpenGL). Falls back to awtk_be_soft.dll (CPU) when OpenGL is not good enough. To force software: set PIGUI_SOFT=1."));
       }
     }
     {
       const fonts_info_t* fi = fonts_info();
       if (fi != NULL) {
-        sb_appendf(&s, "字体（运行时从系统目录读，不打包微软字体；逐码点回退）\n"
-                       "  正文：%s\n"
-                       "  等宽：%s%s%s\n"
-                       "  粗体：%s\n"
-                       "  符号：%s\n"
-                       "  黑白 emoji：%s\n"
-                       "  彩色 emoji：%s\n",
-                   fi->ui_file[0] != '\0' ? fi->ui_file : "内置 default",
-                   fi->mono_file[0] != '\0' ? fi->mono_file : "内置 default_full",
+        sb_appendf(&s, "%s\n  %s: %s\n  %s: %s%s%s\n  %s: %s\n  %s: %s\n  %s: %s\n  %s: %s\n",
+                   TR("Fonts are read from the system font folders at runtime (no fonts are shipped); fallback per code point."),
+                   TR("UI font"), fi->ui_file[0] != '\0' ? fi->ui_file : TR("(built-in default)"),
+                   TR("Mono font"),
+                   fi->mono_file[0] != '\0' ? fi->mono_file : TR("(built-in default)"),
                    fi->mono_cjk_file[0] != '\0' ? " + " : "",
                    fi->mono_cjk_file[0] != '\0' ? fi->mono_cjk_file : "",
-                   fi->bold_file[0] != '\0' ? fi->bold_file : "（系统没有 Bold face，标题不加粗）",
-                   fi->sym_file[0] != '\0' ? fi->sym_file : "-",
-                   fi->emoji_file[0] != '\0' ? fi->emoji_file : "-",
-                   ce_ready() ? ce_file() : "（无）");
+                   TR("Bold font"),
+                   fi->bold_file[0] != '\0' ? fi->bold_file : TR("(no Bold face on this system; titles are not bolded)"),
+                   TR("Symbols font"), fi->sym_file[0] != '\0' ? fi->sym_file : "-",
+                   TR("Mono emoji font"), fi->emoji_file[0] != '\0' ? fi->emoji_file : "-",
+                   TR("Color emoji font"), ce_ready() ? ce_file() : TR("(none)"));
       }
     }
-    sb_appendf(&s,
-               "\n下面看不完可以用鼠标滚轮继续滚。\n"
-               "\n彩色 emoji 图形：Twemoji © X Inc.，CC-BY 4.0（github.com/mozilla/twemoji-colr）\n"
-               "内置回退字体：AWTK default.ttf / default_full.ttf\n");
+    sb_appendf(&s, "\n%s\n\n%s\n%s\n",
+               TR("Keep scrolling with the mouse wheel to see the rest."),
+               TR("Color emoji: Twemoji © X Inc., CC-BY 4.0 (github.com/mozilla/twemoji-colr)"),
+               TR("Built-in fallback fonts: AWTK default.ttf / default_full.ttf"));
     if (w != NULL) {
       widget_set_text_utf8(w, sb_str(&s));
       /* mledit 设完文本会把光标到末尾、画面滚到最后一屏；关于页应该从头看起 */
@@ -2636,7 +2868,15 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     sb_free(&s);
     {
       widget_t* t = widget_lookup(dlg, "lb_title", TRUE);
-      if (t != NULL) widget_set_text_utf8(t, "piGui " PIGUI_VERSION " · pi 代理的图形界面");
+      if (t != NULL) {
+        sb_t tt;
+        sb_init(&tt);
+        sb_appendf(&tt, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
+        sb_appendf(&tt, "\n%s", TR("Language: %s (the 🌐 button on the left changes it)"),
+                   i18n_current_label());
+        widget_set_text_utf8(t, sb_str(&tt));
+        sb_free(&tt);
+      }
     }
     widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_close_dialog, NULL);
   }
@@ -2792,6 +3032,7 @@ static ret_t on_chat_scroll(void* ctx, event_t* e) {
 
 /* AWTK 的 x/y 表达式只支持 c/m/r/b 与绝对值，不支持 "r-76" 这类偏移；
  * 主窗口的动态布局统一在这里按当前窗口尺寸算。 */
+/* 左侧竖栏的宽：那四个都是通用图标（不写字），所以不用跟着语言拉长。 */
 #define RAIL_W ((int32_t)(56 * app_scale()))
 #define HEADER_H ((int32_t)(52 * app_scale()))
 #define COMPOSER_H ((int32_t)(132 * app_scale()))
@@ -2806,9 +3047,9 @@ static widget_t* s_btnAbout = NULL;
 static widget_t* s_edFilter = NULL;
 static widget_t* s_btnStop = NULL;
 static widget_t* s_lbJump = NULL;
-static widget_t* s_btnNew = NULL;
 static widget_t* s_btnFolder = NULL;
 static widget_t* s_btnRefresh = NULL;
+static widget_t* s_btnLang = NULL;
 static widget_t* s_lbSideTitle = NULL;
 
 static void cache_layout_widgets(void) {
@@ -2819,9 +3060,9 @@ static void cache_layout_widgets(void) {
   s_wHeader = widget_lookup(a.win, "header", TRUE);
   s_wComposer = widget_lookup(a.win, "composer", TRUE);
   s_btnAbout = widget_lookup(a.win, "btn_about", TRUE);
-  s_btnNew = widget_lookup(a.win, "btn_new", TRUE);
   s_btnFolder = widget_lookup(a.win, "btn_folder", TRUE);
   s_btnRefresh = widget_lookup(a.win, "btn_refresh", TRUE);
+  s_btnLang = widget_lookup(a.win, "btn_lang", TRUE);
   s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
   s_btnStop = widget_lookup(a.win, "btn_stop", TRUE);
@@ -2873,9 +3114,9 @@ static void relayout_window(void) {
     int32_t b_h = SC(32);
     int32_t gap = SC(6);
     int32_t b_y = SC(14);
-    if (s_btnNew != NULL) widget_move_resize(s_btnNew, b_x, b_y, b_w, b_h);
-    if (s_btnFolder != NULL) widget_move_resize(s_btnFolder, b_x, b_y + (b_h + gap), b_w, b_h);
-    if (s_btnRefresh != NULL) widget_move_resize(s_btnRefresh, b_x, b_y + 2 * (b_h + gap), b_w, b_h);
+    if (s_btnFolder != NULL) widget_move_resize(s_btnFolder, b_x, b_y, b_w, b_h);
+    if (s_btnRefresh != NULL) widget_move_resize(s_btnRefresh, b_x, b_y + (b_h + gap), b_w, b_h);
+    if (s_btnLang != NULL) widget_move_resize(s_btnLang, b_x, b_y + (b_h + gap) * 2, b_w, b_h);
   }
   if (s_lbSideTitle != NULL)
     widget_move_resize(s_lbSideTitle, SC(16), SC(10), side_w - SC(32), SC(28));
@@ -3102,7 +3343,7 @@ static void demo_fill(void) {
          "改完重新编译通过，测试全绿。");
   it->settled = TRUE;
 
-  add_system_item("上下文已压缩：38k -> 约 12k");
+  add_system_item_f(TR("Compacted context: %dk -> about %dk"), 38, 12);
   a.streaming = FALSE;
 }
 #endif /*PIGUI_DEMO_BUILT*/
@@ -3262,9 +3503,14 @@ static ret_t dlg_scale_geom_visit(void* ctx, const void* data) {
   return RET_OK;
 }
 
+static ret_t pos_visit(void* ctx, const void* data);
+static ret_t pos_dlg_timer(const timer_info_t* timer);
+static ret_t lang_pick_test_timer(const timer_info_t* timer);
+
 static widget_t* open_dialog(const char* name) {
   widget_t* dlg = window_open(name);
   if (dlg != NULL) {
+    i18n_apply_tree(dlg); /* XML 里的英文 key -> 当前语言 */
     style_scale_apply_tree(dlg);
     if (s_scale > 0.01f && s_scale != 1.0f) {
       widget_foreach(dlg, dlg_scale_geom_visit, (void*)&s_scale);
@@ -3280,6 +3526,8 @@ static widget_t* open_dialog(const char* name) {
       }
     }
     widget_invalidate_force(dlg, NULL);
+    /* 开发用：PIGUI_POS=1 也把弹窗的位上打一遍（真鼠标测需等布局算完） */
+    if (env_get_bool("PIGUI_POS")) widget_add_timer(dlg, pos_dlg_timer, 80);
   }
   return dlg;
 }
@@ -3367,7 +3615,7 @@ static void scale_zoom(float delta) {
   pct = (int32_t)(s_user_zoom * 100.0f + 0.5f);
   scale_percent_write_file(pct);
   scale_apply();
-  add_system_item_f("字号 %d%%（屏幕 DPI %d%%）", pct, (int32_t)(s_dpi * 100.0f + 0.5f));
+  add_system_item_f(TR("Font size %d%% (screen DPI %d%%)"), pct, (int32_t)(s_dpi * 100.0f + 0.5f));
 }
 
 static void scale_reset(void) {
@@ -3377,7 +3625,7 @@ static void scale_reset(void) {
   pct = (int32_t)(s_user_zoom * 100.0f + 0.5f);
   scale_percent_write_file(pct);
   scale_apply();
-  add_system_item_f("字号已重置：%d%%（屏幕 DPI %d%%）", pct, (int32_t)(s_dpi * 100.0f + 0.5f));
+  add_system_item_f(TR("Font size reset: %d%% (screen DPI %d%%)"), pct, (int32_t)(s_dpi * 100.0f + 0.5f));
 }
 
 /* 跳屏 / 改系统缩放：DPI 变了就重算比例并重绘；重新最大化让客户区适配新屏 */
@@ -3524,6 +3772,107 @@ static ret_t click_test_timer(const timer_info_t* timer) {
   return RET_REMOVE;
 }
 
+/* 开发用：PIGUI_CLICK_PLUS=N 或 "0,1,0"：隔 PIGUI_CLICK_PLUS_MS（默认 2.5s）点一个项目行右边的「+」
+ * （从窗口层发按下/抬起，走完整命中测试：子按钮拿到事件、list_item 不会顺手折叠） */
+static int32_t s_plus[16];
+static int32_t s_plus_n = 0;
+static int32_t s_plus_i = 0;
+
+static ret_t click_plus_visit(void* ctx, const void* data) {
+  widget_t* w = WIDGET(data);
+  int32_t* idx = (int32_t*)ctx;
+  if (w->name != NULL && tk_str_eq(w->name, "pnew")) {
+    if (*idx <= 0) {
+      widget_t* row = w->parent;
+      widget_t* root = a.win;
+      if (row != NULL && root != NULL) {
+        pointer_event_t pe;
+        point_t p = {w->w / 2, w->h / 2};
+        widget_to_global(w, &p); /* 指针事件的坐标在顶层（窗口）空间 */
+        log_debug("piGui: 测试点项目行「+」 x=%d y=%d\n", p.x, p.y);
+        pointer_event_init(&pe, EVT_POINTER_DOWN, root, p.x, p.y);
+        pe.pressed = TRUE;
+        widget_on_pointer_down(root, &pe);
+        pointer_event_init(&pe, EVT_POINTER_UP, root, p.x, p.y);
+        pe.pressed = TRUE;
+        widget_on_pointer_up(root, &pe);
+      }
+      return RET_STOP;
+    }
+    (*idx)--;
+  }
+  return RET_OK;
+}
+
+static ret_t click_plus_test_timer(const timer_info_t* timer) {
+  if (s_plus_i < s_plus_n && a.sv_sessions != NULL) {
+    int32_t idx = s_plus[s_plus_i++];
+    log_debug("piGui: 测试点「+」 %d/%d idx=%d 活进程=%d\n", s_plus_i, s_plus_n, idx,
+              (int)worker_alive_count());
+    widget_foreach(a.sv_sessions, click_plus_visit, &idx);
+    return RET_REPEAT;
+  }
+  (void)timer;
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_PICK=1 自动按「打开」（弹选文件夹框）。原生模态框会停住主循环，
+ * 所以只能外部（SendKeys / 鼠标）把它关掉，适合同时截图看框子。 */
+static ret_t pick_test_timer(const timer_info_t* timer) {
+  (void)timer;
+  log_debug("piGui: 测试：弹选文件夹框\n");
+  on_btn_folder(NULL, NULL);
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_POS=1 打控件树（名字/类型/中心坐标），坐标就是 --clickwin 能用的那种。
+ * 用真鼠标测的时候不用猜位置（侧栏行是动态建的，只能这样拿）。 */
+static ret_t pos_visit(void* ctx, const void* data) {
+  widget_t* w = (widget_t*)data;
+  point_t p;
+  (void)ctx;
+  if (w == NULL || !w->visible) return RET_OK;
+  p.x = w->w / 2;
+  p.y = w->h / 2;
+  widget_to_global(w, &p);
+  log_debug("piGui: 位置 %s type=%s 中心=%d,%d 尺=%dx%d\n", w->name == NULL ? "?" : w->name,
+            (w->vt != NULL && w->vt->type != NULL) ? w->vt->type : "?", p.x, p.y, w->w, w->h);
+  return RET_OK;
+}
+
+static ret_t pos_test_timer(const timer_info_t* timer) {
+  (void)timer;
+  if (a.win != NULL) {
+    log_debug("piGui: 测试：打控件树位置\n");
+    widget_foreach(a.win, pos_visit, NULL);
+  }
+  return RET_REMOVE;
+}
+
+/* 开发用：弹窗也打一遍位（--clickwin 可以直接拿这些坐标点） */
+static ret_t pos_dlg_timer(const timer_info_t* timer) {
+  widget_t* dlg = timer == NULL ? NULL : (widget_t*)timer->ctx;
+  if (dlg != NULL) {
+    log_debug("piGui: 测试：打弹窗控件树位置 %s\n", dlg->name == NULL ? "?" : dlg->name);
+    widget_foreach(dlg, pos_visit, NULL);
+  }
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_LANG_PICK=xx 几秒后换成那门语言（走与点列表项同一条路，不存盘） */
+static ret_t lang_pick_test_timer(const timer_info_t* timer) {
+  char* code = env_get("PIGUI_LANG_PICK");
+  (void)timer;
+  if (code == NULL || code[0] == '\0') return RET_REMOVE;
+  log_debug("piGui: 测试：换语言 %s\n", code);
+  if (i18n_set_lang(code)) {
+    i18n_refresh_ui();
+  } else {
+    log_warn("piGui: 测试：换语言 %s 没换成\n", code);
+  }
+  return RET_REMOVE;
+}
+
 static void app_mark_chat_dirty_hook(void) {
   mark_chat_dirty();
 }
@@ -3632,6 +3981,9 @@ ret_t app_open(int argc, char* argv[]) {
 
   mem_probe("窗口打开");
   cache_layout_widgets();
+  i18n_apply_tree(a.win); /* XML 里的英文 key -> 当前语言（只要一次） */
+  rail_apply_icons(a.win);
+  rail_icon_fonts(a.win); /* 图标字号要在 style_scale_apply_tree 之前设，它会把这个当“原始字号”记住 */
   style_scale_set(s_scale);
   style_scale_apply_tree(a.win); /* 先把静态控件的字号按比例盖好，再做布局 */
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
@@ -3677,9 +4029,7 @@ ret_t app_open(int argc, char* argv[]) {
   }
   if (s_lbJump != NULL) widget_on(s_lbJump, EVT_POINTER_DOWN, on_jump_click, NULL);
   {
-    widget_t* b = widget_lookup(a.win, "btn_new", TRUE);
-    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_new, NULL);
-    b = widget_lookup(a.win, "btn_refresh", TRUE);
+    widget_t* b = widget_lookup(a.win, "btn_refresh", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_refresh, NULL);
     b = widget_lookup(a.win, "btn_folder", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_folder, NULL);
@@ -3689,6 +4039,8 @@ ret_t app_open(int argc, char* argv[]) {
     if (b != NULL) widget_on(b, EVT_VALUE_CHANGED, on_filter_changed, NULL);
     b = widget_lookup(a.win, "btn_about", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_about, NULL);
+    b = widget_lookup(a.win, "btn_lang", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_lang, NULL);
   }
   widget_add_timer(a.win, pump_timer, PUMP_INTERVAL);
   widget_add_timer(a.win, maximize_timer, 120);
@@ -3773,6 +4125,35 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   {
+    /* 开发用：PIGUI_POS=1 隔两秒打控件树位置（配合 tools/typeit.exe --clickwin） */
+    if (env_get_bool("PIGUI_POS")) widget_add_timer(a.win, pos_test_timer, 2000);
+  }
+  {
+    /* 开发用：PIGUI_PICK=1 几秒后自动弹“选文件夹”（验证「新建/打开」那条链路） */
+    if (env_get_bool("PIGUI_PICK")) widget_add_timer(a.win, pick_test_timer, 2500);
+    /* 开发用：PIGUI_LANG_PICK=de 几秒后换语言（验证换完界面会不会跟着变） */
+    if (env_get("PIGUI_LANG_PICK") != NULL) widget_add_timer(a.win, lang_pick_test_timer, 2500);
+  }
+  {
+    /* 开发用：PIGUI_CLICK_PLUS=N 或 "0,1,0"：隔几秒真点项目行的「+」（验证新建会话、且不折叠） */
+    char* s = env_get("PIGUI_CLICK_PLUS");
+    if (s != NULL) {
+      char* ms = env_get("PIGUI_CLICK_PLUS_MS");
+      int32_t d = ms == NULL ? 2500 : (int32_t)atoi(ms);
+      char* tok = strtok(s, ",");
+      while (tok != NULL && s_plus_n < (int32_t)(sizeof(s_plus) / sizeof(s_plus[0]))) {
+        s_plus[s_plus_n++] = (int32_t)atoi(tok);
+        tok = strtok(NULL, ",");
+      }
+      TKMEM_FREE(s);
+      TKMEM_FREE(ms);
+      if (s_plus_n > 0) {
+        log_debug("piGui: 测试钩子 项目行「+」 %d 次\n", (int)s_plus_n);
+        widget_add_timer(a.win, click_plus_test_timer, d < 300 ? 300 : d);
+      }
+    }
+  }
+  {
     /* 开发用：直接加一个附件，验证图片/文件发送链路 */
     char* s = env_get("PIGUI_ATTACH");
     if (s != NULL) {
@@ -3811,7 +4192,8 @@ ret_t app_open(int argc, char* argv[]) {
            a.catalog.root == NULL ? "(读不到用户目录)" : a.catalog.root, (int)a.catalog.n,
            (int)a.catalog.total);
   refresh_sidebar_now();
-  add_system_item("点击左侧 ⟳ 刷新会话，点击 ＋ 选择项目文件夹开始。");
+  add_system_item(
+      TR("Click the folder button (top of the left column) to pick a project folder, or the reload button to rescan sessions."));
   update_header();
 
   /* 命令行：<项目目录> [--demo] [--no-max] */
@@ -3854,7 +4236,7 @@ ret_t app_open(int argc, char* argv[]) {
     }
     TKMEM_FREE(project_env);
     if (project == NULL || *project == '\0')
-      app_logf("步骤：没给项目目录：左边选一个文件夹才会启动 pi");
+      app_logf("步骤：没给项目目录：点左边的「打开」选一个文件夹才会启动 pi");
   }
 
 #ifdef PIGUI_DEMO_BUILT

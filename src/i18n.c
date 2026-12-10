@@ -1,0 +1,350 @@
+/**
+ * \file i18n.c
+ * \brief 界面语言：**代码里的英文文案就是 key**，译文放 res/i18n/<代码>.txt。
+ *
+ * 为什么不用 AWTK 自带的 locale_info：那套要有人把全局 locale_info() 装起来
+ * （本项目这份 AWTK 里没装，widget_get_locale_info 返回 NULL，tr 等于原样返回），
+ * 而且它的 strings.xml 是树形格式、改一条要重编资源。这里就是一行一条的文本表：
+ * 加一门语言 = 加一个 txt 文件（tools/gen_i18n.py 生成），不用重编 exe；
+ * 缺哪条就显示英文原文，不会出现空白或乱码。
+ */
+#include "i18n.h"
+#include "util.h"
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+typedef struct _tr_entry {
+  char* key;
+  char* val;
+} tr_entry_t;
+
+/* 常用语言：native 用该语言自己的写法（选择列表里显示这个），english 是括号里的提示。
+   注意 native 里不能有非 ASCII 之外的转义麻烦：这里一律写成 \x 转义的 UTF-8，
+   免得不同编辑器的源文件编码把表搞坏（表本身在 res/i18n/*.txt 里，是 UTF-8）。 */
+static const lang_info_t s_langs[] = {
+    {"zh", "\xe7\xae\x80\xe4\xbd\x93\xe4\xb8\xad\xe6\x96\x87", "Chinese"}, /* 简体中文 */
+    {"en", "English", "English"},
+    {"ja", "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", "Japanese"}, /* 日本語 */
+    {"ko", "\xed\x95\x9c\xea\xb5\xad\xec\x96\xb4", "Korean"}, /* 한국어 */
+    {"de", "Deutsch", "German"},
+    {"fr", "Fran\xc3\xa7" "ais", "French"}, /* Français */
+    {"es", "Espa\xc3\xb1" "ol", "Spanish"}, /* Español */
+    {"ru", "\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9", "Russian"}, /* Русский */
+};
+
+static tr_entry_t* s_entries = NULL;
+static int32_t s_entries_n = 0;
+static int32_t s_entries_cap = 0;
+static char s_lang[16] = "en";
+static char s_res_root[1024] = "";
+
+static int32_t entry_cmp(const void* a, const void* b) {
+  const tr_entry_t* ea = (const tr_entry_t*)a;
+  const tr_entry_t* eb = (const tr_entry_t*)b;
+  return strcmp(ea->key, eb->key);
+}
+
+static void entries_clear(void) {
+  int32_t i;
+  for (i = 0; i < s_entries_n; i++) {
+    TKMEM_FREE(s_entries[i].key);
+    TKMEM_FREE(s_entries[i].val);
+  }
+  s_entries_n = 0;
+}
+
+/* 译文/key 里的 \n \t \= \\ 还原成真字符（表是一行一条，换行只能写 \n）。 */
+static char* unescape_line(const char* s) {
+  size_t n = strlen(s);
+  char* out = (char*)TKMEM_ALLOC(n + 1);
+  char* p;
+  if (out == NULL) return NULL;
+  p = out;
+  while (*s != '\0') {
+    if (*s == '\\' && s[1] != '\0') {
+      s++;
+      switch (*s) {
+        case 'n':
+          *p++ = '\n';
+          break;
+        case 't':
+          *p++ = '\t';
+          break;
+        case '=':
+          *p++ = '=';
+          break;
+        default:
+          *p++ = *s;
+          break;
+      }
+      s++;
+    } else {
+      *p++ = *s++;
+    }
+  }
+  *p = '\0';
+  return out;
+}
+
+static void entry_add(const char* key, const char* val) {
+  tr_entry_t* e;
+  if (s_entries_n >= s_entries_cap) {
+    int32_t cap = s_entries_cap == 0 ? 128 : s_entries_cap * 2;
+    tr_entry_t* na = (tr_entry_t*)TKMEM_REALLOC(s_entries, sizeof(tr_entry_t) * (size_t)cap);
+    if (na == NULL) return;
+    s_entries = na;
+    s_entries_cap = cap;
+  }
+  e = s_entries + s_entries_n;
+  e->key = unescape_line(key);
+  e->val = unescape_line(val);
+  if (e->key == NULL || e->val == NULL) {
+    TKMEM_FREE(e->key);
+    TKMEM_FREE(e->val);
+    return;
+  }
+  s_entries_n++;
+}
+
+/* 找分隔符：第一个**没转义**的 =（key 里可能带 =，生成时写成 \=）。 */
+static char* find_sep(char* line) {
+  char* p = line;
+  while (*p != '\0') {
+    if (*p == '\\' && p[1] != '\0') {
+      p += 2;
+      continue;
+    }
+    if (*p == '=') return p;
+    p++;
+  }
+  return NULL;
+}
+
+static bool_t load_table(const char* path) {
+  char* text = read_file_all(path, NULL);
+  char* line;
+  int32_t loaded = 0;
+
+  if (text == NULL) return FALSE;
+  entries_clear();
+  line = text;
+  /* 去掉 UTF-8 BOM（有些编辑器会加，加了第一条 key 就对不上） */
+  if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
+      (unsigned char)line[2] == 0xBF) {
+    line += 3;
+  }
+  while (line != NULL && *line != '\0') {
+    char* next = strchr(line, '\n');
+    if (next != NULL) *next++ = '\0';
+    {
+      char* eq = find_sep(line);
+      if (*line != '#' && eq != NULL && eq != line) {
+        char* key = line;
+        char* val = eq + 1;
+        char* tail;
+        /* key 不 trim 前导空格：“  Enter sends ...” 这种行首缩进是文案的一部分 */
+        *eq = '\0';
+        tail = val + strlen(val);
+        while (tail > val && (tail[-1] == '\r' || tail[-1] == ' ' || tail[-1] == '\t')) *--tail =
+            '\0';
+        if (*key != '\0' && *val != '\0') {
+          entry_add(key, val);
+          loaded++;
+        }
+      }
+    }
+    line = next;
+  }
+  TKMEM_FREE(text);
+  if (s_entries_n > 1) qsort(s_entries, (size_t)s_entries_n, sizeof(tr_entry_t), entry_cmp);
+  log_debug("piGui: 语言表 %s：读到 %d 条\n", path, loaded);
+  return loaded > 0;
+}
+
+const lang_info_t* i18n_langs(int32_t* n) {
+  if (n != NULL) *n = (int32_t)sizeof(s_langs) / sizeof(s_langs[0]);
+  return s_langs;
+}
+
+const lang_info_t* i18n_lang_info(const char* code) {
+  int32_t i;
+  int32_t n = 0;
+  const lang_info_t* langs = i18n_langs(&n);
+  if (code == NULL) return NULL;
+  for (i = 0; i < n; i++) {
+    if (strcmp(langs[i].code, code) == 0) return langs + i;
+  }
+  return NULL;
+}
+
+const char* i18n_lang_label(const lang_info_t* l) {
+  static char buf[96];
+  if (l == NULL) return "";
+  tk_snprintf(buf, sizeof(buf), "%s (%s)", l->native, l->code);
+  return buf;
+}
+
+const char* i18n_current_label(void) {
+  return i18n_lang_label(i18n_lang_info(s_lang));
+}
+
+const lang_info_t* i18n_lang_by_label(const char* label) {
+  int32_t i;
+  int32_t n = 0;
+  const lang_info_t* langs = i18n_langs(&n);
+  if (label == NULL) return NULL;
+  for (i = 0; i < n; i++) {
+    if (strcmp(i18n_lang_label(langs + i), label) == 0) return langs + i;
+  }
+  return NULL;
+}
+
+const char* i18n_lang(void) {
+  return s_lang;
+}
+
+bool_t i18n_set_lang(const char* code) {
+  if (code == NULL || strcmp(code, "en") == 0) {
+    entries_clear();
+    tk_strncpy(s_lang, "en", sizeof(s_lang) - 1);
+    return TRUE;
+  }
+  if (i18n_lang_info(code) == NULL) {
+    log_debug("piGui: 没有“%s”这门语言\n", code);
+    return FALSE;
+  }
+  if (s_res_root[0] == '\0') {
+    log_warn("piGui: 还不知道资源目录，换不了语言\n");
+    return FALSE;
+  }
+  {
+    char* dir = path_join(s_res_root, "i18n");
+    char* base;
+    char* f;
+    bool_t ok;
+    if (dir == NULL) return FALSE;
+    base = path_join(dir, code);
+    TKMEM_FREE(dir);
+    if (base == NULL) return FALSE;
+    f = xstrdupf("%s.txt", base);
+    TKMEM_FREE(base);
+    if (f == NULL) return FALSE;
+    ok = load_table(f);
+    if (!ok) log_warn("piGui: 缺语言文件（res\\i18n\\%s.txt）%s\n", code, f);
+    TKMEM_FREE(f);
+    if (!ok) return FALSE;
+  }
+  tk_strncpy(s_lang, code, sizeof(s_lang) - 1);
+  return TRUE;
+}
+
+static char* lang_file(void) {
+  char* dir = app_state_dir();
+  char* f;
+  if (dir == NULL) return NULL;
+  path_ensure_dir(dir);
+  f = path_join(dir, "lang.txt");
+  TKMEM_FREE(dir);
+  return f;
+}
+
+bool_t i18n_set_and_save_lang(const char* code) {
+  if (!i18n_set_lang(code)) return FALSE;
+  {
+    char* f = lang_file();
+    if (f != NULL) {
+      char buf[32];
+      tk_snprintf(buf, sizeof(buf), "%s\n", s_lang);
+      write_file_all(f, buf, strlen(buf));
+      TKMEM_FREE(f);
+    }
+  }
+  return TRUE;
+}
+
+static const char* lang_file_read(void) {
+  static char code[16];
+  char* f = lang_file();
+  code[0] = '\0';
+  if (f != NULL) {
+    char* text = read_file_all(f, NULL);
+    if (text != NULL) {
+      int32_t i = 0;
+      while (text[i] != '\0' && text[i] != '\n' && text[i] != '\r' && i < 15) {
+        code[i] = text[i];
+        i++;
+      }
+      code[i] = '\0';
+      TKMEM_FREE(text);
+    }
+    TKMEM_FREE(f);
+  }
+  return code[0] != '\0' ? code : NULL;
+}
+
+const char* i18n_system_lang(void) {
+#ifdef _WIN32
+  /* GetUserDefaultUILanguage：装 Windows 时选的显示语言（不是区域格式）。
+     主语言号就够用了：zh/ja/ko/de/fr/es/ru，剩下的归英文。 */
+  const WORD prim = PRIMARYLANGID(GetUserDefaultUILanguage());
+  switch (prim) {
+    case LANG_CHINESE:
+      return "zh";
+    case LANG_JAPANESE:
+      return "ja";
+    case LANG_KOREAN:
+      return "ko";
+    case LANG_GERMAN:
+      return "de";
+    case LANG_FRENCH:
+      return "fr";
+    case LANG_SPANISH:
+      return "es";
+    case LANG_RUSSIAN:
+      return "ru";
+    default:
+      break;
+  }
+#endif
+  return "en";
+}
+
+void i18n_init(const char* res_root) {
+  char* env = env_get("PIGUI_LANG");
+  const char* code;
+
+  if (res_root != NULL) tk_strncpy(s_res_root, res_root, sizeof(s_res_root) - 1);
+  if (env != NULL && env[0] != '\0') {
+    code = env;
+  } else {
+    code = lang_file_read();
+  }
+  if (code == NULL) code = i18n_system_lang();
+  if (!i18n_set_lang(code)) {
+    code = i18n_system_lang();
+    if (!i18n_set_lang(code)) tk_strncpy(s_lang, "en", sizeof(s_lang) - 1);
+  }
+  log_debug("piGui: 界面语言=%s（词条 %d 条）\n", s_lang, s_entries_n);
+}
+
+const char* i18n_tr(const char* key) {
+  tr_entry_t probe;
+  tr_entry_t* found;
+
+  if (key == NULL || s_entries_n == 0 || strcmp(s_lang, "en") == 0) return key;
+  probe.key = (char*)key;
+  found = (tr_entry_t*)bsearch(&probe, s_entries, (size_t)s_entries_n, sizeof(tr_entry_t), entry_cmp);
+  return (found != NULL && found->val != NULL) ? found->val : key;
+}
+
+bool_t i18n_wide_words(void) {
+  /* 中日韩的按钮词很短（打开/開く/열기），拉丁和西里尔字母的要宽一点 */
+  return strcmp(s_lang, "zh") != 0 && strcmp(s_lang, "ja") != 0 && strcmp(s_lang, "ko") != 0;
+}
+
+int32_t i18n_entry_count(void) {
+  return s_entries_n;
+}

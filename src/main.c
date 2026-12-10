@@ -5,6 +5,7 @@
 #include "awtk.h"
 #include "base/awtk_backend.h"
 #include "app.h"
+#include "i18n.h"
 #include "util.h"
 #include "ext_widgets/ext_widgets.h"
 
@@ -146,6 +147,8 @@ int main(int argc, char* argv[]) {
   /* 日志文件先开，再把 AWTK 的日志和崩溃现场钩上：双击就打不开、闪退那种也有记录可查 */
   app_log_open(argv == NULL ? NULL : argv[0]);
   app_log_install();
+  /* 界面不需要控制台窗口（日志在 pigui.log）；PIGUI_CONSOLE=1 才留着 */
+  if (getenv("PIGUI_CONSOLE") == NULL) os_hide_console();
   /* 必须在建窗口前：让进程声明 DPI 感知，Windows 才不会把窗口拉伸虚掉，
    * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
   os_set_dpi_aware();
@@ -211,6 +214,9 @@ int main(int argc, char* argv[]) {
   app_logf("步骤：AWTK 初始化完成（显卡/字体后面几行是 AWTK 自己打的）");
   tk_ext_widgets_init();
   setup_res_root();
+  /* 界面语言要在开窗之前定下来（所有文案都是按当前语言取的）：
+     PIGUI_LANG > %LOCALAPPDATA%\piGui\lang.txt > 系统界面语言 */
+  i18n_init(app_res_root());
 #ifdef _WIN32
   {
     char** av = argv_utf8(&argc);

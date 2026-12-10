@@ -9,3 +9,7 @@ ce_dump_*.bmp
 
 tools/*.exe
 dist/
+
+# 开发用一次性测试数据（假会话、假项目、截图）
+.tmptest/
+.shotdir/

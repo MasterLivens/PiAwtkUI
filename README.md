@@ -1,41 +1,71 @@
 # piGui
 
-用 [AWTK](https://github.com/opensourcedtk/awtk) 写的 [pi](https://pi.dev) 编码代理桌面客户端。当前以 Windows + MinGW 为主，
-通过 pi 的 JSONL RPC 模式（`--mode rpc`）与 pi 进程通信。
+**English** · [简体中文](README.zh-CN.md)
 
-行为参考了 macOS/SwiftUI 的同类项目 `D:\Work\Pie`（PiCode）。
+A desktop client for the [pi](https://pi.dev) coding agent, built with [AWTK](https://github.com/MasterLivens/awtk) (our fork of <https://github.com/zlgopen/awtk>, pinned as the `third_party/awtk` submodule).
+Windows + MinGW is the primary target; pi is driven through its JSONL RPC mode (`--mode rpc`).
 
-## 功能
+> **Credit**: this entire project — interaction and visual design, implementation, crash hunting,
+> internationalisation, test scripts and documentation — was completed by `qwen3.8-flash-next-iq3_s`.
 
-- **会话侧栏**：按项目（cwd）分组扫描 `~/.pi/agent/sessions`，显示会话标题（首条用户消息）、相对时间，
-  点击打开会话，点击项目名折叠/展开，顶部有过滤框。
-- **会话区**：用户消息（右侧气泡）、助手消息（Markdown 分块 + 代码块等宽字体 + 保留缩进）、
-  思考项（可点击展开）、工具调用（可点击展开看输入/结果、显示耗时与状态）、系统消息（压缩、错误等）。
-- **输入区**：多行输入，Enter 发送 / Shift+Enter 换行，模型与思考等级按钮（弹出带过滤的选择器），停止 / 发送。
-- **附件**：文件框多选、拖文件进窗口、**Ctrl+V 粘贴**（复制的文件直接拿路径；截图这种只在内存里的图片
-  自动存成临时 PNG）。附件只把路径交给 pi，pi 自己用工具读（见“输入框附件”）。
-- **不打断**：只有“停止”会中断正在跑的那一轮。点其他会话只换界面（原来那个转后台继续跑，
-  侧栏标“（运行中）”，跑完弹提示）；在跑的时候再提交会自动排队（`follow_up`），本轮跑完接着跑。
-- **扩展 UI**（`extension_ui_request`）：`confirm` / `input` / `editor` / `select` 弹窗并回 `extension_ui_response`；
-  `notify`（进会话区）、`setStatus`（按 `statusKey` 合并显示在侧栏底部）、`setTitle`、`setWidget`、`set_editor_text`。
-- **窗口**：可自由缩放、支持 Windows 标准最大化/还原；启动后默认最大化（`--no-max` 关闭）。
-  所有布局在 `relayout_window()` 里按当前窗口尺寸重算。
+Behaviour follows the macOS/SwiftUI sibling project `D:\Work\Pie` (PiCode) as a reference.
 
-## 构建
+## Features
 
-依赖：CMake + Ninja + w64devkit（gcc）。AWTK 现在是**项目子模块** `third_party/awtk`。
-彩色 emoji 还需要一份**新版 FreeType**（AWTK 自带的单头版是 2.4.11，没有 COLR/CPAL 接口）。
+- **Session sidebar**: scans `~/.pi/agent/sessions` grouped by project (cwd), shows the session title
+  (first user message) and a relative timestamp, opens a session on click, collapses/expands a project
+  when you click its name (▸/▾), and **the “+” on a project row starts a new session inside that folder**.
+  There is a filter box at the top.
+- **Left rail — four icon buttons** (icon-only, never translated, never resized for a language):
+  **📂** pick a folder and start pi (and a new chat) in it — the same thing Ctrl+O does;
+  **🔄** rescan sessions; **🌐** interface language; **ℹ️** about.
+  The icons are set from `s_rail_icons` in `src/app.c` (and mirrored in `main.xml`).
+  To start a new chat inside an already open project use the sidebar project row's “+”, or Ctrl+N.
+  History: this used to be two text buttons, “New” and “Open”, which did exactly the same thing, so one
+  was deleted; later the remaining words became icons — they stay recognisable if you accidentally switch
+  to a language you cannot read, and the rail no longer has to grow for Latin/Cyrillic words.
+- **Chat area**: user messages (right-aligned bubbles), assistant messages (block-level Markdown, monospace
+  code blocks, indentation preserved), thinking blocks (click to expand), tool calls (click to expand
+  input/result, with duration and status), system messages (compaction, errors, …).
+- **Composer**: multiline input, Enter sends / Shift+Enter newline, model and thinking-level buttons
+  (popup picker with a filter), Stop / Send.
+- **Attachments**: multi-select file dialog, drag files onto the window, **Ctrl+V paste** (files copied in
+  Explorer keep their real path; in-memory images such as screenshots are saved to a temp PNG).
+  Only paths are handed to pi — pi reads them with its own `read` tool (see “Composer attachments”).
+- **Never interrupt a running turn**: only **Stop** interrupts. Clicking another session only changes the
+  view (the running one moves to the background, is marked “(running)” in the sidebar, and a toast appears
+  when it settles); submitting while a turn runs queues the message as a `follow_up`.
+- **Extension UI** (`extension_ui_request`): `confirm` / `input` / `editor` / `select` dialogs answered with
+  `extension_ui_response`; plus `notify` (into the chat), `setStatus` (merged by `statusKey`, shown in the
+  sidebar footer), `setTitle`, `setWidget`, `set_editor_text`.
+- **Interface language**: 简体中文 / English / 日本語 / 한국어 / Deutsch / Français / Español / Русский.
+  Pick it from the **🌐 icon button** in the left rail; it redraws immediately and is remembered
+  (`%LOCALAPPDATA%\piGui\lang.txt`). If you never picked one, your Windows UI language is used.
+  Each list entry is written in its own language (`简体中文`, `한국어`, …) and the dialog title carries the
+  current language code (`Oberflächensprache (de)`), so a wrong choice is recoverable.
+  The translation keys are the English strings themselves (see “Interface language (i18n)”).
+- **Window**: freely resizable, standard Windows maximize/restore, starts maximized (`--no-max` to disable).
+  Every layout is recomputed from the current window size in `relayout_window()`.
+- **No console window**: the exe links as a GUI-subsystem app, so double-clicking it never flashes a black
+  console. All logging goes to a file.
+
+## Build
+
+Requirements: CMake + Ninja + w64devkit (gcc). AWTK is now a **project submodule** at `third_party/awtk`.
+Colour emoji additionally need a **modern FreeType** (the single-header copy bundled inside AWTK is 2.4.11
+and has no COLR/CPAL API).
 
 ```sh
-git submodule update --init --depth 1        # 拉子模块：AWTK + md4c
-# 子模块锁定在 bbdf16c，已经包含我们的改动（CMake 字体/排版开关 + 外部 FreeType + RGBA 字模绘制），
-# 不需要再打补丁。改动已推到 MasterLivens/awtk 的 master。
+git submodule update --init --depth 1        # submodules: AWTK + md4c
+# The submodule is pinned at bbdf16c and already carries our patches
+# (CMake font/layout switches + external FreeType + RGBA glyph blitting); no manual patching needed.
+# The patches are pushed to MasterLivens/awtk, branch master.
 
-# md4c（Markdown 解析）子模块钉在 v0.6.0：
+# md4c (Markdown parser) is pinned at v0.6.0:
 #   git submodule add https://github.com/mity/md4c third_party/md4c
 #   git -C third_party/md4c checkout v0.6.0
 
-# 新版 FreeType：只要轮廓光栅 + COLRv0/CPAL，外部依赖全关，编成静态库
+# Modern FreeType: outline rasterizer + COLRv0/CPAL only, every external dependency off, static lib.
 git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git third_party/freetype
 cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
   -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_BUILD_TYPE=Release \
@@ -43,9 +73,9 @@ cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
   -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON -DSKIP_TESTS=ON -DSKIP_INSTALL=ON
 cmake --build third_party/freetype/build -j8          # → libfreetype.a
 
-# 编 AWTK：用 FreeType + HarfBuzz（推荐；字体质量、TTC、shaping 都比 stb 好）
-# 用 third_party/ft-shim 把 AWTK 自带的 2.4.11 换成上面那份（不改 AWTK 源码）
-# AWTK_BACKEND_PLUGINS=ON：内核 awtk.dll 不带渲染器，另外编两个后端 dll（awtk_be_gl3 / awtk_be_soft）
+# AWTK: build with FreeType + HarfBuzz (recommended — quality, TTC support and shaping all beat stb).
+# third_party/ft-shim swaps AWTK's bundled 2.4.11 for the build above without touching AWTK sources.
+# AWTK_BACKEND_PLUGINS=ON: awtk.dll carries no renderer; two backend dlls are built instead (gl3 / soft).
 cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
   -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCMAKE_CXX_COMPILER=D:/w64devkit/bin/g++.exe \
   -DCMAKE_BUILD_TYPE=Release \
@@ -66,106 +96,125 @@ cmake -S . -B build_ft -G Ninja -DCMAKE_C_COMPILER=D:/w64devkit/bin/gcc.exe -DCM
 cmake --build build_ft
 ```
 
-要点：
+Notes:
 
-- `AWTK_BACKEND_PLUGINS` / `AWTK_FONT_LOADER` / `AWTK_TEXT_SHAPING` 在编 AWTK 和编 piGui 时**必须一致**
-  （piGui 会 include AWTK 的 `cmake/awtk_compile_defs.cmake`，定义不一致结构体布局/可用接口就对不上）。
-  不对一致会在启动时被后端 ABI 指纹拦住，而不是运行到一半乱画。
-- `-DDIRECTX=OFF`：新版自带的 SDL2 在 Ninja+MinGW 下会误判需要 DXSDK，关掉即可。
-- `third_party/ft-shim/freetype_single_header/freetype.h` 是转接头：AWTK 源码里那句
-  `#include "freetype_single_header/freetype.h"` 不动，靠 include 顺序指到新版 FreeType。
-  不设这三个 shim 变量就用 AWTK 自带的 2.4.11（能跑，但彩色 emoji 用不了）。
-- 也可以用老的 stb 版（`-DAWTK_FONT_LOADER=stb`，默认值），但逐字回退链用的是**新版 `font_t.init_glyphs`
-  接口**（旧版叫 `create_glyphs`），所以必须用 `third_party/awtk` 这份 AWTK。
-- 构建会把 `awtk.dll`、两个渲染后端 dll、`SDL2.dll` 复制到输出目录，资源直接从 `res/` 读取（AWTK 的 `WITH_FS_RES` 方式）。
+- `AWTK_BACKEND_PLUGINS` / `AWTK_FONT_LOADER` / `AWTK_TEXT_SHAPING` **must match** between the AWTK build and
+  the piGui build (piGui includes AWTK's `cmake/awtk_compile_defs.cmake`; mismatched definitions mean
+  mismatched struct layouts and available APIs). Mismatches are caught at startup by the backend ABI
+  fingerprint instead of mis-painting halfway through a session.
+- `-DDIRECTX=OFF`: the SDL2 bundled with current AWTK wrongly insists on the DXSDK under Ninja+MinGW.
+- `third_party/ft-shim/freetype_single_header/freetype.h` is an adapter: AWTK's
+  `#include "freetype_single_header/freetype.h"` stays untouched and the include order points it at the
+  modern FreeType. Without those three shim variables you get AWTK's bundled 2.4.11 (works, no colour emoji).
+- The legacy stb loader still works (`-DAWTK_FONT_LOADER=stb`, the default), but the per-glyph fallback chain
+  uses the **modern `font_t.init_glyphs`** hook (older AWTK calls it `create_glyphs`), so `third_party/awtk`
+  is required.
+- The build copies `awtk.dll`, both renderer backend dlls and `SDL2.dll` next to the exe; resources are read
+  straight from `res/` (AWTK's `WITH_FS_RES` mode).
 
-## 打包 portable 版
+## Portable packaging
 
-- 版本号只有一处：`CMakeLists.txt` 里的 `PIGUI_VERSION`。关于页、exe 属性、包名、git tag 全用它。
-- 打包：`powershell -File tools/pack.ps1`（版本从 CMakeLists 读，也可 `-Version 0.0.2`）
-  → `dist\piGui-<版本>-win-x64\` 加同名 zip（约 6MB）。脚本会顺手核对 exe 里的文件版本跟包名对不对得上。
-- 包里的 Binary：`pigui.exe`（md4c 静态在里面）、`awtk.dll`（AWTK 内核 + FreeType + HarfBuzz + cJSON 全静态）、
-  `awtk_be_gl3.dll`（GPU 渲染后端）、`awtk_be_soft.dll`（软件渲染后端）、`SDL2.dll`；
-  加 `res\assets\default\raw\{ui,styles,fonts}`、`README.md`、`THIRD-PARTY.md`。
-  少了哪个后端 dll 就少一条渲染路（`tools/pack.ps1` 会提）。
-  `objdump -p` 核对过：除了这三个 dll 只剩系统 dll（没有 libgcc / winpthread 之类要塞）。
-- 便携：资源找的是“exe 旁边的 `res`”（`setup_res_root()` 依次试 cwd/res → exe 旁 res → exe 上一级 res → …），
-  整个目录拨到哪都能跑（实测从别的 cwd 跑包里那份没问题）。不带微软字体（运行时读系统的），也不带 pi。
-- exe 属性里的版本号来自 `version.rc.in`（windres 编进 exe）。**别在里面写中文**，windres 的代码页会翻车；
-  同理 `tools/*.ps1` 里有中文就得存成 **带 BOM 的 UTF-8**，否则 PowerShell 5.1 当 GBK 读，直接解析错误。
-- 发版四步：改 `PIGUI_VERSION` → 重新 configure + build（RC 里的版本必须重新 configure 才会进 exe）
-  → `tools/pack.ps1` → `git tag -a v<版本> -m "..." && git push origin v<版本>`，
-  再把 `dist\piGui-<版本>-win-x64.zip` 传到那个 tag 的 Release 上（zip 不进 git，`dist/` 已 gitignore）。
+- The version number lives in exactly one place: `PIGUI_VERSION` in `CMakeLists.txt`. The About page, the exe
+  file version, the package name and the git tag all use it.
+- Package: `powershell -File tools/pack.ps1` (version read from CMakeLists, or `-Version 0.0.2`)
+  → `dist\piGui-<version>-win-x64\` plus a zip of the same name (~6 MB). The script also verifies that the
+  file version inside the exe matches the package name.
+- Binaries in the package: `pigui.exe` (md4c statically linked), `awtk.dll` (AWTK core + FreeType + HarfBuzz +
+  cJSON, all static), `awtk_be_gl3.dll` (GPU renderer), `awtk_be_soft.dll` (software renderer), `SDL2.dll`;
+  plus `res\assets\default\raw\{ui,styles,fonts}`, **`res\i18n\*.txt`** (the translation tables — without them
+  the build is English-only), `README.md`, `README.zh-CN.md`, `THIRD-PARTY.md`. A missing backend dll just
+  removes one rendering path (`tools/pack.ps1` warns). `objdump -p` was checked: apart from those dlls only
+  system dlls are imported (no libgcc / winpthread to carry).
+- Portable: resources are looked up as “`res` next to the exe” (`setup_res_root()` tries `cwd/res` → exe dir →
+  exe's parent …), so the folder can be moved anywhere (verified from a different cwd). Microsoft fonts are not
+  shipped (they are read from the system at runtime), and pi is not bundled.
+- The exe's file version comes from `version.rc.in` (compiled by windres). **Do not put CJK text in there** —
+  windres' code page chokes. Same reason: `tools/*.ps1` files containing CJK must be saved as **UTF-8 with
+  BOM**, otherwise PowerShell 5.1 reads them as GBK and fails to parse.
+- Release in four steps: bump `PIGUI_VERSION` → re-configure and rebuild (the RC version only lands in the exe
+  after a re-configure) → `tools/pack.ps1` → `git tag -a v<version> -m "..." && git push origin v<version>`,
+  then upload `dist\piGui-<version>-win-x64.zip` to that tag's Release (zips are not committed; `dist/` is
+  gitignored).
 
-## 字体 / 彩色 emoji
+## Fonts / colour emoji
 
-- 字体**运行时从系统读**（`C:/Windows/Fonts` 与 `%LOCALAPPDATA%/Microsoft/Windows/Fonts`），不打包微软字体。
-  正文链 `default`、代码链 `mono` 各挂多张 face，按 `cmap` 覆盖**逐码点**挑 face（`src/fonts.c`）。
-- 彩色 emoji：`res/assets/default/raw/fonts/twemoji.ttf`（Twemoji Mozilla，**COLRv0 + CPAL**，约 1.4MB）。
-  `src/coloremoji.c` 用 FreeType 枚举图层 → 逐层 8bit 光栅 → 按 CPAL 颜色 over 合成 → 预乘 RGBA 字模
-  （`GLYPH_FMT_RGBA`）；AWTK 那半边两条渲染路都画：GPU 在 `vgcanvas_nanovg_plus.inc` 里按贴图绘制，
-  软件渲染在 `src/lcd/lcd_mem.inc` 的 `lcd_mem_draw_glyph_rgba` 里逐像素混合（都在子模块里）。按 (码点, 字号) 缓存。
-  它只接 emoji 码点，不会抢走 `✓ ★ ─ ①` 这类普通符号（黑白走微软雅黑/系统字体）。
-- Twemoji 图形版权 **CC-BY 4.0**（X Inc.），字体文件见 https://github.com/mozilla/twemoji-colr 。
-- 系统 `C:/Windows/Fonts/seguiemj.ttf` 的 COLRv1 是 Win11 26300 的早期草案，公开解析器读不出（CPAL/paint 偏移全是乱值），
-  新版 FreeType 也没有最终 COLRv1 paint 接口——所以不用它做彩色，只当黑白 emoji 兜底。
-- 相关环境变量：`PIGUI_NO_COLOR_EMOJI=1` 关掉彩色；`PIGUI_CE_DUMP=<目录>` 把合成出的位图存成 BMP 查问题；
-  `PIGUI_FONT_DEBUG=1` 打每码点覆盖与链里整形出的字模。
+- Fonts are **read from the system at runtime** (`C:/Windows/Fonts` and
+  `%LOCALAPPDATA%/Microsoft/Windows/Fonts`); no Microsoft fonts are shipped. The body chain `default` and the
+  code chain `mono` each carry several faces and pick one **per code point** based on `cmap` (`src/fonts.c`).
+- Colour emoji: `res/assets/default/raw/fonts/twemoji.ttf` (Twemoji Mozilla, **COLRv0 + CPAL**, ~1.4 MB).
+  `src/coloremoji.c` enumerates layers with FreeType → rasterises each layer at 8bpp → composites with the
+  CPAL palette → hands AWTK a premultiplied RGBA glyph (`GLYPH_FMT_RGBA`). Both render paths draw it: the GPU
+  path blits it as a texture in `vgcanvas_nanovg_plus.inc`, the software path blends it per pixel in
+  `lcd_mem_draw_glyph_rgba` (`src/lcd/lcd_mem.inc`) — both live in the submodule. Cached by (code point, size).
+  It only claims emoji code points, so ordinary symbols such as `✓ ★ ─ ①` stay with the monochrome system font.
+- Twemoji artwork is **CC-BY 4.0** (X Inc.); the font file comes from <https://github.com/mozilla/twemoji-colr>.
+- The system `C:/Windows/Fonts/seguiemj.ttf` uses an early draft of COLRv1 (Win11 26300) that public parsers
+  cannot read (CPAL/paint offsets are garbage) and current FreeType has no final COLRv1 paint API — so it is
+  only used as a monochrome emoji fallback.
+- Related env vars: `PIGUI_NO_COLOR_EMOJI=1` disables colour glyphs, `PIGUI_CE_DUMP=<dir>` writes the composited
+  bitmaps as BMP for debugging, `PIGUI_FONT_DEBUG=1` logs per-code-point coverage and the glyphs shaping produced.
 
-## 运行
+## Running
 
 ```sh
-cd build && ./pigui.exe                      # 打开上次的项目
-./pigui.exe D:/Work/piGui --send "只回复：好"  # 指定项目并自动发一条
-./pigui.exe <某个会话.jsonl>                  # 直接打开会话
+cd build && ./pigui.exe                       # reopens the last project
+./pigui.exe D:/Work/piGui --send "reply with: ok"   # open a project and send one prompt
+./pigui.exe <some-session.jsonl>              # open a session file directly
 ```
 
-| 环境变量 | 作用 |
+| Env var | Effect |
 | --- | --- |
-| `PIGUI_PROJECT` | 启动时打开的项目目录 |
-| `PIGUI_SEND` | 状态就绪后自动发送的一条提示词 |
-| `PIGUI_PI_CMD` | 覆盖 pi 启动命令（默认找 `~/.pi/agent/bin/pi-launcher.js`，再退回 `node`/`pi`） |
-| `PIGUI_DEBUG=1` | 打开 debug 日志（含每条 RPC 记录类型、扩展方法名） |
-| `PIGUI_LOG=<路径>` | 启动日志写到指定文件（见下一节） |
-| `PIGUI_NOLOG=1` | 不写启动日志文件（只往屏幕打） |
-| `PIGUI_SOFT=1` | 明明有 OpenGL 也强制走软件渲染后端（等价于 `AWTK_BACKEND=soft`） |
-| `AWTK_BACKEND=gl3\|soft\|完整 dll 路径` | 选哪个渲染后端（见下面“渲染后端拆成 dll”）；OpenGL 很菜但想硬试 GPU 就 `gl3` + `AWTK_GL_MIN=0` |
-| `AWTK_BACKEND_DIR=<目录>` | 渲染后端 dll 不在 exe 旁边时指位 |
-| `AWTK_GL_MIN=x.y` | GPU 后端要求的最低 OpenGL（默认 3.0；`=9.9` 用来逼自己走软渲染） |
-| `PIGUI_NO_MSGBOX=1` | 不弹错误弹窗（双击启动时用来提示的那种） |
-| `PIGUI_DEMO=1` | 填充演示会话（需要 CMake 选项 `-DPIGUI_DEMO=ON`） |
-| `PIGUI_NO_MAX=1` | 启动不最大化（等价于 `--no-max`） |
+| `PIGUI_PROJECT` | project directory to open at startup |
+| `PIGUI_SEND` | one prompt to send automatically once the state is ready |
+| `PIGUI_PI_CMD` | override the pi command line (default: `~/.pi/agent/bin/pi-launcher.js`, then `node`/`pi`) |
+| `PIGUI_DEBUG=1` | enable debug logging (every RPC record type, extension method names) |
+| `PIGUI_LOG=<path>` | write the startup log to a specific file (next section) |
+| `PIGUI_NOLOG=1` | do not write the log file (there is no console window, so the log simply goes nowhere) |
+| `PIGUI_SOFT=1` | force the software renderer even when OpenGL exists (same as `AWTK_BACKEND=soft`) |
+| `AWTK_BACKEND=gl3\|soft\|full dll path` | choose the rendering backend (see “Rendering backends as dlls”); to force the GPU path on a weak GL, `gl3` + `AWTK_GL_MIN=0` |
+| `AWTK_BACKEND_DIR=<dir>` | where the backend dlls live if not next to the exe |
+| `AWTK_GL_MIN=x.y` | minimum OpenGL for the GPU backend (default 3.0; `=9.9` forces software, `=0` accepts GL 1.1) |
+| `PIGUI_NO_MSGBOX=1` | no error message boxes (the ones shown when launched by double-click) |
+| `PIGUI_DEMO=1` | fill a synthetic demo transcript (needs the CMake option `-DPIGUI_DEMO=ON`) |
+| `PIGUI_NO_MAX=1` | do not start maximized (same as `--no-max`) |
+| `PIGUI_CONSOLE=1` | keep the runtime console window (only builds configured with `-DPIGUI_CONSOLE=ON` have one) |
 
-日志级别默认 INFO；`log_debug` 只在 `PIGUI_DEBUG=1` 时输出。
-pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
+**No console window**: the exe is linked as a GUI-subsystem app (`option(PIGUI_CONSOLE OFF)` in
+`CMakeLists.txt`), so launching it from Explorer or by double-click never opens a black console; logs always go
+to a file. To watch logs in a terminal, reconfigure with `-DPIGUI_CONSOLE=ON` — that build keeps the console
+subsystem, and at runtime piGui unhooks/hides any console unless `PIGUI_CONSOLE=1` is set.
 
-## 出问题先看日志（每次启动都会写）
+Log level defaults to INFO; `log_debug` output only appears with `PIGUI_DEBUG=1`.
+The pi child's stderr is redirected to `%LOCALAPPDATA%/piGui/pi-stderr.log`.
 
-双击打不开、一闪而退、换台机器不行……屏幕上什么都落不下，所以**每次启动都往文件里写一份日志**：
+## When something goes wrong, read the log (written on every start)
 
-- 位置：优先 `pigui.exe` 旁边的 `pigui.log`；那个目录不可写就退到 `%LOCALAPPDATA%\piGui\pigui.log`，
-  再退到 `%TEMP%\piGui\pigui.log`。「关于」页顶部也写着当前用的路径。
-- 里面有什么：命令行参数、Windows 版本、CPU、DPI、资源目录、**实际加载的是哪份 AWTK**
-  （`步骤：实际加载的 AWTK = ...\awtk.dll`，两边渲染器拿混时只有这行能看出来）、
-  **走的哪个渲染后端**（`步骤：渲染后端 = gl3（GPU/OpenGL）`）、探到的 OpenGL 版本、字体从哪几个文件来、
-  会话目录和会话数、pi 找没找到（没找到会写清楚为什么）、pi 启动命令、AWTK 自己打的日志
-  （GL 初始化、字体加载等）——因为钩了 `log_set_hook`，AWTK 内部的也进来。
-- 崩了会额外写：异常代码 + 中文解释、读/写/执行和目标地址、出事指令所在 `模块 + 偏移`，
-  再把栈上扫到的返回地址逐条列成 `模块 + 偏移`（最多 20 条）。
-  把整个日志发回来就能定位：`sh tools/resolve.sh pigui.log`。
-  发布版编译时带 `-g`（CMakeLists 里），所以 `pigui.exe` 的偏移能直接落到 `文件:行`；
-  没有行号信息的（比如 `awtk.dll`）退到最近的符号名。
-- 开关：`PIGUI_NOLOG=1` 不写文件；`PIGUI_LOG=<路径>` 指定路径；
-  `PIGUI_CRASH_TEST=1` 故意崩一次，用来看崩溃现场全不全（只有开发者会用）。
-- 每行写完就 `FlushFileBuffers`，所以崩在下一步也留得住前一步。
-- 代码在 `src/util.c`：`app_log_open` / `app_log_install` / `log_hook` / `log_exc_filter` / `log_stack_scan`。
-  它们在 `tk_init()` **之前**就装好，所以别在里调用 AWTK 的时间/文件系统接口——
-  实测 `time_now_ms()`（`stm_now_ms`）在 tk_init 前调会打空指针，现象就是双击闪退（`0xC0000409`）。
-  日志时间戳是自己 `GetLocalTime()` 取的。
+Double-click launches that die instantly, “works on my machine” differences … nothing stays on screen, so
+**every start writes a log file**:
 
-## 没有 OpenGL 的机器（没显卡驱动 / 远程桌面 / 虚拟机）
+- Location: `pigui.log` next to `pigui.exe` first; if that directory is not writable it falls back to
+  `%LOCALAPPDATA%\piGui\pigui.log`, then `%TEMP%\piGui\pigui.log`. The About dialog shows the active path.
+- Contents: command line, Windows version, CPU, DPI, resource root, **which awtk.dll was actually loaded**
+  (`步骤：实际加载的 AWTK = ...\awtk.dll` — the only line that reveals a mixed pair of renderers),
+  **which rendering backend was chosen** (`步骤：渲染后端 = gl3（GPU/OpenGL）`), the probed OpenGL version,
+  which font files were used, the session directory and session count, whether pi was found (and why not),
+  the pi command line, and AWTK's own log lines (GL init, font loading, …) because `log_set_hook` is installed.
+- On a crash it additionally records: the exception code with a plain-language explanation, read/write/execute
+  and the target address, the `module + offset` of the faulting instruction, then return addresses found on the
+  stack as `module + offset` (up to 20). Send the whole log back and run `sh tools/resolve.sh pigui.log`.
+  Release builds carry `-g` (see CMakeLists), so `pigui.exe` offsets resolve to `file:line`; modules without
+  line info (e.g. `awtk.dll`) fall back to the nearest symbol.
+- Switches: `PIGUI_NOLOG=1` disables the file, `PIGUI_LOG=<path>` picks the path, `PIGUI_CRASH_TEST=1`
+  deliberately crashes once so you can check the crash report is complete (developer only).
+- Every line is followed by `FlushFileBuffers`, so a crash in step N still keeps step N-1.
+- Code: `src/util.c` — `app_log_open` / `app_log_install` / `log_hook` / `log_exc_filter` / `log_stack_scan`.
+  They are installed **before** `tk_init()`, so never call AWTK time/filesystem helpers inside them:
+  `time_now_ms()` (`stm_now_ms`) dereferences a null pointer before tk_init, which shows up as an instant
+  double-click crash (`0xC0000409`). Log timestamps come from our own `GetLocalTime()`.
 
-现象：双击一闪而退，屏幕上什么都没有。日志里长这样（真实案例）：
+## Machines without OpenGL (no GPU driver / RDP / VM)
+
+Symptom: double-click, window flashes, nothing. The log looks like this (real case):
 
 ```
 [STEP ] 步骤：开始初始化 AWTK
@@ -174,64 +223,67 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
 [STEP ] !!! 栈里第 1 个可能是返回地址：awtk.dll + 0x33EF88   ->  nanovg_plus_gl.c
 ```
 
-原因：AWTK 的渲染器是 GPU 的（nanovg_plus + OpenGL3）。没显卡驱动时 Windows 会给
-GDI Generic 的 OpenGL 1.1，上下文能建起来，但 GL3 那批函数（`glGenVertexArrays` 之类）
-指针是 0 —— 一调用就是“执行地址 0”的访问违规。所以不是 pi 没装（根本还没走到 pi）。
+Cause: AWTK's renderer is GPU-based (nanovg_plus + OpenGL3). Without a driver Windows hands out GDI Generic
+OpenGL 1.1 — the context is created fine, but the GL3 entry points (`glGenVertexArrays` and friends) are null,
+so the first call is an execute-at-address-0 access violation. Nothing to do with pi (pi was never reached).
 
-现在：`tk_init` 之前先用裸 WGL 探一下 OpenGL，把版本 + 显卡串写进日志
-（`步骤：这台机器的 OpenGL = 4.6（Intel(R) UHD Graphics / Intel…）`），
-然后交给渲染后端：GL 后端自己再探一遍，不够就不用它，直接上软件后端（见下一节）。
-两个后端 dll 都不在才弹窗 + 日志退出，不再崩。
-相关开关：`AWTK_GL_MIN=x.y` 改 GL 后端的要求（`=9.9` 逼自己走软渲染，`=0` 则拿到 GL 1.1 也硬试 GPU）；
-`AWTK_BACKEND=gl3` 只允许 GPU 后端（探不过就报错退出，不会默默换 CPU）；
-`PIGUI_NO_MSGBOX=1` 不弹窗。代码在 `src/util.c` 的 `os_gl_probe` / `os_message_box`，
-以及 AWTK 子模块 `src/base/awtk_backend.c` 的 `awtk_backend_gl_probe`。
+Now: before `tk_init`, a bare-WGL probe reads the OpenGL version and adapter string into the log
+(`步骤：这台机器的 OpenGL = 4.6（Intel(R) UHD Graphics / Intel…）`), then the backend loader decides: the GL
+backend probes again and, if it is not good enough, is skipped in favour of the software backend (next section).
+If neither backend dll exists you get a message box + log line and a clean exit instead of a crash.
+Related switches: `AWTK_GL_MIN=x.y` changes the GL requirement (`=9.9` forces software, `=0` accepts GL 1.1),
+`AWTK_BACKEND=gl3` allows only the GPU backend (error exit rather than silently switching to CPU),
+`PIGUI_NO_MSGBOX=1` suppresses the dialog. Code: `os_gl_probe` / `os_message_box` in `src/util.c`, and
+`awtk_backend_gl_probe` in the AWTK submodule's `src/base/awtk_backend.c`.
 
-## 渲染后端拆成 dll：只有一个 exe，运行时挑后端
+## Rendering backends as dlls: one exe, backend chosen at runtime
 
-产品形状：`pigui.exe` + **一份** `awtk.dll`（不含任何光栅化代码）+ 两个渲染后端 dll。
+Product shape: `pigui.exe` + **one** `awtk.dll` (contains no rasterising code at all) + two renderer backend dlls.
 
-| 文件 | 里面是什么 | 何时用 |
+| File | What is inside | When it is used |
 |---|---|---|
-| `pigui.exe` | 应用本体 + md4c（静态） | 唯一入口（没有第二个 exe） |
-| `awtk.dll` | AWTK 内核：tkc / widgets / lcd 基类 / native_window / 字体（FreeType + HarfBuzz）/ cJSON / vgcanvas 接口层 | 永远加载 |
-| `awtk_be_gl3.dll` | nanovg_plus + glad/OpenGL + `lcd_nanovg.c` | 有 OpenGL（默认） |
-| `awtk_be_soft.dll` | nanovg + AGGE + `lcd_sdl2.c` + 内存帧缓存 | 没 OpenGL：没驱动 / 远程桌面 / 虚拟机 |
-| `SDL2.dll` | 窗口 + 输入 | 永远加载 |
+| `pigui.exe` | the app itself + md4c (static) | the only entry point (there is no second exe) |
+| `awtk.dll` | AWTK core: tkc / widgets / lcd base / native_window / fonts (FreeType + HarfBuzz) / cJSON / vgcanvas interface layer | always loaded |
+| `awtk_be_gl3.dll` | nanovg_plus + glad/OpenGL + `lcd_nanovg.c` | OpenGL available (default) |
+| `awtk_be_soft.dll` | nanovg + AGGE + `lcd_sdl2.c` + memory framebuffer | no OpenGL: no driver / RDP / VM |
+| `SDL2.dll` | window + input | always loaded |
 
-`awtk_be_*.dll` 反过来链 `awtk.dll`：字体状态、分配器、控件状态只有一份。
-换后端只是换加载哪个 dll —— 只发 `awtk_be_soft.dll` 的机器上，鼠标键盘、字体加载、Markdown、
-控件逻辑和 GPU 版一字不差。
+The `awtk_be_*.dll` link back against `awtk.dll`, so font state, allocators and widget state exist exactly once.
+Switching backend only changes which dll gets loaded — on a machine that only ships `awtk_be_soft.dll`, mouse,
+keyboard, font loading, Markdown and widget logic behave identically to the GPU build.
 
-实现在 AWTK 子模块里（`src/base/awtk_backend.h` / `.c`、`src/backend/awtk_backend_be_gl3.c` /
-`src/backend/awtk_backend_be_soft.c`）：
+Implementation lives in the AWTK submodule (`src/base/awtk_backend.h`/`.c`,
+`src/backend/awtk_backend_be_gl3.c`, `src/backend/awtk_backend_be_soft.c`):
 
-- **在建原生窗口之前**加载后端：要不要给 SDL 提 OpenGL 属性、要不要加 `SDL_WINDOW_OPENGL` 标志，
-  得先知道走哪条路。默认顺序 `gl3` → `soft`；`AWTK_BACKEND=gl3|soft|完整 dll 路径` 强制指定，
-  `AWTK_BACKEND_DIR=目录` 指 dll 位置（默认在 exe 旁边）。
-- 每条候选先 `LoadLibraryExW`（带 `LOAD_WITH_ALTERED_SEARCH_PATH`，让它优先抓同目录的 `awtk.dll`），
-  取 `awtk_backend_entry`，先验 `abi` 魔数和 `awtk_backend_abi_fingerprint()`，再 `probe()`：
-  GPU 后端自己用裸 WGL 探 OpenGL 版本（`AWTK_GL_MIN=x.y` 改门槛，默认 3.0），软渲染永远可用。
-  建上下文、开窗口都排在 `probe()` 之后 —— 不会出现"为试探把窗口都开出来"。
-- 指纹里带跨界结构体的尺寸（`awtk_backend_t` / `lcd_t` / `native_window_t` / `canvas_t` / `glyph_t` /
-  `glyphs_t` / `font_t` / `font_vmetrics_t`）加几个会改结构体或字体尺寸约定的宏
-  （`WITH_GPU`、`WITH_VGCANVAS`、`WITH_BITMAP_BGRA`、`WITH_FS_RES`、`WITH_FAST_LCD_PORTRAIT`、
-  `WITH_LCD_CLEAR_ALPHA`）。两边宏对不上会在启动时写明白错在哪，而不是运行时乱画或崩。
-  （字体引擎 / shaping 那套宏不影响跨界结构体，但它们是编在**核心**里的，两边不一样也没办法用 ——
-  所以还是要一致。）
-- `WITH_GPU` 这个宏会影响 `font.c` 里字模尺寸要不要乘 `device_pixel_ratio`，所以插件模式下
-  `types_def.h` 不再让 `WITH_NANOVG_GPU` 自动定义它 —— 内核和后端必须对同一套字模尺寸约定达成一致。
-  GPU 后端自己的渲染器代码用 `WITH_NANOVG_PLUS_GPU`（`vgcanvas_nanovg_plus.inc` 里该判的两处都放宽成
-  `#if defined(WITH_GPU) || defined(WITH_NANOVG_PLUS_GPU)`）。
-- LCD 实例、GL 上下文、SDL renderer 都住在后端 dll 里，所以后端模块加载后不再 `FreeLibrary`（进程活多久它活多久）。
-- 画在帧缓存上的 vgcanvas（`vgcanvas_create`，内存 LCD 要用）在插件模式下由后端提供：
-  软渲染那份给，GPU 那份返回 NULL 并打一行警告（`lcd_mem` 只出现在软渲染那条路）。
+- The backend is loaded **before the native window is created**: whether SDL must be given OpenGL attributes and
+  `SDL_WINDOW_OPENGL` depends on which path is taken. Default order `gl3` → `soft`; `AWTK_BACKEND=gl3|soft|dll path`
+  forces one; `AWTK_BACKEND_DIR=dir` says where the dlls are (default: next to the exe).
+- Each candidate is `LoadLibraryExW`-ed (with `LOAD_WITH_ALTERED_SEARCH_PATH`, so it prefers the `awtk.dll` in the
+  same folder), `awtk_backend_entry` is fetched, the `abi` magic and `awtk_backend_abi_fingerprint()` are verified,
+  then `probe()` runs: the GPU backend probes OpenGL with bare WGL (`AWTK_GL_MIN=x.y`, default 3.0); software is
+  always available. Context creation and window creation come after `probe()` — no window is ever opened just to test.
+- The fingerprint includes the size of every cross-boundary struct (`awtk_backend_t` / `lcd_t` / `native_window_t` /
+  `canvas_t` / `glyph_t` / `glyphs_t` / `font_t` / `font_vmetrics_t`) plus macros that change struct layout or glyph
+  size conventions (`WITH_GPU`, `WITH_VGCANVAS`, `WITH_BITMAP_BGRA`, `WITH_FS_RES`, `WITH_FAST_LCD_PORTRAIT`,
+  `WITH_LCD_CLEAR_ALPHA`). Mismatched macros are reported clearly at startup instead of painting garbage later.
+  (Font engine / shaping macros do not affect the cross-boundary structs but are compiled into the **core**, so they
+  still have to match.)
+- `WITH_GPU` changes whether `font.c` multiplies glyph sizes by `device_pixel_ratio`, so in plugin mode `types_def.h`
+  no longer auto-defines `WITH_NANOVG_GPU` — core and backend must agree on one glyph-size convention. The GPU
+  backend's own renderer code uses `WITH_NANOVG_PLUS_GPU`, and the two relevant guards in
+  `vgcanvas_nanovg_plus.inc` were relaxed to `#if defined(WITH_GPU) || defined(WITH_NANOVG_PLUS_GPU)`.
+- The LCD instance, GL context and SDL renderer live inside the backend dll, so backend modules are never
+  `FreeLibrary`-ed (they live as long as the process).
+- Framebuffer-backed vgcanvas (`vgcanvas_create`, needed by the memory LCD) is provided by the backend in plugin
+  mode: the software one supplies it, the GPU one returns NULL with a warning (`lcd_mem` only exists on the
+  software path).
 
-piGui 侧（`src/main.c`）只做三件事：把探到的 OpenGL 版本写进日志、把 `PIGUI_SOFT=1` 翻译成
-`AWTK_BACKEND=soft`、调 `awtk_backend_load()` 并把结果写日志（`步骤：渲染后端 = gl3（GPU/OpenGL）`）。
-两个后端 dll 都找不到就弹窗 + 日志说清缺文件，退出码 1，不会崩在 AWTK 里。
+piGui (`src/main.c`) only does three things: log the probed OpenGL version, translate `PIGUI_SOFT=1` into
+`AWTK_BACKEND=soft`, call `awtk_backend_load()` and log the result (`步骤：渲染后端 = gl3（GPU/OpenGL）`).
+If neither backend dll can be found it shows a message box, logs exactly which file is missing and exits with 1 —
+it no longer crashes inside AWTK.
 
-编 AWTK（插件模式，一次产出 `awtk.dll` + 两个后端）：
+Building AWTK in plugin mode (produces `awtk.dll` + both backends):
 
 ```sh
 cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
@@ -246,75 +298,78 @@ cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
 cmake --build third_party/awtk/build_be -j8
 ```
 
-piGui 默认就用 `third_party/awtk/build_be`（`-DAWTK_BUILD=...` 可换）。
-⚠ piGui 的 `CMakeLists.txt` 里同样开着 `AWTK_BACKEND_PLUGINS=ON`，两边宏必须一致，
-否则同一份头文件在 exe 和 dll 里得出的结构体布局、内联函数行为不一样。
-构建把 `awtk.dll` + 两个后端 dll + `SDL2.dll` 一起复制（`pigui_runtime` 自定义目标：
-只重编后端 dll 时也拷，别指望 exe 的 POST_BUILD）。
+piGui defaults to `third_party/awtk/build_be` (`-DAWTK_BUILD=...` overrides).
+⚠ piGui's own `CMakeLists.txt` also sets `AWTK_BACKEND_PLUGINS=ON`; the two builds must define the same macros,
+otherwise the same headers produce different struct layouts and inline behaviour in exe and dll.
+The build copies `awtk.dll` + both backend dlls + `SDL2.dll` (custom target `pigui_runtime`: it also runs when
+only a backend dll was rebuilt — do not rely on the exe's POST_BUILD).
 
-两条路的差别（实测同一负载：打开 178 条历史 + 滚轮 25 次 + 缩放 25 次，跑 35 秒取数）：
-GPU 16.3 CPU 秒 / 工作集 170MB；软渲染 11.1 CPU 秒 / 工作集 178MB。都保持可响应，
-CPU 时间主要花在排版不在光栅化。字体、Markdown、彩色主题、缩放完全一样。
+Measured difference between the two paths (same workload: open 178 history items + 25 wheel scrolls + 25 zooms,
+35 s sample): GPU 16.3 CPU-seconds / 170 MB working set; software 11.1 CPU-seconds / 178 MB. Both stay responsive;
+CPU time goes to text layout, not rasterisation. Fonts, Markdown, colour theme and scaling are identical.
 
-彩色 emoji **两条路都有**：GPU 走 `vgcanvas_nanovg_plus.inc` 里那条 `GLYPH_FMT_RGBA` 贴图；
-软渲染这条路的**文字根本不经过 vgcanvas** —— 内存 LCD 自己把字模贴进帧缓存
-（`src/lcd/lcd_mem.inc` 的 `lcd_mem_draw_glyph8` / `lcd_mem_draw_glyph4`），彩色字模走到那儿
-原来直接 `RET_FAIL`，现象是"emoji 什么都不显示"而不是黑白剪影。现在补了
-`lcd_mem_draw_glyph_rgba`：预乘 RGBA → 还原成直通 alpha → 走各像素格式自己的 `blend_pixel`。
-`ce_supported()` 不再按编译宏返回 `FALSE`（`src/coloremoji.c`）。
+Colour emoji work on **both** paths: GPU uses the `GLYPH_FMT_RGBA` texture path in `vgcanvas_nanovg_plus.inc`;
+on the software path **text never goes through vgcanvas** — the memory LCD blits glyphs into the framebuffer
+itself (`lcd_mem_draw_glyph8` / `lcd_mem_draw_glyph4` in `src/lcd/lcd_mem.inc`), which used to `RET_FAIL` for
+colour glyphs (symptom: “emoji show nothing”, not a silhouette). `lcd_mem_draw_glyph_rgba` was added:
+premultiplied RGBA → straight alpha → the per-pixel-format `blend_pixel`. `ce_supported()` no longer returns
+`FALSE` based on compile macros (`src/coloremoji.c`).
 
-- **踩过的弯路（改错了地方）**：一开始按常理去改软渲染那份 vgcanvas（`vgcanvas_nanovg.inc` 的
-  `fill_text_by_glyphs` 和 `vgcanvas_nanovg_soft_text.inc`），加了日志探针后发现
-  **这两条路一次都没被调用**，改动已撤回。这套配置下内存 LCD 完全不调 `vgcanvas_fill_text*`，
-  文字走 `base->draw_glyph = lcd_mem_draw_glyph`，vgcanvas 只画图形和图片。
-  想改文字渲染就只应该改 `lcd_mem.inc`；另一种 LCD 实现 `lcd_vgcanvas.inc` 才会调
-  `vgcanvas_fill_text` —— 真哪天换成它，彩色字模就得在那边再补一份。
-- **坑**：`color_to_pixel(c)` 这类宏展开成 `{r,g,b}` 初始化列表，只能写在声明的初始化里；
-  `px = color_to_pixel(c);` 或当函数实参都编不过（`lcd_mem.inc` 每个像素格式都要编一遍，
-  报错点还跳到 `src/base/pixel.h`）。
-- **坑（历史）**：MinGW 生成的 `.def` 里 `LIBRARY` 行决定导入库里记的 dll 名。以前搞过两个 exe +
-  两份 AWTK（`pigui-soft.exe` + `awtk_soft.dll`），`.def` 写死 `LIBRARY awtk` 导致
-  `pigui-soft.exe` 其实加载的是 GPU 那份，日志却写着"走软件渲染"，在没有 OpenGL 的机器上照崩不误。
-  现在 `CMakeLists.txt` 会按输出名改写 `LIBRARY` 行；后端 dll 的导入名也跟着走。
-  为防再犯，启动时都会写一行 `步骤：实际加载的 AWTK = <完整路径>`。
-- **以前是两套 exe / 两份 AWTK**（`pigui.exe + pigui-soft.exe`、`awtk.dll + awtk_soft.dll`）：
-  字体链、控件、日志、崩溃处理各自一份，改一处要记得改两份，包也大一份。现在这些都只剩一份。
-- AWTK 那边为这套结构加的东西（已提交进子模块）：`cmake/awtk_options.cmake`（`AWTK_BACKEND_PLUGINS` /
-  `AWTK_BACKEND_LIST`）、`cmake/awtk_compile_defs.cmake`（插件模式下内核不带渲染宏）、
-  `cmake/src_libs.cmake` 和 `cmake/third_party_libs.cmake`（两种渲染器各编一份静态库，分别喂给两个后端 dll）、
-  `src/vgcanvas/vgcanvas_nanovg_gl_stub.c`（`awtk.def` 是从头文件扫的，里面列了 `vgcanvas_create_gl2/gl3`，
-  内核不编 GL 就得给两个返回 NULL 的占位实现，不然链接不过）。
+- **Wrong place fixed first**: the obvious guess was the software vgcanvas (`fill_text_by_glyphs` in
+  `vgcanvas_nanovg.inc` and `vgcanvas_nanovg_soft_text.inc`); log probes proved **those were never called** and the
+  change was reverted. With this configuration the memory LCD never calls `vgcanvas_fill_text*`; text goes through
+  `base->draw_glyph = lcd_mem_draw_glyph`, vgcanvas only draws shapes and images. To change text rendering, edit
+  `lcd_mem.inc` only. The other LCD implementation, `lcd_vgcanvas.inc`, *does* call `vgcanvas_fill_text` — if that
+  one is ever switched to, colour glyphs must be handled there too.
+- **Trap**: macros like `color_to_pixel(c)` expand to a `{r,g,b}` initializer list, so they only work in a
+  declaration initializer; `px = color_to_pixel(c);` or using it as a function argument does not compile
+  (`lcd_mem.inc` is compiled once per pixel format and the error points at `src/base/pixel.h`).
+- **Trap (historical)**: in the MinGW-generated `.def`, the `LIBRARY` line decides which dll name goes into the
+  import library. When there were two exes and two AWTKs (`pigui-soft.exe` + `awtk_soft.dll`), a hardcoded
+  `LIBRARY awtk` made `pigui-soft.exe` load the GPU build while its log claimed software rendering — and it kept
+  crashing on machines without OpenGL. `CMakeLists.txt` now rewrites the `LIBRARY` line to match the output name,
+  and backend import names follow. As a guard, every start logs `步骤：实际加载的 AWTK = <full path>`.
+- **It used to be two exes / two AWTKs** (`pigui.exe + pigui-soft.exe`, `awtk.dll + awtk_soft.dll`): font chain,
+  widgets, logging and crash handling duplicated, so every fix had to be applied twice and the package was bigger.
+  Now there is exactly one of everything.
+- AWTK-side additions for this structure (committed in the submodule): `cmake/awtk_options.cmake`
+  (`AWTK_BACKEND_PLUGINS` / `AWTK_BACKEND_LIST`), `cmake/awtk_compile_defs.cmake` (core without renderer macros in
+  plugin mode), `cmake/src_libs.cmake` and `cmake/third_party_libs.cmake` (each renderer built as its own static
+  lib, fed to its own backend dll), `src/vgcanvas/vgcanvas_nanovg_gl_stub.c` (`awtk.def` is scanned from headers and
+  lists `vgcanvas_create_gl2/gl3`; the GL-less core needs two stubs returning NULL or linking fails).
 
-## 手工验收注意
+## Note for manual testing
 
-**不要把 piGui 的项目目录设成你当前 pi 会话所在的目录**（比如就在 `D:/Work/piGui` 里跑本仓库的会话时）。
-pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互相干扰。
-验收请用别的项目目录，例如 `./pigui.exe D:/Work/piGui_scratch --send "..."`。
+**Do not point piGui at the project directory your current pi session uses** (e.g. running a repo session inside
+`D:/Work/piGui` while testing piGui there). pi groups sessions by cwd; the pi started by piGui takes over the
+current session and the two interfere. Use another directory, e.g.
+`./pigui.exe D:/Work/piGui_scratch --send "..."`.
 
-## 字体：运行时读系统字体（仓库里不分发任何商业字体）
+## Fonts: read from the system at runtime (no commercial fonts in the repo)
 
-仓库 `res/assets/default/raw/fonts/` 只放 **AWTK 官方自带**的 `default.ttf` / `default_full.ttf`
-（AWTK 是 Apache-2.0），作为最后的兜底。**不打包微软雅黑/Consolas 等系统字体**（有版权问题）。
+`res/assets/default/raw/fonts/` only contains AWTK's own `default.ttf` / `default_full.ttf` (AWTK is Apache-2.0),
+as the last-resort fallback. **Microsoft YaHei, Consolas etc. are not shipped** (licensing).
 
-真正用的字体在**程序启动时**从系统字体目录读出来、注册进 AWTK（`src/fonts.c`，`app_open()` 里
-`fonts_install(res_root)`，实测约 0.2s）：
+The fonts actually used are discovered **at startup** from the system font folders and registered into AWTK
+(`src/fonts.c`, `fonts_install(res_root)` called from `app_open()`, ~0.2 s):
 
-| AWTK 里的字体名 | 来源（按优先级找） | 本机结果 |
+| AWTK font name | Where it comes from (in priority order) | This machine |
 |---|---|---|
-| `default`（正文） | `msyh.ttc` → Noto Sans SC → 宋体/黑体… → 内置兜底 | `C:/Windows/Fonts/msyh.ttc`（微软雅黑） |
-| `mono`（代码） | Cascadia → `consola.ttf` → 内置兜底 | `C:/Windows/Fonts/consola.ttf` |
-| `piMonoCjk`（代码里的中日韩） | 等宽 + 含中日韩（按 hmtx 度量判定） | `C:/Windows/Fonts/simsun.ttc` |
-| `piSym`（正文缺符号时） | `segsym.ttf` / `SegoeIcons.ttf` / `segmdl2.ttf` / `micross.ttf` … | `C:/Windows/Fonts/micross.ttf` |
-| `piExtra*`（补缺字形） | 谁能让整条链多画几个字就收谁 | `C:/Windows/Fonts/NotoSansSC-VF.ttf` |
-| `piEmoji`（emoji） | `seguiemj.ttf` / Noto Color Emoji … | `C:/Windows/Fonts/seguiemj.ttf` |
+| `default` (body) | `msyh.ttc` → Noto Sans SC → SimSun/SimHei … → built-in fallback | `C:/Windows/Fonts/msyh.ttc` |
+| `mono` (code) | Cascadia → `consola.ttf` → built-in fallback | `C:/Windows/Fonts/consola.ttf` |
+| `piMonoCjk` (CJK inside code) | monospace **and** contains CJK (decided from hmtx metrics) | `C:/Windows/Fonts/simsun.ttc` |
+| `piSym` (missing symbols in body) | `segsym.ttf` / `SegoeIcons.ttf` / `segmdl2.ttf` / `micross.ttf` … | `C:/Windows/Fonts/micross.ttf` |
+| `piExtra*` (missing glyphs) | whatever makes the chain cover more characters | `C:/Windows/Fonts/NotoSansSC-VF.ttf` |
+| `piEmoji` (emoji) | `seguiemj.ttf` / Noto Color Emoji … | `C:/Windows/Fonts/seguiemj.ttf` |
 
-这些成员不是各自注册成独立字体名，而是挂在 `default` / `mono` 两个**回退链**下面（见下一节）。
+These are not registered as independent font names but hang under the two **fallback chains** `default` / `mono`
+(see next section).
 
-关键技巧：**把运行时字体注册成和样式里一样的名字**（`default`/`mono`）。`font_manager_get_font()`
-先在已注册数组里按名字匹配，匹配到就不会去加载资源文件 —— 所以样式 XML 一行都不用改，
-且注册失败时自动退回内置 AWTK 字体。
+Key trick: **register the runtime fonts under the same names the styles use** (`default`/`mono`).
+`font_manager_get_font()` matches registered names first, so it never loads a resource file — the style XML needs
+no changes, and if registration fails the built-in AWTK fonts are used automatically.
 
-日志长这样：
+Log sample:
 
 ```
 piGui: 注册字体 default <- C:/Windows/Fonts/msyh.ttc（19583608 字节）
@@ -325,332 +380,488 @@ piGui: 补上 emoji 字体 C:/Windows/Fonts/seguiemj.ttf（能补 19 个）
 piGui: 字体就绪（用时 336ms）正文=…msyh.ttc 等宽=…consola.ttf 等宽CJK=…simsun.ttc 符号=…micross.ttf emoji=piEmoji 回退=开
 ```
 
-TTC 坑：AWTK 的 stb **不认 TTC（字体集合）**，`src/fonts.c` 的 `sfnt_extract()` 会在内存里把
-TTC 里某个 face 重排成独立 sfnt（重建表目录、偏移改成相对新缓冲；校验和字段清 0）。
-（TTC 里每个 face 的表偏移是**相对整个文件开头**，不是相对该 face 开头。）
+TTC trap: AWTK's stb **does not understand TTC (font collections)**, so `sfnt_extract()` in `src/fonts.c` rebuilds
+one face into a standalone sfnt in memory (rebuilds the table directory, offsets made relative to the new buffer;
+checksum fields zeroed). (In a TTC each face's table offsets are relative to the **start of the file**, not to the
+start of that face.)
 
-## 逐字回退（font fallback）
+## Per-glyph font fallback
 
-`src/fonts.c` 自己实现了一个“链字体”对象（`fb_font_t`），注册成 `default` / `mono`：
+`src/fonts.c` implements its own “chain font” object (`fb_font_t`), registered as `default` / `mono`:
 
-- 每个链字体挂多张 face（正文链：雅黑 → 符号 → 等宽中文 → 等宽 → 补缺 → emoji）。
-- 实现新 AWTK 的 `font_t.init_glyphs`：先把字符串按“哪个成员能画”切段，**整段**交给那个成员做
-  整形+光栅（HarfBuzz 照常生效，emoji 的代理对也能正确出一个字模），再把各段结果拼回去：
-  坐标累加、`l2v_maps/v2l_maps` 重算、`next_glyph`（一字多形）指针重定向、位图各自拷一份统一释放。
-- 谁覆盖谁不覆盖，用**自己解析的 cmap**（`cmap` format 0/2/4/6/12）判断，避免命中 `.notdef` 的方框。
-- 于是 `中✓★─①😀` 这种一行混排，每个字符各取所需：`中`→雅黑、`✓`→Noto、`─`→Consolas、`😀`→Segoe UI Emoji。
-- 验证（`PIGUI_FONT_DEBUG=1` 启动时打印；它会跑一遍混排样本，把链上每张 face 都读进来，所以平时默认不跑）：
+- Each chain carries several faces (body chain: YaHei → symbols → monospace CJK → monospace → gap fillers → emoji).
+- It implements the modern `font_t.init_glyphs`: split the string by “which member can draw this”, hand **each
+  run** to that member for shaping+rasterisation (HarfBuzz still applies, emoji surrogate pairs produce one glyph),
+  then stitch the results: accumulate advances, recompute `l2v_maps`/`v2l_maps`, redirect `next_glyph` pointers,
+  copy each bitmap so they can be freed together.
+- Coverage is decided by **our own cmap parsing** (`cmap` format 0/2/4/6/12), which avoids hitting `.notdef` boxes.
+- So a mixed line like `中✓★─①😀` gets one face per character: `中`→YaHei, `✓`→Noto, `─`→Consolas, `😀`→Segoe UI Emoji.
+- Verification (`PIGUI_FONT_DEBUG=1` at startup; it runs a mixed sample and loads every face in the chain, so it is
+  off by default):
 
 ```
 piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+2713 11x13 adv=10 有位图 … U+D83D 21x21 adv=26 有位图
 ```
 
-- 关掉回退做 A/B 对比：`PIGUI_NO_FALLBACK=1`。
+- A/B without fallback: `PIGUI_NO_FALLBACK=1`.
 
-## 字体内存（face 用到才读，别一张存两遍）
+## Font memory (load a face only when it is needed; never keep two copies)
 
-一张 face 要能整形/光栅，FreeType 得拿到**整张 sfnt**（cmap/hmtx/glyf/loca/GSUB…），
-按字形惰性能省的只有位图缓存（几 MB），表本身必须常驻。所以：
+For FreeType to shape/rasterise a face it needs the **whole sfnt** (cmap/hmtx/glyf/loca/GSUB…); laziness can only
+save the bitmap cache (a few MB), the tables must stay resident. Therefore:
 
-- **覆盖表压缩**：回退链靠自解析的 cmap 判断覆盖，以前 `font_cov_t` 把整个字体文件留在内存里
-  （cmap 指针指在里面）→ 等于每张字体存两遍（FreeType 一份 + 覆盖表一份，共 68MB）。
-  现在把 cmap 收成一张 `[lo,hi]` 区间表（**68MB → 10KB**）后当场放掉文件字节（`font_cov_shrink`）。
-  收不出可靠区间的（只有 format 2、或区间太多）退回“当作都能画”，宁可多画别把字删掉。
-- **face 懒加载**：链成员只记 `path`+覆盖表（`s_faces` 登记表），第一次真碰到那个码点才读文件
-  （日志 `用到才读字体 …`）。两条链共用同一路径只读一份。启动只读正文字体和等宽字体。
-- 实测（`PIGUI_MEM=1` 按阶段打工作集/私有页）：
+- **Coverage tables compressed**: the chain relied on our own cmap parsing, but `font_cov_t` used to keep the entire
+  font file in memory (the cmap pointers pointed into it) — i.e. every font was stored twice (FreeType copy +
+  coverage copy, 68 MB total). Now the cmap is reduced to a `[lo,hi]` range table (**68 MB → 10 KB**) and the file
+  bytes are released immediately (`font_cov_shrink`). If no reliable ranges can be derived (format 2 only, or too
+  many ranges) it falls back to “assume it can draw everything” — better to draw extra than to drop characters.
+- **Lazy faces**: chain members only record `path` + coverage (the `s_faces` registry); the file is read the first
+  time a code point actually needs it (log: `用到才读字体 …`). Both chains sharing a path share one copy. Startup
+  only reads the body and monospace fonts.
+- Measured (`PIGUI_MEM=1` prints working set / private bytes per stage):
 
-| 阶段 | 改前 | 改后 |
+| Stage | Before | After |
 |---|---|---|
-| 启动 | 258MB / 211MB | **142MB / 95MB** |
-| 打开 177 条历史（粗体、代码中文、符号、emoji 都按需读到） | 268MB / 214MB | **~180MB / 130MB** |
+| Startup | 258MB / 211MB | **142MB / 95MB** |
+| Open 177 history items (bold, CJK-in-code, symbols, emoji all loaded on demand) | 268MB / 214MB | **~180MB / 130MB** |
 
-  还能再省的几个口子：只为补 3 个字却读 18MB 的可变字体（按补字数/文件大小筛掉）、
-  TTC 抽 face 时原件和抽出件同时在内存（约 40MB 峰值）、FreeType 每 face 的字形缓存上限。
+  Remaining savings: variable fonts read (18 MB) to cover 3 characters (filter by chars-per-MB), TTC face extraction
+  keeping original and extracted copy alive simultaneously (~40 MB peak), FreeType per-face glyph cache limits.
 
-## 字号缩放（AWTK 没有 point/DPI）
+## Font size scaling (AWTK has no point sizes or DPI)
 
-- **AWTK 的 `font_size` 只有像素**（nanovg 按 px 加载 TTF），没有 point/pt，也没有内建 DPI 缩放。
-- 现在的做法（`src/style_scale.c`）：**不换主题，遍历控件树挨个把字号按比例写回控件自己身上**。
-  - 原始字号记在**控件身上**（widget prop `pigui_fs0`/`pigui_lg0`，只记一次），不是记在样式名上：
-    同一个样式名会被不同控件用，而且刚开窗时样式还没解析、按样式名记会把原始值记成 0
-    （记成 0 就永远不会缩放 —— 当时侧栏列表和下面按钮的字号纹丝不动就是这个）。
-  - 写之前先 `widget_update_style(w)` 逼样式解析出状态（新建还没画过的控件 `style_get_int` 直接读回来是 0）。
-  - 覆盖值走可变样式（`widget_set_style_int` → `widget_ensure_style_mutable`，每控件一份副本，不碰共享样式、不碰缓存）。
-    可变样式是**按状态**存的：只写 `normal` 那一份的话，输入框一拿到焦点读的是 `focused` 那一份，
-    字号就又不跟着变了 —— 所以当前状态写一份、`normal` 写一份，并挂 `EVT_WIDGET_UPDATE_STYLE`
-    在状态变化时补一遍（`ss_on_style_update`）。
-  - `style_scale_apply_tree(win)` 扫整棵树；侧栏行、聊天行是动态建的，建完各自补一遍；
-    开窗后 150ms 再补扫一次（`scale_fixup_timer`，此时样式已解析，原始值才记得上）。
-  - 排查用：`PIGUI_SCALE_DEBUG=1` 会把整棵树的「当前字号 / 记下的原始字号 / 是否已可变」打出来。
-  - 对话框开窗时除了字号，几何尺寸（x/y/w/h）也按同比例放大：XML 里的相对写法（`w="-48"`、`h="-104"`、`x="m"`）
-    对尺寸是线性的，开窗时已按设计尺寸算成像素，整体乘比例 == 按缩放后的设计尺寸重算，结果一致。
-  - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
-- 比例不是写死的像素，而是 **屏幕 DPI × 用户倍数**：
-  - 进程开头调 `os_set_dpi_aware()`（`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，失败降级），
-    必须在 `tk_init` 之前 —— 否则 Windows 会把窗口拉伸虚掉，也拿不到真实 DPI。
-  - `scale_compute()`：`s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 2.5)`；
-    `os_window_dpi_scale()` 用 `GetDpiForWindow(hwnd)/96`（窗口所在屏的 DPI，不是系统 DPI）。
-  - `dpi_timer`（800ms）轮询窗口 DPI：**拖到另一块不同缩放的屏上 / 改系统缩放 → 自动重算比例 + 重绘 + 重新最大化**。
-  - 用户倍数持久化：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 默认 **1.0**。
-- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.0；用户倍数范围 0.6–2.0，最终比例封顶 2.5（再大窗口摆不下）。
-  `scale_apply()` 只记账（`s_scale_pending` + 150ms 时间戳），真正销毁重建聊天行的重活由 `pump_timer` 在
-  「手停下来 150ms 后」做一次 —— 连按快捷键不会每按一次就把几百行重排一遍。重排后按比例恢复阅读位置。
+- **AWTK's `font_size` is pixels only** (nanovg loads TTF by px); there is no pt and no built-in DPI scaling.
+- Current approach (`src/style_scale.c`): **do not swap themes; walk the widget tree and write scaled font sizes
+  back onto each widget**.
+  - The original size is remembered **on the widget** (widget props `pigui_fs0`/`pigui_lg0`, remembered once), not
+    keyed by style name: one style name is used by many widgets, and right after opening a window styles are not
+    parsed yet, so keying by style name stores 0 as the original (and 0 means “never scale” — that was exactly why
+    the sidebar list and the bottom buttons refused to scale).
+  - Call `widget_update_style(w)` first so the style actually resolves (a freshly created widget returns 0 from
+    `style_get_int`).
+  - Overrides go through mutable styles (`widget_set_style_int` → `widget_ensure_style_mutable`, one copy per
+    widget; shared styles and caches untouched). Mutable styles are stored **per state**: writing only `normal`
+    means a focused edit reads the `focused` copy and stops following the scale — so the current state and `normal`
+    are both written, and `EVT_WIDGET_UPDATE_STYLE` re-applies on state changes (`ss_on_style_update`).
+  - `style_scale_apply_tree(win)` scans the whole tree; sidebar/chat rows are created dynamically and get their own
+    pass; another pass runs 150 ms after the window opens (`scale_fixup_timer`, when styles are parsed and the
+    originals can be remembered).
+  - Diagnosis: `PIGUI_SCALE_DEBUG=1` prints every widget's current size / remembered original / whether mutable.
+  - Dialogs also scale their geometry (x/y/w/h), not just fonts: the relative XML notations (`w="-48"`,
+    `h="-104"`, `x="m"`) are linear in the size, already resolved to pixels at design size, so multiplying the whole
+    thing equals recomputing at the scaled design size.
+  - Metrics in code (sidebar row height, composer height, button sizes, chat `PAD/GAP/INNER_PAD`) scale by the same
+    factor (macro `SC(v)`).
+- The factor is **screen DPI × user zoom**, not hardcoded pixels:
+  - `os_set_dpi_aware()` at process start (`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`, with fallbacks),
+    **before** `tk_init` — otherwise Windows stretches the window (blurry) and the real DPI is unavailable.
+  - `scale_compute()`: `s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 2.5)`;
+    `os_window_dpi_scale()` uses `GetDpiForWindow(hwnd)/96` (the DPI of the monitor the window is on).
+  - `dpi_timer` (800 ms) polls the window DPI: **drag to a monitor with a different scale / change system scaling →
+    factor recomputed, redrawn, re-maximized**.
+  - User zoom persistence: `PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → default **1.0**.
+- Shortcuts: `Ctrl+=` zoom in, `Ctrl+-` zoom out, `Ctrl+0` reset to 1.0; user zoom range 0.6–2.0, final factor capped
+  at 2.5 (bigger does not fit). `scale_apply()` only records (`s_scale_pending` + 150 ms timestamp); the expensive
+  destroy/rebuild of chat rows happens in `pump_timer` once “the user stopped for 150 ms” — hammering the shortcut
+  does not relayout hundreds of rows per keypress. The reading position is restored proportionally.
 
-## 会话与进程：用户正在跑的那一轮不能被打断
+## Interface language (i18n): the English string *is* the key
 
-规则（用户要的）：**只有“停止”按钮会中断**。点别的会话、在跑的时候再提交，都不能打断当前这轮。
+- **key = the English text**: code says `TR("Open")`, `res/assets/default/raw/ui/*.xml` says `text="Open"`, other
+  languages look it up in `res/i18n/<code>.txt` (`Open=打开`). A missing entry falls back to the English key — no
+  blanks, no mojibake, so adding a string never breaks the other languages first.
+- **Maintained in one place**: the `KEYS` table in `tools/gen_i18n.py` (per row: English key, zh, ja, ko, de, fr,
+  es, ru).
+  - `python tools/gen_i18n.py` writes the 7 `res/i18n/*.txt` files (no `en.txt`: the key already is English).
+  - `python tools/gen_i18n.py --check` verifies every key used in code + XML exists (a missing one silently shows
+    English), reports table entries no longer used by the UI, and compares `%d/%s/%.0f` format specifiers per row
+    (a mismatch would crash).
+  - `--apply` was the one-off migration that turned the original Chinese literals into English keys; not needed now.
+- **The whole left rail is icons, no words**: `s_rail_icons` in `src/app.c` (📂 🔄 🌐 ℹ️), mirrored in `main.xml`.
+  Icons are not in the translation table and are never re-translated, so if you switch to a language you cannot
+  read, all four entry points are still recognisable. Picker entries use each language's own name plus its code
+  (`简体中文 (zh)`, `Deutsch (de)` …) and the title shows the current code (`Oberflächensprache (de)`).
+- **Runtime**: `src/i18n.c` loads one text file at startup (one entry per line, `#` comments, `\n` = newline),
+  sorts by key and `bsearch`es. `i18n_apply_tree()` walks a freshly created window/dialog and replaces `text` and
+  `tips` (placeholders) from English to the current language; after a language change `i18n_refresh_ui()` re-sets
+  the fixed main-window strings by name, re-applies the rail icons, then runs
+  `update_header/update_side_foot/refresh_sidebar_now/...`. **Already rendered conversation content is not
+  re-translated** (that is user/model text, not UI chrome).
+- **Language selection order**: `PIGUI_LANG=<code>` > `%LOCALAPPDATA%\piGui\lang.txt` > Windows UI language
+  (`GetUserDefaultUILanguage`). If the file does not exist nothing changes (log: `缺语言文件`).
+- **Layout follows the language**: the rail is icon-only so `RAIL_W = 56` for every language (it used to widen to 92
+  via `i18n_wide_words()` for Latin/Cyrillic words; with icons that is no longer needed, the helper is kept for
+  other uses). What *is* language-sensitive is the **sidebar time column**: `"3 天前"` is short but
+  `"2026-11-20"`, `"vor 3 Tagen"`, `"5 мин назад"` are long, so the column is `SC(112)` (follows the font size) and
+  **gives `SC(14)` to the right-hand scroll bar** — otherwise the last letters of the timestamp sit on top of
+  `scroll_bar_d` and look like they overflow the panel.
+- **Singular/plural timestamps are two keys**: `"%lld day ago"` / `"%lld days ago"` (chosen by value in
+  `format_relative_time`). With one key you get German ungrammaticality like `vor 1 Tagen`; zh/ja/ko are identical
+  for both, and Russian uses a number-neutral abbreviation (`%lld дн. назад`). The minute/hour buckets use
+  abbreviations (`min`, `h`), which have no grammar problem.
+- **Why not AWTK's built-in `locale_info`**: it requires someone to install the global `locale_info()` (this AWTK
+  does not, so `tr` returns the input verbatim) and its `strings.xml` is a tree where one edit means rebuilding resources.
+- **Trap: keys containing `=` or starting with spaces**. The table is `key=translation`, one per line: `=` inside a
+  key is written as `\=` when generating (`find_sep()` in `src/i18n.c` only accepts unescaped `=` — e.g.
+  “Ctrl+= …”, “… set PIGUI_SOFT=1.”), and leading spaces in keys **must not be trimmed** (“  Enter sends …” keeps its
+  indentation as part of the text), so the loader only strips a trailing `\r`.
+  `python tools/gen_i18n.py --check` re-parses the generated tables with exactly the C rules and reports keys that do
+  not survive (“读不回来”) — that is how four shortcut lines silently fell back to English inside a Chinese About
+  dialog.
+- **Adding a language**: add a row to `s_langs` in `src/i18n.c` (code, native name, English name) + a column in
+  `gen_i18n.py` + a `LANG_XXX` branch in `i18n_system_lang()` → run `gen_i18n.py`.
 
-pi 的 RPC 是“一个进程 = 一个会话”：`switch_session` 内部 `teardownCurrent()` → `session.abort()`，
-所以在跑的时候发 `switch_session` **就是打断**。于是 `src/app.c` 改成
-**一个会话一个 pi 进程**（`static worker_t s_wk[WORKER_MAX]`，4 个位置）：
+## Sessions and processes: a turn the user is running must not be interrupted
 
-- `open_session()` 三条路：
-  - 目标会话**已经有进程**（在跑或空闲）→ `worker_promote()` 接回它：转录按它的历史重建，
-    还在跑就继续看实时输出（不重开、不打断）。
-  - 前台进程**空闲**且同项目 → 复用它的进程发 `switch_session`（没东西在跑，打断不了什么）。
-  - 前台进程**正在跑** → `worker_demote()` 转后台继续跑，另起进程 `pi --mode rpc --session "<会话文件>"`
-    绑目标会话（跨项目也一样：`--session` 带 cwd 起新进程，不去碰原来那个）。
-- 在跑的时候再提交 → 发 **`follow_up`**（不是 `prompt`），pi 在本轮结束后自动开始这一轮；
-  界面上加一条“已排队：当前这轮结束后自动开始”。不用 `streamingBehavior:"steer"`（那是改道/打断）。
-- 后台进程也要读管道（`pump_bg_processes()`，每泵 60ms），不然它的 stdout 堆在管道里、事件全卡住；
-  后台记录只更新它自己的 `streaming` 和侧栏标记，**绝不碰前台转录**（`on_record_bg()`）。
-- 后台会话的扩展弹窗（confirm/input/select…）标题前缀“（后台会话 xxx）”，
-  应答必须回到**提问的那个进程**（`s_ui_pi`），否则那一轮会一直等下去。
-- 侧栏：正在后台跑的会话行显示“（运行中）”，脚注显示“后台 N 个会话在跑”；
-  跑完弹一条 toast「后台会话跑完了：标题」（`agent_settled` 只在 streaming→空闲的跳变上弹一次）。
-- 4 个位置都在跑：`worker_slot()` 先回收**空闲**的后台进程（正在跑的一个都不关），回收不到就报“先停一个”。
-- **降后台之前必须 `worker_fg_sync()`**：否则它身上的会话文件还是空的，之后再点这个会话认不出是这个
-  进程，会再起第二个进程绑**同一份会话文件**（两个 pi 写同一个会话，实测发生过）。
-- 新建的会话文件落盘比 `get_state` 晚，泵里的 `catalog_ensure_session()`（自己限流 1s/3s）会补扫，
-  有行之后才点得回去；第一条消息落盘后要再补扫一次才有标题。
-- 路径比较一律用 `sessions_path_same()`：pi 报的是正斜杠，磁盘扫描出来带反斜杠，命令行传进来的又是另一种，
-  `tk_str_eq` 会把同一个项目拆成两组（侧栏出现两个同名项目，其中一组永远“（无会话）”）。
-- 每个项目的会话列表按 **mtime 倒序**留最近 40 条。以前是边扫边截（文件名以时间开头 = 目录顺序就是时间正序），
-  结果留下的是**最旧的 40 条**，刚建出来的会话在侧栏里看不到。
-- 一个后台会话 = 一个独立 `pi` 进程（Node），它自己的内存另算；本程序这边只多几条管道和状态。
-- 开发钩子：`PIGUI_SEND2="..." PIGUI_SEND2_MS=毫秒`（跑的时候提交第二条，验证排队）、
-  `PIGUI_CLICK_TEXT=子串 PIGUI_CLICK2_MS=毫秒`（按标题点侧栏行，验证“点回正在跑的会话 = 接回它自己的进程”）、
-  `PIGUI_CLICK_MANY=3,5,7`（每 4 秒点一行，压进程池）、`PIGUI_ROWS=1`（打侧栏行编号 / 会话数 / 运行中标记）。
+The rule (asked for by the user): **only the Stop button interrupts**. Clicking another session, or submitting while
+a turn runs, must not break the current turn.
 
-## 打开历史会话
+pi's RPC is “one process = one session”: `switch_session` internally does `teardownCurrent()` → `session.abort()`,
+so sending `switch_session` while something runs **is an interruption**. Therefore `src/app.c` keeps
+**one pi process per session** (`static worker_t s_wk[WORKER_MAX]`, 4 slots):
 
-- 侧栏点会话行 → `open_session()`：先看有没有现成进程（见上一节），没有才起进程 / 换 cwd。
-- **关键：切换会话后必须 `get_messages` 重新拉历史**（否则界面看起来“点了没反应”）；
-  启动 pi 后也会拉一次 `get_messages`，恢复上次会话的内容。
-- `chat_rebuild()` 之后会滚到最新一条，避免残留的旧 `yoffset` 把列表顶进空白区域。
-- **历史消息分页**：`get_messages` 的全部消息会留在 `a.msgs_json`，先只渲染最近 **120** 条（`MAX_LOAD_ITEMS`）；
-  顶部有一条“上面还有 N 条更早的消息”提示，**向上滚到头会自动加载下一页**（`load_earlier()`），
-  加载后按新增高度补偿 `yoffset`，阅读位置不跳。
-- 侧栏会把**当前会话行自动滚进可视区**（`refresh_sidebar_now()` 里比较 `yoffset`），长列表里不会看不到高亮项。
-- 开发钩子：`PIGUI_CLICK=1` 会在 2.5s 后自动打开侧栏第 N 个会话（验证这条链路）；
-  `PIGUI_TOP=1` 会在 5s 后把聊天区滚到顶（验证自动加载更早消息）。
+- `open_session()` has three paths:
+  - the target session **already has a process** (running or idle) → `worker_promote()` re-adopts it: the transcript
+    is rebuilt from its history, and if it is still running you keep watching live output (no restart, no interrupt).
+  - the foreground process is **idle** and in the same project → reuse it and send `switch_session` (nothing is running,
+    nothing can be broken).
+  - the foreground process is **running** → `worker_demote()` moves it to the background where it keeps running, and a
+    new process is started as `pi --mode rpc --session "<session file>"` bound to the target session (same across
+    projects: `--session` plus cwd starts a new process instead of touching the old one).
+- Submitting while a turn runs sends a **`follow_up`** (not `prompt`); pi automatically starts that turn after the
+  current one. The UI shows “queued: starts automatically when this turn ends”. `streamingBehavior:"steer"` is not used
+  (that is redirect/interrupt).
+- Background processes must also be pumped (`pump_bg_processes()`, 60 ms per pump), otherwise their stdout fills the
+  pipe and all events stall; background records only update their own `streaming` state and sidebar marker and
+  **never touch the foreground transcript** (`on_record_bg()`).
+- Extension dialogs from a background session are prefixed “(background session xxx)” and the answer must go back to
+  **the process that asked** (`s_ui_pi`), otherwise that turn waits forever.
+- The “+” on a sidebar project row → `new_chat_in_folder()`, three paths (again never interrupting a running turn):
+  current project and process alive → send `new_session` on it; this folder already has a live (background) process →
+  `worker_promote()` it and then `new_session`; otherwise `start_process(dir)` (no `--session`; pi creates the session
+  file, foreground is as before). The collapse marker is now ▸/▾ and “+” only means “new session”.
+  **Child buttons inside a row must return `RET_STOP`**: otherwise `list_item` re-fires its own EVT_CLICK and the
+  project gets collapsed as a side effect (`widget_on_pointer_up_impl` only skips after_children when the child
+  returned RET_STOP).
+- Sidebar: sessions running in the background show “(running)”, the footer shows “N background sessions running”;
+  when one settles a toast appears (“background session finished: title”) — `agent_settled` fires only on the
+  streaming→idle transition.
+- All 4 slots busy: `worker_slot()` first reclaims an **idle** background process (never one that is running); if none
+  can be reclaimed it reports “stop one first”.
+- **`worker_fg_sync()` before demoting to background**: otherwise its session file is still empty, and clicking that
+  session later does not recognise this process, so a second process is started bound to the **same session file**
+  (two pi writing one session — this actually happened).
+- Newly created session files land on disk later than `get_state`; `catalog_ensure_session()` in the pump
+  (self-throttled 1 s/3 s) rescans, so the row becomes clickable once it has content; after the first message lands it
+  rescans again so the title appears.
+- Path comparisons always go through `sessions_path_same()`: pi reports forward slashes, the disk scan yields
+  backslashes, the command line yet another form — `tk_str_eq` splits one project into two groups (two identically
+  named projects in the sidebar, one of them forever “(no sessions)”).
+- Each project's session list keeps the latest 40 items sorted by **mtime descending**. Previously it truncated while
+  scanning (file names start with the timestamp, so directory order = oldest first), which kept the **oldest 40** and
+  brand-new sessions never appeared in the sidebar.
+- One background session = one separate `pi` process (Node), with its own memory; on our side it is a few extra pipes
+  and state records.
+- Dev hooks: `PIGUI_SEND2="..." PIGUI_SEND2_MS=ms` (submit a second prompt while one runs, to test queueing),
+  `PIGUI_CLICK_TEXT=substr PIGUI_CLICK2_MS=ms` (click a sidebar row by title, to verify “clicking back into a running
+  session re-adopts its own process”), `PIGUI_CLICK_PLUS=0,1,0` (click the “+” of a project row after
+  `PIGUI_CLICK_PLUS_MS` (default 2.5 s) to verify “new session inside this folder” without collapsing; it dispatches
+  POINTER_DOWN/UP from the window so the real hit test runs, unlike `PIGUI_CLICK`'s direct `widget_dispatch`),
+  `PIGUI_CLICK_MANY=3,5,7` (click rows every 4 s to stress the process pool), `PIGUI_ROWS=1` (log sidebar row index /
+  session counts / running markers **and each row's rendered time text**), `PIGUI_POS=1` (log the whole widget tree's
+  name/type/**centre coordinates**, which `tools/typeit.exe --clickwin` clicks directly),
+  `PIGUI_PICK=1` (press the 📂 button every few seconds, specifically to look at the native folder dialog; a native
+  modal blocks the main loop, so it can only be closed from outside).
 
-## 排版踩过的坑（都是真崩过 / 真错位过的）
+## Opening historical sessions
 
-- **点历史记录窗口就没了**（内存从 270MB 涨到几个 G 再崩）：AWTK `line_parser_next_impl`
-  在「可用宽度比本行第一个字符还窄」时一次都不前进，`line_size` 恒为 0，
-  外层 `line_parser_init` 的 `while (index < size)` 死循环，每轮还往行号数组 `realloc` 追加一个元素。
-  行内排版把笔迹推到接近右边缘时正好踩到（剩余宽度只剩 1~2px）。
-  上游修：解析器保证每行至少前进一个字符（AWTK `a217577`）；
-  本地也兜底：`md_line_flush` 里分段可用宽度不够时按整段实测宽度给足。
-- **字模映射对不齐**（例：`glyph=9 str=9 sum(str_count)=11 nr=6`）：回退链拼接各成员 `init_glyphs`
-  的结果时 `Σ glyph.str_count` 和 `glyphs->str_length` 会不一致（HarfBuzz 整形、代理对、彩色 emoji 都会改）。现在先把 `len` 按 `glyphs_init` 自己的算法截到第一个 `\0`，再把 `str_count` / `v2l_maps` / `l2v_maps` 归一化；`PIGUI_GLYPH_CHECK=1` 会按行解析器的走法自检（缺字 / 越界会打日志）。
-- **每个中文字之间白空一格**：label 的自适应宽度 = 文本宽 + 左右 margin（默认各 2）+ 1，
-  拿它当“这段文字占多宽”就多 5px；中文一个字一个分段就看着一字一散。
-  分段 advance 用 `w - margin_left - margin_right - 1`，放置时再补偿左边距（表格列宽同理）。
-- **一行中文要几百个 label**（慢）：相邻且同一样式的分段现在合并成一个 label。
-- 表格单元格**不做行内样式**：列对齐靠实测像素宽，换样式会让对齐估计不稳。
+- Clicking a sidebar row → `open_session()`: first look for an existing process (previous section), only then start a
+  process / change cwd.
+- **Important: after switching sessions you must re-fetch history with `get_messages`** (otherwise the UI looks like
+  the click did nothing); after starting pi, `get_messages` is also called once to restore the previous session.
+- After `chat_rebuild()` we scroll to the newest item so a stale `yoffset` does not push the list into blank space.
+- **History pagination**: all messages from `get_messages` stay in `a.msgs_json`, but only the latest **120**
+  (`MAX_LOAD_ITEMS`) are rendered; a “N earlier messages above” hint sits at the top and **scrolling up to the top
+  loads the next page** (`load_earlier()`), compensating `yoffset` by the added height so the reading position does not
+  jump.
+- The sidebar **auto-scrolls the current session row into view** (comparing `yoffset` in `refresh_sidebar_now()`), so
+  the highlighted row is never off-screen in long lists.
+- Dev hooks: `PIGUI_CLICK=1` opens sidebar row N after 2.5 s (tests this chain); `PIGUI_TOP=1` scrolls the chat to the
+  top after 5 s (tests auto-loading earlier pages).
 
-## 缺字形 / 乱码怎么处理
+## Layout traps (each of these really crashed or really misaligned)
 
-AWTK 一个 `font_t` 只用一张 face，缺字形直接画成空白（现象就是“有些字不见了”）。
-`src/fonts.c` 的做法：
+- **Clicking a history entry made the window disappear** (memory went from 270 MB to several GB, then crashed):
+  AWTK's `line_parser_next_impl` advances zero characters when “the available width is narrower than the first
+  character of the line”, `line_size` stays 0, and the outer `line_parser_init` loop `while (index < size)` spins
+  forever, `realloc`-appending an element to the line array every iteration. Inline layout pushing the pen near the
+  right edge hits exactly that (1–2 px left). Upstream fix: the parser guarantees at least one character per line
+  (AWTK `a217577`); local belt: `md_line_flush` gives a segment its measured full width when the split width is too
+  small.
+- **Glyph mapping misaligned** (e.g. `glyph=9 str=9 sum(str_count)=11 nr=6`): when stitching chain members'
+  `init_glyphs` results, `Σ glyph.str_count` and `glyphs->str_length` disagree (HarfBuzz shaping, surrogate pairs and
+  colour emoji all change them). Now `len` is first truncated to the first `\0` using `glyphs_init`'s own algorithm,
+  then `str_count` / `v2l_maps` / `l2v_maps` are normalised; `PIGUI_GLYPH_CHECK=1` self-checks by walking the line
+  parser (missing/out-of-range glyphs are logged).
+- **A blank gap between every CJK character**: a label's auto width = text width + left and right margin (default 2
+  each) + 1, so using it as “how wide this text is” adds 5 px; with CJK one character per run it looks like spacing
+  after every character. Run advances now use `w - margin_left - margin_right - 1`, with the left margin compensated
+  at placement time (same for table column widths).
+- **Hundreds of labels for one CJK line** (slow): adjacent runs with the same style are merged into one label.
+- **Table cells get no inline styling**: column alignment relies on measured pixel widths, and restyling makes the
+  alignment estimate unstable.
 
-1. **自己解析字体**（只读文件）：`cmap` format 0/2/4/6/12 判断“这个字体有没有这个码点”，
-   `hhea/hmtx + cmap` 取 advance 判断“是不是等宽”。
-   注意 **`post.isFixedPitch` 不可靠**：宋体/黑体/MS Gothic 全是 0，只能用度量推
-   （中日韩同宽 + 拉丁 `i`/`W` 同宽 → 等宽）。
-2. **逐字回退**（见上一节）：一个 label 里混排中日韩/符号/emoji 都能各用各的 face，
-   不需要再按整块切换样式。
-3. **兜底剔除**：`fonts_sanitize()` 把**整条链都画不出来**的码点（以及非法 UTF-8）从**显示文本**
-   里去掉（发给 pi 的原文不变），debug 日志会带上上下文：
-   `隐藏了 N 个字符（非法 UTF8=24 首个缺字=U+05BF 位置=3）上下文=[...]`。
-   历史会话里那串 `非法 UTF8=N` 是早期 argv 乱码写进会话文件留下的脏数据，不是新 bug。
+## Missing glyphs / mojibake
 
-排查工具：
+One AWTK `font_t` uses one face, and missing glyphs are drawn as nothing (symptom: “some characters disappear”).
+`src/fonts.c` does:
+
+1. **Parse fonts itself** (read-only): `cmap` format 0/2/4/6/12 answers “does this font have this code point”,
+   `hhea/hmtx + cmap` gives advances to answer “is it monospace”. Note **`post.isFixedPitch` is unreliable**:
+   SimSun/SimHei/MS Gothic all report 0, so monospace is inferred from metrics (CJK uniform width + Latin `i` and `W`
+   equally wide → monospace).
+2. **Per-glyph fallback** (previous section): one label mixing CJK/symbols/emoji uses one face each, no per-block style
+   switching needed.
+3. **Last-resort removal**: `fonts_sanitize()` strips code points that **the entire chain cannot draw** (and invalid
+   UTF-8) from the **display text** (the text sent to pi is unchanged); debug logs include context:
+   `隐藏了 N 个字符（非法 UTF8=24 首个缺字=U+05BF 位置=3）上下文=[...]`. The `非法 UTF8=N` seen in old sessions is
+   dirty data written by early argv mojibake, not a new bug.
+
+Diagnostic tool:
 
 ```bash
-PIGUI_PROBE="乱码文本" ./pigui.exe D:/Work/piGui_scratch   # 逐码点打印覆盖情况
+PIGUI_PROBE="garbled text" ./pigui.exe D:/Work/piGui_scratch   # per-code-point coverage
 # U+4E2D '中' ui=1 mono=0 sym=-1 monoCJK=1
 # U+2713 '✓' ui=0 mono=0 sym=-1 monoCJK=0
 ```
 
-候选字体清单：`src/fonts.c` 的 `s_ui_candidates[] / s_mono_candidates[] / s_monocjk_candidates[] /
-s_sym_candidates[] / s_more_candidates[] / s_emoji_candidates[]`。
+Candidate font lists: `s_ui_candidates[] / s_mono_candidates[] / s_monocjk_candidates[] / s_sym_candidates[] /
+s_more_candidates[] / s_emoji_candidates[]` in `src/fonts.c`.
 
-## emoji 现在到什么程度
+## Where emoji stand today
 
-- **能显示了**（黑白轮廓）：链里有 `piEmoji`（本机是 `C:/Windows/Fonts/seguiemj.ttf`），
-  FreeType 光栅 + HarfBuzz 整形，代理对正确合成一个码点：
-  `U+D83D 21x21 adv=26 有位图`（截图里用户消息里的 `😀👍🔥` 就是它）。
-- **还不是彩色**：AWTK 新不新版都没有彩色字形支持 —— `src/` 里没有 `emoji`/`COLR`/`CPAL`/`CBDT`/
-  `FT_LOAD_COLOR` 相关代码，自带的 `3rd/freetype_single_header` 仍是 **FreeType 2.4.11（2013）**，
-  `FT_LOAD_COLOR`(2.5+) / `FT_Get_Color_Glyph_Palette`(2.10+) 都没有；
-  HarfBuzz 只管 shaping，不管颜色。
-  （`glyph_format_t` 里有 `GLYPH_FMT_RGBA`，`vgcanvas_cairo.c` / `vgcanvas_nanovg_soft_text.inc` 也有
-  `case GLYPH_FMT_RGBA:` 分支，但**没有任何 loader 产出 RGBA 字模**，而且我们用的 NANOVG_PLUS/GL3
-  路径把 `g->data` 当 alpha 面具传给 `nvgp_glyph`，不看 format。）
-- 要做彩色的两条路（都还要动 AWTK，补丁开在子模块里）：
-  A. 在 piGui 里自己解 `COLR`(v0)+`CPAL`（`seguiemj.ttf` 就是这套），把每层轮廓用自带的 stb_truetype
-     光栅成 alpha、按调色盘合成 RGBA 字模，再给 `vgcanvas_nanovg_plus_fill_text_by_glyphs` 加
-     `GLYPH_FMT_RGBA` 分支（用 `nvgp_create_image_rgba` + `nvgp_image_pattern` 贴上去）。
-  B. 把自带 FreeType 换成现代版（amalgamation 2.13），用 `FT_LOAD_COLOR` + palette API（顺便拿到更好的
-     hinting，但重编成本高）。
+- **They render** (monochrome outlines): the chain includes `piEmoji` (`C:/Windows/Fonts/seguiemj.ttf` here), rasterised
+  by FreeType and shaped by HarfBuzz, surrogate pairs correctly producing one code point:
+  `U+D83D 21x21 adv=26 有位图` (the `😀👍🔥` in user messages in screenshots).
+- **Colour is done** — see “Fonts / colour emoji” above: Twemoji COLRv0+CPAL composited into RGBA glyphs, on both the
+  GPU and software paths. What is still not supported: COLRv1 (system `seguiemj.ttf` on Win11 26300 uses an early draft
+  no public parser can read, and FreeType has no final COLRv1 paint API).
 
-## Markdown 渲染（md4c）
+## Markdown rendering (md4c)
 
-AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签，不是块级解析）。
-现在用 **md4c**（子模块 `third_party/md4c`，MIT，CommonMark + GFM，零依赖，只编一个 `md4c.c`）。
-事件流正好映射成“一个块一个 label”（`src/chat.c` 的 `chat_render_markdown()`）：
+AWTK has no markdown parser (`rich_text` is inline rich text, not block-level parsing). We use **md4c** (submodule
+`third_party/md4c`, MIT, CommonMark + GFM, zero dependencies, one translation unit `md4c.c`). The event stream maps
+nicely onto “one block, one label” (`chat_render_markdown()` in `src/chat.c`):
 
-| 语法 | 渲染 |
+| Syntax | Rendering |
 | --- | --- |
-| 段落 | `t_md`，段内软换行**保留**（会话里换行有意义，不做 CommonMark 的软换行合并） |
-| 标题 H1-H6 | `t_head`（H1-H3 更大），按 `level` 分级 |
-| 无序/有序列表 | `• ` / `1. ` 前缀，按嵌套深度缩进（每级 14px×缩放） |
-| 任务列表 `- [x]` | `☑ ` / `☐ `（彩色 emoji 字体接手绘框） |
-| 引用 | `t_dim`（暗一档）+ 左缩进 |
-| 表格 | 等宽字体 + 底色块；整张表画网格（上/下行 + 每行分隔 + `│` 分列），列宽按**实测像素宽**对齐（见下） |
-| 围栏代码块 / HTML 块 | `t_code` + `code_well` 底色块 |
-| 分割线 | 一行 `─`（`t_dim`） |
-| 行内 `**粗体**` `` `代码` `` `~~删除~~` `[文字](url)` | **真样式**：一行按样式切成多个 label（`t_md_bold` / `t_md_code` / `t_md_link` / `t_md_em` / `t_md_strike`，引用里对应 `t_dim_*`），自己按实测像素宽排到同一行 |
+| Paragraph | `t_md`; soft line breaks inside a paragraph are **kept** (line breaks are meaningful in chat; no CommonMark soft-break joining) |
+| Headings H1–H6 | `t_head` (H1–H3 larger), by `level` |
+| Bullet/ordered lists | `• ` / `1. ` prefixes, indented per nesting depth (14 px per level × scale) |
+| Task list `- [x]` | `☑ ` / `☐ ` (colour emoji font draws the boxes) |
+| Blockquote | `t_dim` (one step darker) + left indent |
+| Table | monospace + background block; grid drawn for the whole table (top/bottom rules + per-row separator + `│` columns), column widths aligned by **measured pixel width** (below) |
+| Fenced code / HTML blocks | `t_code` + `code_well` background block |
+| Horizontal rule | one line of `─` (`t_dim`) |
+| Inline `**bold**` `` `code` `` `~~strike~~` `[text](url)` | **real styling**: a line is split into several labels by style (`t_md_bold` / `t_md_code` / `t_md_link` / `t_md_em` / `t_md_strike`, with `t_dim_*` variants inside quotes), laid out by measured pixel width |
 
-细节：
+Details:
 
-- **表格列宽按实测像素宽算**：单元格里 CJK 常常来自另一张 face，它的 advance 不是等宽拉丁的严格 2 倍，
-  按“字符格”估会整列错位。现在用同一个样式 + 同一条回退链把每个单元格 `label_resize_to_content` 量一遍，
-  再按像素差补空格；总宽超出可用宽度就退回“不补齐、只加 `│` 分隔”，让它自然换行。
-- 只有 `settled`（消息结束）的助手消息走 markdown；**流式过程中用整段纯文本**，省得每个 chunk 重解析重排版。
-- 表格单元格上限 12 列 × 16 行；超了就不补齐（避免为超大表格做虚拟滚动）。
-  单元格里只去标记（`**粗体**` 显示成“粗体”）：整列对齐靠补齐空格，套样式会让实测宽度对不上。
-- **行内样式怎么排**：AWTK 一个 label 只能一个样式，`rich_text` 又不能在排版前问出高度（它只在 paint 时算），
-  所以自己做了个小排版器（`md_emit_inline()`）：md4c 的 span 进出记录当前样式 → 文本切成 `md_run_t` 段
-  → 按“中日韩/全角/emoji 一字一断、拉丁一个词一断”分单元并用隐藏 label 量宽 → 超宽就换行（行尾空格丢掉）
-  → 每段一个 label 按 x 偏移贴上去，行高取该行最高的一段。没有 span 的段落仍走原来的单 label 路径。
-- **真粗体**：`src/fonts.c` 里再挂一条 `default_bold` / `mono_bold` 回退链（成员 = 真 Bold face + 原链全部成员），
-  机器上有 `msyhbd.ttc` / `consolab.ttf` 就用；一张 Bold face 都找不到时链内容和普通链一样，只是标题不再“加粗”，不会缺字。
-- 代码块里的行首缩进保留（`code_text_keep_indent`），markdown 的缩进列表不会吃掉代码缩进。
+- **Table column widths from measured pixels**: CJK in cells often comes from another face whose advance is not
+  exactly 2× a monospace Latin character, so estimating by “character cells” misaligns whole columns. Each cell is
+  measured with `label_resize_to_content` using the same style and the same fallback chain, then padded by pixel
+  difference; if the total exceeds the available width it falls back to “no padding, only `│` separators” and lets it
+  wrap naturally.
+- Only **settled** assistant messages are rendered as markdown; **during streaming the whole block stays plain text**,
+  to avoid re-parsing and re-laying-out on every chunk.
+- Table cell budget: 12 columns × 16 rows; beyond that no padding (no virtual scrolling for giant tables). Inside cells
+  only the markup is removed (`**bold**` shows as “bold”): column alignment relies on padding, and styling would break
+  the measured widths.
+- **How inline styling is laid out**: one AWTK label = one style, and `rich_text` cannot report its height before
+  painting, so there is a small layouter (`md_emit_inline()`): md4c span enter/exit tracks the current style → text is
+  split into `md_run_t` runs → segmented into units (“CJK/fullwidth/emoji = one char per unit, Latin = one word per
+  unit”) and measured with hidden labels → wrap when too wide (trailing spaces dropped) → each run placed as a label at
+  an x offset, line height = tallest run. Paragraphs without spans still use the single-label path.
+- **Real bold**: `src/fonts.c` adds `default_bold` / `mono_bold` fallback chains (members = real Bold faces + all members
+  of the normal chain), used when the machine has `msyhbd.ttc` / `consolab.ttf`; if no Bold face exists the bold chain
+  equals the normal chain and headings simply are not bold — no missing glyphs.
+- Leading indentation inside code blocks is preserved (`code_text_keep_indent`); markdown indented lists do not eat code
+  indentation.
 
-## 输入框附件（图片 / 文件）：只把路径交给 pi
+## Composer attachments (images / files): only paths go to pi
 
-- **一律只传路径**：附件（图片也一样）只把绝对路径追加到消息文本里
-  （`附件（请用工具读这些文件）：\n- <路径>`），pi 自己用 `read` 工具去读 —— pi 的 `read` 本身认图片
-  （jpg/png/gif/webp/bmp，读出来当附件）。以前图片要客户端读文件 + base64 塞 `prompt.images`：
-  几 MB 进内存、卡在 5MB 上限，而且除图片以外的文件根本发不出去。
-- 三个入口（都在 `src/clip.c` + `src/app.c`）：
-  - **附件** 按钮 → 系统文件框，可多选（`GetOpenFileNameW`，`clip_pick`）。AWTK 自带的
-    `file_chooser` 在 MinGW 下不可靠，别用。
-  - **拖文件进窗口**（SDL 的 `EVT_DROP_FILE`）。
-  - **Ctrl+V 粘贴**（在 `on_input_key` 里拦，只拦“剪贴板里有附件”的情况）：
-    - 资源管理器里复制的文件（`CF_HDROP`）→ 直接取原路径；
-    - 只在内存里的图片（截图：`CF_DIBV5` / `CF_DIB` / `CF_BITMAP`）→ 自己把 DIB 解码成 RGBA8888
-      存成临时 PNG，把生成的路径当附件；
-    - 普通文字 → 不拦，交给输入框自己粘贴（别把 Ctrl+V 抢过来）。
-- 临时图片：目录 `%TEMP%\piGui`（`PIGUI_PASTE_DIR` 可换），文件名 `paste-YYYYMMDD-HHMMSS-NN.png`；
-  启动时 `clip_clean_temp(7)` 清掉 7 天前的 `paste-*`。
-- DIB 解码支持 1/4/8/16/24/32 bpp 与 `BI_BITFIELDS`；GDI 的 32 位位图 alpha 全是 0（不是真透明），
-  整张全 0 就强制当不透明，否则截图存出来一片空白。`CF_BITMAP`（HBITMAP）先 `GetDIBits` 转 DIB。
-- 限制：最多 8 个；同一个文件不重复加；发送后自动清空。图片不再判大小（不读文件内容）。
-- 开发钩子：`PIGUI_PASTE=1`（3 秒后模拟一次粘贴附件）、`PIGUI_ATTACH=<路径>`、
-  `PIGUI_KEY="ctrl+v,enter"`（往窗口发合成按键，见“测试辅助”）。
-  `tools/setclip.exe img [秒] | files <秒> <文件...> | text <秒> <文本>` 往剪贴板放东西。
+- **Always paths only**: an attachment (including an image) is appended to the message text as an absolute path
+  (`附件（请用工具读这些文件）：\n- <path>`) and pi reads it with its own `read` tool — pi's `read` handles images
+  (jpg/png/gif/webp/bmp) and returns them as attachments. Previously the client read image files and base64-embedded
+  them in `prompt.images`: several MB in memory, capped at 5 MB, and non-image files could not be sent at all.
+- Three entry points (`src/clip.c` + `src/app.c`):
+  - The **Attach** button → native file dialog, multi-select (`GetOpenFileNameW`, `clip_pick`). AWTK's own
+    `file_chooser` is unreliable under MinGW — do not use it.
+  - **Drag files onto the window** (SDL `EVT_DROP_FILE`).
+  - **Ctrl+V paste** (intercepted in `on_input_key`, only when the clipboard actually carries an attachment):
+    - files copied in Explorer (`CF_HDROP`) → use the real paths;
+    - in-memory images (screenshots: `CF_DIBV5` / `CF_DIB` / `CF_BITMAP`) → decode the DIB to RGBA8888 and save a temp
+      PNG, attach the generated path;
+    - plain text → not intercepted, the input field pastes it normally (Ctrl+V is not stolen).
+- Temp images: directory `%TEMP%\piGui` (`PIGUI_PASTE_DIR` overrides), file name
+  `paste-YYYYMMDD-HHMMSS-NN.png`; at startup `clip_clean_temp(7)` deletes `paste-*` older than 7 days.
+- DIB decoding supports 1/4/8/16/24/32 bpp and `BI_BITFIELDS`; GDI 32-bit bitmaps have all-zero alpha (not truly
+  transparent) — if every alpha byte is 0 it is forced opaque, otherwise screenshots come out blank. `CF_BITMAP`
+  (HBITMAP) is converted with `GetDIBits` first.
+- Limits: at most 8 attachments; the same file is not added twice; cleared automatically after sending; image size is
+  no longer checked (the file is never read).
+- Dev hooks: `PIGUI_PASTE=1` (simulates a paste attachment after 3 s), `PIGUI_ATTACH=<path>`,
+  `PIGUI_KEY="ctrl+v,enter"` (synthetic keys into the window, see “Test helpers”).
+  `tools/setclip.exe img [seconds] | files <sec> <file...> | text <sec> <text>` puts things on the clipboard.
 
-## 测试辅助（tools/）
+## Test helpers (tools/)
 
-- `tools/fakepi.js`：假 pi（走同样的 RPC 协议），用来触发扩展弹窗与状态。
+- `tools/fakepi.js`: fake pi speaking the same RPC protocol, to trigger extension dialogs and state.
   `PIGUI_PI_CMD="node tools/fakepi.js select" ./pigui.exe` → `confirm|input|editor|select|notify`
-- `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。
-- `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。
-- `tools/keys.ps1`：往窗口里发快捷键，例：`-Keys "^=" -Repeat 2`（即 Ctrl+= 两次，验证即时字号缩放）。
-- `tools/fakemd.js`：假 pi，吐一段 markdown（标题/表格/列表/代码块/emoji）验证渲染；
-  `PIGUI_PI_CMD="node tools/fakemd.js" PIGUI_FAKE_TEXT=$'...' ./pigui.exe` 可自定义文本。
-- `tools/setclip.c`（编成 `setclip.exe`）：往剪贴板放图片 / 文件（`CF_HDROP`）/ 文字，`img|files|text`，
-  第二个参数是“持有几秒”，用来自动测 Ctrl+V 粘贴附件。
-- **`SendKeys` 在这种环境送不进 SDL 窗口**（实测一条按键都收不到），所以键盘相关的回归用
-  `PIGUI_KEY="ctrl+v,enter,ctrl+="`：从窗口这层调 `widget_on_keydown`，走的还是真实链路。
-  配套 `PIGUI_KEYDEBUG=1`（打每个按键与 AWTK 读到的剪贴板文本）、`PIGUI_LAYOUT_DEBUG=1`（打按钮排怎么拆）。
-- `tools/ptest.c`：单独验证 `CreateProcessW` + 匿名管道启动子进程（排查启动失败时用）。
+- `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual
+  screen (needed while a native modal dialog is open, since it is a separate window).
+- `tools/enumwin.ps1`: list all top-level windows of a process with their class names — used to check “did anything else
+  open” (e.g. a stray `ConsoleWindowClass`).
+- `tools/winact.ps1`: drive the window (`-Action restore|max|resize`) to verify scaling and maximize.
+- `tools/keys.ps1`: send shortcuts to the window, e.g. `-Keys "^=" -Repeat 2` (Ctrl+= twice, for instant zoom).
+- `tools/fakemd.js`: fake pi that emits markdown (headings/tables/lists/code/emoji) to verify rendering;
+  `PIGUI_PI_CMD="node tools/fakemd.js" PIGUI_FAKE_TEXT=$'...' ./pigui.exe` for custom text.
+- `tools/setclip.c` (built as `setclip.exe`): put image / files (`CF_HDROP`) / text on the clipboard, `img|files|text`,
+  second argument = “hold for N seconds”, used to test Ctrl+V automatically.
+- **`SendKeys` does not reach an SDL window in this environment** (not one key arrives), so keyboard regressions use
+  `PIGUI_KEY="ctrl+v,enter,ctrl+="`: it calls `widget_on_keydown` at window level but still walks the real chain.
+  Together with `PIGUI_KEYDEBUG=1` (log each key and the clipboard text AWTK reads) and `PIGUI_LAYOUT_DEBUG=1` (log how
+  the button row is split).
+- `tools/typeit.c` (built as `typeit.exe`): injects **real** keyboard/mouse via `SendInput`. `--text/--enter/--esc`,
+  `--click x y` (screen coordinates), `--clickwin x y` (**window client coordinates**, i.e. exactly what
+  `PIGUI_POS=1` logs), `--clickshot x y` (screenshot/window-rect coordinates), `--where` (window rect, client origin,
+  DPI, foreground state), `--raise` (bring to front), `--text` for UTF-8 text. Why not `keys.ps1`'s `SendKeys`: those
+  are synthetic WM_ key messages that never land in the native folder dialog. Build:
+  `gcc -Wall -O1 tools/typeit.c -o tools/typeit.exe -luser32`.
+- **`tools/test_new_folder.sh`: real-mouse regression script** (developers only). Coordinates are extracted from
+  `PIGUI_POS=1` logs (nothing hardcoded, so a different scale cannot break it), then it clicks: 📂 → dialog → type the
+  path → Enter, verifying “pick a folder → start pi in that folder”; then the project row's “+” (verifying it does not
+  collapse the project on the way); then the project name (verifying collapse).
+- **`tools/test_lang.sh`: multi-language real-mouse regression script** (developers only). Starts with `PIGUI_LANG=de`
+  to verify the de table is loaded and the rail stays fixed-width (icon buttons must not grow with the language); then
+  clicks 🌐 (`btn_lang`) → grabs the list item coordinates from the dialog → clicks Deutsch → verifies the language
+  really changed and was saved to `lang.txt`; finally `PIGUI_LANG_PICK=ja` verifies the redraw after a language change
+  does not crash.
+- **`tools/test_side_times.sh`: sidebar timestamp regression script**. Creates 5 fake sessions (mtimes: now / 7 min /
+  3 h / 3 d / 20 d) and uses `PIGUI_ROWS=1` (the log now carries `时间=xxx`) to verify it is not “all Just now” and that
+  the 20-day-old row shows a date in the current year.
+- `tools/ptest.c`: standalone check of `CreateProcessW` + anonymous pipes for launching the child (useful when startup
+  fails).
 
-## 踩过的坑（改代码前先看）
+## Gotchas (read before changing code)
 
-- **文字“溢出”不是布局错，是没开省略号**：XML 控件上写 `with_ellipses="true"` **没人认**（那是样式里的名字），
-  控件属性叫 `ellipses="true"`（`WIDGET_PROP_ELLIPSES`）。`widget_draw_icon_text`（按钮）和
-  `label_paint_text` 都是拿 `widget_get_prop_bool(widget, WIDGET_PROP_ELLIPSES, FALSE)` 的。
-  没开的话：文字照整条画，盖到旁边的按钮上（看上去就是“附件名从停止按钮后面接着出来”）。
-  现在 `lb_session/lb_usage/lb_state/lb_attach/lb_mode` 与 `model`/`thinking` 按钮都加了 `ellipses="true"`。
-- **Windows 剪贴板要让 SDL 编上 `UNICODE`**：SDL 2.0.x 的 `SDL_windowsclipboard.c` 里
-  `TEXT_FORMAT` 是 `#ifdef UNICODE ? CF_UNICODETEXT : CF_TEXT`，没定义就走 ANSI 码页，
-  粘中文进来就是一堆 U+FFFD（GBK 字节被当 UTF-8）。已在
-  `third_party/awtk/cmake/third_party_libs.cmake` 给自带的 SDL2 加 `-DUNICODE -D_UNICODE`
-  （官方 Windows 构建就是这么编的）。改了 SDL 的编译定义后记得重编 AWTK 并把新的
-  `SDL2.dll` 拷到 `build_ft/`（`cmake --build build_ft` 的 POST_BUILD 拷，但没重新链接 exe 时不会跑）。
-- **底下那排按钮（模型/思考/附件/清除/附件名）窄窗口 + 大缩放会钻到停止/发送底下**
-  （1280 宽 + 1.4 倍就撞上，2.0 倍连模型+思考都塞不下一排）。`relayout_window()` 现在算得出
-  须几排：模型/思考到自己那一排（再塞不下就一排变两排），附件那排和停止/发送同排，
-  composer 按排数加高（输入框高度不变）；实在塞不下就按“附件名 → 清除按钮 → 附件按钮”顺序隐身
-  （Ctrl+V 还能用）。看排数：`PIGUI_LAYOUT_DEBUG=1`。
-- **MSYS/MinGW 下的 `argv` 里的中文不是 UTF-8**（启动时按 ANSI 码页解的），`MultiByteToWideChar(CP_UTF8, ...)`
-  直接失败。pigui 自己用 `argv_utf8()`（`CommandLineToArgvW`），`tools/setclip.c` 也一样要重拿一遍
-  —— 不然测试工具看着“成功”，实际上剪贴板里是垃圾，白排查半天 SDL。
-
-- **别给自己写解析器**：以前自研的 `md_parse` 会把段内换行拼掉、表格当普通段落，列表和表格看着就是“内容全乱”。
-  换 md4c 后要把旧的 `md_parse` 删干净 —— 它和 md4c 的 `md_parse(text, size, parser, ud)` **同名冲突**
-  （链接期不报，编译期直接 conflicting types）。
-- **表格里的空格补齐别按字符数**：见“Markdown 渲染（md4c）”，用实测像素宽。
-
-- **运行时缩放绝对不能换主题**（`assets_managers_set_theme()` / `assets_manager_set_theme()` / `widget_set_theme()`）：
-  它们都会 `assets_manager_clear_all_cache()`（连 style 缓存一起清），`assets_manager_set_theme` 还会
-  `font_managers_unload_all()`。样式数据被释放、字体回退链被摘掉，而活着的控件 `widget->style_data`
-  还指着旧对象 → **连续缩放二十来次必崩**（`0xC0000005`，栈在 `widget_get_style_int ← theme_str_value_from
-  ← theme_str_int ← widget_update_style`，即某个控件的 `style` 名已经解析不到样式了）。
-  `PIGUI_ZOOM=60 PIGUI_MEM=1` 能稳定复现；现在的 `style_scale` 方案连打 81 次、还开着 352 条历史，不崩、内存不涨。
-- **`widget_set_style_int()` 走的是不可变样式表**：如果那个 style 名（我们的 `t_md`/`default`…）不在 AWTK 的
-  可变样式表里，`style_set_int` 找不到对象就什么都不做（表现：改了没反应）。所以别改共享样式，
-  用 `widget_set_style_int(w, ...)`（内部 `widget_ensure_style(w, FALSE)` 给控件建可变副本）或 `widget_set_style(w, s)`。
-- **每个控件一份可变样式是有代价的**：`widget_load_style_data` 会把整份样式数组复制一份，所以
-  `style_scale_remember` 只记 `font_size`/`line_gap` 两个真正要缩的数值，别把所有数值属性都搬上去。
-- **运行时换主题别用 `widget_set_theme()`**：它会 `font_managers_unload_all()` + 清空资源缓存，
-  正在使用的字体/样式指针变成野指针 —— 实测几次缩放来回切必崩（段错误在 `load asset default` 之后）。
-  正确做法：先销毁绑定旧样式的控件（聊天行），再 `theme_set(theme_load_from_data(xml))`，
-  最后 `widget_update_style_recursive(win)` 让现存控件重取字号。
-- **普通 `view` 不会发 `EVT_CLICK`**（AWTK 里只有 `button`/`list_item` 这类控件会在按下+抬起时发 click）。
-  侧栏行和聊天行都是代码创建的，以前用 `view_create` + `widget_on(EVT_CLICK)` 根本不会触发 →
-  “点会话没反应”。现在用 `list_item_create`（它只在“按下且未拖动”时发 click，滚动拖拽不会误触）。
-  给 label 做可点区域时用 `EVT_POINTER_DOWN`（如“回到底部”）。
-- **DPI 感知必须在建窗口之前声明**：`os_set_dpi_aware()` 要在 `tk_init()` 前调；
-  否则 Windows 会按 96dpi 渲染再拉伸（整屏发虚），`GetDpiForWindow` 也永远返回 96，跳屏不会重算字号。
-- **`scroll_view` 的 `yoffset` 是正数向下**（取值 `0..virtual_h-h`）：
-  以前按“负数向下”写（`sv->h - total`），内容被画到视口下面 → 只要需要滚动就整屏空白
-  （打开长会话、鼠标滚轮滚动都表现为“没反应”）。正确写法：滚到底 `scroll_view_set_offset(sv, 0, total_h - h)`，
-  判断在底部 `yoffset + h >= total_h - 24`。
-- **AWTK 的 XML 里 `x="r-76"`、`y="b-56"` 这类带偏移的表达式不支持**：偏移会被丢掉（变成 `r`/`b`），
-  结果按钮会叠在一起看不见。只支持 `c/m/r/b`、绝对值，以及宽高的 `-N`、`N%`。
-  主窗口动态布局因此全部放在 `src/app.c` 的 `relayout_window()`；对话框尺寸固定，用绝对坐标。
-- **`swprintf` 的 `%s` 在宽字符格式串里按窄字符串处理**（MinGW/MSVC 语义），传 `wchar_t*` 要用 `%ls`，
-  否则路径会被截成一个字符。
-- **环境变量块必须每条之后只留一个 `\0`**，最后再补一个空串构成双终止；多插一个 `\0`
-  会让 node 在 `CSPRNG` 断言处崩溃（退出码 134）。
-- **给子进程的环境要去掉继承来的 `PI_*`**，否则内层 pi 会以为自己在托管环境里。
-- **不要把系统字体打包进仓库**（雅黑/Consolas 都有授权问题）。仓库只放 AWTK 官方字体当兜底，
-  正式字体在启动时从 `C:/Windows/Fonts` 读并注册（见“字体”一节）。
-- **TTC 里每个 face 的表偏移是“相对整个文件开头”，不是相对那个 face 的开头**；
-  把 face 目录拷到新 sfnt 时必须按文件开头取表、并把偏移改成相对新缓冲。
-  同时 TTC 头字段顺序是 `tag, version, numFonts, offsets[]`（把 `version` 当成 `numFonts` 会读出 131072）。
-  弄错的结枟是“所有字都不见了”（stb 拿到一个没有有效 cmap 的 face）而不是报错。
-- **`post.isFixedPitch` 不能用来判断等宽**：宋体/黑体/MS Gothic 都是 0。
-  用 `hhea/hmtx` 度量推：中日韩同宽且拉丁 `i`/`W` 同宽。
-- **按字节截断字符串会把 UTF-8 半个字切下来**（表现：某些会话标题里出现乱码/方块）。
-  截断后要用 `utf8_trim_partial()` 修边界；`sessions.c` 里按码点计数截标题。
-- **UI 里尽量用 ASCII（`+ - [ ] * ·`）和中文词**：即使用雅黑，`●▸▾✓✗★↓` 之类符号也不全有，
-  缺了就是空白（现在会被 `fonts_sanitize` 剔除，但看起来就是“字掉了”）。
+- **Every sidebar timestamp said “Just now”: AWTK's `time_now_ms()` is not wall clock.** It is `stm_now()` (QPC, a
+  monotonic counter since boot); compared against a file mtime (milliseconds since 1970) it is always negative, and
+  `format_relative_time` clamping to 0 turned everything into “Just now”. Now separated: `now_ms()` only measures
+  elapsed time (tool durations, reconnect backoff); wall clock uses `now_epoch_ms()` (converted from
+  `GetSystemTimeAsFileTime`).
+- **Dates printed as `1657-11-20`: epoch ms → FILETIME forgot the 1601→1970 offset.** FILETIME starts in 1601, so it
+  takes `(epoch_ms + 11644473600000) * 10000`; forgetting it is exactly 369 years off. Also call
+  `FileTimeToLocalFileTime()` before `FileTimeToSystemTime`, otherwise you get the UTC date (off by one day).
+- **`place_holder=` in XML is read by nobody** (this AWTK has no such attribute); input placeholders must use `tips=`
+  (`WIDGET_PROP_TIPS` on `edit`/`mledit`, i.e. `edit_set_tips`/`mledit_set_tips`).
+- **In bash, env prefixes must be visible at parse time**: `PIGUI_LANG_PICK=ja start_app en` works, but expanding
+  `${2:-}` inside the command turns the assignment into a **command name**
+  (`PIGUI_LANG_PICK=ja: command not found`). To add env vars dynamically write `VAR=x func` at the call site or use
+  `env "$VAR" cmd`.
+- **Clicking 📂 did nothing: AWTK's `file_chooser` was missing its resources**.
+  `file_chooser_choose_folder()` needs the `folder_chooser` UI resource
+  (AWTK ships `res/.../ui/folder_chooser.bin`), which is not in this project's `res/` → `window_open()` fails
+  **silently, no error, no dialog**, so it just looked like the button was dead. Now we do not use AWTK for this:
+  `os_pick_folder()` in `src/util.c` uses the system dialog directly
+  (`IFileOpenDialog` + `FOS_PICKFOLDERS`, COM via `lpVtbl`). Notes: `CLSID_FileOpenDialog`/`IID_IFileOpenDialog` need
+  `uuid` linked (already in CMake); buffers from `GetDisplayName` are freed with `CoTaskMemFree`; the dialog is
+  **native modal**, so `Show()` blocks the AWTK main loop (tests must close it with real mouse/keyboard from outside;
+  `PIGUI_PICK=1` exists precisely to open it for screenshots).
+- **Typing a path into a native dialog: `SendKeys` does nothing, and coordinate mismatches are DPI-related** — use
+  `tools/typeit.exe` (`SendInput`), and it must itself be DPI-aware (it calls
+  `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`), otherwise `SetCursorPos`/`ClientToScreen` get virtualised.
+  If clicks miss, use `--where` to inspect coordinates and `--raise` to bring the window forward (plain
+  `SetForegroundWindow` is blocked by the foreground lock; simulate Alt before the click).
+- **Typing a folder name that does not exist into 📂 returns nothing**: `FOS_PICKFOLDERS` can only select an existing
+  directory; pressing Enter on a wrong name does nothing (the dialog stays open). Test scripts must `mkdir` the target
+  project directory first.
+- **Text “overflowing” is usually not a layout bug but a missing ellipsis flag**: writing `with_ellipses="true"` on an
+  XML widget is **ignored** (that is a style property name); the widget property is `ellipses="true"`
+  (`WIDGET_PROP_ELLIPSES`). Both `widget_draw_icon_text` (buttons) and `label_paint_text` read
+  `widget_get_prop_bool(widget, WIDGET_PROP_ELLIPSES, FALSE)`. Without it the whole string is drawn over the neighbouring
+  button (looks like “the attachment name grows out from behind the Stop button”). `lb_session/lb_usage/lb_state/
+lb_attach/lb_mode` and the `model`/`thinking` buttons now all set `ellipses="true"`.
+- **The Windows clipboard needs SDL compiled with `UNICODE`**: in SDL 2.0.x's `SDL_windowsclipboard.c`, `TEXT_FORMAT`
+  is `#ifdef UNICODE ? CF_UNICODETEXT : CF_TEXT`; without the define it uses the ANSI code page and pasting Chinese
+  yields U+FFFD garbage (GBK bytes read as UTF-8). Fixed in
+  `third_party/awtk/cmake/third_party_libs.cmake` by adding `-DUNICODE -D_UNICODE` to the bundled SDL2 (that is what the
+  official Windows builds do). After changing SDL's compile definitions, rebuild AWTK and copy the new `SDL2.dll` into
+  `build_ft/` (the POST_BUILD of `cmake --build build_ft` copies it, but it does not run when the exe was not relinked).
+- **The bottom button row (model/thinking/attach/clear/attachment name) used to slide under Stop/Send on narrow windows
+  with big scaling** (collides at 1280 wide × 1.4, and at 2.0 even model+thinking do not fit one row). `relayout_window()`
+  now computes how many rows are needed: model/thinking get their own row (split into two if necessary), the attach row
+  shares the row with Stop/Send, and the composer grows by row count (input height unchanged); when it still cannot fit,
+  items hide in the order “attachment name → clear button → attach button” (Ctrl+V still works).
+  `PIGUI_LAYOUT_DEBUG=1` shows the row count.
+- **Under MSYS/MinGW, CJK in `argv` is not UTF-8** (decoded with the ANSI code page at startup), so
+  `MultiByteToWideChar(CP_UTF8, ...)` fails outright. pigui uses its own `argv_utf8()` (`CommandLineToArgvW`), and
+  `tools/setclip.c` must do the same — otherwise a test tool reports “success” while the clipboard contains garbage and
+  you waste an afternoon debugging SDL.
+- **Do not write your own parser**: the old home-grown `md_parse` swallowed in-paragraph line breaks and treated tables
+  as paragraphs, so lists and tables looked “totally wrong”. After switching to md4c the old `md_parse` must be deleted
+  completely — it **collides by name** with md4c's `md_parse(text, size, parser, ud)` (not at link time but as
+  `conflicting types` at compile time).
+- **Do not pad table cells by character count**: see “Markdown rendering (md4c)”, use measured pixel widths.
+- **Never swap themes at runtime** (`assets_managers_set_theme()` / `assets_manager_set_theme()` / `widget_set_theme()`):
+  they all call `assets_manager_clear_all_cache()` (styles included), and `assets_manager_set_theme` also calls
+  `font_managers_unload_all()`. Style data is freed and the font fallback chains are detached while live widgets still
+  point at the old `widget->style_data` → **about twenty consecutive zooms always crash** (`0xC0000005`, stack in
+  `widget_get_style_int ← theme_str_value_from ← theme_str_int ← widget_update_style`, i.e. some widget's `style` name no
+  longer resolves). `PIGUI_ZOOM=60 PIGUI_MEM=1` reproduces it reliably; the current `style_scale` approach survives 81
+  presses with 352 history items open, with no memory growth.
+- **`widget_set_style_int()` on a shared style does nothing**: if the style name (our `t_md`/`default`…) is not in AWTK's
+  mutable style table, `style_set_int` finds no object and silently does nothing (symptom: changes have no effect). So do
+  not edit shared styles — use `widget_set_style_int(w, ...)` (internally `widget_ensure_style(w, FALSE)` creates a
+  mutable copy) or `widget_set_style(w, s)`.
+- **One mutable style per widget has a cost**: `widget_load_style_data` copies the whole style array, so
+  `style_scale_remember` only records `font_size`/`line_gap` — do not move every numeric property there.
+- **Do not use `widget_set_theme()` to change themes at runtime**: it calls `font_managers_unload_all()` and clears the
+  asset cache, leaving dangling font/style pointers — bouncing the zoom a few times reliably crashes (segfault after
+  `load asset default`). Correct way: first destroy the widgets bound to the old styles (chat rows), then
+  `theme_set(theme_load_from_data(xml))`, then `widget_update_style_recursive(win)` so existing widgets pick up sizes.
+- **A plain `view` never fires `EVT_CLICK`** (in AWTK only controls like `button`/`list_item` emit click on press+release).
+  Sidebar and chat rows are created in code, and the earlier `view_create` + `widget_on(EVT_CLICK)` combination simply
+  never fired → “clicking a session does nothing”. Now `list_item_create` is used (it only emits click when pressed and
+  not dragged, so scroll drags do not misfire). For clickable labels use `EVT_POINTER_DOWN` (as in “Back to bottom”).
+- **DPI awareness must be declared before any window is created**: call `os_set_dpi_aware()` before `tk_init()`;
+  otherwise Windows renders at 96 dpi and stretches (everything blurry), `GetDpiForWindow` always returns 96 and moving
+  to another monitor never recomputes font sizes.
+- **`scroll_view`'s `yoffset` is positive downwards** (range `0..virtual_h-h`): it used to be written as “negative
+  downwards” (`sv->h - total`), drawing content below the viewport → any time scrolling was needed the screen went blank
+  (opening a long session, wheel scrolling, all looked dead). Correct: to the bottom `scroll_view_set_offset(sv, 0,
+  total_h - h)`; at-bottom check `yoffset + h >= total_h - 24`.
+- **AWTK XML does not support offset expressions like `x="r-76"`, `y="b-56"`**: the offset is dropped (becomes `r`/`b`)
+  and buttons stack invisibly. Only `c/m/r/b`, absolute values, and `-N` / `N%` for width/height work. That is why all
+  main-window dynamic layout lives in `relayout_window()` in `src/app.c`; dialogs have fixed sizes and use absolute
+  coordinates.
+- **In a wide-character format string, `swprintf`'s `%s` treats the argument as a narrow string** (MinGW/MSVC semantics);
+  passing a `wchar_t*` needs `%ls`, otherwise the path is truncated to one character.
+- **The environment block must have exactly one `\0` after each entry**, plus a final empty string for the double
+  terminator; one extra `\0` makes node crash at a `CSPRNG` assertion (exit code 134).
+- **Strip inherited `PI_*` from the child environment**, otherwise the inner pi thinks it is inside a managed environment.
+- **Do not ship system fonts in the repo** (YaHei/Consolas have licence problems). Only AWTK's own fonts stay as a
+  fallback; the real fonts are read from `C:/Windows/Fonts` and registered at startup (see the Fonts section).
+- **In a TTC, each face's table offsets are relative to the start of the file**, not to that face; when copying a face
+  directory into a new sfnt you must take tables relative to the file start and rewrite offsets relative to the new
+  buffer. Also the TTC header field order is `tag, version, numFonts, offsets[]` (reading `version` as `numFonts` gives
+  131072). Getting this wrong shows up as “every character disappeared” (stb receives a face with no valid cmap) rather
+  than an error.
+- **`post.isFixedPitch` cannot be used to detect monospace**: SimSun/SimHei/MS Gothic all report 0. Infer it from
+  `hhea/hmtx` metrics: CJK equally wide and Latin `i`/`W` equally wide.
+- **Truncating strings by bytes cuts UTF-8 characters in half** (symptom: mojibake/replacement boxes in some session
+  titles). After truncation call `utf8_trim_partial()`; `sessions.c` counts title length in code points.
+- **Prefer ASCII (`+ - [ ] * ·`) and real words in the UI**: even YaHei does not have every symbol (`●▸▾✓✗★↓` are
+  incomplete), and a missing one is blank space (it is now removed by `fonts_sanitize`, which still looks like “a
+  character dropped”). The left rail is a rare exception: its four buttons are emoji icons (📂 🔄 🌐 ℹ️) drawn by the
+  Twemoji colour path, which is safe precisely because icons are never translated.

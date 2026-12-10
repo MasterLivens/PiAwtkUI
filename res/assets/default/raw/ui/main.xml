@@ -1,20 +1,28 @@
 <window name="main" text="piGui" style="default" theme="default">
+  <!-- 界面上的固定文案在这里一律写英文（英文就是 i18n 的 key，
+       其它语言在 res/i18n/<代码>.txt 里查；打开窗口后由 src/app.c 换成当前语言）。 -->
   <!-- 注意：AWTK 的 x/y 表达式只支持 c/m/r/b 与绝对值，不支持 "r-76" 这类偏移。
        窗口里的动态位置统一由 src/app.c 的 relayout_window() 计算，这里只给安全的初始值。 -->
 
-  <!-- 左侧图标栏 -->
+  <!-- 左侧竖栏：四个按钮全用通用图标，不写字（图标不进翻译表，换成看不懂的语言也认得出）。从上到下：
+         📂 选一个项目文件夹：在那个目录里起 pi、开新会话
+         🔄 重扫会话
+         🌐 界面语言
+         ℹ️ 关于
+       在一个已打开的项目里新建会话用侧栏项目行右边的「+」（src/app.c 里动态建）。
+       图标和字号以 src/app.c 的 s_rail_icons 为准，那边会再设一次。 -->
   <view name="rail" x="0" y="0" w="56" h="100%" style="rail">
-    <button name="btn_new" x="8" y="14" w="40" h="32" style="rail" text="新建" focusable="false"/>
-    <button name="btn_folder" x="8" y="52" w="40" h="32" style="rail" text="打开" focusable="false"/>
-    <button name="btn_refresh" x="8" y="90" w="40" h="32" style="rail" text="刷新" focusable="false"/>
-    <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="关于" focusable="false"/>
+    <button name="btn_folder" x="8" y="14" w="40" h="32" style="rail" text="📂" focusable="false"/>
+    <button name="btn_refresh" x="8" y="52" w="40" h="32" style="rail" text="🔄" focusable="false"/>
+    <button name="btn_lang" x="8" y="90" w="40" h="32" style="rail" text="🌐" focusable="false"/>
+    <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="ℹ️" focusable="false"/>
   </view>
 
   <!-- 项目 / 会话列表 -->
   <view name="sidebar" x="56" y="0" w="300" h="100%" style="sidebar">
-    <label name="lb_side_title" x="16" y="14" w="140" h="28" style="side_action" text="会话"/>
+    <label name="lb_side_title" x="16" y="14" w="140" h="28" style="side_action" text="Sessions"/>
     <edit name="filter" x="14" y="50" w="-28" h="34" state="default"
-          text="" place_holder="过滤会话…" open_im_when_focused="false"/>
+          text="" tips="Filter sessions…" open_im_when_focused="false"/>
     <scroll_view name="sessions" x="0" y="94" w="100%" h="-122">
       <scroll_bar_d name="scroll_bar" x="r" y="0" w="10" h="100%"/>
     </scroll_view>
@@ -24,33 +32,33 @@
   <!-- 会话内容 -->
   <view name="content" x="356" y="0" w="-356" h="100%" style="content">
     <view name="header" x="0" y="0" w="100%" h="52" style="header">
-      <label name="lb_project" x="18" y="0" w="200" h="52" style="brand" text="未打开会话"/>
+      <label name="lb_project" x="18" y="0" w="200" h="52" style="brand" text="No session open"/>
       <label name="lb_session" x="236" y="0" w="300" h="52" style="t_dim" text="" ellipses="true"/>
       <label name="lb_usage" x="620" y="0" w="300" h="52" style="status" text="" ellipses="true"/>
-      <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· 未连接" ellipses="true"/>
+      <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· not connected" ellipses="true"/>
     </view>
 
     <scroll_view name="chat" x="0" y="52" w="100%" h="-240">
       <scroll_bar_d name="scroll_bar" x="r" y="0" w="10" h="100%"/>
     </scroll_view>
-    <label name="lb_jump" x="900" y="480" w="150" h="30" style="t_meta" text="回到底部"
+    <label name="lb_jump" x="900" y="480" w="150" h="30" style="t_meta" text="Back to bottom"
            visible="false" sensitive="true"/>
 
     <view name="composer" x="24" y="620" w="-48" h="132" style="composer">
       <mledit name="input" x="12" y="8" w="-24" h="70" style="default" focus="true"
-              place_holder="输入消息  ·  Enter 发送  ·  Shift+Enter 换行" open_im_when_focused="false"/>
-      <button name="model" x="12" y="90" w="290" h="32" style="chip" text="模型" focusable="false"
+              tips="Type a message  ·  Enter sends  ·  Shift+Enter newline" open_im_when_focused="false"/>
+      <button name="model" x="12" y="90" w="290" h="32" style="chip" text="Model" focusable="false"
               ellipses="true"/>
-      <button name="thinking" x="310" y="90" w="112" h="32" style="chip" text="思考" focusable="false"
+      <button name="thinking" x="310" y="90" w="112" h="32" style="chip" text="Thinking" focusable="false"
                ellipses="true"/>
-      <button name="btn_clip" x="430" y="90" w="64" h="32" style="chip" text="附件" focusable="false"/>
-      <button name="btn_clip_x" x="500" y="90" w="64" h="32" style="chip" text="清除" focusable="false"
+      <button name="btn_clip" x="430" y="90" w="64" h="32" style="chip" text="Attach" focusable="false"/>
+      <button name="btn_clip_x" x="500" y="90" w="64" h="32" style="chip" text="Clear" focusable="false"
               visible="false"/>
       <label name="lb_attach" x="574" y="94" w="200" h="26" style="t_meta" text="" visible="false"
              ellipses="true"/>
-      <label name="lb_mode" x="436" y="94" w="120" h="26" style="t_meta" text="空闲" ellipses="true"/>
-      <button name="btn_stop" x="620" y="88" w="76" h="38" style="stop" text="停止" focusable="false"/>
-      <button name="btn_send" x="704" y="88" w="76" h="38" style="send" text="发送" focusable="false"/>
+      <label name="lb_mode" x="436" y="94" w="120" h="26" style="t_meta" text="idle" ellipses="true"/>
+      <button name="btn_stop" x="620" y="88" w="76" h="38" style="stop" text="Stop" focusable="false"/>
+      <button name="btn_send" x="704" y="88" w="76" h="38" style="send" text="Send" focusable="false"/>
     </view>
   </view>
 </window>

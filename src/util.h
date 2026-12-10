@@ -74,8 +74,24 @@ void mem_probe(const char* tag);
 
 bool_t os_maximize_window(void);
 
+/**
+ * @method os_pick_folder
+ * 弹一个“选文件夹”对话框（Windows 原生 IFileOpenDialog）。
+ * init_dir_utf8 可为 NULL；选了返回 TKMEM_ALLOC 的 UTF-8 路径（自己 TKMEM_FREE），
+ * 取消/失败返回 NULL。
+ * @return 路径或 NULL
+ */
+char* os_pick_folder(const char* init_dir_utf8);
+
 /** 设成 DPI 感知（Per-Monitor V2，失败逐级降级）。必须在创建窗口前调。 */
 bool_t os_set_dpi_aware(void);
+
+/**
+ * @method os_hide_console
+ * 去掉运行时那个黑底控制台窗口（界面自己不需要它，日志本来就写 pigui.log）。
+ * 想在终端里看日志就设 PIGUI_CONSOLE=1，这个函数就不做事。
+ */
+void os_hide_console(void);
 
 /** 当前窗口所在显示器的 DPI 比例（96dpi = 1.0）。跨屏拖动后会变。 */
 float os_window_dpi_scale(void);
@@ -127,7 +143,8 @@ bool_t os_module_file(const char* name_utf8, char* out, int32_t cap);
  * wait_ms 内对面没退出就算成功。
  */
 
-int64_t now_ms(void);
+int64_t now_ms(void);      /* 单调时钟：只用来量时长（隔了多久） */
+int64_t now_epoch_ms(void); /* 墙钟（自 1970 的毫秒）：跟文件 mtime / 会话时间同一个基准 */
 /* "刚刚" / "3 分钟前" / "昨天" / "2026-11-22" */
 void format_relative_time(int64_t epoch_ms, char* out, size_t size);
 void format_duration(int64_t ms, char* out, size_t size);

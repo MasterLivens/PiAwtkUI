@@ -2,6 +2,7 @@
  * \file chat.c
  */
 #include "chat.h"
+#include "i18n.h"
 #include "style_scale.h"
 #include "fonts.h"
 #include "util.h"
@@ -145,7 +146,10 @@ static void append_capped(sb_t* out, const char* text, int32_t max_chars) {
     p += len;
     chars++;
   }
-  if (*p != '\0') sb_append(out, "\n…（已截断）");
+  if (*p != '\0') {
+    sb_append(out, "\n");
+    sb_append(out, TR("… (truncated)"));
+  }
 }
 
 static const char* status_mark(item_t* it) {
@@ -1017,15 +1021,15 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
       return 0;
     }
     if (it->status == ST_RUNNING) {
-      sb_append(&line, "思考中…");
+      sb_append(&line, TR("Thinking…"));
     } else {
       char dur[64];
       format_duration(it->end_ms > it->start_ms ? (it->end_ms - it->start_ms) : 0, dur,
                       sizeof(dur));
       if (it->end_ms > it->start_ms) {
-        sb_appendf(&line, "已思考 %s", dur);
+        sb_appendf(&line, TR("Thought for %s"), dur);
       } else {
-        sb_append(&line, "思考过程");
+        sb_append(&line, TR("Thinking process"));
       }
     }
     if (it->text.len > 0) sb_appendf(&line, "  [%s]", it->expanded ? "-" : "+");
@@ -1047,7 +1051,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     sb_t line;
     widget_t* lb;
     sb_init(&line);
-    sb_appendf(&line, "%s %s", status_mark(it), it->tool == NULL ? "工具" : it->tool);
+    sb_appendf(&line, "%s %s", status_mark(it), it->tool == NULL ? TR("Tool") : it->tool);
     if (it->meta.len > 0) sb_appendf(&line, " · %s", sb_str(&(it->meta)));
     if (it->status == ST_DONE && it->end_ms > it->start_ms) {
       char dur[64];
@@ -1067,15 +1071,17 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
       int32_t h;
       sb_init(&detail);
       if (it->args.len > 0) {
-        sb_append(&detail, "输入:\n");
+        sb_append(&detail, TR("Input:"));
+        sb_append(&detail, "\n");
         append_capped(&detail, sb_str(&(it->args)), 2000);
       }
       if (it->result.len > 0) {
         if (detail.len > 0) sb_append(&detail, "\n\n");
-        sb_append(&detail, "结果:\n");
+        sb_append(&detail, TR("Result:"));
+        sb_append(&detail, "\n");
         append_capped(&detail, sb_str(&(it->result)), MAX_DETAIL_CHARS);
       }
-      if (detail.len == 0) sb_append(&detail, "（无记录）");
+      if (detail.len == 0) sb_append(&detail, TR("(no record)"));
       well = view_create(row, 0, 0, 10, 10);
       widget_use_style(well, "code_well");
       lb2 = add_label(well, "t_code", sb_str(&detail));

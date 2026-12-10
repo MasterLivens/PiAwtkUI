@@ -3,6 +3,7 @@
  * \brief pi RPC 子进程管理（Windows 实现）。
  */
 #include "pi.h"
+#include "i18n.h"
 #include "util.h"
 #include "tkc/log.h"
 
@@ -328,7 +329,7 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   cmdline = build_command_line(extra_args, &exe_path, &describe);
   if (cmdline == NULL) {
     if (err_msg != NULL)
-      *err_msg = xstrdup("找不到 pi。请安装 Pi（https://pi.dev），或设置 PIGUI_PI_CMD 指向启动命令。");
+      *err_msg = xstrdup(TR("pi not found. Install Pi (https://pi.dev), or set PIGUI_PI_CMD to the command to start."));
     return FALSE;
   }
 
@@ -338,7 +339,7 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
 
   if (!CreatePipe(&(pi->h_stdin_read), &(pi->h_stdin_write), &sa, 0) ||
       !CreatePipe(&(pi->h_stdout_read), &h_stdout_write, &sa, 0)) {
-    if (err_msg != NULL) *err_msg = xstrdup("创建管道失败。");
+    if (err_msg != NULL) *err_msg = xstrdup(TR("Failed to create the pipe."));
     goto fail;
   }
   SetHandleInformation(pi->h_stdin_write, HANDLE_FLAG_INHERIT, 0);
@@ -443,7 +444,7 @@ fail:
   TKMEM_FREE(w_cwd);
   return FALSE;
 #else
-  if (err_msg != NULL) *err_msg = xstrdup("当前版本尚未在此平台实现进程启动（Windows 优先）。");
+  if (err_msg != NULL) *err_msg = xstrdup(TR("Starting processes is not implemented on this platform yet (Windows first)."));
   return FALSE;
 #endif
 }

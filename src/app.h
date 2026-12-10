@@ -16,6 +16,9 @@ void app_set_res_root(const char* root);
 /** 当前字号/度量缩放比例。 */
 float app_scale(void);
 
+/** 资源根目录（里面有 assets 和 i18n）。 */
+const char* app_res_root(void);
+
 /** 释放进程与模型。 */
 void app_close(void);
 

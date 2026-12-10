@@ -2,6 +2,7 @@
  * \file util.c
  * \brief 小工具实现。
  */
+#include "i18n.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <shobjidl.h> /* IFileOpenDialog：选文件夹 */
 #endif
 
 
@@ -606,8 +608,8 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
   wc.hInstance = GetModuleHandleA(NULL);
   wc.lpszClassName = "piGuiGlProbe";
   atom = RegisterClassExA(&wc);
-  hwnd = CreateWindowExA(0, wc.lpszClassName, "piGui 探 OpenGL", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
-                         NULL, NULL, wc.hInstance, NULL);
+  hwnd = CreateWindowExA(0, wc.lpszClassName, "piGui 探 OpenGL", WS_OVERLAPPEDWINDOW, -32000, -32000,
+                         64, 64, NULL, NULL, wc.hInstance, NULL);
   if (hwnd == NULL) {
     if (atom != 0) UnregisterClassA(wc.lpszClassName, wc.hInstance);
     return FALSE;
@@ -898,28 +900,49 @@ void app_log_install(void) {
 }
 
 int64_t now_ms(void) {
+  /* 单调时钟（AWTK 这个是“自开机多少毫秒”），只能量“隔了多久”。
+     拿去跟文件修改时间比永远是负的，界面就会全变成“刚刚”。 */
   return time_now_ms();
 }
 
+/* 墙钟：自 1970-01-01 的毫秒。文件 mtime、会话时间都是这个基准。 */
+int64_t now_epoch_ms(void) {
+#ifdef _WIN32
+  FILETIME ft;
+  ULARGE_INTEGER ull;
+  GetSystemTimeAsFileTime(&ft);
+  ull.QuadPart = (((ULONGLONG)ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+  return (int64_t)(ull.QuadPart / 10000ULL) - 11644473600000LL;
+#else
+  return (int64_t)time(NULL) * 1000;
+#endif
+}
+
 void format_relative_time(int64_t epoch_ms, char* out, size_t size) {
-  int64_t diff = now_ms() - epoch_ms;
+  int64_t diff = now_epoch_ms() - epoch_ms;
   if (diff < 0) diff = 0;
   if (diff < 60000) {
-    tk_snprintf(out, size, "刚刚");
+    tk_snprintf(out, size, TR("Just now"));
   } else if (diff < 3600000) {
-    tk_snprintf(out, size, "%lld 分钟前", (long long)(diff / 60000));
+    tk_snprintf(out, size, TR("%lld min ago"), (long long)(diff / 60000));
   } else if (diff < 86400000) {
-    tk_snprintf(out, size, "%lld 小时前", (long long)(diff / 3600000));
+    tk_snprintf(out, size, TR("%lld h ago"), (long long)(diff / 3600000));
   } else if (diff < 604800000) {
-    tk_snprintf(out, size, "%lld 天前", (long long)(diff / 86400000));
+    /* 单数/复数分两条 key：德、法、西语里有语法（“vor 1 Tag” vs “vor 3 Tagen”），
+       只用一条就会打成 “vor 1 Tagen” 这种结巴话。中文/日文/韩文两种一样。 */
+    long long n = (long long)(diff / 86400000);
+    tk_snprintf(out, size, TR(n == 1 ? "%lld day ago" : "%lld days ago"), n);
   } else {
     SYSTEMTIME st;
 #ifdef _WIN32
     FILETIME ft;
     ULARGE_INTEGER ull;
-    ull.QuadPart = (ULONGLONG)epoch_ms * 10000ULL;
+    /* epoch 毫秒 → FILETIME：FILETIME 从 1601 年起算，得加上 1601→1970 那段，
+       不多加接就打成 1657-xx-xx 这种年份。 */
+    ull.QuadPart = ((ULONGLONG)epoch_ms + 11644473600000ULL) * 10000ULL;
     ft.dwLowDateTime = (DWORD)(ull.QuadPart & 0xffffffff);
     ft.dwHighDateTime = (DWORD)(ull.QuadPart >> 32);
+    FileTimeToLocalFileTime(&ft, &ft); /* 不转就显示成 UTC，日期会差一天 */
     FileTimeToSystemTime(&ft, &st);
     tk_snprintf(out, size, "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
 #else
@@ -1070,6 +1093,77 @@ bool_t os_maximize_window(void) {
   return EnumWindows(pigui_enum_window, (LPARAM)1) == FALSE ? TRUE : FALSE;
 }
 
+/* 选一个文件夹：Windows 原生对话框（IFileOpenDialog + FOS_PICKFOLDERS）。
+ * 为什么不用 AWTK 的 file_chooser：它要 folder_chooser.xml 这套界面资源，本项目的 res 里没带，
+ * window_open 打不开却仍然返 RET_OK（cwd 是空串）——就是“点新建/打开什么反应都没”。
+ * 返回 TKMEM_ALLOC 的 UTF-8 路径；用户取消或出错返回 NULL。
+ * 注意：对话框期间 AWTK 主循环（包括读 pi 管道的泵）会停，但后台 pi 那一轮不会丢
+ *（输出堆在管道里），和“附件”按钮的 GetOpenFileNameW 一样。 */
+char* os_pick_folder(const char* init_dir_utf8) {
+  HRESULT hr;
+  HRESULT hr_init;
+  bool_t we_init_com = FALSE;
+  IFileOpenDialog* dlg = NULL;
+  IShellItem* item = NULL;
+  IShellItem* folder = NULL;
+  wchar_t* wpath = NULL;
+  wchar_t* winit = NULL;
+  char* out = NULL;
+  HWND owner = my_hwnd();
+  FILEOPENDIALOGOPTIONS opts = 0;
+
+  hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  we_init_com = (hr_init == S_OK) ? TRUE : FALSE; /* RPC_E_CHANGED_MODE：别人已初始化过，照用 */
+
+  hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog,
+                        (void**)&dlg);
+  if (FAILED(hr) || dlg == NULL) {
+    log_debug("piGui: 选文件夹：建 IFileOpenDialog 失败 hr=%08lx\n", (unsigned long)hr);
+    if (we_init_com) CoUninitialize();
+    return NULL;
+  }
+  if (SUCCEEDED(dlg->lpVtbl->GetOptions(dlg, &opts))) {
+    dlg->lpVtbl->SetOptions(dlg, opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+  }
+  {
+    /* 标题默认是“选择文件”，读着歧义，改成“选择文件夹” */
+    wchar_t* wtitle = win_utf8_to_utf16(TR("Choose a folder"));
+    if (wtitle != NULL) {
+      HRESULT hr_t = dlg->lpVtbl->SetTitle(dlg, wtitle);
+      if (FAILED(hr_t)) log_debug("piGui: 选文件夹：设标题失败 hr=%08lx\n", (unsigned long)hr_t);
+      TKMEM_FREE(wtitle);
+    }
+  }
+  if (init_dir_utf8 != NULL && init_dir_utf8[0] != '\0') {
+    winit = win_utf8_to_utf16(init_dir_utf8);
+    if (winit != NULL &&
+        SUCCEEDED(SHCreateItemFromParsingName(winit, NULL, &IID_IShellItem, (void**)&folder))) {
+      dlg->lpVtbl->SetFolder(dlg, folder);
+      dlg->lpVtbl->SetDefaultFolder(dlg, folder);
+    }
+  }
+  hr = dlg->lpVtbl->Show(dlg, owner);
+  if (folder != NULL) folder->lpVtbl->Release(folder);
+  TKMEM_FREE(winit); /* 初始目录那份 UTF-16 用完了就放 */
+  if (FAILED(hr)) {
+    /* 0x800704c7 = 用户取消（点 X / Esc）；其它 hr 多半是框根本没弹出来 */
+    log_debug("piGui: 选文件夹：没选成 hr=%08lx\n", (unsigned long)hr);
+    dlg->lpVtbl->Release(dlg);
+    if (we_init_com) CoUninitialize();
+    return NULL;
+  }
+  if (SUCCEEDED(dlg->lpVtbl->GetResult(dlg, &item)) && item != NULL) {
+    if (SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &wpath)) && wpath != NULL) {
+      out = win_utf16_to_utf8(wpath);
+      CoTaskMemFree(wpath); /* 这个缓冲是 shell 给的，必须用 CoTaskMemFree 放 */
+    }
+    item->lpVtbl->Release(item);
+  }
+  dlg->lpVtbl->Release(dlg);
+  if (we_init_com) CoUninitialize();
+  return out;
+}
+
 /* DPI 感知：必须在创建窗口之前调。
  * Per-Monitor V2：跨不同 DPI 屏幕时 Windows 会重发 WM_DPICHANGED，窗口像素尺寸跟着变，
  * 我们再用 GetDpiForWindow 重算字号 —— 而不是假设 96dpi 固定像素。 */
@@ -1086,6 +1180,17 @@ bool_t os_set_dpi_aware(void) {
     if (fn != NULL && fn((void*)-3)) return TRUE; /* PER_MONITOR_AWARE */
   }
   return SetProcessDPIAware();
+}
+
+void os_hide_console(void) {
+  /* 运行时不想要那个黑底控制台：日志已经写 pigui.log，控制台只会挡在窗口后面。
+     （它是 AWTK 的 TK_ENABLE_CONSOLE / SDL 给进程开的，不是我们自己建的。）
+     PIGUI_CONSOLE=1 就留着，方便在终端里看日志。 */
+  HWND h = GetConsoleWindow();
+  if (h == NULL) return;
+  log_debug("piGui: 检测到控制台窗口，隐掉并摘钩（要留着就设 PIGUI_CONSOLE=1）\n");
+  ShowWindow(h, SW_HIDE);
+  FreeConsole();
 }
 
 typedef UINT (*GetDpiForWindow_fn)(HWND);
@@ -1107,8 +1212,18 @@ bool_t os_maximize_window(void) {
   return FALSE;
 }
 
+/* 这个平台还没接原生选框（本项目以 Windows 为主）。 */
+char* os_pick_folder(const char* init_dir_utf8) {
+  (void)init_dir_utf8;
+  log_warn("piGui: 这个平台还不支持选文件夹对话框\n");
+  return NULL;
+}
+
 bool_t os_set_dpi_aware(void) {
   return FALSE;
+}
+
+void os_hide_console(void) {
 }
 
 float os_window_dpi_scale(void) {

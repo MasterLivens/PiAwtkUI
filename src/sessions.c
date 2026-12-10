@@ -1,6 +1,7 @@
 /**
  * \file sessions.c
  */
+#include "i18n.h"
 #include "sessions.h"
 #include <cJSON.h>
 #include <string.h>
@@ -407,7 +408,7 @@ session_info_t* session_info_load(const char* path) {
     TKMEM_FREE(dir);
   }
   s->mtime_ms = file_mtime_ms_win(path);
-  if (s->title == NULL) s->title = xstrdup("(无标题会话)");
+  if (s->title == NULL) s->title = xstrdup(TR("(untitled session)"));
   return s;
 }
 

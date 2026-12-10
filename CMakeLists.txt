@@ -92,10 +92,12 @@ if(NOT EXISTS "${FREETYPE_BUILD}/libfreetype.a")
 endif()
 
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
+# ON 就保留控制台子系统（在终端里启动能看到日志）；默认 OFF = GUI 子系统，不开黑框。
+option(PIGUI_CONSOLE "Link as a console-subsystem app so stdout logs show in a terminal" OFF)
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.4" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.5" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 set(PIGUI_SRC
   src/main.c
@@ -105,6 +107,7 @@ set(PIGUI_SRC
   src/chat.c
   src/sessions.c
   src/util.c
+  src/i18n.c
   src/clip.c
   src/fonts.c
   src/style_scale.c
@@ -123,6 +126,16 @@ endif()
 
 function(pigui_target name awtk_lib out_name)
   add_executable(${name} ${PIGUI_SRC})
+  # 不要运行时那个黑底控制台：链接成 GUI 子系统（MinGW 就是 -mwindows），
+  # 双击 / 从资源管理器打开不会先闪一个控制台窗口。日志写文件（见 src/util.c）。
+  # 想在终端里一边跑一边看日志：cmake -DPIGUI_CONSOLE=ON ...（保留控制台子系统）。
+  if (WIN32)
+    if (PIGUI_CONSOLE)
+      set_target_properties(${name} PROPERTIES WIN32_EXECUTABLE FALSE)
+    else()
+      set_target_properties(${name} PROPERTIES WIN32_EXECUTABLE TRUE)
+    endif()
+  endif()
   if(NOT "${out_name}" STREQUAL "${name}")
     set_target_properties(${name} PROPERTIES OUTPUT_NAME "${out_name}")
   endif()
@@ -140,7 +153,8 @@ function(pigui_target name awtk_lib out_name)
   if(WIN32)
     target_sources(${name} PRIVATE "${PIGUI_RC}")
     # comdlg32：附件按钮的文件框（GetOpenFileNameW 多选）；user32/gdi32：剪贴板图片（Ctrl+V 截图存 PNG）
-    target_link_libraries(${name} PRIVATE ${awtk_lib} ws2_32 ole32 shell32 comdlg32 user32 gdi32
+    # uuid：CLSID/IID（选文件夹对话框的 IFileOpenDialog）
+    target_link_libraries(${name} PRIVATE ${awtk_lib} ws2_32 ole32 shell32 comdlg32 uuid user32 gdi32
       "${FREETYPE_BUILD}/libfreetype.a")
   else()
     target_link_libraries(${name} PRIVATE ${awtk_lib} pthread "${FREETYPE_BUILD}/libfreetype.a")
