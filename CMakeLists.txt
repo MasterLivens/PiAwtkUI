@@ -72,7 +72,7 @@ option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debu
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.2" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.3" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 add_executable(pigui
   src/main.c

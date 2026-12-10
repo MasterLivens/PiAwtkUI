@@ -121,6 +121,8 @@ cd build && ./pigui.exe                      # 打开上次的项目
 | `PIGUI_DEBUG=1` | 打开 debug 日志（含每条 RPC 记录类型、扩展方法名） |
 | `PIGUI_LOG=<路径>` | 启动日志写到指定文件（见下一节） |
 | `PIGUI_NOLOG=1` | 不写启动日志文件（只往屏幕打） |
+| `PIGUI_FORCE_GL=1` | 跳过 OpenGL 检查，硬试一次（见下面“没有 OpenGL 的机器”） |
+| `PIGUI_NO_MSGBOX=1` | 不弹错误弹窗（双击启动时用来提示的那种） |
 | `PIGUI_DEMO=1` | 填充演示会话（需要 CMake 选项 `-DPIGUI_DEMO=ON`） |
 | `PIGUI_NO_MAX=1` | 启动不最大化（等价于 `--no-max`） |
 
@@ -148,6 +150,32 @@ pi 子进程 stderr 重定向到 `%LOCALAPPDATA%/piGui/pi-stderr.log`。
   它们在 `tk_init()` **之前**就装好，所以别在里调用 AWTK 的时间/文件系统接口——
   实测 `time_now_ms()`（`stm_now_ms`）在 tk_init 前调会打空指针，现象就是双击闪退（`0xC0000409`）。
   日志时间戳是自己 `GetLocalTime()` 取的。
+
+## 没有 OpenGL 的机器（没显卡驱动 / 远程桌面 / 虚拟机）
+
+现象：双击一闪而退，屏幕上什么都没有。日志里长这样（真实案例）：
+
+```
+[STEP ] 步骤：开始初始化 AWTK
+[STEP ] !!! 崩了：异常代码 0xC0000005（访问违规…）
+[STEP ] !!! 操作=执行 目标地址=0x0
+[STEP ] !!! 栈里第 1 个可能是返回地址：awtk.dll + 0x33EF88   ->  nanovg_plus_gl.c
+```
+
+原因：AWTK 的渲染器是 GPU 的（nanovg_plus + OpenGL3）。没显卡驱动时 Windows 会给
+GDI Generic 的 OpenGL 1.1，上下文能建起来，但 GL3 那批函数（`glGenVertexArrays` 之类）
+指针是 0 —— 一调用就是“执行地址 0”的访问违规。所以不是 pi 没装（根本还没走到 pi）。
+
+现在（0.0.3 起）：`tk_init` 之前先用裸 WGL 探一下 OpenGL，把版本 + 显卡串写进日志
+（`步骤：这台机器的 OpenGL = 4.6（Intel(R) UHD Graphics / Intel…）`），
+低于要求（默认 2.0）就不进 AWTK，直接弹窗 + 日志退出，不再崩。
+相关开关：`PIGUI_FORCE_GL=1` 硬试；`PIGUI_GL_MIN=x.y` 改要求（调试用，比如 `=9.9` 能强迫走报错分支）；
+`PIGUI_NO_MSGBOX=1` 不弹窗。代码在 `src/util.c` 的 `os_gl_probe` / `os_message_box`。
+
+真想在这类机器上跑只有一条路：**软件渲染版**（`WITH_NANOVG_SOFT` + SDL 帧缓存，AWTK 的
+`native_window_sdl.c` / `lcd_sdl2.c` 本来就支持，不需要 OpenGL）。代价：彩色 emoji 得退回黑白
+（我们的 `GLYPH_FMT_RGBA` 彩色字模只补在 `vgcanvas_nanovg_plus.inc` 里），CPU 渲染比 GPU 慢。
+还没做。
 
 ## 手工验收注意
 

@@ -149,6 +149,41 @@ int main(int argc, char* argv[]) {
    * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
   os_set_dpi_aware();
   app_logf("步骤：piGui 启动，已声明 DPI 感知");
+  {
+    /* 先探 OpenGL：没显卡驱动 / 远程桌面 / “基本显示适配器”时，Windows 只给 OpenGL 1.1，
+       而 AWTK 是 GPU 渲染（nanovg_plus/GL3），那些函数指针是 0 —— 直接跑就是“调空指针”崩，
+       界面上什么都看不见。所以这里先报清楚（日志 + 弹窗）。 */
+    int32_t gmaj = 0, gmin = 0;
+    char rend[256];
+    rend[0] = '\0';
+    if (os_gl_probe(&gmaj, &gmin, rend, sizeof(rend))) {
+      app_logf("步骤：这台机器的 OpenGL = %d.%d（%s）", gmaj, gmin, rend);
+    } else {
+      app_logf("步骤：这台机器连 OpenGL 上下文都建不起来（没显卡驱动 / 远程桌面？）");
+    }
+    if (!env_get_bool("PIGUI_FORCE_GL")) {
+      int32_t need_maj = 2, need_min = 0;
+      const char* smin = getenv("PIGUI_GL_MIN"); /* 调试用：PIGUI_GL_MIN=9.9 可强制走报错分支 */
+      if (smin != NULL) sscanf(smin, "%d.%d", &need_maj, &need_min);
+      if (gmaj < need_maj || (gmaj == need_maj && gmin < need_min)) {
+        char msg[700];
+        app_logf("步骤：OpenGL 只有 %d.%d，不够（界面靠 GPU 渲染）——现在就退出，免得一进去就崩",
+                 gmaj, gmin);
+        snprintf(msg, sizeof(msg),
+                 "piGui 的界面需要 OpenGL（AWTK 用 GPU 渲染）。\n"
+                 "这台机器上探到的 OpenGL：%s\n\n"
+                 "常见原因：没装显卡驱动、远程桌面、只有“基本显示适配器”、或者在虚拟机里。\n"
+                 "装好显卡驱动再开就行。过程写在日志里：%s\n\n"
+                 "（确实要硬试一次：设环境变量 PIGUI_FORCE_GL=1）",
+                 rend[0] != '\0' ? rend : "没有（连 OpenGL 上下文都建不起来）", app_log_path());
+        app_log_flush();
+        os_message_box(msg, "piGui：这台机器跑不了（没有可用的 OpenGL）");
+        app_logf("步骤：已退出（没启动界面）");
+        app_log_flush();
+        return 1;
+      }
+    }
+  }
   app_logf("步骤：开始初始化 AWTK");
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
   app_logf("步骤：AWTK 初始化完成（显卡/字体后面几行是 AWTK 自己打的）");

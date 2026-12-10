@@ -107,6 +107,12 @@ void app_logf(const char* fmt, ...);
 const char* app_log_path(void);
 void app_log_flush(void);
 
+/* 探一下这台机器的 OpenGL 版本（没显卡驱动时 Windows 只给 GDI Generic 1.1）。
+ * 成功返回 TRUE，并把主次版本和“渲染器 / 厂商 / 版本串”填进去。 */
+bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
+/* 弹个窗（PIGUI_NO_MSGBOX=1 不弹），给双击启动的人看错误用 */
+void os_message_box(const char* text_utf8, const char* title_utf8);
+
 int64_t now_ms(void);
 /* "刚刚" / "3 分钟前" / "昨天" / "2026-11-22" */
 void format_relative_time(int64_t epoch_ms, char* out, size_t size);

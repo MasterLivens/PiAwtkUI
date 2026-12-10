@@ -562,6 +562,125 @@ void app_log_flush(void) {
   if (s_logf != INVALID_HANDLE_VALUE) FlushFileBuffers(s_logf);
 }
 
+/* ---------- 这台机器到底有没有 OpenGL（没显卡驱动时 Windows 只给 GDI Generic 1.1） ---------- */
+/* 不靠 SDL/AWTK，直接用 WGL 探一下：这样在 tk_init 之前就能知道，能好好报错，
+   而不是让 AWTK 的 GPU 渲染器去调一个空函数指针（那个崩法完全看不出原因）。
+   都是现场取函数地址，不用多链接 opengl32/gdi32。 */
+#ifdef _WIN32
+#define GL_PROBE_VENDOR 0x1F00
+#define GL_PROBE_RENDERER 0x1F01
+#define GL_PROBE_VERSION 0x1F02
+
+typedef const char*(APIENTRY* fn_glGetString)(uint32_t name);
+typedef HGLRC(WINAPI* fn_wglCreateContext)(HDC);
+typedef BOOL(WINAPI* fn_wglMakeCurrent)(HDC, HGLRC);
+typedef BOOL(WINAPI* fn_wglDeleteContext)(HGLRC);
+typedef int(WINAPI* fn_choosePixelFormat)(HDC, const PIXELFORMATDESCRIPTOR*);
+typedef int(WINAPI* fn_setPixelFormat)(HDC, int, const PIXELFORMATDESCRIPTOR*);
+
+bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
+  HMODULE gl = LoadLibraryA("opengl32.dll");
+  HMODULE gdi = LoadLibraryA("gdi32.dll");
+  WNDCLASSEXA wc;
+  ATOM atom = 0;
+  HWND hwnd = NULL;
+  HDC dc = NULL;
+  HGLRC rc = NULL;
+  PIXELFORMATDESCRIPTOR pfd;
+  const char* ver = NULL;
+  const char* rend = NULL;
+  const char* vend = NULL;
+
+  if (major != NULL) *major = 0;
+  if (minor != NULL) *minor = 0;
+  if (renderer != NULL && cap > 0) renderer[0] = '\0';
+  if (gl == NULL || gdi == NULL) return FALSE;
+
+  memset(&wc, 0, sizeof(wc));
+  wc.cbSize = sizeof(wc);
+  wc.style = CS_OWNDC;
+  wc.lpfnWndProc = DefWindowProcA;
+  wc.hInstance = GetModuleHandleA(NULL);
+  wc.lpszClassName = "piGuiGlProbe";
+  atom = RegisterClassExA(&wc);
+  hwnd = CreateWindowExA(0, wc.lpszClassName, "piGui 探 OpenGL", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64,
+                         NULL, NULL, wc.hInstance, NULL);
+  if (hwnd == NULL) {
+    if (atom != 0) UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    return FALSE;
+  }
+  dc = GetDC(hwnd);
+  memset(&pfd, 0, sizeof(pfd));
+  pfd.nSize = sizeof(pfd);
+  pfd.nVersion = 1;
+  pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+  pfd.iPixelType = PFD_TYPE_RGBA;
+  pfd.cColorBits = 32;
+  pfd.cDepthBits = 24;
+  pfd.iLayerType = PFD_MAIN_PLANE;
+
+  if (dc != NULL) {
+    fn_choosePixelFormat p_choose = (fn_choosePixelFormat)GetProcAddress(gdi, "ChoosePixelFormat");
+    fn_setPixelFormat p_set = (fn_setPixelFormat)GetProcAddress(gdi, "SetPixelFormat");
+    fn_wglCreateContext p_create = (fn_wglCreateContext)GetProcAddress(gl, "wglCreateContext");
+    fn_wglMakeCurrent p_current = (fn_wglMakeCurrent)GetProcAddress(gl, "wglMakeCurrent");
+    fn_wglDeleteContext p_del = (fn_wglDeleteContext)GetProcAddress(gl, "wglDeleteContext");
+    fn_glGetString p_str = (fn_glGetString)GetProcAddress(gl, "glGetString");
+    int fmt = p_choose == NULL ? 0 : p_choose(dc, &pfd);
+    if (fmt != 0 && p_set != NULL && p_set(dc, fmt, &pfd) && p_create != NULL) {
+      rc = p_create(dc);
+      if (rc != NULL && p_current != NULL && p_current(dc, rc) && p_str != NULL) {
+        ver = p_str(GL_PROBE_VERSION);
+        rend = p_str(GL_PROBE_RENDERER);
+        vend = p_str(GL_PROBE_VENDOR);
+      }
+    }
+    if (rc != NULL) {
+      if (p_current != NULL) p_current(NULL, NULL);
+      if (p_del != NULL) p_del(rc);
+    }
+    ReleaseDC(hwnd, dc);
+  }
+  DestroyWindow(hwnd);
+  if (atom != 0) UnregisterClassA(wc.lpszClassName, wc.hInstance);
+
+  if (ver == NULL) return FALSE;
+  if (major != NULL && minor != NULL) sscanf(ver, "%d.%d", (int*)major, (int*)minor);
+  if (renderer != NULL && cap > 0) {
+    snprintf(renderer, cap, "%s / %s（版本串 %s）", rend == NULL ? "?" : rend,
+             vend == NULL ? "?" : vend, ver);
+  }
+  return TRUE;
+}
+
+void os_message_box(const char* text_utf8, const char* title_utf8) {
+  wchar_t* wtext;
+  wchar_t* wtitle;
+  if (text_utf8 == NULL || env_get_bool("PIGUI_NO_MSGBOX")) return;
+  wtext = win_utf8_to_utf16(text_utf8);
+  wtitle = win_utf8_to_utf16(title_utf8 == NULL ? "piGui" : title_utf8);
+  if (wtext != NULL) {
+    MessageBoxW(NULL, (const wchar_t*)wtext, (const wchar_t*)(wtitle == NULL ? L"piGui" : wtitle),
+                MB_OK | MB_ICONWARNING | MB_TOPMOST);
+  }
+  TKMEM_FREE(wtext);
+  TKMEM_FREE(wtitle);
+}
+#else
+bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
+  (void)major;
+  (void)minor;
+  (void)renderer;
+  (void)cap;
+  return FALSE;
+}
+
+void os_message_box(const char* text_utf8, const char* title_utf8) {
+  fprintf(stderr, "\n%s\n%s\n", title_utf8 == NULL ? "piGui" : title_utf8,
+          text_utf8 == NULL ? "" : text_utf8);
+}
+#endif
+
 /* ---------------- 崩溃现场 ---------------- */
 
 typedef struct _log_mod_t {
