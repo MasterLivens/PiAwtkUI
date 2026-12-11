@@ -1,0 +1,82 @@
+# Phase 6 — 视觉规格（取值 + 与 AWTK 样式映射）
+
+现有深色主题为唯一主题（本应用无浅色模式）。**不引入新的品牌色**，只补语义色。
+取值与 `res/assets/default/raw/styles/default.xml` 对齐，新增项给出建议值与要落到哪条样式。
+
+## 6.1 颜色
+| 令牌 | 取值 | 用在哪 | AWTK 样式映射 |
+|---|---|---|---|
+| `--color-bg-window` | `#181818` | 窗口底 | `window.default` |
+| `--color-bg-rail` | `#2A2A2A` | 左竖栏 | `view.rail` |
+| `--color-bg-sidebar` | `#212121` | 侧栏 | `view.sidebar` |
+| `--color-bg-content` | `#181818` | 会话流 | `view.content` |
+| `--color-bg-elevated` | `#242424` | 对话框 | `dialog.default` |
+| `--color-bg-menu` | `#2A2A2A` | 右键菜单（比对话框略亮，浮起感） | 新 `dialog.menu` |
+| `--color-surface-hover` | `#333333` | 行/项 hover | `button.side.over` |
+| `--color-surface-pressed` | `#3C3C3C` | pressed | `button.side.pressed` |
+| `--color-border-hairline` | `#3C3C3C` | 分隔线、对话框边 | `view.hairline` / `dialog.default` |
+| `--color-border-strong` | `#4A4A4A` | 控件描边 | `button.default` |
+| `--color-text-primary` | `#D8D8D8` | 正文 | `label.default` |
+| `--color-text-secondary` | `#9A9A9A` | 说明、时间、菜单标题 | `label.foot` 提亮一档 |
+| `--color-text-disabled` | `#666666` | 禁用 | `button.disable` |
+| `--color-text-on-primary` | `#141414` | 浅色主按钮上 | `style.send` |
+| `--color-state-busy` | `#D08A3E` | **新增** 状态点·运行中 | 新 `view.dot_busy` |
+| `--color-state-open` | `#5A93C8` | **新增** 状态点·已打开 | 新 `view.dot_open` |
+| `--color-state-idle` | `#6E6E6E` | 状态点·未打开 | 新 `view.dot_idle` |
+| `--color-warning-fg` | `#D9A05B` | 「会先停止」说明行 | 新 `label.warn` |
+| `--color-danger-bg` | `#3A2626` | 危险按钮底 / 危险项 hover | `button.stop.normal` |
+| `--color-danger-bg-hover` | `#452B2B` | hover | `button.stop.over` |
+| `--color-danger-border` | `#6A4141` | 危险描边 | `button.stop` |
+| `--color-danger-fg` | `#E8B4B4` | 危险文字 | `button.stop` |
+| `--color-danger-solid` | `#7E2F2B` | **新增** 确认破坏性主按钮 | 新 `button.danger` |
+| `--color-danger-solid-hover` | `#8E3A35` | hover | 新 `button.danger.over` |
+| `--color-danger-solid-fg` | `#F5DEDE` | 主按钮文字 | 新 `button.danger` |
+| `--color-accent-focus` | `#6C8EA8` | **新增** 键盘焦点描边、撤销回位高亮 | `edit.focused` border |
+| `--color-accent-focus-soft` | `#2E3B45` | 撤销回位的一次性底色 | 新 `view.row_flash` |
+
+规则：**红只用于破坏性**；橙只用于"正在占用资源（在跑）"；蓝只用于"进程活着但闲着"。同一屏红色不超过 1 个主按钮 + 1 个菜单项。
+
+## 6.2 字体
+| 用途 | 字号（未缩放） | 说明 |
+|---|---|---|
+| 对话框标题 | 19 `t_head` | 已有 |
+| 会话行标题 / 菜单项 | 16 | 已有 `button.side` / 新 `button.menuitem` |
+| 时间、说明、快捷键 | 14 `foot` | 已有 |
+| 状态词（运行中…） | 13 | 新 `label.status` |
+| 计数（已选 N 项） | 15 | 等宽数字（`tabular-nums`，AWTK 里用等宽字体或固定宽度列） |
+中文正文最小 14px、英文 13px；行高 1.5（多行名单区 `mledit` 的 `line_spacing`）。
+
+## 6.3 图标
+| 图标 | 尺寸 | 来源 |
+|---|---|---|
+| 菜单项前缀（🗑 ⏹ ↩ ☑ 🔄 📂） | 16 | 现有彩色 emoji 通道（Twemoji） |
+| 状态点 | 12 | 代码绘制圆（不用字形，避免语言/字体差异） |
+| 复选框 | 16 方框 + 对勾 | 代码绘制（`check_button` 或自绘） |
+状态一律「点 + 短词」双通道，**颜色不是唯一信息**。
+
+## 6.4 间距与栅格（4px 基准）
+`4 / 8 / 12 / 16 / 24 / 32`
+- 行内：`[复选框槽 20][8][状态点 12][8][标题][12][时间列]`
+- 菜单项：左右内边距 12，图标与文案 10，文案与快捷键 16
+- 对话框：内边距 24，名单与说明 12，说明与按钮排 16，按钮间距 10
+- 选择条/撤销条高 34；菜单项高 32；按钮高 38（现有）
+
+## 6.5 圆角 / 高度层级
+`control 6 · raised 8 · dialog 10`
+深色下不做投影，靠 **底色 + 1px 边框**分层：`窗口 #181818 < 对话框 #242424 ≈ 菜单 #2A2A2A`（菜单比对话框亮一档，因为它浮在最上层且停留短）。
+
+## 6.6 暗色 / 无障碍
+- 只有深色主题；文字对底对比度 ≥ 4.5:1（`#9A9A9A` on `#212121` = 5.9 ✓，`#666` 仅用于禁用）。
+- 高对比模式下状态点改为「实心/空心 + 短词」仍可读（不依赖色相）。
+- 减弱动效（系统设置）：所有过渡 → 0ms；呼吸动画停止。
+
+## 6.7 动效取值
+| 令牌 | 取值 |
+|---|---|
+| `--motion-duration-fast` | 120ms（hover、勾选、菜单出现） |
+| `--motion-duration-base` | 200ms（行删除塌缩、条出现/收起、状态色切换） |
+| `--motion-duration-slow` | 420ms（撤销回位的高亮脉冲） |
+| `--motion-easing-standard` | `cubic-bezier(.4,0,.2,1)` |
+| `--motion-easing-decelerate` | `cubic-bezier(0,0,.2,1)` |
+| 忙碌呼吸 | 1200ms 循环，透明度 .6↔1 |
+> AWTK 侧没有 CSS 动画：这些值实现时用 `timer` + 手动插值（行塌缩/淡出）或退化为即时切换（若插值成本过高，优先保留 120/200ms 的**存在**而不是曲线）。

@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>piGui · 删除 / 停止会话 交互原型（Phase 7）</title>
+<!--
+  这是设计原型（HTML），不是 piGui 本体。用来验证 Phase 3/4 定的交互：
+  右键菜单 → 删除（不弹确认）→ 撤销条 · 停止 pi · 多选条 · 含运行中才弹批量框
+  配色/尺寸取自 docs/ixd/phase6-visual.md，可直接对照到 AWTK 样式。
+  操作：左键点开 · 悬停出行首复选框 · Ctrl+点勾选 · Shift+点连选 · 右键菜单
+        Del 删 · Ctrl+Z 撤销 · Esc 退多选/收撤销条 · Ctrl+A 全选 · ↑↓ + Space 勾选
+-->
+<style>
+:root{
+  --color-bg-window:#181818; --color-bg-rail:#2A2A2A; --color-bg-sidebar:#212121;
+  --color-bg-content:#181818; --color-bg-dialog:#242424; --color-bg-menu:#2A2A2A;
+  --color-surface-hover:#333333; --color-surface-pressed:#3C3C3C;
+  --color-border-hairline:#3C3C3C; --color-border-strong:#4A4A4A;
+  --color-text-primary:#D8D8D8; --color-text-secondary:#9A9A9A; --color-text-disabled:#666666;
+  --color-text-on-primary:#141414; --color-btn:#2E2E2E;
+  --color-state-busy:#D08A3E; --color-state-open:#5A93C8; --color-state-idle:#6E6E6E;
+  --color-warning-fg:#D9A05B;
+  --color-danger-bg:#3A2626; --color-danger-bg-hover:#452B2B; --color-danger-border:#6A4141;
+  --color-danger-fg:#E8B4B4; --color-danger-solid:#7E2F2B; --color-danger-solid-hover:#8E3A35;
+  --color-danger-solid-fg:#F5DEDE;
+  --color-accent-focus:#6C8EA8; --color-accent-focus-soft:#2E3B45; --color-overlay:rgba(0,0,0,.55);
+  --radius-control:6px; --radius-raised:8px; --radius-dialog:10px;
+  --motion-fast:120ms; --motion-base:200ms; --motion-slow:420ms;
+  --ease:cubic-bezier(.4,0,.2,1); --ease-out:cubic-bezier(0,0,.2,1);
+  --row-h:34px; --bar-h:34px; --btn-h:38px; --time-col:86px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:#0F0F0F;color:var(--color-text-primary);
+  font:15px/1.5 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;padding:18px 18px 60px}
+h1{font-size:17px;margin:0 0 4px}
+.note{max-width:1180px;color:var(--color-text-secondary);font-size:13px;margin-bottom:14px}
+.note b{color:var(--color-text-primary)}
+.kbd{display:inline-block;border:1px solid var(--color-border-strong);border-radius:4px;
+  padding:0 5px;font-size:12px;background:#111;color:#C8C8C8}
+
+/* ---------- 窗口 ---------- */
+.win{width:1280px;height:800px;background:var(--color-bg-window);border:1px solid #303030;
+  border-radius:8px;display:flex;flex-direction:column;overflow:hidden;position:relative;
+  box-shadow:0 18px 60px rgba(0,0,0,.6)}
+.titlebar{height:31px;display:flex;align-items:center;gap:10px;padding:0 12px;
+  border-bottom:1px solid var(--color-border-hairline);font-size:13px;color:var(--color-text-secondary)}
+.titlebar .dot{width:9px;height:9px;border-radius:50%;background:#3A3A3A}
+.body{flex:1;display:flex;min-height:0}
+.rail{width:56px;background:var(--color-bg-rail);display:flex;flex-direction:column;
+  align-items:center;gap:8px;padding:10px 0;border-right:1px solid var(--color-border-hairline)}
+.rail button{width:40px;height:40px;border:0;background:transparent;border-radius:8px;
+  font-size:19px;cursor:pointer;transition:background var(--motion-fast) var(--ease)}
+.rail button:hover{background:#3A3A3A}
+.side{width:300px;background:var(--color-bg-sidebar);display:flex;flex-direction:column;
+  border-right:1px solid var(--color-border-hairline);min-height:0}
+.side h2{font-size:15px;margin:14px 14px 8px;font-weight:600}
+.filter{margin:0 14px 10px;height:32px;background:#1B1B1B;border:1px solid var(--color-border-strong);
+  border-radius:var(--radius-control);color:var(--color-text-primary);padding:0 10px;font-size:14px}
+.sidefoot{margin:8px 14px 12px;font-size:13px;color:var(--color-text-secondary)}
+.rows{flex:1;overflow:auto;padding-bottom:8px}
+.prow{height:30px;display:flex;align-items:center;gap:6px;padding:0 10px;color:#C8C8C8;
+  font-size:14px;cursor:pointer;position:relative}
+.prow:hover{background:var(--color-surface-hover)}
+.prow .plus{margin-left:auto;width:26px;height:26px;border:0;background:transparent;color:#BEBEBE;
+  border-radius:6px;cursor:pointer;font-size:15px}
+.prow .plus:hover{background:var(--color-surface-pressed)}
+
+/* 会话行 */
+.row{height:var(--row-h);display:flex;align-items:center;gap:8px;padding:0 8px 0 4px;
+  cursor:pointer;position:relative;overflow:hidden;
+  transition:background var(--motion-fast) var(--ease),height var(--motion-base) var(--ease),
+             opacity var(--motion-base) var(--ease)}
+.row:hover{background:var(--color-surface-hover)}
+.row.current{background:#2C2C2C}
+.row.current .t{color:#F0F0F0}
+.row.checked{background:#2B3238}
+.row.focused{box-shadow:inset 0 0 0 1px var(--color-accent-focus)}
+.row.disabled{opacity:.55}
+.row.removing{height:0;opacity:0}
+.row.flash{animation:flash var(--motion-slow) var(--ease-out)}
+@keyframes flash{from{background:var(--color-accent-focus-soft)}to{background:transparent}}
+.cbx{width:22px;height:22px;margin-left:2px;flex:0 0 auto;display:grid;place-items:center;
+  opacity:0;transition:opacity var(--motion-fast) var(--ease)}
+.row:hover .cbx,.row.showcbx .cbx{opacity:1}
+.cbx i{width:15px;height:15px;border:1px solid var(--color-border-strong);border-radius:3px;
+  display:block;background:#1B1B1B;position:relative}
+.row.checked .cbx i{background:var(--color-accent-focus);border-color:var(--color-accent-focus)}
+.row.checked .cbx i:after{content:"";position:absolute;left:4px;top:1px;width:5px;height:9px;
+  border:2px solid #10161B;border-top:0;border-left:0;transform:rotate(40deg)}
+.cbx:hover i{border-color:#7A7A7A}
+.dot{width:12px;height:12px;border-radius:50%;flex:0 0 auto;border:1.5px solid var(--color-state-idle)}
+.dot.busy{background:var(--color-state-busy);border-color:var(--color-state-busy);
+  animation:breathe 1200ms infinite alternate var(--ease)}
+.dot.open{background:var(--color-state-open);border-color:var(--color-state-open)}
+@keyframes breathe{from{opacity:.6}to{opacity:1}}
+.t{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:15px}
+.tm{width:var(--time-col);text-align:right;font-size:13px;color:var(--color-text-secondary);
+  font-variant-numeric:tabular-nums;flex:0 0 auto;white-space:nowrap}
+.word{font-size:12px;color:var(--color-text-secondary);margin-right:6px;flex:0 0 auto;display:none}
+.row:hover .word,.row.busy .word{display:inline-block}
+
+/* 选择条 / 撤销条 */
+.selbar,.undobar{height:var(--bar-h);display:flex;align-items:center;gap:8px;padding:0 12px;
+  background:#262626;border:1px solid var(--color-border-hairline);border-radius:var(--radius-control);
+  animation:slideup var(--motion-base) var(--ease-out)}
+.selbar{margin:0 10px 8px}
+.selbar .cnt{font-size:14px;color:#D0D0D0;font-variant-numeric:tabular-nums}
+@keyframes slideup{from{transform:translateY(6px);opacity:0}to{transform:none;opacity:1}}
+.undobar{position:absolute;left:16px;right:16px;bottom:150px;z-index:20;background:#2A2A2A;
+  border-color:#4A4A4A;align-self:center;overflow:hidden}
+.undobar .msg{flex:1;font-size:14px}
+.undobar .prog{position:absolute;left:0;bottom:0;height:2px;background:var(--color-accent-focus);width:100%}
+.undobar.err{border-color:var(--color-danger-border);background:var(--color-danger-bg)}
+.undobar.err .msg{color:var(--color-danger-fg)}
+
+/* 按钮 */
+button.btn{height:30px;padding:0 12px;border-radius:var(--radius-control);border:1px solid var(--color-border-strong);
+  background:var(--color-btn);color:#D8D8D8;font-size:14px;cursor:pointer;
+  transition:background var(--motion-fast) var(--ease),border-color var(--motion-fast) var(--ease)}
+button.btn:hover{background:#353535}
+button.btn:active{background:var(--color-surface-pressed)}
+button.btn:focus-visible{outline:1px solid var(--color-accent-focus)}
+button.btn.ghost{background:transparent;border-color:transparent;color:#B6B6B6}
+button.btn.ghost:hover{background:var(--color-surface-hover)}
+button.btn.dangerO{background:transparent;border-color:var(--color-danger-border);color:var(--color-danger-fg)}
+button.btn.dangerO:hover{background:var(--color-danger-bg)}
+button.btn.dangerS{background:var(--color-danger-solid);border-color:transparent;color:var(--color-danger-solid-fg)}
+button.btn.dangerS:hover{background:var(--color-danger-solid-hover)}
+button.btn[disabled]{color:var(--color-text-disabled);border-color:#3A3A3A;background:#242424;cursor:not-allowed}
+button.btn.mini{height:26px;padding:0 8px;font-size:13px}
+
+/* 会话流 */
+.content{flex:1;display:flex;flex-direction:column;min-width:0;position:relative}
+.header{height:52px;display:flex;align-items:center;gap:12px;padding:0 18px;
+  border-bottom:1px solid var(--color-border-hairline)}
+.header .st{margin-left:auto;font-size:13px;color:var(--color-text-secondary)}
+.transcript{flex:1;overflow:auto;padding:16px 18px;display:flex;flex-direction:column;gap:10px}
+.sys{font-size:13.5px;color:#B4B4B4;background:#1F1F1F;border-left:2px solid #4A4A4A;
+  padding:8px 12px;border-radius:0 var(--radius-control) var(--radius-control) 0}
+.sys.err{border-left-color:var(--color-danger-solid);color:var(--color-danger-fg)}
+.sys.ok{border-left-color:var(--color-accent-focus)}
+.composer{height:130px;margin:0 18px 18px;background:#1E1E1E;border:1px solid var(--color-border-strong);
+  border-radius:10px;display:flex;flex-direction:column;padding:10px}
+.composer textarea{flex:1;background:transparent;border:0;color:#D8D8D8;resize:none;outline:none;font-size:15px}
+.composer .cbtns{display:flex;gap:8px;align-items:center}
+.composer .cbtns .sp{flex:1}
+
+/* 右键菜单 */
+.menu{position:fixed;z-index:60;min-width:230px;background:var(--color-bg-menu);
+  border:1px solid var(--color-border-strong);border-radius:var(--radius-dialog);padding:6px;
+  box-shadow:0 12px 36px rgba(0,0,0,.55);animation:pop var(--motion-fast) var(--ease-out)}
+@keyframes pop{from{transform:translateY(-4px);opacity:0}to{transform:none;opacity:1}}
+.menu .mtitle{font-size:12.5px;color:var(--color-text-secondary);padding:4px 10px 6px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:340px}
+.menu .sep{height:1px;background:var(--color-border-hairline);margin:5px 4px}
+.menu .mi{height:32px;display:flex;align-items:center;gap:10px;padding:0 10px;border-radius:var(--radius-control);
+  cursor:pointer;font-size:15px}
+.menu .mi:hover{background:var(--color-surface-hover)}
+.menu .mi .ic{width:16px;text-align:center;font-size:14px}
+.menu .mi .lb{flex:1;white-space:nowrap}
+.menu .mi .hk{font-size:12px;color:var(--color-text-disabled)}
+.menu .mi.danger{color:var(--color-danger-fg)}
+.menu .mi.danger:hover{background:var(--color-danger-bg)}
+.menu .mi.hint{animation:flash var(--motion-slow) var(--ease-out)}
+.menu .mi.dis{color:var(--color-text-disabled);cursor:default}
+.menu .mi.dis:hover{background:transparent}
+
+/* 批量确认框 */
+.ov{position:fixed;inset:0;background:var(--color-overlay);z-index:80;display:grid;place-items:center;
+  animation:fade var(--motion-fast) var(--ease)}
+@keyframes fade{from{opacity:0}to{opacity:1}}
+.dlg{width:560px;background:var(--color-bg-dialog);border:1px solid var(--color-border-hairline);
+  border-radius:var(--radius-dialog);padding:22px 24px;animation:pop var(--motion-fast) var(--ease-out)}
+.dlg h3{margin:0 0 14px;font-size:19px}
+.dlist{max-height:200px;overflow:auto;border:1px solid var(--color-border-hairline);border-radius:var(--radius-control);
+  background:#1F1F1F;padding:4px}
+.dl{height:30px;display:flex;align-items:center;gap:8px;padding:0 8px}
+.dl .dt{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14.5px}
+.chip{font-size:12px;color:#C7C7C7;background:#242424;border:1px solid #3C3C3C;border-radius:4px;
+  padding:1px 7px;display:flex;align-items:center;gap:5px}
+.chip i{width:8px;height:8px;border-radius:50%;display:block}
+.dlg .warn{font-size:13.5px;color:var(--color-text-secondary);margin:12px 2px 0}
+.dlg .warn.w{color:var(--color-warning-fg)}
+.dlg .btns{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+.dlg .btns button.btn{height:var(--btn-h)}
+
+/* 原型外壳：演示开关 + 图例 */
+.shell{max-width:1180px;display:flex;flex-wrap:wrap;gap:16px;margin-bottom:14px;align-items:center}
+/* 关键：上面几条都有 display:flex/grid，会把 [hidden] 的 UA 规则顶掉 */
+.selbar[hidden],.undobar[hidden],.menu[hidden],.ov[hidden]{display:none}
+.legend{display:flex;gap:14px;font-size:13px;color:var(--color-text-secondary);flex-wrap:wrap}
+.legend span{display:flex;align-items:center;gap:6px}
+.legend i{width:11px;height:11px;border-radius:50%;display:block;border:1.5px solid var(--color-state-idle)}
+.legend i.busy{background:var(--color-state-busy);border-color:var(--color-state-busy)}
+.legend i.open{background:var(--color-state-open);border-color:var(--color-state-open)}
+</style>
+</head>
+<body>
+
+<h1>piGui — 「删除 / 停止会话」交互原型</h1>
+<div class="note">
+  这是 <b>HTML 原型</b>，不是 piGui 本体（实现在 <code>src/app.c</code> + <code>res/assets/default/raw/ui/</code>）。
+  要验的四件事：<b>①</b> 单条删除不弹确认，改为「立刻删 + 撤销条」；<b>②</b> 状态词精确（运行中 / 已打开 / 未打开），
+  点开一个会话<b>不等于</b>它在跑；<b>③</b> 「停止 pi」是独立动作；<b>④</b> 只有 ≥2 个或含运行中才弹批量框（三个按钮）。<br>
+  鼠标：<span class="kbd">右键</span> 菜单 · <span class="kbd">悬停</span> 出行首复选框 · <span class="kbd">Ctrl+点</span> 勾选 ·
+  <span class="kbd">Shift+点</span> 连选；键盘：<span class="kbd">Del</span> <span class="kbd">Ctrl+Z</span>
+  <span class="kbd">Esc</span> <span class="kbd">Ctrl+A</span> <span class="kbd">↑↓</span> <span class="kbd">Space</span>
+</div>
+
+<div class="shell">
+  <div class="legend">
+    <span><i class="busy"></i>运行中 — 这一轮真在跑（streaming/排队）</span>
+    <span><i class="open"></i>已打开 — pi 进程在，闲着</span>
+    <span><i></i>未打开 — 没有进程</span>
+  </div>
+  <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+    <button class="btn mini" onclick="demoBusy()">把一个设为「运行中」</button>
+    <button class="btn mini" onclick="demoMissing()">把一个设为「文件已不存在」</button>
+    <button class="btn mini" onclick="demoIdleAll()">全部设为「未打开」</button>
+    <button class="btn mini" onclick="resetAll()">重置原型</button>
+  </div>
+</div>
+
+<div class="win" id="win">
+  <div class="titlebar"><span class="dot"></span>piGui <span style="flex:1"></span>— □ ✕</div>
+  <div class="body">
+    <div class="rail">
+      <button title="选项目文件夹">📂</button>
+      <button title="重扫会话" onclick="log('已重扫会话目录','')">🔄</button>
+      <button title="界面语言">🌐</button>
+      <button title="关于">ℹ️</button>
+    </div>
+
+    <div class="side">
+      <h2>会话</h2>
+      <input class="filter" placeholder="过滤会话…">
+      <div class="selbar" id="selbar" hidden>
+        <span class="cnt" id="selcnt">已选 0 项</span>
+        <button class="btn dangerO" onclick="barDelete()">删除</button>
+        <button class="btn" id="barStop" onclick="barStop()">停止</button>
+        <button class="btn ghost" onclick="clearSel();render()">取消选择</button>
+      </div>
+      <div class="prow" id="prow" oncontextmenu="menuProject(event)">
+        <span>▾</span><span>pD</span>
+        <button class="plus" title="在这个文件夹里新建会话" onclick="log('在 pD 里新建会话','ok')">+</button>
+      </div>
+      <div class="rows" id="rows"></div>
+      <div class="sidefoot" id="foot"></div>
+    </div>
+
+    <div class="content">
+      <div class="header">
+        <span id="hTitle" style="font-size:16px">未打开会话</span>
+        <span class="st" id="hState">· 未连接</span>
+      </div>
+      <div class="transcript" id="tr"></div>
+      <div class="undobar" id="undo" hidden>
+        <span class="msg" id="undoMsg"></span>
+        <button class="btn" id="undoBtn" onclick="undoNow()">撤销</button>
+        <button class="btn ghost" title="关闭" onclick="closeUndo(true)">✕</button>
+        <div class="prog" id="undoProg"></div>
+      </div>
+      <div class="composer">
+        <textarea id="ta" placeholder="输入消息 · Enter 发送 · Shift+Enter 换行"></textarea>
+        <div class="cbtns">
+          <button class="btn">模型</button><button class="btn">思考</button><button class="btn">附件</button>
+          <span class="sp"></span><button class="btn dangerO">停止</button><button class="btn">发送</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="menu" id="menu" hidden></div>
+<div class="ov" id="ov" hidden><div class="dlg" id="dlg"></div></div>
+
+<script>
+/* ---------------- 数据 ---------------- */
+const TRASH = "C:\\Users\\HP\\AppData\\Local\\piGui\\trash\\20261211-114502\\pD\\";
+let S = [], sel = new Set(), cur = null, anchor = null, focusId = null;
+let batch = null;            // 最近一批删除（撤销只覆盖这一批）
+let timer = null, left = 0, paused = false, errUndo = false;
+
+function seed(){
+  return [
+    {id:'s1', title:'重构登录模块',        status:'busy', time:'刚刚'},
+    {id:'s2', title:'RPC 超时排查',        status:'open', time:'7 分前'},
+    {id:'s3', title:'这个界面的配色再压一档', status:'open', time:'3 小时前'},
+    {id:'s4', title:'帮我看下这段崩溃日志',   status:'idle', time:'3 天前'},
+    {id:'s5', title:'旧笔记：pi RPC 协议笔记', status:'idle', time:'20 天前'},
+  ];
+}
+function resetAll(){ S=seed(); sel=new Set(); cur=null; batch=null; closeUndo(); hideDlg();
+  render(); document.getElementById('tr').innerHTML='';
+  log('原型已重置',''); }
+S = seed();
+
+/* ---------------- 小工具 ---------------- */
+const $ = id => document.getElementById(id);
+const STATUS_WORD = {busy:'运行中', open:'已打开', idle:'未打开'};
+function find(id){ return S.find(x=>x.id===id); }
+function log(msg, kind){
+  const d=document.createElement('div'); d.className='sys'+(kind?' '+kind:'');
+  d.textContent=msg; $('tr').appendChild(d); $('tr').scrollTop=$('tr').scrollHeight;
+}
+
+/* ---------------- 渲染 ---------------- */
+function render(){
+  const any = sel.size>0;
+  $('rows').innerHTML='';
+  S.forEach(r=>{
+    const el=document.createElement('div');
+    el.className='row'+(sel.has(r.id)?' checked':'')+(cur===r.id?' current':'')+(r.status==='busy'?' busy':'')
+      +(focusId===r.id?' focused':'')+(any?' showcbx':'')+(r.missing?' disabled':'')+(r._rm?' removing':'')
+      +(r._flash?' flash':'');
+    el.dataset.id=r.id;
+    el.innerHTML=`<span class="cbx"><i></i></span><span class="dot ${r.status}"></span>`+
+      `<span class="t">${r.missing?'（文件已不存在）'+r.title:r.title}</span>`+
+      `<span class="word">${r.missing?'':STATUS_WORD[r.status]}</span>`+
+      `<span class="tm">${r.missing?'—':r.time}</span>`;
+    el.onclick=e=>clickRow(r,e);
+    el.oncontextmenu=e=>menuRow(e,r);
+    el.onmousedown=e=>{ if(e.button===0) e.stopPropagation(); };
+    $('rows').appendChild(el);
+    if(r._rm){ r._rm=false; setTimeout(()=>{ S=S.filter(x=>x.id!==r.id); render(); },200); }
+    if(r._flash) setTimeout(()=>{ r._flash=false; },450);
+  });
+  const running=S.filter(x=>x.status==='busy').length;
+  $('foot').textContent=`1 个项目 · ${S.length} 个会话`+(running?` · ${running} 个在跑`:'');
+  $('selbar').hidden = sel.size===0;
+  $('selcnt').textContent=`已选 ${sel.size} 项`;
+  $('barStop').disabled = ![...sel].some(id=>{const r=find(id);return r&&r.status!=='idle';});
+  const c=cur?find(cur):null;
+  $('hTitle').textContent=c?c.title:'未打开会话';
+  $('hState').textContent=c?('· '+(c.status==='busy'?'工作中':'已连接')):'· 未连接';
+}
+
+/* ---------------- 行点击 / 勾选 ---------------- */
+function clickRow(r,e){
+  focusId=r.id;
+  if(e.ctrlKey||e.metaKey){ toggle(r.id); return render(); }
+  if(e.shiftKey&&anchor){
+    const ids=S.map(x=>x.id), a=ids.indexOf(anchor), b=ids.indexOf(r.id);
+    if(a>=0&&b>=0) ids.slice(Math.min(a,b),Math.max(a,b)+1).forEach(id=>{ if(!find(id).missing) sel.add(id); });
+    return render();
+  }
+  if(e.target.closest('.cbx')){ toggle(r.id); return render(); }
+  if(r.missing){ log('这个会话的文件已经不存在了','err'); return render(); }
+  openSession(r);
+}
+function toggle(id){ const r=find(id); if(r.missing)return; sel.has(id)?sel.delete(id):sel.add(id); anchor=id; }
+function clearSel(){ sel=new Set(); }
+function openSession(r){
+  cur=r.id;
+  if(r.status==='idle'){ r.status='open'; }   // 关键语义：点开 → 起进程（已打开），但不是「运行中」
+  render();
+}
+
+/* ---------------- 右键菜单 ---------------- */
+function showMenu(x,y,items,title){
+  const m=$('menu'); m.innerHTML='';
+  const t=document.createElement('div'); t.className='mtitle'; t.textContent=title; m.appendChild(t);
+  items.forEach(it=>{
+    if(it==='-'){ const s=document.createElement('div'); s.className='sep'; m.appendChild(s); return; }
+    const d=document.createElement('div');
+    d.className='mi'+(it.danger?' danger':'')+(it.dis?' dis':'')+(it.hint?' hint':'');
+    d.innerHTML=`<span class="ic">${it.ic||''}</span><span class="lb">${it.lb}</span><span class="hk">${it.hk||''}</span>`;
+    if(!it.dis) d.onclick=()=>{ hideMenu(); it.fn(); };
+    else d.onclick=()=>{ log(it.dis,'err'); };
+    m.appendChild(d);
+  });
+  m.hidden=false;
+  const w=m.offsetWidth, h=m.offsetHeight;
+  let px=x+6, py=y+6;
+  if(px+w>innerWidth-8) px=x-w-6;
+  if(py+h>innerHeight-8) py=y-h-6;
+  m.style.left=Math.max(8,px)+'px'; m.style.top=Math.max(8,py)+'px';
+}
+function hideMenu(){ $('menu').hidden=true; }
+document.addEventListener('mousedown',e=>{ if(!$('menu').hidden && !e.target.closest('.menu')) hideMenu(); });
+
+function menuRow(e,r){
+  e.preventDefault(); e.stopPropagation(); focusId=r.id; render();
+  const items=[{ic:'▸',lb:'打开',hk:'Enter',dis:r.missing?'这个会话的文件已经不存在了':null,
+                fn:()=>{ if(!r.missing) openSession(r); }}];
+  if(!r.missing && r.status!=='idle'){
+    items.push('-',{ic:'⏹',lb:r.status==='busy'?'停止 pi（会打断这一轮）':'停止 pi',
+      fn:()=>stopOne(r)});
+  }
+  items.push('-',{ic:'🗑',lb:'删除（挪到回收）',hk:'Del',danger:true,
+    dis:r.missing?'这个会话的文件已经不存在了':null,
+    fn:()=>delSingle(r)});
+  items.push('-',{ic:'☑',lb:sel.size?'继续勾选':'多选…',hk:'Space',fn:()=>{ toggle(r.id); render(); }});
+  if(batch) items.push({ic:'↩',lb:`撤销刚才的删除 (${batch.length})`,hk:'Ctrl+Z',hint:true,fn:()=>undoNow(true)});
+  showMenu(e.clientX,e.clientY,items,r.title);
+}
+function menuProject(e){
+  e.preventDefault();
+  const alive=S.filter(x=>x.status!=='idle').length;
+  const items=[{ic:'＋',lb:'新建会话',fn:()=>log('在 pD 里新建会话','ok')}];
+  if(alive) items.push('-',{ic:'⏹',lb:`停止这个项目里的 pi (${alive})`,fn:()=>{
+    S.forEach(x=>{ if(x.status!=='idle') x.status='idle'; }); render();
+    log(`已停止这个项目里 ${alive} 个会话的 pi（会话文件保留）`,'');
+  }});
+  items.push('-',{ic:'🗑',lb:`删除这个项目里的会话 (${S.length})`,danger:true,fn:()=>{
+    sel=new Set(S.map(x=>x.id)); render(); barDelete(); }});
+  if(batch) items.push('-',{ic:'↩',lb:`撤销刚才的删除 (${batch.length})`,hint:true,fn:()=>undoNow(true)});
+  showMenu(e.clientX,e.clientY,items,'项目 pD');
+}
+
+/* ---------------- 停止（不删） ---------------- */
+function stopOne(r){
+  if(r.status==='idle') return;
+  const was=r.status; r.status='idle'; render();
+  log(`已停止「${r.title}」的 pi${was==='busy'?'（打断了正在跑的那一轮）':''}，会话文件保留`,'');
+}
+
+/* ---------------- 删除 ---------------- */
+function delSingle(r){
+  if(r.missing){ log('这个会话的文件已经不存在了','err'); return; }
+  if(r.status==='busy'){ return askDelete([r], true); }   // 只有真在跑才弹确认
+  doDelete([r]);
+}
+function barDelete(){
+  const list=[...sel].map(find).filter(Boolean);
+  if(!list.length) return;
+  if(list.length===1 && list[0].status!=='busy') return doDelete(list);
+  askDelete(list, list.some(x=>x.status==='busy'));
+}
+function barStop(){
+  const list=[...sel].map(find).filter(x=>x&&x.status!=='idle');
+  list.forEach(x=>x.status='idle'); render();
+  log(`已停止 ${list.length} 个会话的 pi（会话文件保留，勾选保持）`,'');
+}
+
+let pending=null;
+function askDelete(list, hasBusy){
+  pending=list;
+  const n=list.length;
+  const rows=list.slice(0,8).map(r=>`<div class="dl"><span class="dot ${r.status}"></span>`+
+    `<span class="dt">${r.title}</span><span class="chip"><i style="background:${
+      r.status==='busy'?'var(--color-state-busy)':r.status==='open'?'var(--color-state-open)':'var(--color-state-idle)'}"></i>${
+      STATUS_WORD[r.status]}</span></div>`).join('');
+  const more=n>8?`<div class="dl"><span class="dt" style="color:var(--color-text-secondary)">…还有 ${n-8} 个</span></div>`:'';
+  $('dlg').innerHTML=`<h3>${n===1?'删除「'+list[0].title+'」？':'删除 '+n+' 个会话？'}</h3>
+    <div class="dlist">${rows}${more}</div>
+    <div class="warn ${hasBusy?'w':''}">${hasBusy
+      ?`其中 ${list.filter(x=>x.status==='busy').length} 个正在跑这一轮，会先停止它们。`
+      :'会挪进回收（不是真删）。'}</div>
+    <div class="btns">
+      <button class="btn ghost" id="bCancel">取消</button>
+      ${list.some(x=>x.status!=='idle')?'<button class="btn" id="bStop">只停止</button>':''}
+      <button class="btn dangerS" id="bGo">挪到回收</button>
+    </div>`;
+  $('ov').hidden=false;
+  $('bCancel').onclick=hideDlg;
+  $('bCancel').focus();
+  if($('bStop')) $('bStop').onclick=()=>{ barStop(); hideDlg(); };
+  $('bGo').onclick=()=>{ hideDlg(); doDelete(pending); };
+}
+function hideDlg(){ $('ov').hidden=true; pending=null; }
+
+function doDelete(list){
+  const snap=list.map(r=>({r, i:S.indexOf(r)}));
+  batch=snap;
+  const stopped=list.filter(r=>r.status!=='idle').length;   // 删之前有没有进程活着
+  list.forEach(r=>{
+    r.status='idle';
+    r._rm=true;
+    if(cur===r.id) cur=null;
+    sel.delete(r.id);
+  });
+  render();
+  const one=list.length===1;
+  startUndo(`${one?'已删除「'+list[0].title+'」':'已删除 '+list.length+' 个会话'}`
+    +(stopped?' · 已关闭它的 pi':''), list.length);
+  log(`已删除 ${list.length} 个会话，挪到回收：${TRASH}`,'');
+}
+
+/* ---------------- 撤销条 ---------------- */
+function startUndo(msg,n){
+  errUndo=false; left=10000; paused=false;
+  $('undo').classList.remove('err'); $('undoBtn').hidden=false;
+  $('undoMsg').textContent=msg; $('undo').hidden=false;
+  clearInterval(timer);
+  timer=setInterval(()=>{
+    if(paused) return;                       // 悬停在条上、或正在输入 → 不倒计时
+    left-=100; $('undoProg').style.width=Math.max(0,left/100)+'%';
+    if(left<=0) closeUndo(true);
+  },100);
+}
+function closeUndo(){ clearInterval(timer); $('undo').hidden=true; }
+function snapOfRestored(){ return []; }
+function undoNow(fromMenu){
+  if(!batch||!batch.length) return;
+  clearInterval(timer);
+  batch.forEach(s=>{
+    if(!S.includes(s.r)){ S.splice(Math.min(s.i,S.length),0,s.r); }
+    s.r.status='idle'; s.r._flash=true;      // 放回的行闪一次，让人看到去了哪儿
+  });
+  const n=batch.length; batch=null;
+  sel=new Set();
+  render();
+  $('undo').hidden=true;
+  log(`已放回 ${n} 个会话`,'ok');
+  if(fromMenu) log('（撤销是从右键菜单里发起的）','');
+}
+
+/* ---------------- 悬停 / 打字 / 模态 时暂停倒计时 ---------------- */
+$('undo').addEventListener('mouseenter',()=>{paused=true});
+$('undo').addEventListener('mouseleave',()=>{paused=false});
+$('ta').addEventListener('focus',()=>{paused=true});
+$('ta').addEventListener('blur',()=>{paused=false});
+
+/* ---------------- 键盘 ---------------- */
+document.addEventListener('keydown',e=>{
+  const typing=document.activeElement===$('ta')||document.activeElement.classList.contains('filter');
+  if(e.key==='Escape'){
+    if(!$('menu').hidden){ hideMenu(); return; }
+    if(!$('ov').hidden){ hideDlg(); return; }
+    if(sel.size){ clearSel(); render(); return; }
+    if(!$('undo').hidden){ closeUndo(); return; }
+  }
+  if(typing) return;
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){ e.preventDefault(); undoNow(); return; }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='a'){ e.preventDefault();
+    S.forEach(r=>{ if(!r.missing) sel.add(r.id); }); render(); return; }
+  if(e.key==='Delete'){ e.preventDefault();
+    if(sel.size) barDelete(); else if(focusId) delSingle(find(focusId)); else if(cur) delSingle(find(cur));
+    return; }
+  if(e.key===' '&&focusId){ e.preventDefault(); toggle(focusId); render(); return; }
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault();
+    const ids=S.map(x=>x.id); let i=focusId?ids.indexOf(focusId):-1;
+    i=Math.max(0,Math.min(ids.length-1,i+(e.key==='ArrowDown'?1:-1)));
+    focusId=ids[i]; render();
+  }
+});
+document.addEventListener('keydown',e=>{ if($('ov').hidden) return;
+  if(e.key==='Enter'){ e.preventDefault(); const b=$('bGo'); if(b) b.click(); } });
+
+/* ---------------- 演示开关 ---------------- */
+function demoBusy(){ const r=S.find(x=>x.status!=='busy'&&!x.missing); if(r){ r.status='busy'; render();
+  log(`演示：「${r.title}」开始跑这一轮`,''); } }
+function demoMissing(){ const r=S.find(x=>!x.missing); if(r){ r.missing=true; render();
+  log(`演示：「${r.title}」的文件被外部删掉了（菜单里删除项会禁用）`,''); } }
+function demoIdleAll(){ S.forEach(x=>x.status='idle'); render(); }
+S=seed(); render();
+log('原型说明：点开一个会话只会让它变成「已打开」（进程在、闲着）——这时候删它不会弹任何确认，也不会有"还在跑"的假警告。','ok');
+
+/* ?demo=menu|dialog|undo  —— 给截图/评审用，直接摆出那三个浮层 */
+const P=(typeof URLSearchParams!=='undefined')?new URLSearchParams(location.search):null;
+const DEMO=P&&P.get('demo');
+if(DEMO==='dialog'){ S[0].status='busy'; render(); askDelete(S.slice(0,3), true); }
+if(DEMO==='menu'){ setTimeout(()=>{
+  const el=document.querySelector('.row[data-id="s1"]'); const b=el.getBoundingClientRect();
+  menuRow({preventDefault(){},stopPropagation(){},clientX:b.left+90,clientY:b.bottom-12}, find('s1'));
+},60); }
+if(DEMO==='undo'){ setTimeout(()=>{ doDelete(S.filter(r=>r.id==='s4'||r.id==='s5')); },60); }
+</script>
+</body>
+</html>

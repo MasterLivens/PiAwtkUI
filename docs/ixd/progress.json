@@ -1,0 +1,29 @@
+{
+  "project": "piGui — 删除 / 停止会话 / 多选 / 撤销 交互重做",
+  "device": "desktop (Windows, AWTK/SDL, 1280x800 起)",
+  "started": "2026-12-11",
+  "scope": "只动侧栏会话列表上的 删除/停止/多选/撤销；打开文件夹、发消息、模型/思考档不动",
+  "phases": {
+    "1_context":       { "status": "done", "file": "phase1-context.md" },
+    "2_architecture":  { "status": "done", "file": "phase2-architecture.md" },
+    "3_userflows":     { "status": "done", "file": "phase3-userflows.md" },
+    "4_page_specs":    { "status": "done", "files": [
+        "phase4-page-specs/page-S01.md",
+        "phase4-page-specs/page-M01.md",
+        "phase4-page-specs/page-M02.md",
+        "phase4-page-specs/page-F01.md",
+        "phase4-page-specs/page-F02.md" ] },
+    "5_components":    { "status": "done", "file": "phase5-components.md" },
+    "6_visual":        { "status": "done", "file": "phase6-visual.md", "note": "取值已对齐 res/assets/default/raw/styles/default.xml" },
+    "7_prototype":     { "status": "done", "file": "phase7-prototype-desktop.html",
+                         "demo_params": ["?demo=menu", "?demo=dialog", "?demo=undo"],
+                         "shots": ["shots/proto_main.png", "shots/proto_menu.png", "shots/proto_dialog.png", "shots/proto_undo.png"] },
+    "8_ux_check":      { "status": "done", "file": "phase8-ux-check.md",
+                         "open_questions": ["停止正在跑的会话要不要再确认（现设计：不确认）",
+                                            "已打开/未打开 状态词是否也常驻（现设计：只有运行中常驻）"] },
+    "9_implementation": { "status": "awaiting_user_review", "file": "phase9-implementation-map.md",
+                          "note": "C 代码一行没改，等用户看过原型再按这份映射动手" }
+  },
+  "code_changed": false,
+  "next": "用户确认原型 → 按 phase9 顺序实现（状态三态 → 直接删除+撤销条 → 批量框三按钮 → 多选复选框 → 键盘 → 样式/i18n → 测试）"
+}
