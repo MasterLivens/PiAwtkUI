@@ -13,7 +13,10 @@
    ```
    docs/ixd/phase7-prototype-desktop.html?demo=menu      右键菜单 M01
    docs/ixd/phase7-prototype-desktop.html?demo=dialog    批量确认框 M02
+   docs/ixd/phase7-prototype-desktop.html?demo=stop      停止确认框 M03
    docs/ixd/phase7-prototype-desktop.html?demo=undo      撤销条 F02
+   docs/ixd/phase7-prototype-desktop.html?demo=selftest  自动跑 26 项自检（看会话流或标签页标题）
+   docs/ixd/phase7-prototype-desktop.html?dots=A|B|C     状态点配色三套对比（页面上也能切）
    ```
    右上角四个「演示开关」能造出边界态：把一个设为运行中 / 把一个设为文件已不存在 / 全部未打开 / 重置。
 2. **读文档**（顺序即设计顺序）：
@@ -26,6 +29,7 @@
 | 4 | `phase4-page-specs/page-S01.md` | 侧栏会话行（三态点、悬停复选框、键盘） |
 | 4 | `phase4-page-specs/page-M01.md` | 右键菜单（分节、快捷键提示、危险项） |
 | 4 | `phase4-page-specs/page-M02.md` | 批量确认框（取消 / 只停止 / 挪到回收） |
+| 4 | `phase4-page-specs/page-M03.md` | 停止确认框（停运行中的必须确认） |
 | 4 | `phase4-page-specs/page-F01.md` | 选择条（计数、禁用条件、计数必须精确） |
 | 4 | `phase4-page-specs/page-F02.md` | 撤销条（10s、暂停规则、覆盖范围、过期处理） |
 | 5 | `phase5-components.md` | 令牌与组件库（状态点/复选框/危险按钮/焦点行/撤销条） |
@@ -34,8 +38,15 @@
 | 8 | `phase8-ux-check.md` | 按 P1–P7 自检 + 对应用户投诉的验收点 |
 | 9 | `phase9-implementation-map.md` | 每条决定 → `src/app.c` 里哪个函数、要加哪些 i18n 词条 |
 
-## 三条最关键的结论（评审就看这三条）
+## 四条最关键的结论（评审就看这四条）
 1. **可逆的动作不弹确认**：单条删除 → 直接进回收 + 撤销条。确认框只留给"真在跑"和"≥2 个"。
 2. **状态词必须精确**：`运行中`（这一轮真在跑）/ `已打开`（进程在、闲着）/ `未打开`（没进程）。
    现在代码把"进程存在"当"还在跑"，所以你只是点开过会话就被警告——这是本包要修的第一件事。
 3. **停止是独立动作**：菜单里「停止 pi」/ 选择条里「停止」/ 确认框里「只停止」，都不删会话。
+4. **停「运行中」要确认（用户定）** → 新增 M03；停「已打开」直接停。两条连带规则：
+   **一次操作只确认一次**（M02 里点「只停止」不再叠 M03）；**`Enter` 按危险度区分**（M03 里 Enter=停止，M02 里 Enter 不删）。
+
+## 待定（只有一处，零实现成本）
+状态点配色选 **A / B / C**（原型右上角现切，截图 `shots/proto_dots_*.png`）：
+**推荐 B**（设各指示灯：绿=在跑、黄=开着待命、灰空心=没进程）；不推荐真红绿灯的**红=没进程**（会被读成故障，而且和删除的红抢色）。
+详见 `phase6-visual.md` §6.8。

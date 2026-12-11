@@ -35,7 +35,18 @@
 | 放回 | `sessions_undelete()`（已有） | 放回的行加一次性高亮（`view.row_flash` 样式 + 一次性 timer）；失败 → F02 切危险态 + 会话流 `err` |
 | 键盘 | `on_key_shortcut()` 3596 | 加 `TK_KEY_z`→撤销（已有 ctrl 分支里加 case）；`Del` 与 `Esc` 见 9.4 |
 
-## 9.3 批量确认框 M02（第三个按钮「只停止」）
+## 9.3 停止确认框 M03 + 批量确认框 M02（第三个按钮「只停止」）
+### M03（停止，新）**用户定：停运行中的会话要确认**
+| 项 | 位置 | 改法 |
+|---|---|---|
+| 新 `ask_stop(char** paths, int32_t n)` | `ask_delete()` 旁边 | 复用 `dlg_confirm`：`btn_ok` 文案 `停止这一轮`、`btn_stop`（M02 那个）`visible=FALSE`；名单行 = 标题 + 状态词；说明行橙色；**不要**复用 `del_ctx_t`，新开 `stop_ctx_t`（或把 `del_ctx_t` 改名 `dlg_ctx_t` 加一个 `kind` 字段） |
+| 新 `on_stop_ok()` | `on_del_ok()` 2613 旁边 | 只对选中项 `worker_close()`；**不删文件、不重扫目录、不清空勾选、不弹 F02**；改完 `a.sidebar_dirty=TRUE` 让点变灰 |
+| 入口 | `row_menu_act()` 2928 | 新 action id：`st`（停这条）/ `stp`（停这个项目）；`session_state()==SS_BUSY` → `ask_stop`；`SS_OPEN` → 直接 `do_stop` |
+| 入口 | 选择条（`sel_bar_ensure()` 2517） | 「停止」按钮 handler：含 busy → `ask_stop(s_sel…)`，否则直接停 |
+| 入口 | M02 里「只停止」 | `on_del_stop()` 里直接停，**不得**再调 `ask_stop`（一次操作只确认一次） |
+| `Enter` 映射 | `dlg_confirm` 的键盘处理 | 停止框：`Enter` = `btn_ok`；删除框：**`Enter` 不映射**（初始焦点 `btn_cancel`，要删就 `Tab`） |
+
+### M02（删除批量）
 | 项 | 位置 | 改法 |
 |---|---|---|
 | XML | `res/assets/default/raw/ui/dlg_confirm.xml` | 加 `btn_stop`（默认 `visible="false"`）；`lb_msg` 换成 `mledit`（名单区要能滚）——注意现有 `dlg_fit()`/`dlg_pin()` 会把控件钉回窗口内，加控件后要确认 `dlg_fit()` 对新控件生效 |
@@ -65,6 +76,9 @@
 `label.mkbd`（`#666666` 13px）、`label.mtitle`（`#9A9A9A`）、`view.dot_busy/open/idle`、`button.danger`（`#7E2F2B`/`#8E3A35`/`#F5DEDE`）、
 `label.warn`（`#D9A05B`）、`view.row_flash`（`#2E3B45`）、`view.row_focus`（border `#6C8EA8`）。取值见 `phase6-visual.md`。
 
+**状态点配色待定（A/B/C）**：三套只改 `view.dot_busy/open/idle` 三个 `font_color`/底色，其余一律不变（详见 `phase6-visual.md` §6.8）。
+开发时先按推荐的 **B**（绿 `#5FB27A` / 黄 `#D9A05B` / 灰空心 `#6E6E6E`），用户选了别的就只改这三行。
+
 要加进 `tools/gen_i18n.py` 的 KEYS（8 列：zh/ja/ko/de/fr/es/ru/vi）：
 ```
 Stop pi                          停止 pi
@@ -72,6 +86,15 @@ Stop pi (will interrupt this run) 停止 pi（会打断这一轮）
 Stop this project's pi (%d)      停止这个项目里的 pi（%d）
 Stop selection (%d)              停止所勾选（%d）
 Stop only                        只停止
+Stop “%s”'s pi?                  停止「%s」的 pi？
+Stop pi for %d sessions?         停止 %d 个会话的 pi？
+Stop this run                    停止这一轮
+It is running this turn. Stopping will interrupt it; what was already generated stays, and the session file is untouched.  它正在跑这一轮。停止会打断它，已经生成的部分会留下，会话文件不动。
+%d of them are running; stopping will interrupt them.  其中 %d 个正在跑这一轮，停止会打断它们。
+After stopping you can keep sending messages, or delete it.  停止后还可以接着发消息，也可以直接删。
+Stopped pi for %d session(s); session files are kept.  已停止 %d 个会话的 pi（会话文件保留）
+Could not stop this pi process.  停不掉这个 pi 进程
+The session is not open; nothing to stop.  会话没打开，没什么可停
 Running                          运行中
 Opened                           已打开
 Not open                         未打开
@@ -103,7 +126,7 @@ Deleted %d session(s). Press Undo (Ctrl+Z) within %ds or they stay in the trash.
 | 测试 | 动作 |
 |---|---|
 | `tools/test_del_session.sh` | **改**：断言从"弹确认"改成"直接消失 + 撤销条出现"；再加一条"撤销后文件回到原位"（比较 `PI_CODING_AGENT_SESSION_DIR` 里的文件数）；再加一条"运行中的会话删除会弹框"（用 fake pi 让它 streaming） |
-| 新 `tools/test_stop_session.sh` | 停止后：进程没了、**文件还在**、侧栏点在 1 秒内变蓝 |
+| 新 `tools/test_stop_session.sh` | 停 `已打开` 的：不弹框、进程没了、**文件还在**、行点在 1 秒内变空心；停 `运行中` 的：**弹 M03**，Esc 取消后仍在跑，点「停止这一轮」后才停 |
 | 新 `tools/test_sel_keys.sh` | `typeit.exe` 加 `--ctrlclickwin x y` / `--shiftclickwin x y`（`SendInput` 带 `VK_CONTROL`/`VK_SHIFT`），断言计数精确、`Shift` 区间、`Esc` 退多选 |
 | `tools/test_dlg_fit.sh` | **改**：`dlg_confirm` 现在有第三个按钮 `btn_stop` + `mledit` 名单，德语 + `PIGUI_SCALE=1.2` 下三者都必须在窗口内 |
 | `tools/test_lang.sh` / `tools/shot_langs.sh` | 新词条 9 语言截图过一遍（vi/de/ru 最容易撑破） |

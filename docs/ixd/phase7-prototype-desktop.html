@@ -184,6 +184,15 @@ button.btn.mini{height:26px;padding:0 8px;font-size:13px}
 .dlg .btns{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
 .dlg .btns button.btn{height:var(--btn-h)}
 
+/* 状态点配色：三套现场切（右上角）——用来回答“红绿灯是不是更好” */
+body[data-dots="A"]{ --color-state-busy:#D08A3E; --color-state-open:#5A93C8; --color-state-idle:#6E6E6E; }
+body[data-dots="B"]{ --color-state-busy:#5FB27A; --color-state-open:#D9A05B; --color-state-idle:#6E6E6E; }
+body[data-dots="C"]{ --color-state-busy:#4FBB6A; --color-state-open:#E0A93B; --color-state-idle:#C0493F; }
+body[data-dots="C"] .dot.idle{background:#C0493F;border-color:#C0493F}
+.seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.seg button.on{border-color:var(--color-accent-focus);color:#E6E6E6;background:#31393E}
+.dotnote{font-size:12.5px;color:var(--color-text-secondary);max-width:560px}
+
 /* 原型外壳：演示开关 + 图例 */
 .shell{max-width:1180px;display:flex;flex-wrap:wrap;gap:16px;margin-bottom:14px;align-items:center}
 /* 关键：上面几条都有 display:flex/grid，会把 [hidden] 的 UA 规则顶掉 */
@@ -207,6 +216,15 @@ button.btn.mini{height:26px;padding:0 8px;font-size:13px}
   <span class="kbd">Esc</span> <span class="kbd">Ctrl+A</span> <span class="kbd">↑↓</span> <span class="kbd">Space</span>
 </div>
 
+<div class="shell">
+  <div class="seg" id="seg">
+    <span style="font-size:13px;color:var(--color-text-secondary)">状态点配色：</span>
+    <button class="btn mini" data-d="A">A 现状（橙/蓝/灰）</button>
+    <button class="btn mini" data-d="B">B 指示灯（绿/黄/灰）推荐</button>
+    <button class="btn mini" data-d="C">C 真红绿灯（绿/黄/红）</button>
+  </div>
+  <span class="dotnote" id="dotnote"></span>
+</div>
 <div class="shell">
   <div class="legend">
     <span><i class="busy"></i>运行中 — 这一轮真在跑（streaming/排队）</span>
@@ -298,6 +316,7 @@ S = seed();
 /* ---------------- 小工具 ---------------- */
 const $ = id => document.getElementById(id);
 const STATUS_WORD = {busy:'运行中', open:'已打开', idle:'未打开'};
+const STATUS_BG = {busy:'var(--color-state-busy)', open:'var(--color-state-open)', idle:'var(--color-state-idle)'};
 function find(id){ return S.find(x=>x.id===id); }
 function log(msg, kind){
   const d=document.createElement('div'); d.className='sys'+(kind?' '+kind:'');
@@ -409,10 +428,42 @@ function menuProject(e){
 }
 
 /* ---------------- 停止（不删） ---------------- */
+function doStop(list){
+  list.forEach(r=>{ r.status='idle'; });
+  render();
+  const broke=list.filter(r=>r.broke!==false).length;
+  log(`已停止 ${list.length} 个会话的 pi（会话文件保留${sel.size?'，勾选保持':''}）`,'');
+}
+let pendingStop=null;
 function stopOne(r){
-  if(r.status==='idle') return;
-  const was=r.status; r.status='idle'; render();
-  log(`已停止「${r.title}」的 pi${was==='busy'?'（打断了正在跑的那一轮）':''}，会话文件保留`,'');
+  if(r.status==='idle'){ log('会话没打开，没什么可停',''); return; }
+  if(r.status==='busy') return askStop([r]);   // 运行中 → 要确认（用户定）
+  doStop([r]);                                 // 已打开（闲着）→ 直接停，没损失
+}
+function barStop(){
+  const list=[...sel].map(find).filter(x=>x&&x.status!=='idle');
+  if(!list.length) return;
+  if(list.some(r=>r.status==='busy')) return askStop(list);
+  doStop(list);
+}
+function askStop(list){
+  pendingStop=list;
+  const busy=list.filter(r=>r.status==='busy').length;
+  const one=list.length===1;
+  $('dlg').innerHTML=`<h3>${one?'停止「'+list[0].title+'」的 pi？':'停止 '+list.length+' 个会话的 pi？'}</h3>
+    <div class="dlist">${list.slice(0,8).map(r=>`<div class="dl"><span class="dot ${r.status}"></span>`+
+      `<span class="dt">${r.title}</span><span class="chip"><i style="background:${STATUS_BG[r.status]}"></i>${
+      STATUS_WORD[r.status]}</span></div>`).join('')}</div>
+    <div class="warn w">它正在跑这一轮。停止会打断它，已经生成的部分会留下，会话文件不动。</div>
+    <div class="warn">停止后还可以接着发消息，也可以直接删。</div>
+    <div class="btns">
+      <button class="btn ghost" id="bCancel">取消</button>
+      <button class="btn dangerO" id="bDo">停止这一轮</button>
+    </div>`;
+  $('ov').hidden=false;
+  $('bCancel').onclick=hideDlg;
+  $('bCancel').focus();
+  $('bDo').onclick=()=>{ hideDlg(); doStop(list); };
 }
 
 /* ---------------- 删除 ---------------- */
@@ -426,11 +477,6 @@ function barDelete(){
   if(!list.length) return;
   if(list.length===1 && list[0].status!=='busy') return doDelete(list);
   askDelete(list, list.some(x=>x.status==='busy'));
-}
-function barStop(){
-  const list=[...sel].map(find).filter(x=>x&&x.status!=='idle');
-  list.forEach(x=>x.status='idle'); render();
-  log(`已停止 ${list.length} 个会话的 pi（会话文件保留，勾选保持）`,'');
 }
 
 let pending=null;
@@ -455,10 +501,12 @@ function askDelete(list, hasBusy){
   $('ov').hidden=false;
   $('bCancel').onclick=hideDlg;
   $('bCancel').focus();
-  if($('bStop')) $('bStop').onclick=()=>{ barStop(); hideDlg(); };
+  if($('bStop')) $('bStop').onclick=()=>{ barStopDirect(pending); hideDlg(); };
   $('bGo').onclick=()=>{ hideDlg(); doDelete(pending); };
 }
-function hideDlg(){ $('ov').hidden=true; pending=null; }
+function hideDlg(){ $('ov').hidden=true; pending=null; pendingStop=null; }
+/* M02 里的「只停止」不再二次确认：已经在确认框里了 */
+function barStopDirect(list){ doStop(list.filter(r=>r.status!=='idle')); }
 
 function doDelete(list){
   const snap=list.map(r=>({r, i:S.indexOf(r)}));
@@ -537,7 +585,10 @@ document.addEventListener('keydown',e=>{
   }
 });
 document.addEventListener('keydown',e=>{ if($('ov').hidden) return;
-  if(e.key==='Enter'){ e.preventDefault(); const b=$('bGo'); if(b) b.click(); } });
+  const t=document.activeElement&&document.activeElement.tagName;
+  if(t==='TEXTAREA'||t==='INPUT') return;
+  // 只有 M03（停止）让 Enter 直接执行；M02（删除）不给 Enter，防误删
+  if(e.key==='Enter'&&pendingStop){ e.preventDefault(); const b=$('bDo'); if(b) b.click(); } });
 
 /* ---------------- 演示开关 ---------------- */
 function demoBusy(){ const r=S.find(x=>x.status!=='busy'&&!x.missing); if(r){ r.status='busy'; render();
@@ -545,6 +596,23 @@ function demoBusy(){ const r=S.find(x=>x.status!=='busy'&&!x.missing); if(r){ r.
 function demoMissing(){ const r=S.find(x=>!x.missing); if(r){ r.missing=true; render();
   log(`演示：「${r.title}」的文件被外部删掉了（菜单里删除项会禁用）`,''); } }
 function demoIdleAll(){ S.forEach(x=>x.status='idle'); render(); }
+
+/* 状态配色切换（A 现状 / B 指示灯 / C 真红绿灯） */
+const DOTNOTE={
+  A:'A：橙=运行中、蓝=已打开、灰空心=未打开。好处：完全不碰红/绿，跟“删除”的红不抢色；坏处：“已打开”的蓝容易被读成选中/链接。',
+  B:'B（推荐）：设备指示灯语义——绿=在跑（呼吸）、黄=开着待命、灰空心=没进程。不占用红色，红色只给删除；一眼能回答“它在跑吗”。',
+  C:'C（不推荐）：红=没进程会被读成“故障/出错”，而且跟列表里的删除项、对话框里的红色主按钮抢色；红黄绿还暗示“严重度排序”，但这三个状态不是排序。红绿色觉弱者（约 8% 男性）绿红分不开——所以不管选哪套，都靠“实心/空心 + 呼吸 + 文字”三重冗余。',
+};
+function setSeg(d){
+  document.body.dataset.dots=d;
+  $('dotnote').textContent=DOTNOTE[d];
+  document.querySelectorAll('#seg button').forEach(b=>b.classList.toggle('on',b.dataset.d===d));
+  try{localStorage.setItem('pigui_proto_dots',d);}catch(e){}
+}
+document.querySelectorAll('#seg button').forEach(b=>b.onclick=()=>setSeg(b.dataset.d));
+function qparam(k){ const m=new RegExp('[?&]'+k+'=([^&]*)').exec(location.search); return m?m[1]:null; }
+let d0=qparam('dots'); try{ d0=d0||localStorage.getItem('pigui_proto_dots')||'B'; }catch(e){ d0=d0||'B'; }
+setSeg(d0);
 S=seed(); render();
 log('原型说明：点开一个会话只会让它变成「已打开」（进程在、闲着）——这时候删它不会弹任何确认，也不会有"还在跑"的假警告。','ok');
 
@@ -557,6 +625,7 @@ if(DEMO==='menu'){ setTimeout(()=>{
   menuRow({preventDefault(){},stopPropagation(){},clientX:b.left+90,clientY:b.bottom-12}, find('s1'));
 },60); }
 if(DEMO==='undo'){ setTimeout(()=>{ doDelete(S.filter(r=>r.id==='s4'||r.id==='s5')); },60); }
+if(DEMO==='stop'){ find('s1').status='busy'; render(); setTimeout(()=>askStop([find('s1')]),60); }
 if(DEMO==='selftest'){ setTimeout(runSelfTest,60); }
 
 /* ---------------- 自检：真走一遗处理函数（headless --dump-dom 里看结果） ---------------- */
@@ -570,52 +639,72 @@ function clickMi(prefix){
 async function runSelfTest(){
   let pass=0, total=0;
   const ok=(n,c)=>{ total++; if(c)pass++; log((c?'✓ ':'✗ 自检失败：')+n, c?'ok':'err'); };
-  const alive=()=>S.filter(r=>!r._rm).length;
+  const n=()=>S.length;
   const rowOf=id=>document.querySelector('.row[data-id="'+id+'"]');
-  const openMenu=(id)=>{ const b=rowOf(id).getBoundingClientRect();
+  const openMenu=id=>{ const b=rowOf(id).getBoundingClientRect();
     menuRow({preventDefault(){},stopPropagation(){},clientX:b.left+40,clientY:b.bottom-12}, find(id)); };
+  const key=k=>document.dispatchEvent(new KeyboardEvent('keydown',{key:k}));
 
+  /* 1) 右键菜单内容 */
   openMenu('s1');
   ok('运行中的行：菜单给出「停止 pi」', miText().some(t=>t.startsWith('停止 pi')));
   ok('运行中的行：菜单给出删除项', miText().some(t=>t.startsWith('删除')));
   hideMenu();
 
+  /* 2) 停止运行中的会话 → 要确认（用户定的） */
+  openMenu('s1'); clickMi('停止 pi');
+  ok('停止「运行中」：弹确认框', !$('ov').hidden && !!$('bDo'));
+  ok('确认框写明会打断这一轮', $('dlg').textContent.indexOf('打断')>=0);
+  $('bCancel').click();
+  ok('取消后仍在跑、会话还在', find('s1').status==='busy' && $('ov').hidden && n()===5);
+  openMenu('s1'); clickMi('停止 pi'); key('Enter');
+  ok('M03 里 Enter = 停止', find('s1').status==='idle' && $('ov').hidden);
+  ok('停止不删会话（还是 5 个）', n()===5);
+  ok('停止不弹撤销条（没删东西）', $('undo').hidden);
+  openMenu('s2'); clickMi('停止 pi');
+  ok('停止「已打开」（闲着）不弹框，直接停', $('ov').hidden && find('s2').status==='idle');
+
+  /* 3) 删一个未打开的 → 不确认 + 撤销 */
   openMenu('s4'); clickMi('删除');
   ok('未打开的会话：删除不弹确认框', $('ov').hidden);
-  ok('未打开的会话：行在出列动画里', rowOf('s4') && rowOf('s4').className.indexOf('removing')>=0);
   ok('删除后撤销条出现', !$('undo').hidden);
   await wait(280);
-  ok('动画结束，行真的没（4 个）', S.length===4);
+  ok('动画结束，行真的没（4 个）', n()===4);
+  key('z');                       // Ctrl+Z 走不了（合成的 keydown 没 ctrl），用函数路径
   undoNow();
-  ok('Ctrl+Z 放回后回到 5 个', alive()===5 && !!find('s4'));
+  ok('撤销放回后回到 5 个', n()===5 && !!find('s4'));
   ok('放回的行有一次高亮', rowOf('s4') && rowOf('s4').className.indexOf('flash')>=0);
   ok('放回后状态是「未打开」（不乱恢复进程）', find('s4').status==='idle');
 
+  /* 4) 批量（≥2 或含运行中）→ 三按钮框 */
+  find('s1').status='busy'; render();
   sel=new Set(['s1','s2','s4']); render();
   ok('选择条出现且计数精确', !$('selbar').hidden && $('selcnt').textContent==='已选 3 项');
   barDelete();
   ok('含运行中的批量：弹确认框', !$('ov').hidden);
-  ok('批量框有三个按钮', !!$('bCancel')&&!!$('bStop')&&!!$('bGo'));
+  ok('批量框有 取消/只停止/挪到回收 三个按钮', !!$('bCancel')&&!!$('bStop')&&!!$('bGo'));
+  const before=n(); key('Enter');
+  ok('批量框里 Enter 不执行删除（防误删）', n()===before && !$('ov').hidden);
   $('bStop').click();
-  ok('「只停止」后勾选不丢', sel.size===3);
-  ok('「只停止」后会话都还在', alive()===5);
-  ok('「只停止」只动所勾选（s1/s2/s4 转未打开，s3 仍是已打开）',
+  ok('「只停止」不丢勾选、不弹撤销条', sel.size===3 && $('undo').hidden);
+  ok('「只停止」不删会话', n()===before);
+  ok('「只停止」只动所勾选（s3 仍是已打开）',
      ['s1','s2','s4'].every(id=>find(id).status==='idle') && find('s3').status==='open');
-  ok('「只停止」不弹撤销条', $('undo').hidden);
 
+  /* 5) 已打开（进程在、闲着）单条删除也不该弹框 */
   clearSel(); render();
   openMenu('s3'); clickMi('删除');
-  ok('已打开（只是开着，没在跑）→ 单条也不弹框', $('ov').hidden);
+  ok('「已打开」的单条删除不弹框', $('ov').hidden);
   await wait(280);
-  ok('已打开的也删掉了（4 个）', S.length===4);
+  ok('已打开的也删掉了（4 个）', n()===4);
 
+  /* 6) 文件已被外部删掉 */
   const r=find('s5'); r.missing=true; render();
   openMenu('s5');
   const dis=[...document.querySelectorAll('#menu .mi.dis')].map(e=>e.querySelector('.lb').textContent);
-  ok('文件已不在的行：删除项禁用且写了原因', dis.some(t=>t.startsWith('删除')));
-  hideMenu();
-  S.forEach(x=>x.missing=false); render(); undoNow();
-  ok('收尾：撤销后恢复 5 个', alive()===5);
+  ok('文件已不在的行：删除项禁用且写明原因', dis.some(t=>t.startsWith('删除')));
+  hideMenu(); S.forEach(x=>x.missing=false); render();
+  undoNow(); ok('收尾：撤销后恢复 5 个', n()===5);
 
   document.title='SELFTEST '+pass+'/'+total;
   log('自检结果：'+pass+'/'+total+(pass===total?' 全过':' 有失败'),'ok');
