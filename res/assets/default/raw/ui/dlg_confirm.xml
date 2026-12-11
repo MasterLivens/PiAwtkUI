@@ -1,7 +1,9 @@
 <dialog name="dlg_confirm" x="c" y="m" w="520" h="240" title="Confirm" style="default" resize="false">
   <!-- 固定文案写英文（= i18n 的 key），打开时由 src/app.c 换成当前语言。 -->
   <label name="lb_title" x="24" y="24" w="-48" h="30" style="t_head" text=""/>
-  <label name="lb_msg" x="24" y="62" w="-48" h="110" style="t_md" text=""/>
+  <!-- 正文用只读 mledit：文案长（比如删一批会话）就能滚，不会被裁掉 -->
+  <mledit name="lb_msg" x="24" y="62" w="-48" h="110" style="default" text="" readonly="true"
+          focusable="false" open_im_when_focused="false"/>
   <button name="btn_cancel" x="284" y="178" w="100" h="38" style="default" text="Cancel"/>
   <button name="btn_ok" x="396" y="178" w="100" h="38" style="send" text="OK"/>
 </dialog>

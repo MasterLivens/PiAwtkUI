@@ -14,6 +14,7 @@
  *   tools/typeit.exe --raise                               把目标窗口拉到最前（点不中的时候先试这个）
  *   tools/typeit.exe --click 1200 760                      在屏幕坐标点一下鼠标左键
  *   tools/typeit.exe --clickwin 28 30                      在窗口客户区坐标点一下（默认窗口标题 piGui）
+ *   tools/typeit.exe --rclickwin 28 30                     同上但是右键（AWTK 里等于 EVT_CONTEXT_MENU）
  *                                                        = AWTK 里的坐标（日志里 widget_to_global 那种）
  *   tools/typeit.exe --clickshot 101 127                   在截图坐标点一下（和 tools/shot.ps1 对得上）
  *   tools/typeit.exe --title "选择文件夹" --clickwin 787 340 换目标窗口
@@ -70,6 +71,10 @@ static void raise_win(HWND hwnd) {
   Sleep(250);
 }
 
+#define LEFT 0
+#define RIGHT 1
+static int g_btn = LEFT; /* click_at 用哪一种键 */
+
 static void click_at(int x, int y, HWND expect) {
   POINT p;
   HWND hit;
@@ -87,10 +92,17 @@ static void click_at(int x, int y, HWND expect) {
     printf("警告：这点落在 class='%ls' title='%ls'，不是目标窗口（这一发不会生效）\n", cls, tit);
   }
   Sleep(60);
-  mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
-  Sleep(60);
-  mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
-  printf("点击 %d,%d\n", x, y);
+  if (g_btn == RIGHT) {
+    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0);
+    Sleep(60);
+    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0);
+    printf("右键 %d,%d\n", x, y);
+  } else {
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    Sleep(60);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    printf("点击 %d,%d\n", x, y);
+  }
   Sleep(60);
 }
 
@@ -236,6 +248,18 @@ int main(int argc, char** argv) {
       int x = atoi(argv[++i]);
       int y = atoi(argv[++i]);
       click_window(g_title, x, y);
+    } else if (strcmp(a, "--rclick") == 0 && i + 2 < argc) {
+      int x = atoi(argv[++i]);
+      int y = atoi(argv[++i]);
+      g_btn = RIGHT;
+      click_at(x, y, NULL);
+      g_btn = LEFT;
+    } else if (strcmp(a, "--rclickwin") == 0 && i + 2 < argc) {
+      int x = atoi(argv[++i]);
+      int y = atoi(argv[++i]);
+      g_btn = RIGHT;
+      click_client(g_title, x, y);
+      g_btn = LEFT;
     } else {
       const unsigned char* p = (const unsigned char*)a;
       while (*p != '\0') {

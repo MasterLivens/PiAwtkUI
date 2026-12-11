@@ -123,10 +123,10 @@ kill_app
 
 echo "== 用例 3：点项目名 → 折叠 =="
 start_app
-if ! p=$(pos_of srow); then echo "  日志里没找到 srow 的坐标"; kill_app; exit 1; fi
+if ! p=$(pos_of prow); then echo "  日志里没找到 prow 的坐标（项目行）"; kill_app; exit 1; fi
 set -- $p; SR_X=$1; SR_Y=$2
 grep -q "位置 btn_new " "$LOG" && bad "左边竖栏里还有「新建」按钮（应该只留「打开」）" || ok "「新建」已删掉，只剩「打开」"
-echo "  第一个项目行中心 = $SR_X,$SR_Y"
+echo "  第一个项目行(prow)中心 = $SR_X,$SR_Y"
 if click_until "$((SR_X - 60))" "$SR_Y" "点了项目名.*折叠=1"; then ok "项目折叠了"; else bad "点项目名没折叠（看看是不是点到别的窗口上了）"; fi
 # 折叠以后 projA 底下那条会话应该不见（projB 的会话还在，它没折叠）
 last=$(awk '/点了项目名/{n=NR} n && NR>n && /侧栏行/' "$LOG" | tail -20)

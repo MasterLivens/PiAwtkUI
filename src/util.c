@@ -1354,10 +1354,26 @@ bool_t ascii_ieq(const char* a, const char* b) {
 #ifdef _WIN32
 bool_t path_ensure_dir(const char* path) {
   bool_t ret = FALSE;
-  wchar_t* w = win_utf8_to_utf16(path);
-  if (w == NULL) return FALSE;
-  ret = (SHCreateDirectoryExW(NULL, w, NULL) == ERROR_SUCCESS) ? TRUE : FALSE;
-  TKMEM_FREE(w);
+  wchar_t* w = NULL;
+  char* norm = NULL;
+  char* p = NULL;
+  int r;
+  if (path == NULL) return FALSE;
+  norm = xstrdup(path);
+  if (norm == NULL) return FALSE;
+  /* SHCreateDirectoryExW 不认 '/'：一层的时候好像还行，多层就直接失败。
+     （path_join 拼出来的都是 '/'，所以这里统一换成 '\' 再交给它。） */
+  for (p = norm; *p != '\0'; p++) {
+    if (*p == '/') *p = '\\';
+  }
+  w = win_utf8_to_utf16(norm);
+  if (w != NULL) {
+    r = SHCreateDirectoryExW(NULL, w, NULL);
+    ret = (r == ERROR_SUCCESS || r == ERROR_ALREADY_EXISTS) ? TRUE : FALSE;
+    if (!ret) log_warn("piGui: 建目录失败 %s（r=%d）\n", norm, r);
+    TKMEM_FREE(w);
+  }
+  TKMEM_FREE(norm);
   return ret;
 }
 #else

@@ -33,6 +33,7 @@ static const lang_info_t s_langs[] = {
     {"fr", "Fran\xc3\xa7" "ais", "French"}, /* Français */
     {"es", "Espa\xc3\xb1" "ol", "Spanish"}, /* Español */
     {"ru", "\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9", "Russian"}, /* Русский */
+    {"vi", "Ti\xe1\xba\xbf" "ng Vi\xe1\xbb\x87" "t", "Vietnamese"}, /* Tiếng Việt */
 };
 
 static tr_entry_t* s_entries = NULL;
@@ -288,7 +289,7 @@ static const char* lang_file_read(void) {
 const char* i18n_system_lang(void) {
 #ifdef _WIN32
   /* GetUserDefaultUILanguage：装 Windows 时选的显示语言（不是区域格式）。
-     主语言号就够用了：zh/ja/ko/de/fr/es/ru，剩下的归英文。 */
+     主语言号就够用了：zh/ja/ko/de/fr/es/ru/vi，剩下的归英文。 */
   const WORD prim = PRIMARYLANGID(GetUserDefaultUILanguage());
   switch (prim) {
     case LANG_CHINESE:
@@ -305,6 +306,8 @@ const char* i18n_system_lang(void) {
       return "es";
     case LANG_RUSSIAN:
       return "ru";
+    case 0x47 /* LANG_VIENAMESE，MinGW 各版本名字不一样，直接写号 */:
+      return "vi";
     default:
       break;
   }

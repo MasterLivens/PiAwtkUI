@@ -1,0 +1,11 @@
+<popup name="dlg_menu" w="300" h="180" style="default" close_when_click_outside="true"
+       focus="true" pressable="true">
+  <!-- 右键菜单：跟「选择列表」(dlg_select) 分开的两份，因为菜单不需要过滤框，
+       而且要贴着鼠标点弹出来。src/app.c 的 menu_show 按项目数重排尺寸和位置。
+       固定文案写英文（= i18n 的 key），打开时换成当前语言。 -->
+  <label name="lb_title" x="14" y="10" w="-28" h="22" style="t_head" text=""
+         ellipses="true"/>
+  <scroll_view name="options" x="10" y="38" w="-20" h="-48">
+    <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+  </scroll_view>
+</popup>

@@ -58,4 +58,33 @@ const char* sessions_root_dir(void);
 session_info_t* session_info_load(const char* path);
 void session_info_destroy(session_info_t* s);
 
+/**
+ * @method sessions_trash_dir
+ * 删会话时放东西的回收目录（%LOCALAPPDATA%/piGui/trash）。
+ * @return 新分配的字符串（调用方 TKMEM_FREE）
+ */
+char* sessions_trash_dir(void);
+
+/**
+ * @method sessions_delete_file
+ * 删一个会话文件。默认不真删：挪到 trash/<时间戳>/<项目名>/ 里，
+ * 后悔了能从那儿拷回去（只有 PIGUI_PURGE=1 才真删，给开发/测试用）。
+ * @param path 会话文件路径（catalog 里那种）
+ * @param dst 带出挪到哪了（可空；真删时为空）
+ * @param dst_size dst 的容量
+ * @return 是否成功
+ */
+bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size);
+
+/**
+ * @method sessions_undelete
+ * 撤销删除：把回收目录里那份挪回 orig_path（原来的位置）。
+ * @param trash_path 回收目录里那份的路径
+ * @param orig_path 原来在会话目录里的路径
+ * @param dst 可选：挪好之后的实际路径（名字撞了会另起）
+ * 返回 TRUE 表示放回去了。
+ */
+bool_t sessions_undelete(const char* trash_path, const char* orig_path, char* dst,
+                         size_t dst_size);
+
 #endif /*PIGUI_SESSIONS_H*/

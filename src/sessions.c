@@ -6,6 +6,7 @@
 #include <cJSON.h>
 #include <string.h>
 #include <stdio.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -415,3 +416,190 @@ session_info_t* session_info_load(const char* path) {
 void session_info_destroy(session_info_t* s) {
   session_info_free(s);
 }
+
+/* ==================== 删会话（侧栏右键 / 批量删） ==================== */
+/*
+ * 删会话不真删：把 .jsonl 挪到
+ *     %LOCALAPPDATA%\piGui\trash\<年月日-时分秒>\<项目名>\<文件名>
+ * 后悔了把文件拷回原来的会话目录就认得出来（按时间戳分一层，重复删不会互相盖掉；
+ * 再按项目名分一层，不同项目里同名会话不会撞）。
+ * 只有 PIGUI_PURGE=1 才真删（开发/回归脚本用，界面里不提这个开关）。
+ */
+
+char* sessions_trash_dir(void) {
+  char* base = app_state_dir();
+  char* dir = path_join(base == NULL ? (char*)"piGui" : base, "trash");
+  TKMEM_FREE(base);
+  return dir;
+}
+
+#ifdef _WIN32
+static bool_t win_delete_file(const char* path) {
+  void* w = win_utf8_to_utf16(path);
+  BOOL ok = FALSE;
+  if (w == NULL) return FALSE;
+  ok = DeleteFileW((const wchar_t*)w);
+  TKMEM_FREE(w);
+  if (!ok) log_warn("piGui: 删文件失败 %s（gle=%lu）\n", path, GetLastError());
+  return ok ? TRUE : FALSE;
+}
+
+/* 先当同盘处理（MoveFileExW 最干净），跨盘就复制 + 删原件 */
+static bool_t win_move_file(const char* src, const char* dst) {
+  void* sw = win_utf8_to_utf16(src);
+  void* dw = win_utf8_to_utf16(dst);
+  BOOL ok = FALSE;
+  if (sw == NULL || dw == NULL) {
+    TKMEM_FREE(sw);
+    TKMEM_FREE(dw);
+    return FALSE;
+  }
+  /* 不覆盖：两边都可能已经有同名文件（回收/还原都可能是往回挪）。
+     同名的情况由 move_named 另起一个名字解决。 */
+  ok = MoveFileExW((const wchar_t*)sw, (const wchar_t*)dw, 0);
+  if (!ok && GetLastError() == ERROR_NOT_SAME_DEVICE) {
+    ok = CopyFileW((const wchar_t*)sw, (const wchar_t*)dw, FALSE);
+    if (ok) DeleteFileW((const wchar_t*)sw);
+  }
+  if (!ok) log_warn("piGui: 挪文件失败 %s -> %s（gle=%lu）\n", src, dst, GetLastError());
+  TKMEM_FREE(sw);
+  TKMEM_FREE(dw);
+  return ok ? TRUE : FALSE;
+}
+#endif /*_WIN32*/
+
+/* 目标文件在不在（Windows 走宽字符，别的路径里有非 ASCII 也认）。 */
+static bool_t file_exists_local(const char* p) {
+#ifdef _WIN32
+  return win_file_exists(p);
+#else
+  FILE* f = p == NULL ? NULL : fopen(p, "rb");
+  if (f == NULL) return FALSE;
+  fclose(f);
+  return TRUE;
+#endif
+}
+
+/* 把 src 挪到 dstDir\fname：目录自动建；名字撞了就加 ~2 ~3（哪边都不覆盖）。
+ * 删（挪进回收）和还原（挪回会话目录）都走这一条。 */
+static bool_t move_named(const char* src, const char* dstDir, const char* fname, char* out,
+                         size_t out_size) {
+  char* dst = NULL;
+  bool_t done = FALSE;
+  if (src == NULL || dstDir == NULL || fname == NULL) return FALSE;
+  if (!path_ensure_dir(dstDir)) {
+    log_warn("piGui: 建目录失败 %s\n", dstDir);
+    return FALSE;
+  }
+  dst = path_join(dstDir, fname);
+  if (dst == NULL) return FALSE;
+  if (file_exists_local(dst)) {
+    const char* dot = strrchr(fname, '.');
+    size_t base_len = (dot == NULL || dot == fname) ? strlen(fname) : (size_t)(dot - fname);
+    const char* ext = dot == NULL ? (char*)"" : dot;
+    int32_t n = 2;
+    for (;;) {
+      char* t = xstrdupf("%.*s~%d%s", (int)base_len, fname, (int)n, ext);
+      if (t == NULL) break;
+      if (!file_exists_local(t)) {
+        TKMEM_FREE(dst);
+        dst = t;
+        break;
+      }
+      TKMEM_FREE(t);
+      n++;
+      if (n > 200) break;
+    }
+  }
+#ifdef _WIN32
+  done = win_move_file(src, dst);
+#else
+  done = (rename(src, dst) == 0) ? TRUE : FALSE;
+  if (!done) log_warn("piGui: 挪文件失败 %s -> %s\n", src, dst);
+#endif
+  if (done && out != NULL && out_size > 0) tk_snprintf(out, out_size, "%s", dst);
+  TKMEM_FREE(dst);
+  return done;
+}
+
+bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
+  char* parent = NULL;
+  char* trash = NULL;
+  char* stamp = NULL;
+  char* day = NULL;
+  char* dir = NULL;
+  const char* proj = NULL;
+  const char* fname = NULL;
+  bool_t done = FALSE;
+
+  if (path == NULL || *path == '\0') return FALSE;
+  if (dst != NULL && dst_size > 0) dst[0] = '\0';
+
+  if (env_get_bool("PIGUI_PURGE")) {
+#ifdef _WIN32
+    done = win_delete_file(path);
+    if (done) log_debug("piGui: 删会话（PIGUI_PURGE，不进回收）%s\n", path);
+#else
+    done = remove(path) == 0 ? TRUE : FALSE;
+#endif
+    return done;
+  }
+
+  parent = path_parent(path); /* <会话目录>/<项目名> */
+  proj = parent == NULL ? (char*)"?" : dir_basename(parent);
+  fname = dir_basename(path);
+  {
+    SYSTEMTIME st;
+#ifdef _WIN32
+    GetLocalTime(&st);
+#else
+    time_t now = time(NULL);
+    struct tm* lt = localtime(&now);
+    memset(&st, 0, sizeof(st));
+    if (lt != NULL) {
+      st.wYear = (WORD)(1900 + lt->tm_year);
+      st.wMonth = (WORD)(lt->tm_mon + 1);
+      st.wDay = (WORD)(lt->tm_mday);
+      st.wHour = (WORD)(lt->tm_hour);
+      st.wMinute = (WORD)(lt->tm_min);
+      st.wSecond = (WORD)(lt->tm_sec);
+    }
+#endif
+    /* 一次删除一个时间戳目录：一批一堆不会互相盖，看时间就知道是哪次删的 */
+    stamp = xstrdupf("%04d%02d%02d-%02d%02d%02d", (int)st.wYear, (int)st.wMonth, (int)st.wDay,
+                     (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+  }
+  trash = sessions_trash_dir();
+  day = path_join(trash, stamp); /* trash/<这一批的时间戳> */
+  dir = path_join(day, proj);    /* 再按项目分一层：不同项目里同名会话不会撞 */
+  done = move_named(path, dir, fname, dst, dst_size);
+  if (done) log_debug("piGui: 会话挪进回收 %s -> %s\n", path, dst == NULL ? "?" : dst);
+
+  TKMEM_FREE(parent);
+  TKMEM_FREE(trash);
+  TKMEM_FREE(stamp);
+  TKMEM_FREE(day);
+  TKMEM_FREE(dir);
+  return done;
+}
+
+/* 撤销删除：把回收目录里那份挪回原来的位置。返回 TRUE 时 dst 里是它现在的路径。 */
+bool_t sessions_undelete(const char* trash_path, const char* orig_path, char* dst,
+                         size_t dst_size) {
+  char* dir = NULL;
+  const char* fname = NULL;
+  bool_t done = FALSE;
+  if (dst != NULL && dst_size > 0) dst[0] = '\0';
+  if (trash_path == NULL || orig_path == NULL) return FALSE;
+  if (!file_exists_local(trash_path)) {
+    log_warn("piGui: 还原失败，回收里那份不在了 %s\n", trash_path);
+    return FALSE;
+  }
+  dir = path_parent(orig_path);
+  fname = dir_basename(orig_path);
+  done = move_named(trash_path, dir, fname, dst, dst_size);
+  if (done) log_debug("piGui: 会话放回原处 %s -> %s\n", trash_path, dst == NULL ? orig_path : dst);
+  TKMEM_FREE(dir);
+  return done;
+}
+

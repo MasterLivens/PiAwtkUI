@@ -625,6 +625,16 @@ static const char* s_probe_emoji = "😀😁😂🤣😃😉😊😍👍👎🙏
 
 static const char* s_probe_cjk = "的一是了我不人在这个有他上们来到时地对为子中你说生国年";
 
+/* 界面语言还要用的别的文字：探“补缺字体”时必须一起看。
+ * 实测教训：正文字体用微软雅黑，它没有谚文（韩文），所以韩语界面整片空白 ——
+ * 因为探测串里从来没有韩文，能画韩文的那几张字体一直没被选中。
+ * 下面几串就是各门语言里最常见的字（韩 / 俄 / 越 / 欧洲变音符）。 */
+static const char* s_probe_more =
+    "한국어 세션 삭제 선택 합니다"
+    "Сессии Удалить Выбрать"
+    "Hội thoại Xoá học phòng tiếng Việt"
+    "ÄÖÜäöüßÀÂÇÉÈÑ";
+
 /* 代码块想要“既等宽又能写中文”的字体 */
 static const char* s_probe_mono =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 +-*/=(){}[]<>;,.:!?\"'`#$%&@|\\^~"
@@ -669,6 +679,10 @@ static const char s_probe_bold_mono[] = "ABCDEFabcdef0123456789(){}[]|/+-=<>!?_%
 static const char* s_more_candidates[] = {
   "NotoSansSC-VF.ttf", "NotoSerifSC-VF.ttf", "NotoSansCJK-Regular.ttc", "Deng.ttf", "simhei.ttf",
   "simkai.ttf", "msyh.ttc", "segoeui.ttf", "Trebuc.ttf", "Code2000.TTF",
+  /* 韩文（Malgun Gothic = Windows 自带的韩文字体）和越南文（这几张拉丁字体都有变音符） */
+  "malgun.ttf", "malgunbd.ttf", "NotoSansKR-VF.ttf", "NotoSansKR-Regular.otf",
+  "gulim.ttc", "batang.ttc", "arialuni.ttf", "tahoma.ttf", "arial.ttf", "calibri.ttf",
+  "times.ttf", "timesbd.ttf",
 };
 
 /* emoji / 非 BMP 只有这类字体里有 */
@@ -1735,8 +1749,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
   cov_add(g_cov_sym);
 
   /* 5) 再补 1~2 个“补缺”字体：能补上整条链都画不出来的字符才要 */
-  char extra_path[2][MAX_PATH + 1];
-  font_cov_t* extra_cov[2];
+  char extra_path[3][MAX_PATH + 1];
+  font_cov_t* extra_cov[3];
   int32_t n_extra = 0;
   char emoji_path[MAX_PATH + 1] = {0};
   font_cov_t* union_covs[FB_MAX];
@@ -1754,7 +1768,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
     if (monocjk_path[0] != '\0' && n_used < 8) tk_strncpy(used[n_used++], monocjk_path, MAX_PATH);
     if (sym_path[0] != '\0' && n_used < 8) tk_strncpy(used[n_used++], sym_path, MAX_PATH);
 
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < 3; k++) {
       const char* dirs[3];
       char local[MAX_PATH + 1] = {0};
       int32_t ndirs = font_dirs(dirs, local, sizeof(local));
@@ -1780,7 +1794,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
           fc = font_cov_open(path);
           if (fc == NULL) continue;
           gain = cov_gain_union(fc, union_covs, n_union, s_probe_text) +
-                 cov_gain_union(fc, union_covs, n_union, s_probe_sym);
+                 cov_gain_union(fc, union_covs, n_union, s_probe_sym) +
+                 cov_gain_union(fc, union_covs, n_union, s_probe_more);
           font_cov_close(fc);
           if (gain > best_gain) {
             best_gain = gain;
@@ -1867,9 +1882,9 @@ const fonts_info_t* fonts_install(const char* res_root) {
     tk_strncpy(g_info.ui_name, "default", sizeof(g_info.ui_name) - 1);
     log_warn("piGui: 已按 PIGUI_NO_FALLBACK 关闭逐字回退\n");
   } else {
-    char extra_nm[2][32] = {{0}};
+    char extra_nm[3][32] = {{0}};
     int32_t ek = 0;
-    for (ek = 0; ek < 2; ek++) tk_snprintf(extra_nm[ek], sizeof(extra_nm[ek]), "piExtra%d", ek);
+    for (ek = 0; ek < 3; ek++) tk_snprintf(extra_nm[ek], sizeof(extra_nm[ek]), "piExtra%d", ek);
 
     /* 正文链：雅黑 -> 符号 -> 等宽中文 -> 等宽（前面的没有才用后面的） */
     {

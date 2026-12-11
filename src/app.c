@@ -62,10 +62,23 @@ static void refresh_sidebar_now(void);
 static void catalog_rescan(void);
 static void update_side_foot(void);
 static void update_header(void);
+static void refresh_sidebar_now(void);
+static void row_menu_act(const char* id);
+static void dlg_fit(widget_t* dlg);
 
 static widget_t* s_btnClip = NULL;
 static widget_t* s_btnClipX = NULL;
 static widget_t* s_lbAttach = NULL;
+static widget_t* s_wSidebar = NULL; /* 侧栏容器（多选工具条挂在它身上） */
+/* 多选模式时侧栏顶部那条：选了几个 + 删除 + 好了（动态建，见 sel_bar_ensure） */
+static widget_t* s_wSelBar = NULL;
+static widget_t* s_lbSelCount = NULL;
+static widget_t* s_btnSelDel = NULL;
+static widget_t* s_btnSelDone = NULL;
+static void sel_bar_text(void);
+static void sel_refresh(void);
+static ret_t on_session_context(void* ctx, event_t* e);
+static ret_t on_project_context(void* ctx, event_t* e);
 static bool_t s_comp_two_row = FALSE; /* 底下那排按钮挤不下就拆排（见 relayout_window） */
 static int32_t s_comp_lines_a = 1;    /* 模型/思考占几排 */
 
@@ -431,7 +444,8 @@ typedef enum _pick_kind_t {
   PICK_MODEL = 0,
   PICK_THINKING = 1,
   PICK_EXT = 2,
-  PICK_LANG = 3
+  PICK_LANG = 3,
+  PICK_ROW_MENU = 4 /* 侧栏右键菜单（项少、不需要过滤框） */
 } pick_kind_t;
 
 typedef struct _pick_ctx_t {
@@ -445,6 +459,9 @@ static pick_ctx_t* s_pick_ctx[MAX_PICK_CTX];
 static int32_t s_pick_ctx_n = 0;
 static char** s_pick_items = NULL;
 static int32_t s_pick_items_n = 0;
+/* 跟 s_pick_items 一一对应的“每项自己的 ctx id”（右键菜单要用：
+   同一个菜单里每一项得带不同的动作）。NULL = 全部用 s_pick_ext_id。 */
+static char** s_pick_item_ids = NULL;
 static pick_kind_t s_pick_kind = PICK_EXT;
 static char s_pick_ext_id[80] = {0};
 static widget_t* s_pick_dlg = NULL;
@@ -577,6 +594,9 @@ static void i18n_refresh_ui(void) {
     widget_t* f = widget_lookup(a.win, "filter", TRUE);
     if (f != NULL) edit_set_tips(f, TR("Filter sessions…"));
   }
+  if (s_btnSelDel != NULL) widget_set_text_utf8(s_btnSelDel, TR("Delete"));
+  if (s_btnSelDone != NULL) widget_set_text_utf8(s_btnSelDone, TR("Done"));
+  sel_bar_text();
   update_model_button();
   update_thinking_button();
   update_header();
@@ -628,6 +648,10 @@ static ret_t on_pick_item(void* ctx, event_t* e) {
           i18n_refresh_ui();
       }
     } break;
+    case PICK_ROW_MENU:
+      log_debug("piGui: 右键菜单选了 %s（id=%s）\n", c->text == NULL ? "?" : c->text, c->ext_id);
+      row_menu_act(c->ext_id);
+      break;
     case PICK_EXT:
     default:
       respond_value(c->ext_id, c->text);
@@ -647,12 +671,14 @@ static void picker_rebuild(void) {
   chat_destroy_rows(s_pick_sv);
   for (i = 0; i < s_pick_items_n; i++) {
     const char* text = s_pick_items[i];
+    const char* id = s_pick_item_ids != NULL ? s_pick_item_ids[i] : s_pick_ext_id;
     if (*filter != '\0' && !str_contains_ci(text, filter)) continue;
     {
       widget_t* btn = button_create(s_pick_sv, 0, y, s_pick_sv->w, 38);
+      widget_set_name(btn, "pitem"); /* 测试脚本靠这个名 + text= 认菜单项 */
       widget_use_style(btn, "chip");
       widget_set_text_utf8(btn, text);
-      widget_on(btn, EVT_CLICK, on_pick_item, pick_ctx_new(s_pick_kind, s_pick_ext_id, text));
+      widget_on(btn, EVT_CLICK, on_pick_item, pick_ctx_new(s_pick_kind, id, text));
       y += 40;
     }
   }
@@ -676,7 +702,7 @@ static ret_t on_pick_cancel(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static void picker_show(const char* title, char** items, int32_t n, pick_kind_t kind,
+static void picker_show(const char* title, char** items, char** ids, int32_t n, pick_kind_t kind,
                         const char* ext_id) {
   widget_t* dlg = open_dialog("dlg_select");
   if (dlg == NULL) return;
@@ -684,6 +710,7 @@ static void picker_show(const char* title, char** items, int32_t n, pick_kind_t 
   disable_im_recursive(dlg);
   s_pick_dlg = dlg;
   s_pick_kind = kind;
+  s_pick_item_ids = ids;
   s_pick_sv = widget_lookup(dlg, "options", TRUE);
   if (s_pick_sv != NULL)
     widget_on(s_pick_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_pick_sv);
@@ -723,7 +750,8 @@ static ret_t on_btn_lang(void* ctx, event_t* e) {
   /* 标题带上当前语言代码：就算现在处在看不懂的语言里，也能认出 (de) 这种代码 */
   {
     char* title = xstrdupf(TR("Interface language (%s)"), i18n_lang());
-    picker_show(title == NULL ? TR("Interface language") : title, s_lang_items, s_lang_items_n,
+    picker_show(title == NULL ? TR("Interface language") : title, s_lang_items, NULL,
+                s_lang_items_n,
                 PICK_LANG, NULL);
     TKMEM_FREE(title);
   }
@@ -1967,7 +1995,7 @@ static void show_ext_ui(cJSON* rec) {
       respond_value(id, NULL);
       return;
     }
-    picker_show(title == NULL ? TR("Choose") : title, items, n, PICK_EXT, id);
+    picker_show(title == NULL ? TR("Choose") : title, items, NULL, n, PICK_EXT, id);
     TKMEM_FREE(items);
   }
 }
@@ -2251,9 +2279,180 @@ static ret_t on_project_row_new(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* ==================== 右键删会话（可多选批量删） ====================
+ * 这份 AWTK 里 SDL 的右键不是 pointer 事件，而是 EVT_CONTEXT_MENU
+ * （main_loop_sdl.c 里右键抬起时发；widget_on_context_menu_children 会往下找到
+ * 最里面那个控件，所以挂在行上的处理函数会收到，行自己返 RET_STOP 就不会再往上冒）。
+ * 于是「右键会话行 → 小菜单」不用改 AWTK。
+ *
+ * 删不是真删：会话文件挪到
+ *     %LOCALAPPDATA%\piGui\trash\<年月日-时分秒>\<项目名>\<文件名>
+ * （见 sessions_delete_file），确认框里写着去哪儿找回；想真删只有 PIGUI_PURGE=1。
+ * 正在跑的会话先停掉它那个 pi 进程再删（确认框里也说清楚）。
+ */
+#define MAX_SEL 128
+#define MAX_ROW_ACT 8
+#define MAX_UNDO 64
+
+/* 上一次删掉的那批（撤销用）：from = 原来在会话目录里的路径，to = 回收里现在的路径。
+ * 只存最近一批；重启就忘（回收目录本身还在，手动拷回去也认）。 */
+typedef struct _undo_pair {
+  char* from;
+  char* to;
+} undo_pair_t;
+static undo_pair_t s_undo[MAX_UNDO];
+static int32_t s_undo_n = 0;
+
+static void undo_clear(void) {
+  int32_t i = 0;
+  for (i = 0; i < s_undo_n; i++) {
+    TKMEM_FREE(s_undo[i].from);
+    TKMEM_FREE(s_undo[i].to);
+    s_undo[i].from = NULL;
+    s_undo[i].to = NULL;
+  }
+  s_undo_n = 0;
+}
+
+static void undo_add(const char* from, const char* to) {
+  if (from == NULL || to == NULL || s_undo_n >= MAX_UNDO) return;
+  s_undo[s_undo_n].from = xstrdup(from);
+  s_undo[s_undo_n].to = xstrdup(to);
+  if (s_undo[s_undo_n].from != NULL && s_undo[s_undo_n].to != NULL) s_undo_n++;
+}
+
+static bool_t s_sel_mode = FALSE;
+static char* s_sel[MAX_SEL]; /* 存路径不存 session_info_t*：catalog 一重扫指针就废了 */
+static int32_t s_sel_n = 0;
+
+static ret_t on_sel_bar_del(void* ctx, event_t* e);
+static ret_t on_sel_bar_done(void* ctx, event_t* e);
+static void ask_delete(char** paths, int32_t n);
+
+/* 菜单每一项带的动作。picker 的 ctx 只装得下一个短 id，所以数据搁这儿，id 就是编号。 */
+typedef struct _row_act {
+  char id[8]; /* d1=删这个 s1=多选这个 sm=进多选 sp=选这个项目的项目 dp=这个项目全删
+                 dd=删选中的 fn=退出多选 */
+  char* path;
+  char* dir;
+} row_act_t;
+static row_act_t s_row_act[MAX_ROW_ACT];
+static int32_t s_row_act_n = 0;
+static char* s_menu_items[MAX_ROW_ACT]; /* 给 picker 显示的文案（自己 alloc，下次建菜单前放） */
+
+static void relayout_window(void);
+
+static void row_acts_free(void) {
+  int32_t i;
+  for (i = 0; i < s_row_act_n; i++) {
+    TKMEM_FREE(s_row_act[i].path);
+    TKMEM_FREE(s_row_act[i].dir);
+  }
+  s_row_act_n = 0;
+}
+
+static row_act_t* row_act_add(const char* id, const char* path, const char* dir) {
+  row_act_t* a = NULL;
+  if (s_row_act_n >= MAX_ROW_ACT) return NULL;
+  a = &(s_row_act[s_row_act_n]);
+  memset(a, 0, sizeof(*a));
+  tk_snprintf(a->id, sizeof(a->id), "%s", id);
+  a->path = path == NULL ? NULL : xstrdup(path);
+  a->dir = dir == NULL ? NULL : xstrdup(dir);
+  s_row_act_n++;
+  return a;
+}
+
+static row_act_t* row_act_find(const char* id) {
+  int32_t i;
+  if (id == NULL) return NULL;
+  for (i = 0; i < s_row_act_n; i++) {
+    if (tk_str_eq(s_row_act[i].id, id)) return &(s_row_act[i]);
+  }
+  return NULL;
+}
+
+static void menu_add(const char* id, const char* label, const char* path, const char* dir) {
+  row_act_t* a = row_act_add(id, path, dir);
+  if (a == NULL) return;
+  s_menu_items[s_row_act_n - 1] = xstrdup(label);
+}
+
+/* ---------- 选中的会话 ---------- */
+static bool_t sel_has(const char* path) {
+  int32_t i;
+  if (path == NULL) return FALSE;
+  for (i = 0; i < s_sel_n; i++) {
+    if (s_sel[i] != NULL && path_same(s_sel[i], path)) return TRUE;
+  }
+  return FALSE;
+}
+
+static void sel_add(const char* path) {
+  if (path == NULL || s_sel_n >= MAX_SEL || sel_has(path)) return;
+  s_sel[s_sel_n++] = xstrdup(path);
+}
+
+static void sel_remove_at(int32_t i) {
+  if (i < 0 || i >= s_sel_n) return;
+  TKMEM_FREE(s_sel[i]);
+  s_sel[i] = s_sel[s_sel_n - 1];
+  s_sel_n--;
+  s_sel[s_sel_n] = NULL;
+}
+
+static void sel_drop(const char* path) {
+  int32_t i;
+  for (i = 0; i < s_sel_n; i++) {
+    if (s_sel[i] != NULL && path_same(s_sel[i], path)) {
+      sel_remove_at(i);
+      return;
+    }
+  }
+}
+
+static void sel_clear(void) {
+  while (s_sel_n > 0) sel_remove_at(s_sel_n - 1);
+}
+
+/* 文件已经不在了（外面删的、或者刚才删过）就别留在选中里 */
+static void sel_prune(void) {
+  int32_t i;
+  for (i = s_sel_n - 1; i >= 0; i--) {
+    if (s_sel[i] == NULL || !win_file_exists(s_sel[i])) sel_remove_at(i);
+  }
+}
+
+static int32_t sel_running(void) {
+  int32_t i, n = 0;
+  for (i = 0; i < s_sel_n; i++) {
+    worker_t* w = worker_find(s_sel[i]);
+    if (w != NULL && pi_is_alive(w->pi)) n++;
+  }
+  return n;
+}
+
+static const char* sel_mark(bool_t on) {
+  static int32_t cached = -1;
+  if (cached < 0) cached = fonts_text_covers("\xe2\x98\x91") ? 1 : 0; /* ☑ */
+  if (!cached) return on ? "[x]" : "[ ]";
+  return on ? "\xe2\x98\x91" : "\xe2\x98\x90"; /* ☑ / ☐ */
+}
+
 static ret_t on_session_row_click(void* ctx, event_t* e) {
   session_info_t* s = (session_info_t*)ctx;
   (void)e;
+  if (s_sel_mode) {
+    /* 多选模式里点行 = 勾/去勾，不是打开会话 */
+    if (s == NULL) return RET_OK;
+    if (sel_has(s->path))
+      sel_drop(s->path);
+    else
+      sel_add(s->path);
+    log_debug("piGui: 多选切换 %s（现在选了 %d 个）\n", s->path, (int)s_sel_n);
+    sel_refresh();
+    return RET_OK;
+  }
   open_session(s);
   return RET_OK;
 }
@@ -2295,12 +2494,13 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
   tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed), p->name,
               p->n == 0 ? TR("(no sessions)") : "");
   lb = label_create(row, 4, 0, row_w - btn - 14, SIDEBAR_HEAD_H);
-  widget_set_name(row, "srow");
+  widget_set_name(row, "prow");
   widget_use_style(row, "default");
   widget_use_style(lb, "side_project");
   widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
   set_text_safe(lb, head);
   widget_on(row, EVT_CLICK, on_project_row_click, p);
+  widget_on(row, EVT_CONTEXT_MENU, on_project_context, p);
 
   plus = button_create(row, row_w - btn - 4, (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
   if (plus != NULL) {
@@ -2311,6 +2511,513 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
     widget_on(plus, EVT_CLICK, on_project_row_new, p);
   }
   *y += SIDEBAR_HEAD_H;
+}
+
+/* ---------- 那条多选工具条 ---------- */
+static void sel_bar_ensure(void) {
+  if (s_wSelBar != NULL || s_wSidebar == NULL) return;
+  s_wSelBar = view_create(s_wSidebar, SC(14), SC(86), SC(260), SC(34));
+  if (s_wSelBar == NULL) return;
+  widget_set_name(s_wSelBar, "selbar");
+  s_lbSelCount = label_create(s_wSelBar, 0, 0, 80, 30);
+  if (s_lbSelCount != NULL) {
+    widget_use_style(s_lbSelCount, "side_action");
+    widget_set_prop_bool(s_lbSelCount, WIDGET_PROP_ELLIPSES, TRUE);
+  }
+  s_btnSelDone = button_create(s_wSelBar, 0, 0, 60, 30);
+  if (s_btnSelDone != NULL) {
+    widget_set_name(s_btnSelDone, "btn_sel_done");
+    widget_use_style(s_btnSelDone, "chip");
+    widget_set_prop_bool(s_btnSelDone, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_set_text_utf8(s_btnSelDone, TR("Done"));
+    widget_on(s_btnSelDone, EVT_CLICK, on_sel_bar_done, NULL);
+  }
+  s_btnSelDel = button_create(s_wSelBar, 0, 0, 60, 30);
+  if (s_btnSelDel != NULL) {
+    widget_set_name(s_btnSelDel, "btn_sel_del");
+    widget_use_style(s_btnSelDel, "chip");
+    widget_set_prop_bool(s_btnSelDel, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_set_text_utf8(s_btnSelDel, TR("Delete"));
+    widget_on(s_btnSelDel, EVT_CLICK, on_sel_bar_del, NULL);
+  }
+  widget_set_visible(s_wSelBar, FALSE);
+  style_scale_apply_tree(s_wSelBar); /* 动态建的控件得自己补一遍字号缩放 */
+}
+
+static void sel_bar_text(void) {
+  char buf[128];
+  if (s_lbSelCount == NULL) return;
+  tk_snprintf(buf, sizeof(buf), TR("%d selected"), (int)s_sel_n);
+  set_text_safe(s_lbSelCount, buf);
+}
+
+static void sel_refresh(void) {
+  log_debug("piGui: 多选模式=%d 已选=%d\n", s_sel_mode ? 1 : 0, (int)s_sel_n);
+  sel_prune();
+  sel_bar_ensure();
+  if (s_wSelBar != NULL) widget_set_visible(s_wSelBar, s_sel_mode);
+  sel_bar_text();
+  relayout_window(); /* 那条出来/收起来，会话列表的 y 要跟着挪 */
+  refresh_sidebar_now();
+}
+
+static ret_t on_sel_bar_done(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  log_debug("piGui: 按了多选的「好了」（退出多选）\n");
+  s_sel_mode = FALSE;
+  sel_clear();
+  sel_refresh();
+  return RET_STOP;
+}
+
+static ret_t on_sel_bar_del(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_sel_n <= 0) return RET_STOP;
+  log_debug("piGui: 按了多选的「删除」（%d 个）\n", (int)s_sel_n);
+  ask_delete(s_sel, s_sel_n);
+  return RET_STOP;
+}
+
+/* ---------- 确认框 ---------- */
+typedef struct _del_ctx {
+  char** paths;
+  int32_t n;
+} del_ctx_t;
+
+static del_ctx_t* s_del_ctx = NULL; /* 同一时间只有一个确认框 */
+
+static void del_ctx_free(del_ctx_t* d) {
+  int32_t i;
+  if (d == NULL) return;
+  for (i = 0; i < d->n; i++) TKMEM_FREE(d->paths[i]);
+  TKMEM_FREE(d->paths);
+  TKMEM_FREE(d);
+}
+
+/* 确认框里列标题用：从 catalog 里找标题，找不到就用文件名 */
+static const char* session_title_of(const char* path, char* buf, size_t n) {
+  session_info_t* s = NULL;
+  if (path != NULL && catalog_find_session(path, &s) && s != NULL && s->title != NULL &&
+      *s->title != '\0') {
+    tk_snprintf(buf, n, "%s", s->title);
+  } else {
+    tk_snprintf(buf, n, "%s", dir_basename(path == NULL ? (char*)"?" : path));
+  }
+  return buf;
+}
+
+static void do_delete(char** paths, int32_t n);
+
+static ret_t on_del_ok(void* ctx, event_t* e) {
+  del_ctx_t* d = (del_ctx_t*)ctx;
+  if (d == NULL) return RET_OK;
+  log_debug("piGui: 删会话确认框：按了「确定」（%d 个）\n", (int)d->n);
+  if (s_del_ctx == d) s_del_ctx = NULL;
+  do_delete(d->paths, d->n);
+  del_ctx_free(d);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_del_cancel(void* ctx, event_t* e) {
+  del_ctx_t* d = (del_ctx_t*)ctx;
+  log_debug("piGui: 删会话确认框：按了「取消」\n");
+  if (s_del_ctx == d) s_del_ctx = NULL;
+  del_ctx_free(d);
+  return on_close_dialog(NULL, e);
+}
+
+static void ask_delete(char** paths, int32_t n) {
+  widget_t* dlg = NULL;
+  del_ctx_t* d = NULL;
+  sb_t s;
+  char title[160];
+  int32_t i, running = 0;
+
+  if (paths == NULL || n <= 0) return;
+  dlg = open_dialog("dlg_confirm");
+  if (dlg == NULL) return;
+
+  d = (del_ctx_t*)TKMEM_ALLOC(sizeof(del_ctx_t));
+  if (d == NULL) {
+    window_close(dlg);
+    return;
+  }
+  d->paths = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)n);
+  if (d->paths == NULL) {
+    TKMEM_FREE(d);
+    window_close(dlg);
+    return;
+  }
+  for (i = 0; i < n; i++) d->paths[i] = xstrdup(paths[i] == NULL ? (char*)"" : paths[i]);
+  d->n = n;
+  del_ctx_free(s_del_ctx);
+  s_del_ctx = d;
+
+  for (i = 0; i < n; i++) {
+    worker_t* w = worker_find(paths[i]);
+    if (w != NULL && pi_is_alive(w->pi)) running++;
+  }
+  if (n == 1) {
+    tk_snprintf(title, sizeof(title), TR("Delete this session?"));
+  } else {
+    tk_snprintf(title, sizeof(title), TR("Delete %d sessions?"), (int)n);
+  }
+
+  /* 正文就是一份名单（外加“在跑的”标记），别写一堆说明：
+     路径那种长字符串放这儿没人看，删完会在会话记录里给出来（还能撤销）。 */
+  sb_init(&s);
+  for (i = 0; i < n && i < 8; i++) {
+    char t[256];
+    worker_t* w = worker_find(paths[i]);
+    sb_appendf(&s, "%s%s%s", i > 0 ? "\n" : "", (char*)session_title_of(paths[i], t, sizeof(t)),
+               (w != NULL && pi_is_alive(w->pi)) ? TR("  (running)") : "");
+  }
+  if (n > 8) sb_appendf(&s, TR("\n…and %d more"), (int)(n - 8));
+  if (running > 0) {
+    sb_append(&s, "\n\n");
+    sb_appendf(&s, TR("%d of them are running; their pi process will be stopped first."),
+               (int)running);
+  }
+  sb_append(&s, TR("\n\nThey go to the trash folder, not deleted."));
+  set_dialog_text(dlg, "lb_title", title);
+  set_dialog_text(dlg, "lb_msg", sb_str(&s));
+  set_dialog_text(dlg, "btn_ok", TR("Move to trash"));
+  sb_free(&s);
+  dlg_fit(dlg); /* 文案换了再排一次：正文区要长要短都按窗口算 */
+  widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_del_ok, d);
+  widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_del_cancel, d);
+}
+
+/* 真干活：先停进程，再把文件挪进回收目录，最后重扫侧栏 */
+static void do_delete(char** paths, int32_t n) {
+  int32_t i, moved = 0, failed = 0;
+  char trash[1024];
+  trash[0] = '\0';
+
+  undo_clear(); /* 「撤销刚才的删除」只记这一批：菜单里那条不该把上一次的也拖进来 */
+
+  for (i = 0; i < n; i++) {
+    const char* p = paths[i];
+    worker_t* w = NULL;
+    char dst[1024];
+    if (p == NULL || *p == '\0') continue;
+    if (!win_file_exists(p)) {
+      failed++;
+      continue;
+    }
+    w = worker_find(p);
+    if (w != NULL && pi_is_alive(w->pi)) {
+      log_debug("piGui: 删会话前先停它的进程 %s\n", p);
+      worker_close(w);
+    }
+    if (a.session_path != NULL && path_same(a.session_path, p)) {
+      /* 正打开的就是被删的这个：界面回到“没有会话”的样子 */
+      TKMEM_FREE(a.session_path);
+      a.session_path = NULL;
+      tr_clear(&(a.tr));
+      a.cur_assistant = NULL;
+      a.streaming = FALSE;
+      chat_rebuild(&(a.chat));
+      update_header();
+    }
+    dst[0] = '\0';
+    if (sessions_delete_file(p, dst, sizeof(dst))) {
+      moved++;
+      undo_add(p, dst); /* 这一批记下来：右键菜单里有“撤销刚才的删除” */
+      if (trash[0] == '\0' && dst[0] != '\0') {
+        /* 报“这一批的目录”（trash/<时间戳>/…），说清这一批都在那儿 */
+        char* up1 = path_parent(dst);
+        char* up2 = up1 == NULL ? NULL : path_parent(up1);
+        tk_snprintf(trash, sizeof(trash), "%s", up2 == NULL ? dst : up2);
+        TKMEM_FREE(up1);
+        TKMEM_FREE(up2);
+      }
+    } else {
+      failed++;
+    }
+  }
+  app_logf("步骤：删会话 成=%d 败=%d 回收=%s", (int)moved, (int)failed,
+           trash[0] == '\0' ? "-" : trash);
+  if (moved == 0) undo_clear(); /* 一个都没挪走就别给“撤销”（菜单里那项会是空的） */
+  sel_clear();
+  s_sel_mode = FALSE;
+  catalog_scan(&(a.catalog));
+  sel_refresh();
+  if (a.pi == NULL) set_state(TR("· disconnected"));
+  update_header();
+  update_side_foot();
+  if (moved > 0 && failed > 0)
+    add_system_item_f(
+        TR("Deleted %d session(s); %d could not be deleted. They are in:\n%s\n(Right-click → Undo "
+           "puts them back)"),
+        (int)moved, (int)failed, trash[0] == '\0' ? "?" : trash);
+  else if (moved > 0)
+    add_system_item_f(TR("Deleted %d session(s). They are in:\n%s\n(Right-click → Undo puts them "
+                         "back)"),
+                      (int)moved, trash);
+  else
+    add_system_item(TR("Could not delete the session file (is pi still writing it?)"));
+}
+
+/* ---------- 右键菜单 ---------- */
+static char* s_menu_ids[MAX_ROW_ACT]; /* 跟 s_menu_items 对齐的 id（picker 会带到回调里） */
+static int32_t s_menu_x = -1;         /* 右键点在哪（菜单就贴着这点弹出来） */
+static int32_t s_menu_y = -1;
+
+static ret_t on_menu_key(void* ctx, event_t* e) {
+  key_event_t* k = (key_event_t*)e;
+  (void)ctx;
+  if (k != NULL && k->key == TK_KEY_ESCAPE) { /* 菜单没按钮，Esc 就是关掉 */
+    if (s_pick_dlg != NULL) window_close(s_pick_dlg);
+    s_pick_dlg = NULL;
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+/* 菜单用 dlg_menu（popup）而不是 dlg_select：列表那种带过滤框，菜单不需要，
+ * 而且 popup 有 close_when_click_outside —— 点别处就自己关掉，跟原生右键菜单一样。 */
+static void menu_show(const char* title, int32_t n) {
+  widget_t* dlg = NULL;
+  int32_t i = 0;
+  int32_t w = 0;
+  int32_t row_h = SC(36);
+  int32_t row_gap = SC(4);
+  int32_t h = 0;
+  int32_t pw = 0;
+  int32_t ph = 0;
+  int32_t x = 0;
+  int32_t y = 0;
+
+  if (n <= 0) return;
+  dlg = open_dialog("dlg_menu");
+  if (dlg == NULL) return;
+  pick_ctxs_free();
+  disable_im_recursive(dlg);
+  s_pick_dlg = dlg;
+  s_pick_kind = PICK_ROW_MENU;
+  s_pick_item_ids = s_menu_ids;
+  s_pick_sv = widget_lookup(dlg, "options", TRUE);
+  if (s_pick_sv != NULL)
+    widget_on(s_pick_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_pick_sv);
+  s_pick_filter = NULL; /* 菜单没有过滤框 */
+  s_pick_ext_id[0] = '\0';
+  s_pick_items = s_menu_items;
+  s_pick_items_n = n;
+  set_dialog_text(dlg, "lb_title", title);
+
+  /* 宽度按最长的文案算（utf8_disp_width：CJK/emoji 算两格，一格约 9 px），
+   * 太窄显得小气、太宽会盖住半个界面，所以两头都夹一下。 */
+  for (i = 0; i < n; i++) {
+    int32_t cw = utf8_disp_width(s_menu_items[i] == NULL ? (char*)"" : s_menu_items[i]) * SC(9) +
+                 SC(64);
+    if (cw > w) w = cw;
+  }
+  if (w < SC(230)) w = SC(230);
+  pw = dlg->parent == NULL ? SC(1200) : dlg->parent->w;
+  ph = dlg->parent == NULL ? SC(800) : dlg->parent->h;
+  if (w > pw - SC(40)) w = pw - SC(40);
+  h = SC(48) + n * (row_h + row_gap) + SC(10);
+  if (h > ph - SC(40)) h = tk_max(SC(160), ph - SC(40));
+  dlg->w = w;
+  dlg->h = h;
+
+  /* 贴着鼠标点；要出界了就往另一边翻（左边放不下就右对齐到点，上下同理） */
+  x = s_menu_x + SC(6);
+  y = s_menu_y + SC(6);
+  if (s_menu_x >= 0) {
+    if (x + w > pw - SC(6)) x = s_menu_x - w - SC(6);
+    if (y + h > ph - SC(6)) y = s_menu_y - h - SC(6);
+  }
+  if (x < SC(6)) x = SC(6);
+  if (y < SC(6)) y = SC(6);
+  widget_move(dlg, x, y);
+
+  picker_rebuild();
+  widget_on(dlg, EVT_KEY_DOWN, on_menu_key, NULL);
+  widget_invalidate_force(dlg, NULL);
+  log_debug("piGui: 右键菜单 %d 项（%d,%d 处）\n", (int)n, (int)x, (int)y);
+}
+
+static void collect_project_sessions(const char* dir, char*** out_paths, int32_t* out_n) {
+  project_t* p = NULL;
+  int32_t i = 0;
+  char** list = NULL;
+  if (out_paths != NULL) *out_paths = NULL;
+  if (out_n != NULL) *out_n = 0;
+  if (dir == NULL) return;
+  p = catalog_find_project(&(a.catalog), dir);
+  if (p == NULL || p->n <= 0) return;
+  list = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)p->n);
+  if (list == NULL) return;
+  for (i = 0; i < p->n; i++) {
+    if (p->items[i] != NULL && p->items[i]->path != NULL) list[i] = xstrdup(p->items[i]->path);
+    else list[i] = NULL;
+  }
+  if (out_paths != NULL) *out_paths = list;
+  else {
+    for (i = 0; i < p->n; i++) TKMEM_FREE(list[i]);
+    TKMEM_FREE(list);
+  }
+  if (out_n != NULL) *out_n = p->n;
+}
+
+static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
+  int32_t i;
+  char buf[128];
+  for (i = 0; i < MAX_ROW_ACT; i++) {
+    TKMEM_FREE(s_menu_items[i]);
+    s_menu_items[i] = NULL;
+    s_menu_ids[i] = NULL;
+  }
+  row_acts_free();
+
+  if (s_undo_n > 0 && s_row_act_n < MAX_ROW_ACT - 1) {
+    tk_snprintf(buf, sizeof(buf), TR("Undo last delete (%d)"), (int)s_undo_n);
+    menu_add("un", buf, NULL, NULL);
+  }
+
+  if (on_session && s != NULL) {
+    if (!s_sel_mode) {
+      menu_add("d1", TR("Delete this session"), s->path, NULL);
+      menu_add("s1", TR("Select sessions to delete…"), s->path, NULL);
+    } else {
+      if (s_sel_n > 0) {
+        tk_snprintf(buf, sizeof(buf), TR("Delete selected (%d)"), (int)s_sel_n);
+        menu_add("dd", buf, NULL, NULL);
+      }
+      menu_add("fn", TR("Finish selecting"), NULL, NULL);
+    }
+  } else if (p != NULL) {
+    if (!s_sel_mode) {
+      if (p->n > 0) {
+        tk_snprintf(buf, sizeof(buf), TR("Delete all sessions in this project (%d)"), (int)p->n);
+        menu_add("dp", buf, NULL, p->dir);
+      }
+      menu_add("sp", TR("Select this project's sessions"), NULL, p->dir);
+    } else {
+      menu_add("sp", TR("Add this project's sessions to the selection"), NULL, p->dir);
+      if (s_sel_n > 0) {
+        tk_snprintf(buf, sizeof(buf), TR("Delete selected (%d)"), (int)s_sel_n);
+        menu_add("dd", buf, NULL, NULL);
+      }
+      menu_add("fn", TR("Finish selecting"), NULL, NULL);
+    }
+  } else {
+    if (!s_sel_mode) {
+      menu_add("sm", TR("Select sessions to delete…"), NULL, NULL);
+    } else {
+      if (s_sel_n > 0) {
+        tk_snprintf(buf, sizeof(buf), TR("Delete selected (%d)"), (int)s_sel_n);
+        menu_add("dd", buf, NULL, NULL);
+      }
+      menu_add("fn", TR("Finish selecting"), NULL, NULL);
+    }
+  }
+  for (i = 0; i < s_row_act_n; i++) s_menu_ids[i] = s_row_act[i].id;
+}
+
+static void row_menu_show(const char* title, bool_t on_session, session_info_t* s, project_t* p) {
+  list_menu_for(on_session, s, p);
+  if (s_row_act_n <= 0) return;
+  menu_show(title, s_row_act_n);
+}
+
+static void row_menu_act(const char* id) {
+  row_act_t* act = row_act_find(id);
+  if (act == NULL) return;
+
+  if (tk_str_eq(act->id, "d1")) {
+    char* one[1];
+    one[0] = act->path;
+    ask_delete(one, 1);
+  } else if (tk_str_eq(act->id, "s1")) {
+    s_sel_mode = TRUE;
+    sel_add(act->path);
+    sel_refresh();
+  } else if (tk_str_eq(act->id, "sm")) {
+    s_sel_mode = TRUE;
+    sel_refresh();
+  } else if (tk_str_eq(act->id, "sp")) {
+    char** list = NULL;
+    int32_t n = 0, i = 0;
+    collect_project_sessions(act->dir, &list, &n);
+    for (i = 0; i < n; i++) sel_add(list[i]);
+    for (i = 0; i < n; i++) TKMEM_FREE(list[i]);
+    TKMEM_FREE(list);
+    s_sel_mode = TRUE;
+    sel_refresh();
+  } else if (tk_str_eq(act->id, "dp")) {
+    char** list = NULL;
+    int32_t n = 0, i = 0;
+    collect_project_sessions(act->dir, &list, &n);
+    if (n > 0) ask_delete(list, n);
+    for (i = 0; i < n; i++) TKMEM_FREE(list[i]);
+    TKMEM_FREE(list);
+  } else if (tk_str_eq(act->id, "dd")) {
+    if (s_sel_n > 0) ask_delete(s_sel, s_sel_n);
+  } else if (tk_str_eq(act->id, "fn")) {
+    s_sel_mode = FALSE;
+    sel_clear();
+    sel_refresh();
+  } else if (tk_str_eq(act->id, "un")) {
+    int32_t i = 0, back = 0, fail = 0;
+    char dst[1024];
+    for (i = 0; i < s_undo_n; i++) {
+      dst[0] = '\0';
+      if (s_undo[i].to == NULL || s_undo[i].from == NULL) continue;
+      if (sessions_undelete(s_undo[i].to, s_undo[i].from, dst, sizeof(dst))) back++;
+      else fail++;
+    }
+    undo_clear();
+    catalog_scan(&(a.catalog));
+    sel_refresh();
+    update_side_foot();
+    log_debug("piGui: 撤销删除 回=%d 败=%d\n", (int)back, (int)fail);
+    if (back > 0) add_system_item_f(TR("Restored %d session(s)."), (int)back);
+    else add_system_item(TR("Could not restore the session file."));
+  }
+}
+
+static ret_t on_session_context(void* ctx, event_t* e) {
+  session_info_t* s = (session_info_t*)ctx;
+  char t[256];
+  if (e != NULL) {
+    pointer_event_t* p = (pointer_event_t*)e;
+    s_menu_x = p->x;
+    s_menu_y = p->y;
+  }
+  if (s == NULL) return RET_OK;
+  log_debug("piGui: 右键会话行 %s\n", s->path == NULL ? "?" : s->path);
+  row_menu_show(session_title_of(s->path, t, sizeof(t)), TRUE, s, NULL);
+  return RET_STOP;
+}
+
+static ret_t on_project_context(void* ctx, event_t* e) {
+  project_t* p = (project_t*)ctx;
+  if (e != NULL) {
+    pointer_event_t* pe = (pointer_event_t*)e;
+    s_menu_x = pe->x;
+    s_menu_y = pe->y;
+  }
+  if (p == NULL) return RET_OK;
+  log_debug("piGui: 右键项目行 %s（会话 %d 个）\n", p->name == NULL ? "?" : p->name, (int)p->n);
+  row_menu_show(p->name == NULL ? TR("Project") : p->name, FALSE, NULL, p);
+  return RET_STOP;
+}
+
+static ret_t on_side_context(void* ctx, event_t* e) {
+  (void)ctx;
+  if (e != NULL) {
+    pointer_event_t* p = (pointer_event_t*)e;
+    s_menu_x = p->x;
+    s_menu_y = p->y;
+  }
+  log_debug("piGui: 右键侧栏空白处\n");
+  row_menu_show(TR("Sessions"), FALSE, NULL, NULL);
+  return RET_STOP;
 }
 
 static void refresh_sidebar_now(void) {
@@ -2369,18 +3076,20 @@ static void refresh_sidebar_now(void) {
         widget_use_style(lb, "side_session");
         widget_use_style(lb2, "side_time");
         widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
-        if (a.session_path != NULL && tk_str_eq(a.session_path, s->path)) {
+        if (a.session_path != NULL && path_same(a.session_path, s->path)) cur_row = row;
+        {
+          /* 标题前：当前会话打 * ；多选模式再加一个勾/框（☑ 画不出就 [x]） */
           sb_t s2;
           sb_init(&s2);
-          sb_appendf(&s2, "* %s", label);
+          if (cur_row == row) sb_append(&s2, "* ");
+          if (s_sel_mode) sb_appendf(&s2, "%s ", sel_mark(sel_has(s->path)));
+          sb_append(&s2, label);
           set_text_safe(lb, sb_str(&s2));
           sb_free(&s2);
-          cur_row = row;
-        } else {
-          set_text_safe(lb, label);
         }
         widget_set_text_utf8(lb2, when);
         widget_on(row, EVT_CLICK, on_session_row_click, s);
+        widget_on(row, EVT_CONTEXT_MENU, on_session_context, s);
         if (env_get_bool("PIGUI_ROWS"))
           log_debug("piGui: 侧栏行 %d = 会话 %s（%s）时间=%s\n", row_no++, title,
                     worker_busy_session(s->path) ? TR("running") : TR("idle"), when);
@@ -2758,7 +3467,8 @@ static ret_t on_btn_model(void* ctx, event_t* e) {
     char** items = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)a.n_models);
     if (items == NULL) return RET_OK;
     for (i = 0; i < a.n_models; i++) items[i] = a.models[i].label;
-    picker_show(xstrdupf(TR("Model (%d)"), (int)a.n_models), items, a.n_models, PICK_MODEL, NULL);
+    picker_show(xstrdupf(TR("Model (%d)"), (int)a.n_models), items, NULL, a.n_models, PICK_MODEL,
+                NULL);
     TKMEM_FREE(items);
   }
   return RET_OK;
@@ -2772,7 +3482,7 @@ static ret_t on_btn_thinking(void* ctx, event_t* e) {
     add_system_item(TR("This model has no thinking levels"));
     return RET_OK;
   }
-  picker_show(TR("Thinking level"), a.levels, a.n_levels, PICK_THINKING, NULL);
+  picker_show(TR("Thinking level"), a.levels, NULL, a.n_levels, PICK_THINKING, NULL);
   return RET_OK;
 }
 
@@ -3039,7 +3749,6 @@ static ret_t on_chat_scroll(void* ctx, event_t* e) {
 #define PAD_X ((int32_t)(24 * app_scale()))
 
 static widget_t* s_wRail = NULL;
-static widget_t* s_wSidebar = NULL;
 static widget_t* s_wContent = NULL;
 static widget_t* s_wHeader = NULL;
 static widget_t* s_wComposer = NULL;
@@ -3065,6 +3774,10 @@ static void cache_layout_widgets(void) {
   s_btnLang = widget_lookup(a.win, "btn_lang", TRUE);
   s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
+  if (a.sv_sessions != NULL) {
+    /* 右键侧栏空白处 = 一个通用菜单（进多选 / 删选中的） */
+    widget_on(a.sv_sessions, EVT_CONTEXT_MENU, on_side_context, NULL);
+  }
   s_btnStop = widget_lookup(a.win, "btn_stop", TRUE);
   s_btnClip = widget_lookup(a.win, "btn_clip", TRUE);
   s_btnClipX = widget_lookup(a.win, "btn_clip_x", TRUE);
@@ -3124,9 +3837,30 @@ static void relayout_window(void) {
   if (s_wSidebar != NULL) widget_move_resize(s_wSidebar, RAIL_W, 0, side_w, wh);
   if (s_edFilter != NULL)
     widget_move_resize(s_edFilter, SC(14), SC(46), side_w - SC(28), SC(34));
-  if (a.sv_sessions != NULL) {
-    widget_move_resize(a.sv_sessions, 0, SC(90), side_w, tk_max(SC(60), wh - SC(90) - SC(52)));
-    relayout_scroll_bar(a.sv_sessions);
+  {
+    /* 多选模式才露出来的那条（几个已选 + 删除 + 好了），会话列表跟着往下摊 */
+    int32_t barH = 0;
+    if (s_wSelBar != NULL && s_sel_mode) {
+      int32_t wd = SC(70);
+      int32_t wn = SC(52);
+      int32_t inner = side_w - SC(28);
+      barH = SC(34);
+      widget_set_visible(s_wSelBar, TRUE);
+      widget_move_resize(s_wSelBar, SC(14), SC(86), inner, barH);
+      if (s_btnSelDel != NULL)
+        widget_move_resize(s_btnSelDel, inner - wd, SC(3), wd, barH - SC(6));
+      if (s_btnSelDone != NULL)
+        widget_move_resize(s_btnSelDone, inner - wd - SC(6) - wn, SC(3), wn, barH - SC(6));
+      if (s_lbSelCount != NULL)
+        widget_move_resize(s_lbSelCount, 0, 0, tk_max(SC(40), inner - wd - wn - SC(6) - SC(10)),
+                           barH);
+      widget_invalidate_force(s_wSelBar, NULL);
+    }
+    if (a.sv_sessions != NULL) {
+      widget_move_resize(a.sv_sessions, 0, SC(90) + barH, side_w,
+                         tk_max(SC(60), wh - SC(90) - barH - SC(52)));
+      relayout_scroll_bar(a.sv_sessions);
+    }
   }
   if (a.lb_side_foot != NULL)
     widget_move_resize(a.lb_side_foot, SC(16), wh - SC(30), tk_max(SC(60), side_w - SC(32)),
@@ -3492,14 +4226,29 @@ static void scale_init(void) {
 /* 对话框是运行时才建的（开机那次扫不到）：字号按当前比例盖，几何尺寸也一起放大。
  * XML 里的相对写法（w="-48"、h="-104"、x="m"）在开窗时已经按设计尺寸算成像素了，
  * 而这些写法对尺寸是线性的，所以整体乘比例 == 按缩放后的设计尺寸重算一遍，结果一致。 */
+/* 弹窗里某个控件的 x/y/w/h 由代码说了算：改完把 XML 那套布局参数标成「n」（= 未定义），
+ * 不然下一次 relayout 又按 XML 里写死的数字排回去，控件会跳回（甚至跳出）窗口外。
+ * 「未定义」时 AWTK 就保持现在的值，而且不会再往哪个基准上叠偏移，重复排也不漂。 */
+static void dlg_pin(widget_t* w, int32_t x, int32_t y, int32_t cw, int32_t ch) {
+  if (w == NULL) return;
+  widget_move_resize(w, x, y, cw, ch);
+  if (w->self_layout != NULL) widget_set_self_layout_params(w, "n", "n", "n", "n");
+}
+
+typedef struct _dlg_geom_scale {
+  widget_t* root;
+  float k;
+} dlg_geom_scale_t;
+
 static ret_t dlg_scale_geom_visit(void* ctx, const void* data) {
   widget_t* w = (widget_t*)data;
-  float k = *(const float*)ctx;
-  if (w == NULL) return RET_OK;
-  w->x = (int32_t)((float)w->x * k + 0.5f);
-  w->y = (int32_t)((float)w->y * k + 0.5f);
-  w->w = (int32_t)((float)w->w * k + 0.5f);
-  w->h = (int32_t)((float)w->h * k + 0.5f);
+  const dlg_geom_scale_t* g = (const dlg_geom_scale_t*)ctx;
+  if (w == NULL || g == NULL || w == g->root) return RET_OK; /* 根窗口单独放大，别放大两遍 */
+  w->x = (int32_t)((float)w->x * g->k + 0.5f);
+  w->y = (int32_t)((float)w->y * g->k + 0.5f);
+  w->w = (int32_t)((float)w->w * g->k + 0.5f);
+  w->h = (int32_t)((float)w->h * g->k + 0.5f);
+  if (w->self_layout != NULL) widget_set_self_layout_params(w, "n", "n", "n", "n");
   return RET_OK;
 }
 
@@ -3507,24 +4256,154 @@ static ret_t pos_visit(void* ctx, const void* data);
 static ret_t pos_dlg_timer(const timer_info_t* timer);
 static ret_t lang_pick_test_timer(const timer_info_t* timer);
 
+/* 弹窗里的部件按名字重排一遍。
+ * XML 里那些坐标是写死的（按钮在右下角某个像素上），语言一变文案变长、字号一放大、
+ * 屏幕一小，「关闭 / 确定」就跑到窗口外面去了（实测：关于框、删会话的框都这样）。
+ * 规则很简单：lb_title 顶上一条，btn_ok / btn_cancel 排在右下角一排，
+ * 剩下的（正文 lb_msg、lb_info、输入 ed_value、列表 options、过滤框 filter）填满中间，
+ * 其中 mledit / scroll_view 是“能拉长”的那几个，别的按自己原来的高度。 */
+static bool_t dlg_is_grow(const widget_t* w) {
+  const char* t = (w != NULL && w->vt != NULL) ? w->vt->type : NULL;
+  if (t == NULL) return FALSE;
+  return (tk_str_eq(t, WIDGET_TYPE_MLEDIT) || tk_str_eq(t, WIDGET_TYPE_SCROLL_VIEW)) ? TRUE
+                                                                                    : FALSE;
+}
+
+typedef struct _dlg_parts {
+  widget_t* owner;
+  widget_t* title;
+  widget_t* btns[3];
+  int32_t nbtn;
+  widget_t* mid[6];
+  int32_t nmid;
+} dlg_parts_t;
+
+static ret_t dlg_part_visit(void* ctx, const void* data) {
+  widget_t* w = (widget_t*)data;
+  dlg_parts_t* p = (dlg_parts_t*)ctx;
+  if (w == NULL || p == NULL || w->parent != p->owner) return RET_OK; /* 只看直系子控件 */
+  if (!w->visible || w->name == NULL) return RET_OK;
+  if (tk_str_eq(w->name, "lb_title")) {
+    p->title = w;
+  } else if (tk_str_eq(w->name, "btn_ok") || tk_str_eq(w->name, "btn_cancel") ||
+             tk_str_eq(w->name, "btn_yes")) {
+    if (p->nbtn < 3) p->btns[p->nbtn++] = w;
+  } else if (tk_str_eq(w->name, "scroll_bar")) {
+    return RET_OK; /* 滚动条跟着 scroll_view 走，不单独排 */
+  } else {
+    if (p->nmid < 6) p->mid[p->nmid++] = w;
+  }
+  return RET_OK;
+}
+
+static void dlg_fit(widget_t* dlg) {
+  int32_t k = 0;
+  int32_t pad = SC(20);
+  int32_t gap = SC(10);
+  int32_t btn_h = SC(38);
+  int32_t btn_w = SC(112);
+  int32_t top = pad;
+  int32_t bottom = 0;
+  int32_t row_y = 0;
+  int32_t x = 0;
+  int32_t avail = 0;
+  int32_t fixed = 0;
+  int32_t ngrow = 0;
+  int32_t gh = 0;
+  int32_t yy = 0;
+  dlg_parts_t parts;
+
+  if (dlg == NULL) return;
+  memset(&parts, 0, sizeof(parts));
+  parts.owner = dlg;
+
+  /* 1) 窗口本身先收进父窗口（弹窗的父是窗口管理器，也就是屏幕）里。
+        尺寸走布局参数写进去：只改字段会被 XML 里的值打回去。 */
+  if (dlg->parent != NULL) {
+    int32_t pw = dlg->parent->w;
+    int32_t ph = dlg->parent->h;
+    char wb[24], hb[24];
+    if (pw > SC(40) && dlg->w > pw - SC(24)) dlg->w = tk_max(SC(260), pw - SC(24));
+    if (ph > SC(40) && dlg->h > ph - SC(24)) dlg->h = tk_max(SC(150), ph - SC(24));
+    tk_snprintf(wb, sizeof(wb), "%d", (int)dlg->w);
+    tk_snprintf(hb, sizeof(hb), "%d", (int)dlg->h);
+    widget_set_self_layout_params(dlg, NULL, NULL, wb, hb);
+  }
+
+  /* 2) 分部件（按名字认） */
+  widget_foreach(dlg, dlg_part_visit, &parts);
+
+  /* 3) 标题 */
+  if (parts.title != NULL) {
+    int32_t th = tk_max(SC(26), parts.title->h);
+    dlg_pin(parts.title, pad, pad, tk_max(SC(60), dlg->w - 2 * pad), th);
+    top = parts.title->y + th + gap;
+  }
+
+  /* 4) 按钮：确定在最右，其它按钮往左排 */
+  if (parts.nbtn > 0) {
+    row_y = tk_max(top, dlg->h - pad - btn_h);
+    x = dlg->w - pad - btn_w;
+    for (k = 0; k < parts.nbtn; k++) {
+      if (!tk_str_eq(parts.btns[k]->name, "btn_ok")) continue;
+      dlg_pin(parts.btns[k], x, row_y, btn_w, btn_h);
+      x -= (btn_w + gap);
+    }
+    for (k = 0; k < parts.nbtn; k++) {
+      if (tk_str_eq(parts.btns[k]->name, "btn_ok")) continue;
+      dlg_pin(parts.btns[k], x, row_y, btn_w, btn_h);
+      x -= (btn_w + gap);
+    }
+    bottom = row_y - gap;
+  } else {
+    bottom = dlg->h - pad;
+  }
+
+  /* 5) 中间那几块填满「标题下面 ~ 按钮上面」 */
+  avail = bottom - top;
+  for (k = 0; k < parts.nmid; k++) {
+    if (dlg_is_grow(parts.mid[k])) ngrow++;
+    else fixed += parts.mid[k]->h + gap;
+  }
+  gh = ngrow > 0 ? (avail - fixed) / ngrow : 0;
+  if (gh < SC(28)) gh = SC(28);
+  yy = top;
+  for (k = 0; k < parts.nmid; k++) {
+    int32_t h = dlg_is_grow(parts.mid[k]) ? gh : parts.mid[k]->h;
+    if (h < SC(20)) h = SC(20);
+    dlg_pin(parts.mid[k], pad, yy, tk_max(SC(60), dlg->w - 2 * pad), h);
+    if (tk_str_eq(parts.mid[k]->vt->type, WIDGET_TYPE_SCROLL_VIEW)) {
+      relayout_scroll_bar(parts.mid[k]);
+    }
+    yy += h + gap;
+  }
+  widget_invalidate_force(dlg, NULL);
+}
+
 static widget_t* open_dialog(const char* name) {
   widget_t* dlg = window_open(name);
   if (dlg != NULL) {
     i18n_apply_tree(dlg); /* XML 里的英文 key -> 当前语言 */
     style_scale_apply_tree(dlg);
     if (s_scale > 0.01f && s_scale != 1.0f) {
-      widget_foreach(dlg, dlg_scale_geom_visit, (void*)&s_scale);
+      dlg_geom_scale_t g;
+      g.root = dlg;
+      g.k = s_scale;
+      widget_foreach(dlg, dlg_scale_geom_visit, &g);
       {
         int32_t dw = (int32_t)((float)dlg->w * s_scale + 0.5f);
         int32_t dh = (int32_t)((float)dlg->h * s_scale + 0.5f);
+        char wb[24], hb[24];
+        tk_snprintf(wb, sizeof(wb), "%d", dw);
+        tk_snprintf(hb, sizeof(hb), "%d", dh);
+        /* 窗口自己的尺寸也得写进布局参数：只改 w/h 字段的话，
+           下一次 relayout 会按 XML 里那个 680x600 打回去，里面多出来的部分就掉到窗口外 */
+        widget_set_self_layout_params(dlg, NULL, NULL, wb, hb);
         dlg->w = dw;
         dlg->h = dh;
-        if (dlg->parent != NULL) {
-          dlg->x = (dlg->parent->w - dw) / 2;
-          dlg->y = (dlg->parent->h - dh) / 2;
-        }
       }
     }
+    dlg_fit(dlg); /* 按钮按窗口大小重排（不重排就会掉到窗口外面） */
     widget_invalidate_force(dlg, NULL);
     /* 开发用：PIGUI_POS=1 也把弹窗的位上打一遍（真鼠标测需等布局算完） */
     if (env_get_bool("PIGUI_POS")) widget_add_timer(dlg, pos_dlg_timer, 80);
@@ -3827,16 +4706,39 @@ static ret_t pick_test_timer(const timer_info_t* timer) {
 
 /* 开发用：PIGUI_POS=1 打控件树（名字/类型/中心坐标），坐标就是 --clickwin 能用的那种。
  * 用真鼠标测的时候不用猜位置（侧栏行是动态建的，只能这样拿）。 */
+/* 文案也带上（测的时候要靠文案认出是哪一行 —— 侧栏行、菜单项都没有名字）；
+ * 只截前 60 字节，并且别把一个 UTF-8 字符切一半。 */
+static void pos_text(widget_t* w, char* out, size_t size) {
+  char raw[256];
+  size_t i, n;
+  out[0] = '\0';
+  if (w == NULL) return;
+  raw[0] = '\0';
+  widget_get_text_utf8(w, raw, sizeof(raw));
+  n = strlen(raw);
+  if (n == 0) return;
+  if (n > 60) {
+    n = 60;
+    while (n > 0 && ((unsigned char)raw[n - 1] & 0xC0) == 0x80) n--; /* 砍掉断开的续字节 */
+    if (n > 0 && (unsigned char)raw[n - 1] >= 0xC0) n--;             /* 还有半个头字节也砍掉 */
+  }
+  for (i = 0; i < n && i + 1 < size; i++) out[i] = (raw[i] == '\n' || raw[i] == '\r') ? ' ' : raw[i];
+  out[i] = '\0';
+}
+
 static ret_t pos_visit(void* ctx, const void* data) {
   widget_t* w = (widget_t*)data;
   point_t p;
+  char txt[80];
   (void)ctx;
   if (w == NULL || !w->visible) return RET_OK;
   p.x = w->w / 2;
   p.y = w->h / 2;
   widget_to_global(w, &p);
-  log_debug("piGui: 位置 %s type=%s 中心=%d,%d 尺=%dx%d\n", w->name == NULL ? "?" : w->name,
-            (w->vt != NULL && w->vt->type != NULL) ? w->vt->type : "?", p.x, p.y, w->w, w->h);
+  pos_text(w, txt, sizeof(txt));
+  log_debug("piGui: 位置 %s type=%s 中心=%d,%d 尺=%dx%d%s%s\n", w->name == NULL ? "?" : w->name,
+            (w->vt != NULL && w->vt->type != NULL) ? w->vt->type : "?", p.x, p.y, w->w, w->h,
+            txt[0] == '\0' ? "" : " text=", txt);
   return RET_OK;
 }
 
@@ -3846,7 +4748,9 @@ static ret_t pos_test_timer(const timer_info_t* timer) {
     log_debug("piGui: 测试：打控件树位置\n");
     widget_foreach(a.win, pos_visit, NULL);
   }
-  return RET_REMOVE;
+  /* PIGUI_POSLOOP=1 就一直打（两秒一遍）：界面上多了/挪了东西（多选那条、右键菜单）
+     也能拿到新坐标，测的时候不用猜。 */
+  return env_get_bool("PIGUI_POSLOOP") ? RET_REPEAT : RET_REMOVE;
 }
 
 /* 开发用：弹窗也打一遍位（--clickwin 可以直接拿这些坐标点） */
