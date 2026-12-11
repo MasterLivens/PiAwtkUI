@@ -350,6 +350,26 @@ static void scan_root(catalog_t* c, const char* root) {
 
 void catalog_scan(catalog_t* c) {
   const char* root = sessions_root_dir();
+  char** added = NULL;
+  int32_t n_added = 0, i, k = 0;
+
+  /* 扫之前先把整张表清掉（只把用户手动加的项目名留下）。
+     以前不清：scan_root 是“往下追加”的，同一个会话每扫一次就多一份 ——
+     删一条会话 / 停一个进程都会触发重扫，于是侧栅反而多出重复行、项目上的会话数也跟着涨。 */
+  for (i = 0; i < c->n; i++) {
+    if (c->v[i] != NULL && c->v[i]->added && c->v[i]->dir != NULL) k++;
+  }
+  if (k > 0) {
+    added = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)k);
+    k = 0;
+    for (i = 0; i < c->n && added != NULL; i++) {
+      if (c->v[i] != NULL && c->v[i]->added && c->v[i]->dir != NULL)
+        added[k++] = xstrdup(c->v[i]->dir);
+    }
+    n_added = k;
+  }
+  catalog_free(c);
+  catalog_init(c);
   c->root = xstrdup(root);
   c->total = 0;
 #ifdef _WIN32
@@ -361,7 +381,7 @@ void catalog_scan(catalog_t* c) {
      以前是边扫边截：目录里是按文件名排序（文件名以时间开头 = 按时间正序），
      结果留下的是最旧的 40 个，刚建出来的会话反而看不到。 */
   {
-    int32_t i, j;
+    int32_t j;
     for (i = 0; i < c->n; i++) {
       project_t* p = c->v[i];
       if (p->n > 1) qsort(p->items, (size_t)p->n, sizeof(session_info_t*), session_cmp_mtime);
@@ -376,7 +396,12 @@ void catalog_scan(catalog_t* c) {
       for (j = 0; j < c->v[i]->n; j++) c->total++;
     }
   }
-  /* 保留手动添加但无会话的项目 */
+  /* 手动添加但目录里没会话的项目：重扫后还要留着（不然选了空文件夹下一页就没了） */
+  for (i = 0; i < n_added; i++) {
+    catalog_add_project(c, added[i]);
+    TKMEM_FREE(added[i]);
+  }
+  TKMEM_FREE(added);
 }
 
 #ifdef _WIN32

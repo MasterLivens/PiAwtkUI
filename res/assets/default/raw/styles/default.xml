@@ -56,11 +56,36 @@
   <style name="side_head">
     <normal/>
   </style>
+
+  <!-- 刚删完飘那条「撤销」（F02）：浮在输入框上方，比会话流亮一档 -->
+  <style name="undo" border_color="#4A4A4A">
+    <normal bg_color="#2A2A2A" round_radius="6"/>
+  </style>
+
+  <!-- 右键菜单的分隔线：1px hairline（Linear `hairline` #23252A）。
+       菜单靠这种细线分区，不靠宽间距——间距一宽就又像对话框了。 -->
+  <style name="msep">
+    <normal bg_color="#23252A"/>
+  </style>
 </view>
 
 <label>
   <style name="default">
     <normal text_color="#D8D8D8" font_name="default" font_size="18"/>
+  </style>
+
+  <!-- 右键菜单顶上那行小标题：12px ink-subtle（Linear `caption` + #8A8F98）。
+       不画框、不画底线、不加粗——画了就像对话框的标题栏。 -->
+  <style name="mhead" text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+         margin_left="12" ellipses="true">
+    <normal/>
+  </style>
+
+  <!-- 菜单项右边的快捷键提示（Del / Ctrl+Z / Enter）：等宽 12px ink-subtle。
+       Linear 的 mono 用在 status / ID token 上，快捷键算同一类机读信息。 -->
+  <style name="mkbd" text_color="#8A8F98" font_name="mono" font_size="12" text_align_h="right"
+         margin_right="12">
+    <normal/>
   </style>
 
   <!-- 排查用：代码块走正文字体（判断是等宽链的问题还是绘制的问题） -->
@@ -193,6 +218,29 @@
             text_align_v="middle"/>
   </style>
 
+  <!-- 会话行首的勾选槽（悬停才画框，见 app.c on_row_enter） -->
+  <style name="side_cbox">
+    <normal text_color="#C8C8C8" font_name="default" font_size="15" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+
+  <!-- 状态点（方案 B 设各指示灯）：绿=这一轮在跑，黄=进程开着闲着，灰空心=没进程。
+       颜色只当加强：实心/空心本身就分得开（红绿色觉弱者读得出），红色归破坏性专用。 -->
+  <style name="dot_busy">
+    <normal text_color="#5FB27A" font_name="default" font_size="15" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="dot_open">
+    <normal text_color="#D9A05B" font_name="default" font_size="15" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="dot_idle">
+    <normal text_color="#6E6E6E" font_name="default" font_size="15" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+
   <style name="side_action">
     <normal text_color="#EAEAEA" font_name="default" font_size="17" text_align_h="left"
             text_align_v="middle"/>
@@ -238,6 +286,15 @@
     <over bg_color="#452B2B" round_radius="8"/>
   </style>
 
+  <!-- 破坏性主按钮（M02 的「挪到回收」）。红实心只用在真不可逆的那一步；
+       红描边（stop）级别低一档，给「停止这一轮」这种会打断但不破坏的动作。 -->
+  <style name="danger" border_color="#8E3A35" text_color="#F5DEDE" font_name="default" font_size="17">
+    <normal bg_color="#7E2F2B" round_radius="8"/>
+    <pressed bg_color="#6A2724" round_radius="8"/>
+    <over bg_color="#8E3A35" round_radius="8"/>
+    <disable bg_color="#3A2626" text_color="#8A6A6A"/>
+  </style>
+
   <style name="chip" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="14"
          text_align_h="left" margin_left="8" margin_right="6" ellipses="true">
     <normal bg_color="#242424" round_radius="6"/>
@@ -249,6 +306,53 @@
     <normal bg_color="#00000000" round_radius="6"/>
     <pressed bg_color="#3C3C3C" round_radius="6"/>
     <over bg_color="#2E2E2E" round_radius="6"/>
+  </style>
+
+  <!-- 右键菜单项（M01），按 Linear.app 的 DESIGN.md：项文字 = ink #F7F8F8 / 14px；
+       悬停 = hairline #23252A 当底色 + rounded.xs 4px；禁用 = ink-tertiary #62666D。
+       左对齐、满宽、项与项不留缝——缝一宽就像对话框里的按钮（之前用的 chip 就是这样）。 -->
+  <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="14" text_align_h="left"
+         margin_left="12" margin_right="12" ellipses="true">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#23252A" round_radius="4"/>
+    <pressed bg_color="#2C2E34" round_radius="4"/>
+    <disable bg_color="#00000000" text_color="#62666D"/>
+  </style>
+
+  <!-- 键盘 ↑↓ 选中那项的高亮（AWTK 的 button 不吃焦点态，只能换个样式名画） -->
+  <style name="menuitem_hl" text_color="#F7F8F8" font_name="default" font_size="14" text_align_h="left"
+         margin_left="12" margin_right="12" ellipses="true">
+    <normal bg_color="#23252A" round_radius="4"/>
+    <over bg_color="#23252A" round_radius="4"/>
+    <pressed bg_color="#2C2E34" round_radius="4"/>
+    <disable bg_color="#00000000" text_color="#62666D"/>
+  </style>
+
+  <!-- 破坏性那项（删除）。Linear 没有 danger token（Known Gaps 里说产品内的红没收录），
+       所以红沿用本应用自己那一档（和 stop/danger 按钮同一族），不另造一个红。 -->
+  <style name="menuitem_d" text_color="#E8B4B4" font_name="default" font_size="14" text_align_h="left"
+         margin_left="12" margin_right="12" ellipses="true">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#3A2226" round_radius="4"/>
+    <pressed bg_color="#46282D" round_radius="4"/>
+    <disable bg_color="#00000000" text_color="#62666D"/>
+  </style>
+
+  <style name="menuitem_hd" text_color="#E8B4B4" font_name="default" font_size="14" text_align_h="left"
+         margin_left="12" margin_right="12" ellipses="true">
+    <normal bg_color="#3A2226" round_radius="4"/>
+    <over bg_color="#3A2226" round_radius="4"/>
+    <pressed bg_color="#46282D" round_radius="4"/>
+    <disable bg_color="#00000000" text_color="#62666D"/>
+  </style>
+
+  <!-- 禁用项：ink-tertiary #62666D，悬停不亮（看着就不像能点）。控件本身仍是可点的，
+       点它会弹一句“为什么不能点”（M01）。 -->
+  <style name="menuitem_dis" text_color="#62666D" font_name="default" font_size="14" text_align_h="left"
+         margin_left="12" margin_right="12" ellipses="true">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#1F2021" round_radius="4"/>
+    <pressed bg_color="#1F2021" round_radius="4"/>
   </style>
 </button>
 
@@ -337,6 +441,12 @@
 <popup>
   <style name="default">
     <normal bg_color="#242424" border_color="#3C3C3C"/>
+  </style>
+
+  <!-- 右键菜单容器（M01）。Linear 的高度阶里菜单是 level 3「surface-3 lift」：
+       #18191A 底 + 1px hairline-strong #34343A + rounded.md 8px。没投影（该品牌不用）。 -->
+  <style name="menu" border_color="#34343A">
+    <normal bg_color="#18191A" round_radius="8"/>
   </style>
 </popup>
 

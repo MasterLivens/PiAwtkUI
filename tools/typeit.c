@@ -18,6 +18,7 @@
  *                                                        = AWTK 里的坐标（日志里 widget_to_global 那种）
  *   tools/typeit.exe --clickshot 101 127                   在截图坐标点一下（和 tools/shot.ps1 对得上）
  *   tools/typeit.exe --title "选择文件夹" --clickwin 787 340 换目标窗口
+ *   tools/typeit.exe --key ctrl+z | --key del | --key space  真按键/组合键（测键盘撤销、删除、勾选）
  *   tools/typeit.exe --wait 800                            中间等一下
  * 例：先弹选框 → 打字 → 隔 2 秒回车（一次打完立刻回车会被自动补全吃掉）
  */
@@ -192,6 +193,78 @@ static UINT next_cp(const unsigned char* p, int* adv) {
   return cp;
 }
 
+/* --key ctrl+z / del / esc / space / up / down / ctrl+a：真按键（测键盘删除、撤销、多选）。
+   发 scan code 是为了 SDL 那边能认出 keycode（只发 wVk 有时映射不到）。 */
+static void vk_downup(int vk, int down) {
+  INPUT in;
+  memset(&in, 0, sizeof(in));
+  in.type = INPUT_KEYBOARD;
+  in.ki.wVk = (WORD)vk;
+  in.ki.wScan = (WORD)MapVirtualKeyA((UINT)vk, MAPVK_VK_TO_VSC);
+  in.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+  if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_UP || vk == VK_DOWN || vk == VK_DELETE ||
+      vk == VK_INSERT || vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT)
+    in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+  SendInput(1, &in, sizeof(in));
+}
+
+static int vk_named(const char* name) {
+  if (_stricmp(name, "del") == 0) return VK_DELETE;
+  if (_stricmp(name, "esc") == 0) return VK_ESCAPE;
+  if (_stricmp(name, "space") == 0) return VK_SPACE;
+  if (_stricmp(name, "up") == 0) return VK_UP;
+  if (_stricmp(name, "down") == 0) return VK_DOWN;
+  if (_stricmp(name, "left") == 0) return VK_LEFT;
+  if (_stricmp(name, "right") == 0) return VK_RIGHT;
+  if (_stricmp(name, "enter") == 0) return VK_RETURN;
+  if (_stricmp(name, "tab") == 0) return VK_TAB;
+  if (strlen(name) == 1) {
+    char c = name[0];
+    if (c >= 'a' && c <= 'z') return 'A' + (c - 'a');
+    if (c >= 'A' && c <= 'Z') return c;
+    if (c >= '0' && c <= '9') return c;
+  }
+  return 0;
+}
+
+static void send_combo(const char* spec) {
+  char buf[128];
+  char* p;
+  int ctrl = 0, shift = 0, alt = 0, vk = 0;
+  strncpy(buf, spec, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  for (;;) {
+    if (_strnicmp(buf, "ctrl+", 5) == 0) {
+      ctrl = 1;
+      memmove(buf, buf + 5, strlen(buf + 5) + 1);
+    } else if (_strnicmp(buf, "shift+", 6) == 0) {
+      shift = 1;
+      memmove(buf, buf + 6, strlen(buf + 6) + 1);
+    } else if (_strnicmp(buf, "alt+", 4) == 0) {
+      alt = 1;
+      memmove(buf, buf + 4, strlen(buf + 4) + 1);
+    } else
+      break;
+  }
+  p = buf;
+  if (p[0] == '\0') return;
+  vk = vk_named(p);
+  if (vk == 0) {
+    printf("typeit: 不认的按键名 %s\n", p);
+    return;
+  }
+  if (ctrl) vk_downup(VK_CONTROL, 1);
+  if (shift) vk_downup(VK_SHIFT, 1);
+  if (alt) vk_downup(VK_MENU, 1);
+  vk_downup(vk, 1);
+  Sleep(40);
+  vk_downup(vk, 0);
+  if (alt) vk_downup(VK_MENU, 0);
+  if (shift) vk_downup(VK_SHIFT, 0);
+  if (ctrl) vk_downup(VK_CONTROL, 0);
+  printf("typeit: 按键 %s\n", spec);
+}
+
 static void make_dpi_aware(void) {
   /* 自己必须是 DPI 感知进程，否则 Windows 会帮这个进程把坐标虚化（缩放不是 100% 时
      SetCursorPos/ClientToScreen 拿到的都是虚化坐标，跟 AWTK 里的像素坐标对不上）。 */
@@ -223,6 +296,8 @@ int main(int argc, char** argv) {
           typed++;
         }
       }
+    } else if (strcmp(a, "--key") == 0 && i + 1 < argc) {
+      send_combo(argv[++i]);
     } else if (strcmp(a, "--esc") == 0) {
       send_vk(VK_ESCAPE);
     } else if (strcmp(a, "--tab") == 0) {

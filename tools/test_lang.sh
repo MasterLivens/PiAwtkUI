@@ -90,7 +90,7 @@ if [ -z "$P" ]; then bad "找不到「语言」按钮的坐标"; kill_app; else
   if grep -qa "按了「语言」" "$LOG"; then ok "「语言」按钮真的响应了"; else bad "「语言」按钮没响应"; fi
   if grep -qa "打弹窗控件树位置 dlg_select" "$LOG"; then ok "弹出了语言选择框"; else bad "没弹出语言选择框"; fi
   # 列表项是动态建的（没名字），按 y 排：zh en ja ko de ... 取第 5 个就是 Deutsch
-  NTH=$(grep -a "位置 ? type=button" "$LOG" | sed 's/.*中心=\([0-9-]*\),\([0-9-]*\).*/\2 \1/' \
+  NTH=$(grep -aE "位置 (\?|pitem) type=button" "$LOG" | sed 's/.*中心=\([0-9-]*\),\([0-9-]*\).*/\2 \1/' \
         | sort -n | sed -n '5p' | awk '{print $2, $1}')
   if [ -z "$NTH" ]; then bad "抓不到列表项的坐标"; else
     set -- $NTH; click_pos "$1" "$2"

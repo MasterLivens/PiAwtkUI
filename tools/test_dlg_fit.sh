@@ -101,21 +101,31 @@ TS=$(grep "测试：打弹窗控件树位置 dlg_menu" "$LOG" | tail -1 | cut -c
 shot "$D/de_menu.png"
 cp "$LOG" "$D/de_menu.log"
 
-echo "== 用例 3：删一个会话的确认框，按钮都在窗口里 =="
-xy=$(pos_of pitem "Diese Sitzung löschen"); [ -n "$xy" ]; ok $? "菜单里有「删除这个会话」的德语文案（$xy）"
+echo "== 用例 3：批量删的确认框（M02），按钮都在窗口里 =="
+xy=$(pos_of pitem "Sitzungen zum Löschen auswählen"); [ -n "$xy" ]; ok $? "菜单里有「多选…」的德语文案（$xy）"
 read -r mx my <<< "$xy"
 clickwin "$mx" "$my"
+grep -q "多选模式=1" "$LOG"; ok $? "进多选模式（右键落在哪儿都进得去）"
+"$TI" --key ctrl+a >/dev/null 2>&1; sleep 0.8
+"$TI" --key del >/dev/null 2>&1
 for i in $(seq 1 12); do grep -q "位置 btn_ok " "$LOG" && break; sleep 0.5; done
-r=$(inside dlg_confirm btn_ok); [ "$r" = "0 " ]; ok $? "确认框的主按钮在窗口里（$r）"
-r=$(inside dlg_confirm btn_cancel); [ "$r" = "0 " ]; ok $? "确认框的取消按钮在窗口里（$r）"
-r=$(inside dlg_confirm lb_msg); [ "$r" = "0 " ]; ok $? "确认框的正文在窗口里（$r）"
-shot "$D/de_confirm.png"
-TS=$(grep "测试：打弹窗控件树位置 dlg_confirm" "$LOG" | tail -1 | cut -c1-23)
-[ -n "$TS" ] && grep -F "$TS" "$LOG" | grep -q "位置 filter "
-[ $? != 0 ]; ok $? "确认框里也没有筛选输入框"
+grep -q "打弹窗控件树位置 dlg_confirm" "$LOG"; ok $? "键盘 Del 弹出了批量确认框（M02）"
+r=$(inside dlg_confirm btn_ok); [ "$r" = "0 " ]; ok $? "M02 主按钮在窗口里（$r）"
+r=$(inside dlg_confirm btn_cancel); [ "$r" = "0 " ]; ok $? "M02 的取消在窗口里（$r）"
+r=$(inside dlg_confirm lb_msg); [ "$r" = "0 " ]; ok $? "M02 正文在窗口里（$r）"
+# 两个会话都没开进程 → 「只停止」不该看得见（M02 只在有进程可停时给那颗）
+# 只看弹窗那一段（主窗口底下自己也有颗 btn_stop，整份日志比会误判）
+( awk 'index($0,"打弹窗控件树位置 dlg_confirm"){p=1} index($0,"测试：打控件树位置"){p=0} p' "$LOG" \
+    | grep -a "位置 btn_stop " | grep -q "可见=1" )
+[ $? != 0 ]; ok $? "没进程可停时「只停止」是隐藏的"
+shot "$D/de_m02.png"
+cp "$LOG" "$D/de_m02.log"
+grep -q "已选=2" "$LOG"; ok $? "Ctrl+A 把两个都勾上了"
+grep -qa "按了「只停止」" "$LOG"
+[ $? != 0 ]; ok $? "隐掉的「只停止」没有偷吃点击（AWTK 命中测试会算隐控件，得标不敏感）"
 xy=$(pos_of btn_cancel); [ -n "$xy" ]; ok $? "找到取消按钮（$xy）"
-read -r ox oy <<< "$xy"
-clickwin "$ox" "$oy"
+read -r cx cy <<< "$xy"
+clickwin "$cx" "$cy"
 grep -q "删会话确认框：按了「取消」" "$LOG"; ok $? "按取消关掉了"
 kill_app
 

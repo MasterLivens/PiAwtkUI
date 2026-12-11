@@ -94,3 +94,29 @@
 | `--motion-easing-decelerate` | `cubic-bezier(0,0,.2,1)` |
 | 忙碌呼吸 | 1200ms 循环，透明度 .6↔1 |
 > AWTK 侧没有 CSS 动画：这些值实现时用 `timer` + 手动插值（行塌缩/淡出）或退化为即时切换（若插值成本过高，优先保留 120/200ms 的**存在**而不是曲线）。
+
+## 6.9 右键菜单这一层换了出处（design-md · Linear.app）
+用户反馈「现在的右键菜单像对话框」。重做时没有自己调色，而是用 `design-md` skill 里现成的
+**Linear.app** 设计系统取令牌（本项目是深色开发者工具 UI，Linear 是 134 套里最贴的一套）。
+
+**只有菜单这一层**换成 Linear 的梯子，界面其余部分保持原有 AWTK 调色，不动。
+所以 6.5 里那句「菜单 `#2A2A2A`」已过期：菜单面现在是 `#18191A`，靠发丝边 `#23252A` + 阴影分层，
+不再靠"比对话框亮一档"。
+
+| Linear 令牌 | 值 | 落在哪 |
+|---|---|---|
+| `surface-1 / menu 面` | `#18191A` | `popup` 风格 `menu` |
+| `border-hairline` | `#23252A` | 菜单边框、`msep` |
+| `surface-hover` | `#34343A` | `menuitem_hl` 的 4px 圆角高亮块 |
+| `text-primary` | `#F7F8F8` | 菜单项文字 |
+| `text-secondary` | `#8A8F98` | 顶部标题行 `mhead` |
+| `text-tertiary` | `#62666D` | 快捷键提示 `mkbd`、禁用项 `menuitem_dis` |
+| radius-4 / radius-8 | 4 / 8 | 高亮块 / 菜单容器 |
+| destructive text | `#B4594F`（自取十六进制） | 危险项 `menuitem_d` |
+
+从 Linear 借到的、**比颜色更重要**的三条规则：
+1. 菜单项不用图标（图标只给分类/状态用）→ 少一列，长语言不撑破；
+2. 快捷键提示右对齐、12px、tertiary 色，和文案同一条基线；
+3. 顶部那行是当前对象的名字（会话标题），不写「会话」这种对话框式标题。
+
+对照截图：`.tmptest/dlgfit/de_menu.png`（德语，故意用最长语言看溢出）。

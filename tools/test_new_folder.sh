@@ -7,7 +7,7 @@
 #   3. 点项目名 → 折叠/展开
 #
 # 跑法：tools/test_new_folder.sh
-# 前提：build_ft/pigui.exe 已经编好；pi 用 tools/fakepi.js 冒充，会话读 .tmptest 里的假数据。
+# 前提：build_ft/pigui.exe 已经编好；pi 用 tools/fakepi.js 冒充，会话读 .tmptest/nf 里的假数据。
 #
 # 关键点：tools/typeit.exe 是 DPI 感知进程，--clickwin 用的就是 AWTK 里的坐标；
 # 控件坐标从日志里「位置 xxx 中心=X,Y」抓（PIGUI_POS=1 打的），不写死，省得缩放一变就对不上。
@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 ROOTW=$(cygpath -w "$PWD" 2>/dev/null || echo "$PWD")
 EXE="$PWD/build_ft/pigui.exe"
 TYPEIT="$PWD/tools/typeit.exe"
-TMP="$PWD/.tmptest"
+TMP="$PWD/.tmptest/nf"   # 别写 .tmptest 根：那下面还放着别的测试和开发用的小脚本
 LOG="$TMP/test.log"
 SHOTDIR="$TMP/shot"
 
@@ -37,12 +37,12 @@ fi
 # \W \p 这种是非法转义，cJSON 解不出来，cwd 就丢了，侧栏会按会话目录的子目录名
 # 分组（测出来就不是“项目 projA”，项目行的「+」也就不是你要的那个文件夹）
 ROOTF=${ROOTW//\\//}
-PROJA="$ROOTW\\.tmptest\\projA"
-PROJB="$ROOTW\\.tmptest\\projB"
-PROJC="$ROOTW\\.tmptest\\projC"
-SESS="$ROOTW\\.tmptest\\sess"
-FW_A="$ROOTF/.tmptest/projA"
-FW_B="$ROOTF/.tmptest/projB"
+PROJA="$ROOTW\\.tmptest\\nf\\projA"
+PROJB="$ROOTW\\.tmptest\\nf\\projB"
+PROJC="$ROOTW\\.tmptest\\nf\\projC"
+SESS="$ROOTW\\.tmptest\\nf\\sess"
+FW_A="$ROOTF/.tmptest/nf/projA"
+FW_B="$ROOTF/.tmptest/nf/projB"
 rm -rf "$TMP"
 mkdir -p "$TMP/sess/pA" "$TMP/projA" "$TMP/projB" "$TMP/projC" "$SHOTDIR"
 printf '{"type":"session","id":"s1","cwd":"%s"}\n{"type":"message","message":{"role":"user","content":"会话 A"}}\n' "$FW_A" > "$TMP/sess/pA/a.jsonl"
@@ -51,7 +51,7 @@ printf '{"type":"session","id":"s2","cwd":"%s"}\n{"type":"message","message":{"r
 start_app() {
   rm -f "$LOG"
   kill_app   # 上一个实例的窗口还在的话，真鼠标会点到它身上（同一个标题，看不出来）
-  ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/test.log" \
+  ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/nf/test.log" \
       PI_CODING_AGENT_SESSION_DIR="$SESS" \
       PIGUI_PI_CMD="node $ROOTW/tools/fakepi.js notify" \
       PIGUI_POS=1 PIGUI_ROWS=1 PIGUI_LANG=zh ./pigui.exe >/dev/null 2>&1 & )
@@ -101,7 +101,7 @@ if ! p=$(pos_of btn_folder); then echo "  日志里没找到 btn_folder 的坐�
 set -- $p; BN_X=$1; BN_Y=$2
 echo "  「打开」中心 = $BN_X,$BN_Y"
 if click_until "$BN_X" "$BN_Y" "按了「打开」"; then ok "「打开」按钮真的响应了"; else bad "「打开」按钮没反应（这就是用户报的那个毛病）"; fi
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/shot.ps1 -Out "$ROOTW\\.tmptest\\shot\\1_after_open.png" -Full >/dev/null 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/shot.ps1 -Out "$ROOTW\\.tmptest\\nf\\shot\\1_after_open.png" -Full >/dev/null 2>&1
 grep -q "弹系统「选文件夹」框" "$LOG" && ok "去弹系统选文件夹框了" || bad "根本没去弹框"
 # 在框里输入路径 + 两次回车（第一次确认名字，第二次=选中这个文件夹）
 "$TYPEIT" --wait 900 --text "$PROJC" --enter --wait 600 --enter --wait 1200 >>"$TMP/typeit.log" 2>&1
@@ -117,7 +117,7 @@ set -- $p; PL_X=$1; PL_Y=$2
 echo "  第一个项目行「+」中心 = $PL_X,$PL_Y"
 if click_until "$PL_X" "$PL_Y" "项目行「+」"; then ok "「+」真的响应了"; else bad "「+」没反应"; fi
 grep -q "piGui: 启动 pi：" "$LOG" && ok "在这个文件夹里开了新会话" || bad "没开新会话"
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/shot.ps1 -Out "$ROOTW\\.tmptest\\shot\\2_after_plus.png" -Title piGui >/dev/null 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/shot.ps1 -Out "$ROOTW\\.tmptest\\nf\\shot\\2_after_plus.png" -Title piGui >/dev/null 2>&1
 grep -q "点了项目名" "$LOG" && bad "点「+」把项目折叠了（RET_STOP 没起作用）" || ok "没顺手把项目折叠"
 kill_app
 

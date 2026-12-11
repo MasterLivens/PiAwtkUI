@@ -16,6 +16,10 @@ Behaviour follows the macOS/SwiftUI sibling project `D:\Work\Pie` (PiCode) as a 
   (first user message) and a relative timestamp, opens a session on click, collapses/expands a project
   when you click its name (▸/▾), and **the “+” on a project row starts a new session inside that folder**.
   There is a filter box at the top.
+- **Session management**: a state dot per row (green running / yellow opened / grey hollow not open), right-click
+  menu (`Open` / `Stop pi` / `Delete (move to trash)` / multi-select / `Undo last delete`), multi-select with
+  `Ctrl`/`Shift`/`Ctrl+A`/`Space`/`Del`, and deletions that go to a trash folder with a 10 s undo bar — see
+  “Deleting / stopping sessions”.
 - **Left rail — four icon buttons** (icon-only, never translated, never resized for a language):
   **📂** pick a folder and start pi (and a new chat) in it — the same thing Ctrl+O does;
   **🔄** rescan sessions; **🌐** interface language; **ℹ️** about.
@@ -588,6 +592,61 @@ so sending `switch_session` while something runs **is an interruption**. Therefo
   the highlighted row is never off-screen in long lists.
 - Dev hooks: `PIGUI_CLICK=1` opens sidebar row N after 2.5 s (tests this chain); `PIGUI_TOP=1` scrolls the chat to the
   top after 5 s (tests auto-loading earlier pages).
+
+## Deleting / stopping sessions: reversible by default, one confirmation at most
+
+Two different verbs, deliberately separate: **delete** (the session file goes to a trash folder) and
+**stop pi** (the process is closed, the session file is untouched). A status word and a dot tell you which is which
+before you click anything.
+
+Three states per session (`session_state()` in `src/app.c`) — palette B, "device indicator" semantics:
+
+| state | dot | word | meaning |
+|---|---|---|---|
+| running | green `#5FB27A`, filled | `running` (persistent in the time column) | this turn is really streaming right now |
+| opened | yellow `#D9A05B`, filled | on hover | pi process alive, idle |
+| not open | grey `#6E6E6E`, **hollow** | on hover | no process |
+
+Colour is never the only channel: filled vs hollow plus the word stay readable for colour-blind users (red is kept
+for destructive actions only, so "not open" is never red). `session_state()` checks the **foreground** `a.pi` first —
+the currently open session is not in the background worker array, and reading it as "not open" was a real bug
+(the row showed a hollow dot and the menu had no "Stop pi").
+
+Deletion rules:
+
+- One session, not running → **no confirmation dialog**. It moves to
+  `%LOCALAPPDATA%\piGui\trash\<YYYYMMDD-HHMMSS>\<project>\<file>` and an undo bar floats above the composer for
+  10 s (hover pauses the countdown). Same for an opened-but-idle session.
+- A batch, or anything that is running → M02 confirmation with `Cancel` / `Stop only` / `Move to trash`.
+  **Enter does not delete there** (you have to Tab to the red button).
+- Stopping a **running** session asks once (M03, `Enter` = stop, because nothing is destroyed); stopping an
+  **opened** session happens immediately. Stop never deletes a file and never shows the undo bar.
+- One action confirms once: picking "Stop only" inside M02 does not open M03 afterwards.
+- Undo: the bar, `Ctrl+Z`, or right-click → `Undo last delete (N)`. Only the latest batch is restorable
+  (`undo_clear()` at the start of every delete), and restoring never overwrites a same-named file.
+- Real deletion only with `PIGUI_PURGE=1`. Nothing is ever overwritten in either direction.
+
+Selection and keyboard (sidebar, ignored while typing in the composer): `Ctrl+A` all, `Esc` leave selection mode,
+`Del` delete, `Space` toggle the focused row, `↑`/`↓` move row focus, `Ctrl+click` toggle, `Shift+click` range.
+The checkbox is a real widget with its own `EVT_CLICK` — coordinate-based hit testing on the row was unreliable
+(AWTK does not give a row-relative pointer x) and turned ordinary title clicks into toggles.
+Because the SDL main loop does not fill modifier flags on pointer events, `s_mod_ctrl`/`s_mod_shift` are mirrored
+from key events (`EVT_KEY_DOWN_BEFORE_CHILDREN` / `EVT_KEY_UP_BEFORE_CHILDREN`).
+
+The right-click menu (`res/assets/default/raw/ui/dlg_menu.xml`) is a real context menu, not a dialog: no filter box,
+flat full-width rows, hairline separators, right-aligned shortcut hints, a muted-red destructive row, and disabled
+rows that stay visible and explain themselves when clicked. It is styled from the **Linear.app** design system
+(`design-md` skill); the token table lives in `docs/ixd/phase6-visual.md` §6.9 and `page-M01.md` §11.
+Keyboard: `Esc` closes, `↑`/`↓` skip disabled rows, `Enter`/`Space` choose.
+
+`catalog_scan()` rebuilds the whole table on entry (remembering manually added projects). It used to *append*, so
+every delete/stop/undo — which all trigger a rescan — duplicated every sidebar row (3 sessions reported as 5);
+this is what made the list grow after a delete.
+
+Tests: `tools/test_del_v2.sh` (direct delete, undo bar, `Ctrl+Z`, running-stop confirms, idle-stop does not),
+`tools/test_del_session.sh` (menu delete + menu undo, batch delete, project-row menu, undo bar),
+`tools/test_dlg_fit.sh` (About / context menu / M02 all fit under German + scaling). All real mouse and real keys
+through `tools/typeit.exe`.
 
 ## Layout traps (each of these really crashed or really misaligned)
 

@@ -5,5 +5,8 @@
   <mledit name="lb_msg" x="24" y="62" w="-48" h="110" style="default" text="" readonly="true"
           focusable="false" open_im_when_focused="false"/>
   <button name="btn_cancel" x="284" y="178" w="100" h="38" style="default" text="Cancel"/>
+  <!-- 「只停止」：只在批量删（M02）里露出来——先停进程、不删会话。默认藏（见 open_dialog） -->
+  <button name="btn_stop" x="284" y="178" w="100" h="38" style="stop" text="Stop only"
+          visible="false"/>
   <button name="btn_ok" x="396" y="178" w="100" h="38" style="send" text="OK"/>
 </dialog>

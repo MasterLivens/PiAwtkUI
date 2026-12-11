@@ -23,6 +23,13 @@ const state = {
   },
 };
 
+// FAKEPI_STREAM=1 → 一直报“这一轮在跑”：用来测状态三态（运行中/已打开/未打开）和停止确认框。
+if (process.env.FAKEPI_STREAM === "1") {
+  state.data.isStreaming = true;
+  // 真正的“在跑”是事件流里的 agent_start（agent_settled 才算跑完），所以两者都发。
+  setTimeout(() => send({ type: "agent_start" }), 1200);
+}
+
 function respond(req) {
   const cmd = req && req.type;
   let data = state.data;

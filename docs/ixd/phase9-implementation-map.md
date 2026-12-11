@@ -137,3 +137,26 @@ Deleted %d session(s). Press Undo (Ctrl+Z) within %ds or they stay in the trash.
 - 「点行打开会话时不打断正在跑的轮次」（`on_session_row_click` 的现有行为）—— Phase 3 §7 第 10 条。
 - 回收语义（`PIGUI_PURGE=1` 才真删）与 `sessions_delete_file()/sessions_undelete()` 的改名不覆盖逻辑。
 - `dlg_fit()/dlg_pin()` 那套钉位机制（德语撑破窗口就是它修的），新控件只加不改它。
+
+---
+
+## 9.9 实现记录（代码已落地，未发版）
+
+按这份映射落到 C 代码了，配色用定下的 B 方案。和映射不同的地方如实记下：
+
+| 映射里写的 | 实际做成 |
+|---|---|
+| 三态 + 状态点 + 呼吸动画 | 三态、点（实心 ● / 空心 ○）、状态词都在；**呼吸动画没做** —— 当前链接的 `awtk.dll` 里取不到 `widget_animator_*`（`strings` 查为 0），自己接定时器不划算。颜色不是唯一通道（形状 + 词已在） |
+| 复选框热区按坐标判定（x<30） | 改成真的 `cbx` 控件 + `EVT_CLICK`。按坐标判定实测不可靠（AWTK 给 label 的事件坐标不等于行的坐标），点标题会误判成勾选 |
+| 新 `tools/test_stop_session.sh`、`tools/test_sel_keys.sh` | 合成一个 `tools/test_del_v2.sh`（5 用例全过），停止/撤销/状态都在里面；键盘用 `typeit --key ctrl+z/del/esc/space/up/down/ctrl+a`，没用 `--ctrlclickwin`（复选框控件化以后不需要） |
+| M02 三个按钮、`mledit` 正文 | 做了；隐藏 `btn_stop` 时还要 `widget_set_sensitive(FALSE)` —— AWTK 的命中测试会算不可见控件，不标不敏感它会在原位偷吃点击（`test_dlg_fit.sh` 有这条断言） |
+
+实现过程中查出三个真 bug（都不是设计稿的问题，但影响这套语义）：
+
+1. **前台会话被读成「没打开」**：`session_state()` / `do_stop()` 只查后台 worker 数组，而当前打开的会话的 pi 是 `a.pi`（在 `fg_worker()` 槽里，但 `worker_find` 那条路在若干时点拿不到）→ 侧栏状态点不亮、右键菜单里没有「停止 pi」。修：`session_state()` 先查 `a.pi + a.session_path`（注意 `a.session_path` 是 `char*`，判 NULL 在前）。
+2. **删一条反而多出重复行**（用户当场看出来「会话列表反而更长了」）：`catalog_scan()` 是往表里**追加**的，不先清表；而删除/停止/撤销都会重扫 → 同一个会话被塞两遍，`会话数=` 也虚涨（实测 3 条变 5 条）。修：`catalog_scan()` 入口先记下手动加的项目、`catalog_free/init` 清表，再扫、再把空的手动项目加回来。`catalog_rescan()` 的保留逻辑等价，不动。
+3. **测试假通过**：`pos_visit` 的日志里少了 `可见=` → 「这颗按钮不该看得见」这类断言变成空断言。补回 `可见=%d`，`test_dlg_fit.sh` / `test_del_v2.sh` 里所有可见性断言改成只看**弹窗那一段**（主窗口底下自己也有颗 `btn_stop`，整份日志比会误判）。
+
+顺带：`test_new_folder.sh` 以前 `rm -rf "$PWD/.tmptest"`（把别的测试和开发小脚本一起删了）→ 收进 `.tmptest/nf`；`tools/crop.ps1` 就是被它一起删掉的（在 git 里，所以工作区少了也没人发现）——顺手换成 `DrawImage` 抠块（旧的 `Clone(rect, PixelFormat)` 对某些 PNG 会抛异常），参数名不变。
+
+回归（全过）：`test_del_v2` 5/5、`test_del_session` 4/4、`test_dlg_fit` 3/3、`test_side_times`、`test_lang`、`test_new_folder`、`gen_i18n.py --check` 无缺键。

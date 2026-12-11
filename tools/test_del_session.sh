@@ -2,7 +2,7 @@
 # 开发用回归测试（只给开发跑，不进正式包）
 #
 # 验证「右键删会话 / 多选批量删」：
-#   用例 1：右键会话行 → 菜单「Delete this session」→ 确认框「确定」
+#   用例 1：右键会话行 → 菜单「Delete (move to trash)」→ 直接进回收（单条可撤销，不弹确认）
 #           → 会话文件挪进 %LOCALAPPDATA%\piGui\trash\，侧栏少一行
 #   用例 2：右键另一行 → 「Select sessions to delete…」进多选 → 再点一行勾选
 #           → 顶上那条「Delete」→ 确认框「确定」→ 两个都进回收
@@ -136,7 +136,7 @@ wait_log() {  # 等日志里出现某句话
 
 kill_app
 
-echo "== 用例 1：右键会话行 → 删一个 =="
+echo "== 用例 1：右键会话行 → 删一个（不弹确认）→ 菜单里撤销 =="
 start_app
 if ! p=$(txy delB); then echo "  日志里找不到「delB」那行的坐标"; kill_app; exit 1; fi
 set -- $p; RX=$1; RY=$2
@@ -146,22 +146,34 @@ if ! rclick_until "$RX" "$RY" "右键会话行"; then
   kill_app
 else
   ok "右键会话行认出来了"
-  if ! p=$(txy "Delete this session"); then
-    bad "菜单里没看到「Delete this session」这一项"
+  if ! p=$(txy "Delete (move to trash)"); then
+    bad "菜单里没看到「Delete (move to trash)」这一项"
   else
     set -- $p
-    if ! lclick_until "$1" "$2" "右键菜单选了"; then bad "点菜单项没反应"; else ok "点中了「Delete this session」"; fi
-    if ! p=$(pos_of btn_ok); then
-      bad "确认框没弹出来（找不到 btn_ok）"
+    if ! lclick_until "$1" "$2" "右键菜单选了"; then bad "点菜单项没反应"; else ok "点中了「Delete (move to trash)」"; fi
+    # 单条、没在跑的会话：删它是可反悔的 → 不该有确认框挡路（要确认的是批量和在跑的那两种）
+    if wait_log "步骤：删会话 成=1"; then ok "直接删掉了 1 个（日志：$(grep -a '步骤：删会话' "$LOG" | tail -1 | sed 's/.*piGui: //')）"; else bad "没有「删会话 成=1」这行"; fi
+    if grep -qa "打弹窗控件树位置 dlg_confirm" "$LOG"; then bad "可撤销的单次删除还弹了确认框"; else ok "没弹确认框"; fi
+    if [ -f "$SESS/delB.jsonl" ]; then bad "会话文件还在原处（应该挪走了）"; else ok "原处已经没有 delB.jsonl"; fi
+    if [ -n "$(find "$TRASH" -name 'delB.jsonl' 2>/dev/null)" ]; then
+      ok "回收目录里找到了：$(find "$TRASH" -name 'delB.jsonl' 2>/dev/null | head -1)"
+    else
+      bad "回收目录里没有 delB.jsonl（$TRASH）"
+    fi
+    # 反悔走菜单那条路（撤销条、Ctrl+Z 在 test_del_v2.sh 里覆盖）
+    if ! p=$(txy delC); then bad "侧栏里找不到 delC 那行"
     else
       set -- $p
-      if ! lclick_until "$1" "$2" "按了「确定」"; then bad "确认框的「确定」没响应"; else ok "确认框按了确定"; fi
-      if wait_log "步骤：删会话 成=1"; then ok "删掉了 1 个（日志：$(grep -a '步骤：删会话' "$LOG" | tail -1 | sed 's/.*piGui: //')）"; else bad "没有「删会话 成=1」这行"; fi
-      if [ -f "$SESS/delB.jsonl" ]; then bad "会话文件还在原处（应该挪走了）"; else ok "原处已经没有 delB.jsonl"; fi
-      if [ -n "$(find "$TRASH" -name 'delB.jsonl' 2>/dev/null)" ]; then
-        ok "回收目录里找到了：$(find "$TRASH" -name 'delB.jsonl' 2>/dev/null | head -1)"
+      if ! rclick_until "$1" "$2" "右键会话行"; then bad "右键另一行没触发菜单"
       else
-        bad "回收目录里没有 delB.jsonl（$TRASH）"
+        if ! p=$(txy "Undo last delete"); then bad "菜单里没有「Undo last delete (1)」"
+        else
+          set -- $p
+          if ! lclick_until "$1" "$2" "撤销删除"; then bad "点了撤销没反应"
+          else
+            if [ -f "$SESS/delB.jsonl" ]; then ok "撤销把 delB.jsonl 放回原位"; else bad "撤销没把文件放回来"; fi
+          fi
+        fi
       fi
     fi
   fi
@@ -208,31 +220,7 @@ fi
 cp "$LOG" "$TMP/log_case2.txt" 2>/dev/null
 kill_app
 
-echo "== 用例 3：确认框按「取消」→ 什么也不删 =="
-start_app
-if ! p=$(txy keepK); then echo "  找不到 keepK 那行"; kill_app; exit 1; fi
-set -- $p
-if ! rclick_until "$1" "$2" "右键会话行"; then bad "右键没触发菜单"; kill_app
-else
-  if ! p=$(txy "Delete this session"); then
-    bad "菜单里没有「Delete this session」"
-  else
-    set -- $p
-    lclick_until "$1" "$2" "右键菜单选了" >/dev/null
-    if ! p=$(pos_of btn_cancel); then
-      bad "确认框没弹出来（找不到 btn_cancel）"
-    else
-      set -- $p
-      if ! lclick_until "$1" "$2" "按了「取消」"; then bad "确认框的取消没响应"; else ok "确认框按了取消"; fi
-    fi
-  fi
-  if grep -qa "步骤：删会话" "$LOG"; then bad "按了取消却还是删了"; else ok "按取消确实没删"; fi
-  if [ -f "$SESS/keepK.jsonl" ]; then ok "keepK 还在原处"; else bad "keepK 没了"; fi
-fi
-cp "$LOG" "$TMP/log_case3.txt" 2>/dev/null
-kill_app
-
-echo "== 用例 4：右键项目行 → 菜单里有「整个项目的会话都删」 =="
+echo "== 用例 3：右键项目行 → 菜单里有「整个项目的会话都删」 =="
 start_app
 if ! p=$(pos_of prow); then echo "  找不到项目行的坐标"; kill_app; exit 1; fi
 set -- $p
@@ -244,13 +232,34 @@ else
   else
     bad "菜单里没有那一项"
   fi
-  if p=$(pos_of btn_cancel); then
-    set -- $p
-    "$TYPEIT" --clickwin "$1" "$2" >>"$TMP/typeit.log" 2>&1   # 菜单按 Cancel 关掉
-    sleep 1
-  fi
+  # 关掉菜单：现在这是真菜单（没有「取消」那颗钮了），Esc 关
+  "$TYPEIT" --key esc >>"$TMP/typeit.log" 2>&1
+  sleep 1
   if grep -qa "步骤：删会话" "$LOG"; then bad "只是打开菜单就删了东西"; else ok "没动文件"; fi
   if [ -f "$SESS/keepK.jsonl" ]; then ok "keepK 还在"; else bad "keepK 被删了"; fi
+fi
+cp "$LOG" "$TMP/log_case3.txt" 2>/dev/null
+kill_app
+
+echo "== 用例 4：只删一条（没在跑）→ 不弹确认、直接进回收、撤销条出来 =="
+start_app
+if ! p=$(txy keepK); then echo "  找不到 keepK 那行"; kill_app; exit 1; fi
+set -- $p
+if ! rclick_until "$1" "$2" "右键会话行"; then bad "右键没触发菜单"; kill_app
+else
+  if ! p=$(txy "Delete (move to trash)"); then bad "菜单里没有「Delete (move to trash)」"
+  else
+    set -- $p
+    lclick_until "$1" "$2" "步骤：删会话 成=1" >/dev/null
+    if grep -qa "步骤：删会话 成=1" "$LOG"; then ok "直接删掉了（没确认框挡路）"; else bad "没删掉：$(grep -a '删会话' "$LOG" | tail -1)"; fi
+    if grep -qa "打弹窗控件树位置 dlg_confirm" "$LOG"; then bad "可撤销的单条删除不该弹确认框"; else ok "确实没弹确认框"; fi
+    if [ -f "$SESS/keepK.jsonl" ]; then bad "原处文件还在"; else ok "原处没有 keepK.jsonl"; fi
+    if [ -n "$(find "$TRASH" -name 'keepK.jsonl' 2>/dev/null)" ]; then ok "回收里找到了"; else bad "回收里没有 keepK.jsonl"; fi
+    # 控件树两秒才描摹一遍，先等到它出现再判断显不显示
+    if ! wait_log "位置 undo_bar"; then bad "控件树里没等到撤销条"
+    elif grep -a "位置 undo_bar" "$LOG" | grep -qa "可见=1"; then ok "撤销条出来了（十秒里能反悔）"
+    else bad "撤销条在树里但没显示"; fi
+  fi
 fi
 cp "$LOG" "$TMP/log_case4.txt" 2>/dev/null
 kill_app
