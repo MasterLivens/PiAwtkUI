@@ -557,6 +557,69 @@ if(DEMO==='menu'){ setTimeout(()=>{
   menuRow({preventDefault(){},stopPropagation(){},clientX:b.left+90,clientY:b.bottom-12}, find('s1'));
 },60); }
 if(DEMO==='undo'){ setTimeout(()=>{ doDelete(S.filter(r=>r.id==='s4'||r.id==='s5')); },60); }
+if(DEMO==='selftest'){ setTimeout(runSelfTest,60); }
+
+/* ---------------- 自检：真走一遗处理函数（headless --dump-dom 里看结果） ---------------- */
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const miText=()=>[...document.querySelectorAll('#menu .mi .lb')].map(e=>e.textContent);
+function clickMi(prefix){
+  const it=[...document.querySelectorAll('#menu .mi')].find(e=>e.querySelector('.lb').textContent.startsWith(prefix));
+  if(it) it.click();
+  return !!it;
+}
+async function runSelfTest(){
+  let pass=0, total=0;
+  const ok=(n,c)=>{ total++; if(c)pass++; log((c?'✓ ':'✗ 自检失败：')+n, c?'ok':'err'); };
+  const alive=()=>S.filter(r=>!r._rm).length;
+  const rowOf=id=>document.querySelector('.row[data-id="'+id+'"]');
+  const openMenu=(id)=>{ const b=rowOf(id).getBoundingClientRect();
+    menuRow({preventDefault(){},stopPropagation(){},clientX:b.left+40,clientY:b.bottom-12}, find(id)); };
+
+  openMenu('s1');
+  ok('运行中的行：菜单给出「停止 pi」', miText().some(t=>t.startsWith('停止 pi')));
+  ok('运行中的行：菜单给出删除项', miText().some(t=>t.startsWith('删除')));
+  hideMenu();
+
+  openMenu('s4'); clickMi('删除');
+  ok('未打开的会话：删除不弹确认框', $('ov').hidden);
+  ok('未打开的会话：行在出列动画里', rowOf('s4') && rowOf('s4').className.indexOf('removing')>=0);
+  ok('删除后撤销条出现', !$('undo').hidden);
+  await wait(280);
+  ok('动画结束，行真的没（4 个）', S.length===4);
+  undoNow();
+  ok('Ctrl+Z 放回后回到 5 个', alive()===5 && !!find('s4'));
+  ok('放回的行有一次高亮', rowOf('s4') && rowOf('s4').className.indexOf('flash')>=0);
+  ok('放回后状态是「未打开」（不乱恢复进程）', find('s4').status==='idle');
+
+  sel=new Set(['s1','s2','s4']); render();
+  ok('选择条出现且计数精确', !$('selbar').hidden && $('selcnt').textContent==='已选 3 项');
+  barDelete();
+  ok('含运行中的批量：弹确认框', !$('ov').hidden);
+  ok('批量框有三个按钮', !!$('bCancel')&&!!$('bStop')&&!!$('bGo'));
+  $('bStop').click();
+  ok('「只停止」后勾选不丢', sel.size===3);
+  ok('「只停止」后会话都还在', alive()===5);
+  ok('「只停止」只动所勾选（s1/s2/s4 转未打开，s3 仍是已打开）',
+     ['s1','s2','s4'].every(id=>find(id).status==='idle') && find('s3').status==='open');
+  ok('「只停止」不弹撤销条', $('undo').hidden);
+
+  clearSel(); render();
+  openMenu('s3'); clickMi('删除');
+  ok('已打开（只是开着，没在跑）→ 单条也不弹框', $('ov').hidden);
+  await wait(280);
+  ok('已打开的也删掉了（4 个）', S.length===4);
+
+  const r=find('s5'); r.missing=true; render();
+  openMenu('s5');
+  const dis=[...document.querySelectorAll('#menu .mi.dis')].map(e=>e.querySelector('.lb').textContent);
+  ok('文件已不在的行：删除项禁用且写了原因', dis.some(t=>t.startsWith('删除')));
+  hideMenu();
+  S.forEach(x=>x.missing=false); render(); undoNow();
+  ok('收尾：撤销后恢复 5 个', alive()===5);
+
+  document.title='SELFTEST '+pass+'/'+total;
+  log('自检结果：'+pass+'/'+total+(pass===total?' 全过':' 有失败'),'ok');
+}
 </script>
 </body>
 </html>
