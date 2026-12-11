@@ -107,12 +107,12 @@
 |---|---|---|
 | `surface-1 / menu 面` | `#18191A` | `popup` 风格 `menu` |
 | `border-hairline` | `#23252A` | 菜单边框、`msep` |
-| `surface-hover` | `#34343A` | `menuitem_hl` 的 4px 圆角高亮块 |
+| `surface-hover` | `#34343A` | `menuitem_hl` 的 4px 圆角高亮块（项字号 17，跟界面正文同档，不用 Linear 的 13/14px） |
 | `text-primary` | `#F7F8F8` | 菜单项文字 |
-| `text-secondary` | `#8A8F98` | 顶部标题行 `mhead` |
-| `text-tertiary` | `#62666D` | 快捷键提示 `mkbd`、禁用项 `menuitem_dis` |
+| `text-secondary` | `#8A8F98`（14px） | 顶部标题行 `mhead` |
+| `text-tertiary` | `#62666D` | 禁用项 `menuitem_dis`（`mkbd` 用 secondary 色、14px 等宽） |
 | radius-4 / radius-8 | 4 / 8 | 高亮块 / 菜单容器 |
-| destructive text | `#B4594F`（自取十六进制） | 危险项 `menuitem_d` |
+| destructive text | `#E8B4B4`（自取十六进制） | 危险项 `menuitem_d` |
 
 从 Linear 借到的、**比颜色更重要**的三条规则：
 1. 菜单项不用图标（图标只给分类/状态用）→ 少一列，长语言不撑破；

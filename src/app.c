@@ -3338,10 +3338,16 @@ static int32_t s_menu_y = -1;
    样式按 Linear.app 的 DESIGN.md：菜单=抬高一层的面板（surface-3 + hairline-strong），
    项只在悬停/选中时着色（rounded.xs 4px）。 */
 #define MENU_PAD ((int32_t)(6 * app_scale()))    /* 面板内边距 */
-#define MENU_ITEM_H ((int32_t)(30 * app_scale())) /* 行高（14px 字 + 上下 8） */
+/* 字号：项 17（= 本界面正文档，side_session / 按钮也是 17）、提示和标题 14（小一档）。
+   Linear 表里那 13/14px 是网页 CSS 像素，本界面的正文是 17-18，照搬过来菜单就比界面小一圈，
+   看着像脚注。这两个值只用来**算菜单宽度**；画出来靠 styles/default.xml 里的
+   menuitem* / mhead / mkbd，改字号两边要一起改。 */
+#define MENU_FS 17
+#define MENU_FS_HINT 14
+#define MENU_ITEM_H ((int32_t)(34 * app_scale())) /* 行高（17px 字 + 上下 8） */
 #define MENU_SEP_H ((int32_t)(1 * app_scale()))
 #define MENU_SEP_GAP ((int32_t)(4 * app_scale())) /* 分区线上下各留这么多 */
-#define MENU_HEAD_H ((int32_t)(20 * app_scale()))
+#define MENU_HEAD_H ((int32_t)(22 * app_scale()))
 
 static void menu_focus_set(int32_t to);
 
@@ -3487,6 +3493,7 @@ static void menu_show(const char* title, int32_t n) {
   int32_t all_w = 0;   /* 文案 + 快捷键提示需要的宽 */
   int32_t h = 0;
   int32_t nitem = 0, nsep = 0;
+  int32_t per_col = 0, per_hint = 0; /* 当前字号下一格多少像素（算菜单宽用） */
   int32_t pw = 0, ph = 0, x = 0, y = 0;
   bool_t show_kbd = TRUE;
   bool_t has_head = (title != NULL && title[0] != '\0');
@@ -3513,12 +3520,14 @@ static void menu_show(const char* title, int32_t n) {
   }
 
   /* 宽：最长那行文案 + 两侧内边距（+ 右边那栁提示）。
-     utf8_disp_width：CJK 算两格；14px 字 latin 一格约 8px、等宽 12px 约 7px。 */
+     utf8_disp_width：CJK 算两格，一格按当前字号折成像素（latin 平均约 0.6 个字高）。 */
+  per_col = SC((int32_t)(MENU_FS * 0.6f));
+  per_hint = SC((int32_t)(MENU_FS_HINT * 0.62f));
   for (i = 0; i < n; i++) {
     int32_t tw, kw;
     if (tk_str_eq(s_row_act[i].id, "-")) continue;
-    tw = MENU_PAD * 2 + utf8_disp_width(s_menu_items[i] == NULL ? (char*)"" : s_menu_items[i]) * SC(8);
-    kw = s_row_act[i].kbd[0] == '\0' ? 0 : (SC(14) + utf8_disp_width(s_row_act[i].kbd) * SC(7));
+    tw = MENU_PAD * 2 + utf8_disp_width(s_menu_items[i] == NULL ? (char*)"" : s_menu_items[i]) * per_col;
+    kw = s_row_act[i].kbd[0] == '\0' ? 0 : (SC(14) + utf8_disp_width(s_row_act[i].kbd) * per_hint);
     if (tw > text_w) text_w = tw;
     if (tw + kw > all_w) all_w = tw + kw;
   }

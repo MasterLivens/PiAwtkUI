@@ -76,14 +76,14 @@
 
   <!-- 右键菜单顶上那行小标题：12px ink-subtle（Linear `caption` + #8A8F98）。
        不画框、不画底线、不加粗——画了就像对话框的标题栏。 -->
-  <style name="mhead" text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+  <style name="mhead" text_color="#8A8F98" font_name="default" font_size="14" text_align_h="left"
          margin_left="12" ellipses="true">
     <normal/>
   </style>
 
   <!-- 菜单项右边的快捷键提示（Del / Ctrl+Z / Enter）：等宽 12px ink-subtle。
        Linear 的 mono 用在 status / ID token 上，快捷键算同一类机读信息。 -->
-  <style name="mkbd" text_color="#8A8F98" font_name="mono" font_size="12" text_align_h="right"
+  <style name="mkbd" text_color="#8A8F98" font_name="mono" font_size="14" text_align_h="right"
          margin_right="12">
     <normal/>
   </style>
@@ -310,8 +310,10 @@
 
   <!-- 右键菜单项（M01），按 Linear.app 的 DESIGN.md：项文字 = ink #F7F8F8 / 14px；
        悬停 = hairline #23252A 当底色 + rounded.xs 4px；禁用 = ink-tertiary #62666D。
-       左对齐、满宽、项与项不留缝——缝一宽就像对话框里的按钮（之前用的 chip 就是这样）。 -->
-  <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="14" text_align_h="left"
+       左对齐、满宽、项与项不留缝——缝一宽就像对话框里的按钮（之前用的 chip 就是这样）。
+       字号 17 = 本界面正文档（side_session / 按钮都是 17）；Linear 表里那 13-14px 是网页 CSS 像素，
+       照搬到这里会比界面小一圈。改字号要同时改 src/app.c 的 MENU_FS（那边算菜单宽）。 -->
+  <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="17" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
     <over bg_color="#23252A" round_radius="4"/>
@@ -320,7 +322,7 @@
   </style>
 
   <!-- 键盘 ↑↓ 选中那项的高亮（AWTK 的 button 不吃焦点态，只能换个样式名画） -->
-  <style name="menuitem_hl" text_color="#F7F8F8" font_name="default" font_size="14" text_align_h="left"
+  <style name="menuitem_hl" text_color="#F7F8F8" font_name="default" font_size="17" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#23252A" round_radius="4"/>
     <over bg_color="#23252A" round_radius="4"/>
@@ -330,7 +332,7 @@
 
   <!-- 破坏性那项（删除）。Linear 没有 danger token（Known Gaps 里说产品内的红没收录），
        所以红沿用本应用自己那一档（和 stop/danger 按钮同一族），不另造一个红。 -->
-  <style name="menuitem_d" text_color="#E8B4B4" font_name="default" font_size="14" text_align_h="left"
+  <style name="menuitem_d" text_color="#E8B4B4" font_name="default" font_size="17" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
     <over bg_color="#3A2226" round_radius="4"/>
@@ -338,7 +340,7 @@
     <disable bg_color="#00000000" text_color="#62666D"/>
   </style>
 
-  <style name="menuitem_hd" text_color="#E8B4B4" font_name="default" font_size="14" text_align_h="left"
+  <style name="menuitem_hd" text_color="#E8B4B4" font_name="default" font_size="17" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#3A2226" round_radius="4"/>
     <over bg_color="#3A2226" round_radius="4"/>
@@ -348,7 +350,7 @@
 
   <!-- 禁用项：ink-tertiary #62666D，悬停不亮（看着就不像能点）。控件本身仍是可点的，
        点它会弹一句“为什么不能点”（M01）。 -->
-  <style name="menuitem_dis" text_color="#62666D" font_name="default" font_size="14" text_align_h="left"
+  <style name="menuitem_dis" text_color="#62666D" font_name="default" font_size="17" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
     <over bg_color="#1F2021" round_radius="4"/>
