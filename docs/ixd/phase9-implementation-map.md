@@ -156,7 +156,8 @@ Deleted %d session(s). Press Undo (Ctrl+Z) within %ds or they stay in the trash.
 1. **前台会话被读成「没打开」**：`session_state()` / `do_stop()` 只查后台 worker 数组，而当前打开的会话的 pi 是 `a.pi`（在 `fg_worker()` 槽里，但 `worker_find` 那条路在若干时点拿不到）→ 侧栏状态点不亮、右键菜单里没有「停止 pi」。修：`session_state()` 先查 `a.pi + a.session_path`（注意 `a.session_path` 是 `char*`，判 NULL 在前）。
 2. **删一条反而多出重复行**（用户当场看出来「会话列表反而更长了」）：`catalog_scan()` 是往表里**追加**的，不先清表；而删除/停止/撤销都会重扫 → 同一个会话被塞两遍，`会话数=` 也虚涨（实测 3 条变 5 条）。修：`catalog_scan()` 入口先记下手动加的项目、`catalog_free/init` 清表，再扫、再把空的手动项目加回来。`catalog_rescan()` 的保留逻辑等价，不动。
 3. **测试假通过**：`pos_visit` 的日志里少了 `可见=` → 「这颗按钮不该看得见」这类断言变成空断言。补回 `可见=%d`，`test_dlg_fit.sh` / `test_del_v2.sh` 里所有可见性断言改成只看**弹窗那一段**（主窗口底下自己也有颗 `btn_stop`，整份日志比会误判）。
+4. **右键一按，行上的悬停高亮就没了**（用户：“鼠标右键按下之后，选中效果就消失了”）：`window_manager_default.c` 开窗那段发现新窗口里没光标，就给原来悬停的控件补发 `EVT_POINTER_LEAVE`；菜单弹在光标右下角，光标不算在菜单里，而光标不动又不会有 `EVT_POINTER_ENTER` —— 高亮要等下一次鼠标移动才回来。修：`hover_reapply()` 在菜单开、关时重跑 AWTK 自己那条“鼠标进窗口”的路（`input_device_status_on_pointer_enter`），之前先把 `ids->last_x/last_y` 挪开一格（那条路里“坐标没变就丢掉这次 MOVE”）。先试过自己给那行发 `EVT_POINTER_ENTER`：不够——AWTK 记的悬停链（`widget->target`）还是空的，下一次真移动不补发 LEAVE，变两行一起亮。新增 `tools/test_hover.sh`（`typeit --movewin` 只挪鼠标不按键，拿时间列的状态词当悬停的可见代理）；把 `hover_reapply()` 注掉跑一遇，2/3 两个用例就红，确认断言不是空的。
 
 顺带：`test_new_folder.sh` 以前 `rm -rf "$PWD/.tmptest"`（把别的测试和开发小脚本一起删了）→ 收进 `.tmptest/nf`；`tools/crop.ps1` 就是被它一起删掉的（在 git 里，所以工作区少了也没人发现）——顺手换成 `DrawImage` 抠块（旧的 `Clone(rect, PixelFormat)` 对某些 PNG 会抛异常），参数名不变。
 
-回归（全过）：`test_del_v2` 5/5、`test_del_session` 4/4、`test_dlg_fit` 3/3、`test_side_times`、`test_lang`、`test_new_folder`、`gen_i18n.py --check` 无缺键。
+回归（全过）：`test_del_v2` 5/5、`test_del_session` 4/4、`test_dlg_fit` 3/3、`test_hover` 4/4、`test_side_times`、`test_lang`、`test_new_folder`、`gen_i18n.py --check` 无缺键。

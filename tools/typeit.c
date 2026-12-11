@@ -14,6 +14,7 @@
  *   tools/typeit.exe --raise                               把目标窗口拉到最前（点不中的时候先试这个）
  *   tools/typeit.exe --click 1200 760                      在屏幕坐标点一下鼠标左键
  *   tools/typeit.exe --clickwin 28 30                      在窗口客户区坐标点一下（默认窗口标题 piGui）
+ *   tools/typeit.exe --movewin 28 30                       同上但只挪鼠标、不按键（测悬停用）
  *   tools/typeit.exe --rclickwin 28 30                     同上但是右键（AWTK 里等于 EVT_CONTEXT_MENU）
  *                                                        = AWTK 里的坐标（日志里 widget_to_global 那种）
  *   tools/typeit.exe --clickshot 101 127                   在截图坐标点一下（和 tools/shot.ps1 对得上）
@@ -154,6 +155,25 @@ static void click_client(const wchar_t* title, int x, int y) {
     return;
   }
   click_at(p.x, p.y, hwnd);
+}
+
+/* 只把光标移到窗口客户区某个点（不按键）——测悬停效果用的。
+   坐标同 --clickwin：就是 AWTK 日志里那套客户区坐标。 */
+static void move_client(const wchar_t* title, int x, int y) {
+  HWND hwnd = find_win(title);
+  POINT o;
+  if (hwnd == NULL) return;
+  raise_win(hwnd);
+  o.x = 0;
+  o.y = 0;
+  if (ClientToScreen(hwnd, &o)) {
+    printf("客户区原点=%d,%d（所以 %d,%d -> 屏幕 %d,%d）\n", (int)o.x, (int)o.y, x, y, (int)(o.x + x),
+           (int)(o.y + y));
+    if (!SetCursorPos((int)o.x + x, (int)o.y + y))
+      printf("SetCursorPos 失败 err=%lu\n", (unsigned long)GetLastError());
+  } else {
+    printf("ClientToScreen 失败 err=%lu\n", (unsigned long)GetLastError());
+  }
 }
 
 static void click_window(const wchar_t* title, int x, int y) {
@@ -315,6 +335,15 @@ int main(int argc, char** argv) {
     } else if (strcmp(a, "--raise") == 0) {
       HWND h = find_win(g_title);
       if (h != NULL) raise_win(h);
+    } else if (strcmp(a, "--move") == 0 && i + 2 < argc) {
+      /* 纯屏幕坐标，只挪不点 */
+      int x = atoi(argv[++i]);
+      int y = atoi(argv[++i]);
+      if (!SetCursorPos(x, y)) printf("SetCursorPos(%d,%d) 失败 err=%lu\n", x, y, (unsigned long)GetLastError());
+    } else if (strcmp(a, "--movewin") == 0 && i + 2 < argc) {
+      int x = atoi(argv[++i]);
+      int y = atoi(argv[++i]);
+      move_client(g_title, x, y);
     } else if (strcmp(a, "--clickwin") == 0 && i + 2 < argc) {
       int x = atoi(argv[++i]);
       int y = atoi(argv[++i]);

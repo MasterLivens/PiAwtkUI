@@ -3389,6 +3389,39 @@ static void menu_focus_set(int32_t to) {
   }
 }
 
+/* 右键菜单一弹，那行的高亮就没了（看着像“右键按下去选中效果就消失”）：
+   AWTK 开窗那段（window_manager_default.c）发现指针不在新窗口里，就给原来悬停的控件补发
+   EVT_POINTER_LEAVE——菜单弹在光标右下角，光标本身不算在菜单里，于是侧栏那行立刻变回 normal；
+   光标不动就不会再有 POINTER_ENTER，高亮要等下一次鼠标移动才回来。
+   修法：菜单开、关时各按当前光标位置走一遍“鼠标进窗口”那条路（AWTK 自己的
+   input_device_status_on_pointer_enter），LEAVE/ENTER 由它算。自己直接给那行发 ENTER 不行：
+   AWTK 那边记的悬停控件还是空的，下次移动就不会把上一行的悬停态清掉，两行一起亮。 */
+static void hover_reapply(void) {
+  widget_t* wm = window_manager();
+  input_device_status_t* ids = NULL;
+  xy_t x = 0, y = 0;
+
+  if (wm == NULL || a.win == NULL) return;
+  x = window_manager_get_pointer_x(wm);
+  y = window_manager_get_pointer_y(wm);
+  ids = window_manager_get_input_device_status(wm);
+  if (ids == NULL) return;
+  log_debug("piGui: 补悬停：按光标 %d,%d 重算一遍\n", (int)x, (int)y);
+  /* AWTK 那段 MOVE 自己有个“位置没变就丢掉”的判断（input_device_status.c 里
+     if (evt->x != ids->last_x || evt->y != ids->last_y || ...)）——问题就在于光标没动，
+     所以先把记录挪开一格，让它把这一下当真（进去以后它会把 last_x/last_y 写回真位置）。 */
+  ids->last_x = x + 1;
+  ids->last_y = y;
+  input_device_status_on_pointer_enter(ids, a.win, x, y);
+}
+
+static ret_t on_menu_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  hover_reapply();
+  return RET_OK;
+}
+
 static ret_t on_menu_key(void* ctx, event_t* e) {
   key_event_t* k = (key_event_t*)e;
   int32_t dir = 0, step = 0;
@@ -3576,9 +3609,12 @@ static void menu_show(const char* title, int32_t n) {
 
   menu_rebuild(show_kbd);
   widget_on(dlg, EVT_KEY_DOWN, on_menu_key, NULL);
+  widget_on(dlg, EVT_DESTROY, on_menu_destroy, NULL);
   widget_invalidate_force(dlg, NULL);
   log_debug("piGui: 右键菜单 %d 项（%d,%d 处 %dx%d，提示=%d）\n", (int)n, (int)x, (int)y, (int)w,
             (int)h, (int)show_kbd);
+  /* 刚开窗，AWTK 已经给光标底下那行发了 LEAVE：补回来，菜单开着期间行保持高亮 */
+  hover_reapply();
 }
 
 static void collect_project_sessions(const char* dir, char*** out_paths, int32_t* out_n) {

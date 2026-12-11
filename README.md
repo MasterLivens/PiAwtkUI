@@ -643,9 +643,20 @@ Keyboard: `Esc` closes, `↑`/`↓` skip disabled rows, `Enter`/`Space` choose.
 every delete/stop/undo — which all trigger a rescan — duplicated every sidebar row (3 sessions reported as 5);
 this is what made the list grow after a delete.
 
+Right-clicking used to make the row's highlight disappear. Opening a popup makes AWTK send `EVT_POINTER_LEAVE` to
+whatever the pointer was over (`window_manager_default.c` does it whenever the pointer is not inside the new window,
+and the menu opens at cursor+6 so the cursor is never "inside"), and with the pointer not moving no
+`EVT_POINTER_ENTER` ever follows. `hover_reapply()` re-runs AWTK's own "pointer entered the window" path
+(`input_device_status_on_pointer_enter`) when the menu opens and when it closes; it first nudges
+`ids->last_x/last_y`, because that path silently drops a MOVE whose coordinates did not change — and the whole
+point is that the pointer did not move. Dispatching `EVT_POINTER_ENTER` on the row by hand does *not* work: AWTK's
+hover chain (`widget->target`) stays empty, so the next real move never sends the matching LEAVE and two rows end
+up lit at once.
+
 Tests: `tools/test_del_v2.sh` (direct delete, undo bar, `Ctrl+Z`, running-stop confirms, idle-stop does not),
 `tools/test_del_session.sh` (menu delete + menu undo, batch delete, project-row menu, undo bar),
-`tools/test_dlg_fit.sh` (About / context menu / M02 all fit under German + scaling). All real mouse and real keys
+`tools/test_dlg_fit.sh` (About / context menu / M02 all fit under German + scaling),
+`tools/test_hover.sh` (right-clicking must not kill the row's hover state). All real mouse and real keys
 through `tools/typeit.exe`.
 
 ## Layout traps (each of these really crashed or really misaligned)
@@ -793,7 +804,8 @@ Details:
   the button row is split).
 - `tools/typeit.c` (built as `typeit.exe`): injects **real** keyboard/mouse via `SendInput`. `--text/--enter/--esc`,
   `--click x y` (screen coordinates), `--clickwin x y` (**window client coordinates**, i.e. exactly what
-  `PIGUI_POS=1` logs), `--clickshot x y` (screenshot/window-rect coordinates), `--where` (window rect, client origin,
+  `PIGUI_POS=1` logs), `--clickshot x y` (screenshot/window-rect coordinates), `--move x y` / `--movewin x y`
+  (move the cursor **without** pressing a button — the only way to test hover), `--where` (window rect, client origin,
   DPI, foreground state), `--raise` (bring to front), `--text` for UTF-8 text. Why not `keys.ps1`'s `SendKeys`: those
   are synthetic WM_ key messages that never land in the native folder dialog. Build:
   `gcc -Wall -O1 tools/typeit.c -o tools/typeit.exe -luser32`.

@@ -562,9 +562,17 @@ pi 的 RPC 是“一个进程 = 一个会话”：`switch_session` 内部 `teard
 `catalog_scan()` 入口会先把整张表清掉重建（顺手记下手动加的项目）。以前它是**往下追加**的，于是每次删除 / 停止 /
 撤销（都会触发重扫）都把侧栏行重复一遍（3 个会话报成 5 个）—— 这就是「删完列表反而变长」的原因。
 
+以前**右键一按，那行的高亮就没了**：AWTK 开窗那段有个动作——新窗口里没光标，就给原来悬停的控件补发一个
+`EVT_POINTER_LEAVE`（`window_manager_default.c`）——菜单弹在光标右下角，光标永远不算“在菜单里”，而光标不动又不会有
+`EVT_POINTER_ENTER`。现在 `hover_reapply()` 在菜单开、关时重跑一遍 AWTK 自己那条“鼠标进窗口”的路
+（`input_device_status_on_pointer_enter`），跑之前先把 `ids->last_x/last_y` 挪开一格：那条路里有个“坐标没变就丢掉
+这次 MOVE”的判断，而这事的重点就是光标没动。自己直接给那行发 `EVT_POINTER_ENTER` 不行：AWTK 记的悬停链
+（`widget->target`）还是空的，下一次真移动就不会补发 LEAVE，变两行一起亮。
+
 测试：`tools/test_del_v2.sh`（直接删 / 撤销条 / `Ctrl+Z` / 停运行中要确认 / 停已打开不确认）、
 `tools/test_del_session.sh`（菜单删一条 + 菜单撤销 / 批量删 / 项目行菜单 / 撤销条）、
-`tools/test_dlg_fit.sh`（关于框 / 右键菜单 / M02 在德语 + 缩放下都在窗口里）。全是真鼠标真按键（`tools/typeit.exe`）。
+`tools/test_dlg_fit.sh`（关于框 / 右键菜单 / M02 在德语 + 缩放下都在窗口里）、
+`tools/test_hover.sh`（右键不该弄掉行上的悬停高亮）。全是真鼠标真按键（`tools/typeit.exe`）。
 
 ## 排版踩过的坑（都是真崩过 / 真错位过的）
 
@@ -702,7 +710,8 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
   配套 `PIGUI_KEYDEBUG=1`（打每个按键与 AWTK 读到的剪贴板文本）、`PIGUI_LAYOUT_DEBUG=1`（打按钮排怎么拆）。
 - `tools/typeit.c`（编成 `typeit.exe`）：用 `SendInput` 注入**真**键盘/鼠标。
   `--text/--enter/--esc`，`--click x y`（屏幕坐标），`--clickwin x y`（**窗口客户区坐标**，
-  就是日志里 `PIGUI_POS=1` 打出来的那种），`--where`（打窗口矩形/客户区原点/DPI），`--raise`（拉到最前）。
+  就是日志里 `PIGUI_POS=1` 打出来的那种），`--move x y` / `--movewin x y`（**只挪鼠标不按键**，测悬停只有这个），
+  `--where`（打窗口矩形/客户区原点/DPI），`--raise`（拉到最前）。
   为什么不用 `keys.ps1` 那种 `SendKeys`：那是 WM_ 假按键，原生选文件夹对话框里也不落。
   编：`gcc -Wall -O1 tools/typeit.c -o tools/typeit.exe -luser32`。
 - **`tools/test_new_folder.sh`：真鼠标回归脚本**（只给开发跑）。用 `PIGUI_POS=1` 仍坐标从日志里抓
