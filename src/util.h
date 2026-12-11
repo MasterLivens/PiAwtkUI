@@ -96,8 +96,17 @@ void os_hide_console(void);
 /** 当前窗口所在显示器的 DPI 比例（96dpi = 1.0）。跨屏拖动后会变。 */
 float os_window_dpi_scale(void);
 
-/** 系统 DPI 缩放比例（>=1）。AWTK 只认像素字号，需要自己按比例放大。 */
+/** 系统 DPI 缩放比例（>=1）。布局尺寸（SC()）按它乘。
+ *  字号另走磅：磅→像素用 os_window_dpi()，见下。 */
 float os_dpi_scale(void);
+
+/**
+ * @method os_window_dpi
+ * 当前窗口的真 DPI（本机 96dpi 就是 96，不是比例）。查不到给 96。
+ * 字号单位是磅（point）：pixel = round(point * dpi / 72)，AWTK 那边靠 font_set_dpi() 接这个值。
+ * 除了查 DPI，代码里不要自己写 96。
+ */
+float os_window_dpi(void);
 
 /** base64（用于把图片附件交给 pi 的 images 字段）。 */
 char* base64_encode(const void* data, int32_t len);

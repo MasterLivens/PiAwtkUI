@@ -1144,7 +1144,8 @@ static font_vmetrics_t fb_get_vmetrics(font_t* f, font_size_t font_size) {
   /* 按链顺序取第一个能用的（链头就是正文/等宽主字体，通常第一个就中） */
   for (i = 0; i < fb->n; i++) {
     font_t* m = fb_member_font(fb, i);
-    if (m != NULL) return font_get_vmetrics(m, font_size);
+    /* 链里拿 vmetrics：进到 vtable 实现里 size 已经是像素了，走 _px 版，别让 AWTK 再换一次 */
+    if (m != NULL) return font_get_vmetrics_px(m, font_size);
   }
   return v;
 }
@@ -1179,7 +1180,7 @@ static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   if (idx < 0 || g == NULL) return RET_NOT_FOUND;
   m = fb_member_font(fb, idx);
   if (m == NULL) return RET_NOT_FOUND;
-  return font_get_glyph(m, chr, font_size, g);
+  return font_get_glyph_px(m, chr, font_size, g);
 }
 
 /* UTF-16 码点解码（Windows 上 wchar_t 只有 16 位，emoji 是代理对） */
@@ -1257,7 +1258,7 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
                             font_size_t font_size, font_raster_params_t* params) {
   fb_font_t* fb = (fb_font_t*)f;
   font_raster_params_t local;
-  font_vmetrics_t vm = font_get_vmetrics(f, font_size);
+  font_vmetrics_t vm = font_get_vmetrics_px(f, font_size);
   fb_run_t* runs = NULL;
   uint32_t nr = 0;
   uint32_t ncap = 0;
@@ -2153,7 +2154,7 @@ static void fb_debug_report(void) {
     glyphs_t* gl = NULL;
     uint32_t i = 0;
     if (fb == NULL) continue;
-    gl = font_create_glyphs(&(fb->base), s_w, (uint32_t)wcslen(s_w), 18, NULL);
+    gl = font_create_glyphs(&(fb->base), s_w, (uint32_t)wcslen(s_w), TK_DEFAULT_FONT_SIZE, NULL);
     if (gl == NULL) {
       log_debug("piGui: 链 %s 出字模失败\n", fb->base.name);
       continue;

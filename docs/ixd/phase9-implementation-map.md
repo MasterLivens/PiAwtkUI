@@ -161,3 +161,23 @@ Deleted %d session(s). Press Undo (Ctrl+Z) within %ds or they stay in the trash.
 顺带：`test_new_folder.sh` 以前 `rm -rf "$PWD/.tmptest"`（把别的测试和开发小脚本一起删了）→ 收进 `.tmptest/nf`；`tools/crop.ps1` 就是被它一起删掉的（在 git 里，所以工作区少了也没人发现）——顺手换成 `DrawImage` 抠块（旧的 `Clone(rect, PixelFormat)` 对某些 PNG 会抛异常），参数名不变。
 
 回归（全过）：`test_del_v2` 5/5、`test_del_session` 4/4、`test_dlg_fit` 3/3、`test_hover` 4/4、`test_side_times`、`test_lang`、`test_new_folder`、`gen_i18n.py --check` 无缺键。
+
+---
+
+## 9.10 顺带改的：字号单位换成磅（不在本设计包范围内，但影响上面所有字号数字）
+
+awtk fork（`third_party/awtk`）里 `font_size` 的单位从像素改成**磅**：
+
+- 新 API：`font_set_dpi()/font_get_dpi()`、`font_pointf_to_pixel()/font_point_to_pixel()/font_pixel_to_point()`、
+  像素版 `font_get_glyph_px()/font_init_glyphs_px()/font_create_glyphs_px()/font_get_vmetrics_px()/font_match_px()`、
+  `canvas_set_fontf()`、`widget_set_font_sizef()`、`style_get_float()`。
+  **名字不带 pixel 的一律是磅**；`canvas->font_size` / `glyphs->font_size` / `lcd_set_font_size()` 是设备像素。
+- 换算只在一处：`像素 = round(磅 × dpi ÷ 72)`，dpi 由应用 `font_set_dpi()` 递进来（AWTK 不碰任何系统 API）。
+  不调 `font_set_dpi()` 的程序行为不变（`TK_FONT_DEFAULT_DPI = 72` ⇒ 1 磅 == 1 像素）。
+- `TK_DEFAULT_FONT_SIZE` 18 → **16**（磅；96dpi 下约 21 像素 = 原 18 像素 + 20%）。
+- piGui：`os_window_dpi()`（`util.c`，Windows 那段只关在这里）→ `scale_compute()` 里 `font_set_dpi(系统DPI × 用户倍数)`；
+  `style_scale.c` 从此只管 `line_gap`；`default.xml` 里 54 处字号按 96dpi 换成磅（14→10 / 15→11 / 16→12 / 17→13 /
+  18→14 / 20→15）；`RAIL_ICON_FONT 20→15`、`MENU_FS 17→13`、`MENU_FS_HINT 14→10`；
+  代码里量文字宽度用 `font_px(pt)`（已含 DPI+倍数），**不能再乘 `SC()`**。
+- 本文档里写死的字号数字（M01 的「项 13 磅 / 提示 10 磅」等）按磅读；96dpi 下视觉跟换单位之前一致。
+- 回归：`tools/test_font_pt.sh`（磅→像素三档、用户倍数进 DPI、DPI 真从系统取）。

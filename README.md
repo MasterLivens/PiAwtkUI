@@ -432,42 +432,54 @@ save the bitmap cache (a few MB), the tables must stay resident. Therefore:
   Remaining savings: variable fonts read (18 MB) to cover 3 characters (filter by chars-per-MB), TTC face extraction
   keeping original and extracted copy alive simultaneously (~40 MB peak), FreeType per-face glyph cache limits.
 
-## Font size scaling (AWTK has no point sizes or DPI)
+## Font size is in **points**; the DPI comes from the system (one conversion, inside AWTK)
 
-- **AWTK's `font_size` is pixels only** (nanovg loads TTF by px); there is no pt and no built-in DPI scaling.
-- Current approach (`src/style_scale.c`): **do not swap themes; walk the widget tree and write scaled font sizes
-  back onto each widget**.
-  - The original size is remembered **on the widget** (widget props `pigui_fs0`/`pigui_lg0`, remembered once), not
-    keyed by style name: one style name is used by many widgets, and right after opening a window styles are not
-    parsed yet, so keying by style name stores 0 as the original (and 0 means “never scale” — that was exactly why
-    the sidebar list and the bottom buttons refused to scale).
-  - Call `widget_update_style(w)` first so the style actually resolves (a freshly created widget returns 0 from
-    `style_get_int`).
-  - Overrides go through mutable styles (`widget_set_style_int` → `widget_ensure_style_mutable`, one copy per
-    widget; shared styles and caches untouched). Mutable styles are stored **per state**: writing only `normal`
-    means a focused edit reads the `focused` copy and stops following the scale — so the current state and `normal`
-    are both written, and `EVT_WIDGET_UPDATE_STYLE` re-applies on state changes (`ss_on_style_update`).
-  - `style_scale_apply_tree(win)` scans the whole tree; sidebar/chat rows are created dynamically and get their own
-    pass; another pass runs 150 ms after the window opens (`scale_fixup_timer`, when styles are parsed and the
-    originals can be remembered).
-  - Diagnosis: `PIGUI_SCALE_DEBUG=1` prints every widget's current size / remembered original / whether mutable.
-  - Dialogs also scale their geometry (x/y/w/h), not just fonts: the relative XML notations (`w="-48"`,
-    `h="-104"`, `x="m"`) are linear in the size, already resolved to pixels at design size, so multiplying the whole
-    thing equals recomputing at the scaled design size.
-  - Metrics in code (sidebar row height, composer height, button sizes, chat `PAD/GAP/INNER_PAD`) scale by the same
-    factor (macro `SC(v)`).
-- The factor is **screen DPI × user zoom**, not hardcoded pixels:
-  - `os_set_dpi_aware()` at process start (`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`, with fallbacks),
-    **before** `tk_init` — otherwise Windows stretches the window (blurry) and the real DPI is unavailable.
-  - `scale_compute()`: `s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 2.5)`;
-    `os_window_dpi_scale()` uses `GetDpiForWindow(hwnd)/96` (the DPI of the monitor the window is on).
-  - `dpi_timer` (800 ms) polls the window DPI: **drag to a monitor with a different scale / change system scaling →
-    factor recomputed, redrawn, re-maximized**.
-  - User zoom persistence: `PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → default **1.0**.
-- Shortcuts: `Ctrl+=` zoom in, `Ctrl+-` zoom out, `Ctrl+0` reset to 1.0; user zoom range 0.6–2.0, final factor capped
-  at 2.5 (bigger does not fit). `scale_apply()` only records (`s_scale_pending` + 150 ms timestamp); the expensive
-  destroy/rebuild of chat rows happens in `pump_timer` once “the user stopped for 150 ms” — hammering the shortcut
-  does not relayout hundreds of rows per keypress. The reading position is restored proportionally.
+- The AWTK fork now treats `font_size` (XML styles, style APIs, public font APIs) as **points**, and converts
+  points → device pixels **exactly once**, in AWTK: `pixel = round(point × dpi / 72)`.
+  The DPI is supplied by the app (`font_set_dpi()`), never hardcoded: `96` appears only as a fallback when the OS
+  query fails and inside the one formula.
+- API naming rule: **anything whose name does not say `pixel` takes points**. The pixel variants are
+  `font_get_glyph_px / font_init_glyphs_px / font_create_glyphs_px / font_get_vmetrics_px / font_match_px`.
+  `canvas->font_size`, `glyphs->font_size` and `lcd_set_font_size()` are **device pixels**.
+  - Trap: code that already holds pixels (the four font loaders, `canvas.c`, and piGui's per-glyph fallback chain
+    `src/fonts.c`, which implements a `font_t` vtable) **must** call the `_px` variants. Calling the public
+    (point) wrappers there scales twice — that was the bug to hunt when touching this.
+- Float sizes are supported without a surgery on `font_size_t` (still `uint16_t`):
+  `widget_set_font_sizef(w, 13.5f)`, `canvas_set_fontf(c, name, 13.5f)`, `style_get_float(...)`; mutable styles keep
+  floats instead of truncating them, and XML may write `font_size="13.5"`. Rounding to pixels happens only at the
+  point→pixel step.
+- `src/style_scale.c` no longer touches font sizes at all — it now only scales **`line_gap`** (still pixels) with the
+  same per-widget memory trick (originals in widget props, mutable style written for the current state *and*
+  `normal`, re-applied on `EVT_WIDGET_UPDATE_STYLE`). `PIGUI_SCALE_DEBUG=1` prints both the pt value and the resolved px.
+- Still true (unchanged): `os_set_dpi_aware()` must run **before** `tk_init` (Per-Monitor V2, with fallbacks),
+  otherwise Windows stretches the window and the real DPI is unavailable; dialog **geometry** is still scaled
+  (x/y/w/h — the relative XML notations `w="-48"`, `h="-104"`, `x="m"` are linear in the size, so multiplying equals
+  recomputing at the scaled design size); code metrics (sidebar row height, composer height, button sizes, chat
+  `PAD/GAP/INNER_PAD`) still go through `SC(v)`; dynamically created rows still get an extra
+  `style_scale_*` pass (`scale_fixup_timer`, 150 ms after the window opens) — now for `line_gap` only.
+- The 54 `font_size` values in `res/assets/default/raw/styles/default.xml` were converted at 96dpi (`pt = px × 0.75`):
+  `14→10  15→11  16→12  17→13  18→14  20→15`; at 96dpi each renders within 1px of the old pixel value, so nothing
+  visually shifted. In code the constants follow the same rule: `RAIL_ICON_FONT 15`, `MENU_FS 13`, `MENU_FS_HINT 10`
+  (points). Anything that measures text in code uses `font_px(pt)` (already DPI+zoom) and must **not** also apply `SC()`.
+- `TK_DEFAULT_FONT_SIZE` in the fork is now **16 points** (≈21px at 96dpi ≈ the old 18px plus 20%). Programs that never
+  call `font_set_dpi()` keep the old behaviour exactly (`TK_FONT_DEFAULT_DPI = 72` ⇒ 1pt == 1px).
+- Wiring in `src/app.c`:
+  - `os_window_dpi()` (`src/util.c`) is the only place that asks the OS for DPI (`GetDpiForWindow`, fallback
+    `GetDeviceCaps(LOGPIXELSX)`, fallback 96). The Windows-specific part stays inside `util.c`; AWTK stays
+    platform-neutral and just receives a number.
+  - `scale_compute()` sets `font_set_dpi(os_window_dpi() × s_user_zoom)`; geometry keeps using `SC()`
+    (`s_scale = DPI ratio × user zoom`). So switching monitors or pressing `Ctrl+=` changes **one** number; the XML
+    point sizes never change.
+  - `PIGUI_FONT_DPI=144` overrides the DPI (tests); `PIGUI_SCALE=1.4` / `%LOCALAPPDATA%\piGui\scale.txt` stay as they were.
+- Tests: `bash tools/test_font_pt.sh` asserts 16pt → 16 / 21 / 32 px at DPI 72 / 96 / 144, that user zoom is folded
+  into the DPI (96 × 1.5 = 144 → 32 px), and that the DPI really comes from the system (same pixel count as feeding
+  that exact DPI back in).
+- Shortcuts unchanged: `Ctrl+=` in, `Ctrl+-` out, `Ctrl+0` reset (user zoom 0.6–2.0); `dpi_timer` (800 ms) still
+  re-computes on monitor/scale changes. The expensive chat relayout is still deferred 150 ms in `pump_timer`, and the
+  reading position is restored proportionally.
+- Because this lives in the submodule, `awtk.dll` must be rebuilt (`cmake --build third_party/awtk/build_be -j8`)
+  and the parent repo's submodule pointer bumped; the new symbols are in `dllexports/awtk.def` (the backend plugins
+  use `font_*_px`, so re-run `cmake build_be` after touching the `.def`).
 
 ## Interface language (i18n): the English string *is* the key
 
@@ -818,6 +830,10 @@ Details:
   clicks 🌐 (`btn_lang`) → grabs the list item coordinates from the dialog → clicks Deutsch → verifies the language
   really changed and was saved to `lang.txt`; finally `PIGUI_LANG_PICK=ja` verifies the redraw after a language change
   does not crash.
+- **`tools/test_font_pt.sh`: font-unit (point) regression script** (developers only). Launches with `PIGUI_FONT_DPI=72/96/144`
+  and reads the `字号DPI=` debug line (`PIGUI_DEBUG=1`), asserting 16pt → 16 / 21 / 32 px; then checks that user zoom is
+  folded into the DPI (`PIGUI_FONT_DPI=96 PIGUI_SCALE=1.5` → 144/32) and that the DPI really comes from the OS
+  (`GetDpiForWindow`: same pixel count as feeding that DPI back in, ±1px).
 - **`tools/test_side_times.sh`: sidebar timestamp regression script**. Creates 5 fake sessions (mtimes: now / 7 min /
   3 h / 3 d / 20 d) and uses `PIGUI_ROWS=1` (the log now carries `时间=xxx`) to verify it is not “all Just now” and that
   the 20-day-old row shows a date in the current year.
@@ -826,6 +842,11 @@ Details:
 
 ## Gotchas (read before changing code)
 
+- **Font sizes: points in, pixels out — never convert twice.** XML styles / `style_get_int("font_size")` /
+  `font_get_glyph()` take **points**; `canvas->font_size`, `glyphs->font_size`, `lcd_set_font_size()` and every
+  `font_*_px()` call work in **device pixels**. In `src/app.c`, a point size that already needs no geometry scaling
+  goes through `font_px(pt)` (DPI × zoom inside) — wrapping it in `SC()` again makes text grow on a scaled screen.
+  Code that already has pixels (font loaders, `src/fonts.c`'s fallback chain) must use the `_px` variants.
 - **Every sidebar timestamp said “Just now”: AWTK's `time_now_ms()` is not wall clock.** It is `stm_now()` (QPC, a
   monotonic counter since boot); compared against a file mtime (milliseconds since 1970) it is always negative, and
   `format_relative_time` clamping to 0 turned everything into “Just now”. Now separated: `now_ms()` only measures

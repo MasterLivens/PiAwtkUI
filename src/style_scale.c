@@ -1,11 +1,15 @@
 /**
  * \file style_scale.c
- * \brief 运行时字号缩放实现（见 style_scale.h 的说明）。
+ * \brief 运行时行距缩放实现（见 style_scale.h 的说明）。
  *
- * 做法就一句话：遍历控件树，挨个把字号按比例写回控件自己身上。
+ * 字号那条链已经不在这里了：AWTK 的字号单位现在是磅（point），
+ * 磅→像素在 AWTK 里按 font_set_dpi() 给的 DPI 一次换算（见 app.c 的 scale_compute）。
+ * 这里只剩下样式里的行距（line_gap）—— 它还是像素，所以照旧按比例覆盖。
+ *
+ * 做法就一句话：遍历控件树，挨个把行距按比例写回控件自己身上。
  * 不碰主题、不碰资源缓存、不销毁控件 —— 换主题那条路会把活着控件手里的样式释放掉（必崩）。
  *
- * 关键点是"原始字号记在哪儿"：记在控件身上（widget prop），不记在样式名上。
+ * 关键点是"原始行距记在哪儿"：记在控件身上（widget prop），不记在样式名上。
  * 因为同一个样式名可能被不同控件用（各自主义字号），而且第一次扫树时样式还没解析，
  * 记在样式名上容易把原始值记成 0，之后这些控件就永远不缩放（侧栏/按钮当时就是这么坏的）。
  */
@@ -13,8 +17,7 @@
 #include <string.h>
 #include "util.h"
 
-/* 控件身上的原始字号/行距（只记一次，之后每次缩放都从它换算，不会越缩越偏） */
-#define SS_FS0 "pigui_fs0"
+/* 控件身上的原始行距（只记一次，之后每次缩放都从它换算，不会越缩越偏） */
 #define SS_LG0 "pigui_lg0"
 #define SS_HOOKED "pigui_sshook"
 /* 样式里的行距属性名（AWTK 没给 STYLE_ID 宏，样式 XML 里就叫 line_gap） */
@@ -71,7 +74,6 @@ static void ss_apply(widget_t* w, const char* prop, const char* style_name) {
 static ret_t ss_on_style_update(void* ctx, event_t* e) {
   widget_t* w = (widget_t*)ctx;
   (void)e;
-  ss_apply(w, SS_FS0, STYLE_ID_FONT_SIZE);
   ss_apply(w, SS_LG0, SS_LINE_GAP);
   return RET_OK;
 }
@@ -84,9 +86,8 @@ static void ss_hook(widget_t* w) {
 
 void style_scale_visit(widget_t* w) {
   if (w == NULL) return;
-  ss_apply(w, SS_FS0, STYLE_ID_FONT_SIZE);
   ss_apply(w, SS_LG0, SS_LINE_GAP);
-  if (widget_get_prop_int(w, SS_FS0, 0) > 0) ss_hook(w);
+  if (widget_get_prop_int(w, SS_LG0, 0) > 0) ss_hook(w);
 }
 
 static ret_t ss_visit(void* ctx, const void* data) {
@@ -101,14 +102,18 @@ void style_scale_apply_tree(widget_t* root) {
   widget_foreach(root, ss_visit, NULL);
 }
 
-/* PIGUI_SCALE_DEBUG=1：把整棵树的字号打出来，排查"改了没生效" */
+/* PIGUI_SCALE_DEBUG=1：把整棵树的字号/行距打出来，排查"改了没生效"。
+ * 字号那两列：样式里的磅数 → 当前 DPI 下真正的像素。 */
 static ret_t ss_dump_visit(void* ctx, const void* data) {
   widget_t* w = (widget_t*)data;
   if (w != NULL) {
-    log_debug("piGui: 缩放dump %s style=%s 可变=%d 字号=%d 原始=%d\n", w->name == NULL ? "?" : w->name,
+    int32_t pt = ss_cur_int(w, STYLE_ID_FONT_SIZE);
+    log_debug("piGui: 缩放dump %s style=%s 可变=%d 字号=%d磅→%d像素 行距=%d 原始行距=%d\n",
+              w->name == NULL ? "?" : w->name,
               (w->style != NULL && w->style[0] != '\0') ? w->style : "default",
-              w->astyle != NULL && style_is_mutable(w->astyle), ss_cur_int(w, STYLE_ID_FONT_SIZE),
-              widget_get_prop_int(w, SS_FS0, 0));
+              w->astyle != NULL && style_is_mutable(w->astyle), pt,
+              (int32_t)font_point_to_pixel((font_size_t)pt), ss_cur_int(w, SS_LINE_GAP),
+              widget_get_prop_int(w, SS_LG0, 0));
   }
   return RET_OK;
 }

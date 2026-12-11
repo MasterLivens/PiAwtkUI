@@ -1,4 +1,8 @@
 <window>
+  <!-- 字号单位：磅（point）。AWTK 拿 font_set_dpi() 给的 DPI 换算：像素 = 磅 × DPI ÷ 72。
+       本机 96dpi 时磅比像素少四分之一（13磅=17像素、12磅=16像素），下面的值就是按这个换算来的。
+       换屏幕 / 按 Ctrl+= 不用改这里：src/app.c 的 scale_compute 只改 DPI 一个数。
+       行距 line_gap 仍是像素，由 src/style_scale.c 按比例覆盖。 -->
   <style name="default">
     <normal bg_color="#181818"/>
   </style>
@@ -71,189 +75,189 @@
 
 <label>
   <style name="default">
-    <normal text_color="#D8D8D8" font_name="default" font_size="18"/>
+    <normal text_color="#D8D8D8" font_name="default" font_size="14"/>
   </style>
 
   <!-- 右键菜单顶上那行小标题：12px ink-subtle（Linear `caption` + #8A8F98）。
        不画框、不画底线、不加粗——画了就像对话框的标题栏。 -->
-  <style name="mhead" text_color="#8A8F98" font_name="default" font_size="14" text_align_h="left"
+  <style name="mhead" text_color="#8A8F98" font_name="default" font_size="10" text_align_h="left"
          margin_left="12" ellipses="true">
     <normal/>
   </style>
 
   <!-- 菜单项右边的快捷键提示（Del / Ctrl+Z / Enter）：等宽 12px ink-subtle。
        Linear 的 mono 用在 status / ID token 上，快捷键算同一类机读信息。 -->
-  <style name="mkbd" text_color="#8A8F98" font_name="mono" font_size="14" text_align_h="right"
+  <style name="mkbd" text_color="#8A8F98" font_name="mono" font_size="10" text_align_h="right"
          margin_right="12">
     <normal/>
   </style>
 
   <!-- 排查用：代码块走正文字体（判断是等宽链的问题还是绘制的问题） -->
   <style name="t_code_default">
-    <normal text_color="#DCDCDC" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#DCDCDC" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="2"/>
   </style>
   <style name="t_md">
-    <normal text_color="#D8D8D8" font_name="default" font_size="18" text_align_h="left"
+    <normal text_color="#D8D8D8" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_head">
-    <normal text_color="#F5F5F5" font_name="default_bold" font_size="20" text_align_h="left"
+    <normal text_color="#F5F5F5" font_name="default_bold" font_size="15" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_user">
-    <normal text_color="#EDEDED" font_name="default" font_size="18" text_align_h="left"
+    <normal text_color="#EDEDED" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_code">
-    <normal text_color="#DCDCDC" font_name="mono" font_size="16" text_align_h="left"
+    <normal text_color="#DCDCDC" font_name="mono" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
   <!-- 行内样式：一段 markdown 里的 **粗体** / `代码` / 链接 / ~~删除~~ 各切一个 label，
-       所以每种样式都要有；引用块（t_dim）另配一套暗色版本。字号会被缩放主题等比放大。 -->
+       所以每种样式都要有；引用块（t_dim）另配一套暗色版本。字号（磅）会按 DPI×用户倍数等比放大。 -->
   <style name="t_md_bold">
-    <normal text_color="#F1F1F1" font_name="default_bold" font_size="18" text_align_h="left"
+    <normal text_color="#F1F1F1" font_name="default_bold" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_md_em">
-    <normal text_color="#C6D2E2" font_name="default" font_size="18" text_align_h="left"
+    <normal text_color="#C6D2E2" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_md_code">
-    <normal text_color="#E4C79B" font_name="mono" font_size="16" text_align_h="left"
+    <normal text_color="#E4C79B" font_name="mono" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_md_link">
-    <normal text_color="#6FB3F2" font_name="default" font_size="18" text_align_h="left"
+    <normal text_color="#6FB3F2" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_md_strike">
-    <normal text_color="#8B8B8B" font_name="default" font_size="18" text_align_h="left"
+    <normal text_color="#8B8B8B" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_dim_bold">
-    <normal text_color="#D2D2D2" font_name="default_bold" font_size="16" text_align_h="left"
+    <normal text_color="#D2D2D2" font_name="default_bold" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
   <style name="t_dim_em">
-    <normal text_color="#A6B4C6" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#A6B4C6" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
   <style name="t_dim_code">
-    <normal text_color="#D5BB93" font_name="mono" font_size="15" text_align_h="left"
+    <normal text_color="#D5BB93" font_name="mono" font_size="11" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
   <style name="t_dim_link">
-    <normal text_color="#79A9DE" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#79A9DE" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
   <style name="t_dim_strike">
-    <normal text_color="#7E7E7E" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#7E7E7E" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
   <!-- 保留样式名：字体回退已由运行时“回退链”逐字做（mono/default 都是链），
        所以这里直接指向链名即可。 -->
   <style name="t_code_cjk">
-    <normal text_color="#DCDCDC" font_name="mono" font_size="16" text_align_h="left"
+    <normal text_color="#DCDCDC" font_name="mono" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="2"/>
   </style>
 
   <!-- 符号补兵：正文字体缺 ✓ ● ★ → 这类字形时，短标签改用这个（src/chat.c 按覆盖选） -->
   <style name="t_sym">
-    <normal text_color="#C4C4C4" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#C4C4C4" font_name="default" font_size="13" text_align_h="left"
             text_align_v="top"/>
   </style>
 
   <style name="t_tool">
-    <normal text_color="#C4C4C4" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#C4C4C4" font_name="default" font_size="13" text_align_h="left"
             text_align_v="top"/>
   </style>
 
   <style name="t_dim">
-    <normal text_color="#AFAFAF" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#AFAFAF" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top"/>
   </style>
 
   <style name="t_meta">
-    <normal text_color="#9C9C9C" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#9C9C9C" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top"/>
   </style>
 
   <style name="brand">
-    <normal text_color="#EAEAEA" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#EAEAEA" font_name="default" font_size="13" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="status">
-    <normal text_color="#AFAFAF" font_name="default" font_size="16" text_align_h="right"
+    <normal text_color="#AFAFAF" font_name="default" font_size="12" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
   <style name="side_project">
-    <normal text_color="#E2E2E2" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#E2E2E2" font_name="default" font_size="13" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_session">
-    <normal text_color="#D0D0D0" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#D0D0D0" font_name="default" font_size="13" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_time">
-    <normal text_color="#909090" font_name="default" font_size="14" text_align_h="right"
+    <normal text_color="#909090" font_name="default" font_size="10" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
   <!-- 会话行首的勾选槽（悬停才画框，见 app.c on_row_enter） -->
   <style name="side_cbox">
-    <normal text_color="#C8C8C8" font_name="default" font_size="15" text_align_h="center"
+    <normal text_color="#C8C8C8" font_name="default" font_size="11" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
   <!-- 状态点（方案 B 设各指示灯）：绿=这一轮在跑，黄=进程开着闲着，灰空心=没进程。
        颜色只当加强：实心/空心本身就分得开（红绿色觉弱者读得出），红色归破坏性专用。 -->
   <style name="dot_busy">
-    <normal text_color="#5FB27A" font_name="default" font_size="15" text_align_h="center"
+    <normal text_color="#5FB27A" font_name="default" font_size="11" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
   <style name="dot_open">
-    <normal text_color="#D9A05B" font_name="default" font_size="15" text_align_h="center"
+    <normal text_color="#D9A05B" font_name="default" font_size="11" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
   <style name="dot_idle">
-    <normal text_color="#6E6E6E" font_name="default" font_size="15" text_align_h="center"
+    <normal text_color="#6E6E6E" font_name="default" font_size="11" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
   <style name="side_action">
-    <normal text_color="#EAEAEA" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#EAEAEA" font_name="default" font_size="13" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="foot">
-    <normal text_color="#6E6E6E" font_name="default" font_size="14" text_align_h="left"
+    <normal text_color="#6E6E6E" font_name="default" font_size="10" text_align_h="left"
             text_align_v="middle"/>
   </style>
 </label>
 
 <button>
-  <style name="default" border_color="#4A4A4A" text_color="#D8D8D8" font_name="default" font_size="17">
+  <style name="default" border_color="#4A4A4A" text_color="#D8D8D8" font_name="default" font_size="13">
     <normal bg_color="#2E2E2E" round_radius="6"/>
     <pressed bg_color="#3A3A3A" round_radius="6"/>
     <over bg_color="#353535" round_radius="6"/>
@@ -261,26 +265,26 @@
     <disable bg_color="#242424" text_color="#666666"/>
   </style>
 
-  <style name="flat" border_color="#00000000" text_color="#C8C8C8" font_name="default" font_size="16">
+  <style name="flat" border_color="#00000000" text_color="#C8C8C8" font_name="default" font_size="12">
     <normal bg_color="#00000000" round_radius="6"/>
     <pressed bg_color="#3C3C3C" round_radius="6"/>
     <over bg_color="#333333" round_radius="6"/>
   </style>
 
-  <style name="rail" border_color="#00000000" text_color="#C4C4C4" font_name="default" font_size="16">
+  <style name="rail" border_color="#00000000" text_color="#C4C4C4" font_name="default" font_size="12">
     <normal bg_color="#00000000" round_radius="8"/>
     <pressed bg_color="#444444" round_radius="8"/>
     <over bg_color="#3A3A3A" round_radius="8"/>
   </style>
 
-  <style name="send" border_color="#00000000" text_color="#141414" font_name="default" font_size="17">
+  <style name="send" border_color="#00000000" text_color="#141414" font_name="default" font_size="13">
     <normal bg_color="#E8E8E8" round_radius="8"/>
     <pressed bg_color="#C8C8C8" round_radius="8"/>
     <over bg_color="#FFFFFF" round_radius="8"/>
     <disable bg_color="#4A4A4A" text_color="#8A8A8A"/>
   </style>
 
-  <style name="stop" border_color="#6A4141" text_color="#E8B4B4" font_name="default" font_size="17">
+  <style name="stop" border_color="#6A4141" text_color="#E8B4B4" font_name="default" font_size="13">
     <normal bg_color="#3A2626" round_radius="8"/>
     <pressed bg_color="#4A3030" round_radius="8"/>
     <over bg_color="#452B2B" round_radius="8"/>
@@ -288,21 +292,21 @@
 
   <!-- 破坏性主按钮（M02 的「挪到回收」）。红实心只用在真不可逆的那一步；
        红描边（stop）级别低一档，给「停止这一轮」这种会打断但不破坏的动作。 -->
-  <style name="danger" border_color="#8E3A35" text_color="#F5DEDE" font_name="default" font_size="17">
+  <style name="danger" border_color="#8E3A35" text_color="#F5DEDE" font_name="default" font_size="13">
     <normal bg_color="#7E2F2B" round_radius="8"/>
     <pressed bg_color="#6A2724" round_radius="8"/>
     <over bg_color="#8E3A35" round_radius="8"/>
     <disable bg_color="#3A2626" text_color="#8A6A6A"/>
   </style>
 
-  <style name="chip" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="14"
+  <style name="chip" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="10"
          text_align_h="left" margin_left="8" margin_right="6" ellipses="true">
     <normal bg_color="#242424" round_radius="6"/>
     <pressed bg_color="#3A3A3A" round_radius="6"/>
     <over bg_color="#333333" round_radius="6"/>
   </style>
 
-  <style name="side" border_color="#00000000" text_color="#CBCBCB" font_name="default" font_size="16">
+  <style name="side" border_color="#00000000" text_color="#CBCBCB" font_name="default" font_size="12">
     <normal bg_color="#00000000" round_radius="6"/>
     <pressed bg_color="#3C3C3C" round_radius="6"/>
     <over bg_color="#2E2E2E" round_radius="6"/>
@@ -311,9 +315,10 @@
   <!-- 右键菜单项（M01），按 Linear.app 的 DESIGN.md：项文字 = ink #F7F8F8 / 14px；
        悬停 = hairline #23252A 当底色 + rounded.xs 4px；禁用 = ink-tertiary #62666D。
        左对齐、满宽、项与项不留缝——缝一宽就像对话框里的按钮（之前用的 chip 就是这样）。
-       字号 17 = 本界面正文档（side_session / 按钮都是 17）；Linear 表里那 13-14px 是网页 CSS 像素，
-       照搬到这里会比界面小一圈。改字号要同时改 src/app.c 的 MENU_FS（那边算菜单宽）。 -->
-  <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="17" text_align_h="left"
+       字号 13磅 = 本界面正文档（side_session / 按钮都是 13磅，96dpi 下就是原来的 17 像素）；
+       Linear 表里那 13-14px 是网页 CSS 像素，照搬过来会比界面小一圈，所以没照搬。
+       改字号要同时改 src/app.c 的 MENU_FS（那边算菜单宽），单位是磅。 -->
+  <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="13" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
     <over bg_color="#23252A" round_radius="4"/>
@@ -322,7 +327,7 @@
   </style>
 
   <!-- 键盘 ↑↓ 选中那项的高亮（AWTK 的 button 不吃焦点态，只能换个样式名画） -->
-  <style name="menuitem_hl" text_color="#F7F8F8" font_name="default" font_size="17" text_align_h="left"
+  <style name="menuitem_hl" text_color="#F7F8F8" font_name="default" font_size="13" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#23252A" round_radius="4"/>
     <over bg_color="#23252A" round_radius="4"/>
@@ -332,7 +337,7 @@
 
   <!-- 破坏性那项（删除）。Linear 没有 danger token（Known Gaps 里说产品内的红没收录），
        所以红沿用本应用自己那一档（和 stop/danger 按钮同一族），不另造一个红。 -->
-  <style name="menuitem_d" text_color="#E8B4B4" font_name="default" font_size="17" text_align_h="left"
+  <style name="menuitem_d" text_color="#E8B4B4" font_name="default" font_size="13" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
     <over bg_color="#3A2226" round_radius="4"/>
@@ -340,7 +345,7 @@
     <disable bg_color="#00000000" text_color="#62666D"/>
   </style>
 
-  <style name="menuitem_hd" text_color="#E8B4B4" font_name="default" font_size="17" text_align_h="left"
+  <style name="menuitem_hd" text_color="#E8B4B4" font_name="default" font_size="13" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#3A2226" round_radius="4"/>
     <over bg_color="#3A2226" round_radius="4"/>
@@ -350,7 +355,7 @@
 
   <!-- 禁用项：ink-tertiary #62666D，悬停不亮（看着就不像能点）。控件本身仍是可点的，
        点它会弹一句“为什么不能点”（M01）。 -->
-  <style name="menuitem_dis" text_color="#62666D" font_name="default" font_size="17" text_align_h="left"
+  <style name="menuitem_dis" text_color="#62666D" font_name="default" font_size="13" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
     <over bg_color="#1F2021" round_radius="4"/>
@@ -359,7 +364,7 @@
 </button>
 
 <edit>
-  <style name="default" text_color="#D8D8D8" font_name="default" font_size="17" margin_left="8"
+  <style name="default" text_color="#D8D8D8" font_name="default" font_size="13" margin_left="8"
          bg_color="#141414" border_color="#3C3C3C" round_radius="6">
     <normal/>
     <over border_color="#4A4A4A"/>
@@ -371,7 +376,7 @@
 </edit>
 
 <mledit>
-  <style name="default" text_color="#EDEDED" font_name="default" font_size="18" margin_left="6"
+  <style name="default" text_color="#EDEDED" font_name="default" font_size="14" margin_left="6"
          margin_top="4" line_gap="3" text_align_h="left" text_align_v="top">
     <normal bg_color="#00000000"/>
     <focused bg_color="#00000000"/>
@@ -380,7 +385,7 @@
 </mledit>
 
 <combo_box>
-  <style name="default" text_color="#C8C8C8" font_name="default" font_size="16" border_color="#4A4A4A"
+  <style name="default" text_color="#C8C8C8" font_name="default" font_size="12" border_color="#4A4A4A"
          bg_color="#2A2A2A" round_radius="6" margin_left="8">
     <normal/>
     <pressed bg_color="#383838"/>
@@ -390,7 +395,7 @@
 </combo_box>
 
 <combo_box_ex>
-  <style name="default" text_color="#C8C8C8" font_name="default" font_size="16" border_color="#4A4A4A"
+  <style name="default" text_color="#C8C8C8" font_name="default" font_size="12" border_color="#4A4A4A"
          bg_color="#2A2A2A" round_radius="6" margin_left="8">
     <normal/>
     <pressed bg_color="#383838"/>
@@ -400,7 +405,7 @@
 </combo_box_ex>
 
 <combo_box_item>
-  <style name="default" text_color="#D8D8D8" font_name="default" font_size="16">
+  <style name="default" text_color="#D8D8D8" font_name="default" font_size="12">
     <normal bg_color="#242424"/>
     <over bg_color="#333333"/>
     <pressed bg_color="#3C3C3C"/>
@@ -409,7 +414,7 @@
 </combo_box_item>
 
 <list_item>
-  <style name="default" text_color="#D8D8D8" font_name="default" font_size="16">
+  <style name="default" text_color="#D8D8D8" font_name="default" font_size="12">
     <normal bg_color="#00000000"/>
     <over bg_color="#2E2E2E" round_radius="6"/>
     <pressed bg_color="#3A3A3A" round_radius="6"/>
@@ -459,7 +464,7 @@
 </dialog>
 
 <check_button>
-  <style name="default" text_color="#C8C8C8" font_name="default" font_size="16">
+  <style name="default" text_color="#C8C8C8" font_name="default" font_size="12">
     <normal bg_color="#00000000"/>
     <checked bg_color="#00000000"/>
   </style>

@@ -393,34 +393,23 @@ piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+271
   还能再省的几个口子：只为补 3 个字却读 18MB 的可变字体（按补字数/文件大小筛掉）、
   TTC 抽 face 时原件和抽出件同时在内存（约 40MB 峰值）、FreeType 每 face 的字形缓存上限。
 
-## 字号缩放（AWTK 没有 point/DPI）
+## 字号单位是磅（point）：DPI 从系统取，只换算一次（在 AWTK 里）
 
-- **AWTK 的 `font_size` 只有像素**（nanovg 按 px 加载 TTF），没有 point/pt，也没有内建 DPI 缩放。
-- 现在的做法（`src/style_scale.c`）：**不换主题，遍历控件树挨个把字号按比例写回控件自己身上**。
-  - 原始字号记在**控件身上**（widget prop `pigui_fs0`/`pigui_lg0`，只记一次），不是记在样式名上：
-    同一个样式名会被不同控件用，而且刚开窗时样式还没解析、按样式名记会把原始值记成 0
-    （记成 0 就永远不会缩放 —— 当时侧栏列表和下面按钮的字号纹丝不动就是这个）。
-  - 写之前先 `widget_update_style(w)` 逼样式解析出状态（新建还没画过的控件 `style_get_int` 直接读回来是 0）。
-  - 覆盖值走可变样式（`widget_set_style_int` → `widget_ensure_style_mutable`，每控件一份副本，不碰共享样式、不碰缓存）。
-    可变样式是**按状态**存的：只写 `normal` 那一份的话，输入框一拿到焦点读的是 `focused` 那一份，
-    字号就又不跟着变了 —— 所以当前状态写一份、`normal` 写一份，并挂 `EVT_WIDGET_UPDATE_STYLE`
-    在状态变化时补一遍（`ss_on_style_update`）。
-  - `style_scale_apply_tree(win)` 扫整棵树；侧栏行、聊天行是动态建的，建完各自补一遍；
-    开窗后 150ms 再补扫一次（`scale_fixup_timer`，此时样式已解析，原始值才记得上）。
-  - 排查用：`PIGUI_SCALE_DEBUG=1` 会把整棵树的「当前字号 / 记下的原始字号 / 是否已可变」打出来。
-  - 对话框开窗时除了字号，几何尺寸（x/y/w/h）也按同比例放大：XML 里的相对写法（`w="-48"`、`h="-104"`、`x="m"`）
-    对尺寸是线性的，开窗时已按设计尺寸算成像素，整体乘比例 == 按缩放后的设计尺寸重算，结果一致。
-  - 代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天 `PAD/GAP/INNER_PAD`）同比例放大（宏 `SC(v)`）。
-- 比例不是写死的像素，而是 **屏幕 DPI × 用户倍数**：
-  - 进程开头调 `os_set_dpi_aware()`（`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，失败降级），
-    必须在 `tk_init` 之前 —— 否则 Windows 会把窗口拉伸虚掉，也拿不到真实 DPI。
-  - `scale_compute()`：`s_scale = clamp(os_window_dpi_scale() × s_user_zoom, 0.5, 2.5)`；
-    `os_window_dpi_scale()` 用 `GetDpiForWindow(hwnd)/96`（窗口所在屏的 DPI，不是系统 DPI）。
-  - `dpi_timer`（800ms）轮询窗口 DPI：**拖到另一块不同缩放的屏上 / 改系统缩放 → 自动重算比例 + 重绘 + 重新最大化**。
-  - 用户倍数持久化：`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` → 默认 **1.0**。
-- 快捷键：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置为 1.0；用户倍数范围 0.6–2.0，最终比例封顶 2.5（再大窗口摆不下）。
-  `scale_apply()` 只记账（`s_scale_pending` + 150ms 时间戳），真正销毁重建聊天行的重活由 `pump_timer` 在
-  「手停下来 150ms 后」做一次 —— 连按快捷键不会每按一次就把几百行重排一遍。重排后按比例恢复阅读位置。
+- awtk fork 里 `font_size`（样式 XML、样式 API、公开字体 API）的单位现在是**磅（point）**，磅→设备像素只换算一次，在 AWTK 内部：`像素 = round(磅 × dpi ÷ 72)`。dpi 由应用递进来（`font_set_dpi()`），不写死：`96` 只允许出现在「查不到 DPI 时的兜底」和那个公式里。
+- API 命名规矩：**名字里不带 pixel 的一律接磅**。像素版是 `font_get_glyph_px / font_init_glyphs_px / font_create_glyphs_px / font_get_vmetrics_px / font_match_px`；`canvas->font_size`、`glyphs->font_size`、`lcd_set_font_size()` 是**设备像素**。
+  - 坑：手里已经是像素的地方（四个字体加载器、`canvas.c`、还有本项目 `src/fonts.c` 里自己实现 `font_t` vtable 的逐字回退链）必须走 `_px` 版。那里调公开（磅）版就是**双重放大** —— 动这块儿要盯的就是这个。
+- 带小数的字号不用把 `font_size_t`（仍是 `uint16_t`）改成 float 也能支持：`widget_set_font_sizef(w, 13.5f)`、`canvas_set_fontf(c, name, 13.5f)`、`style_get_float(...)`；可变样式不再把浮点截成整数，XML 里能写 `font_size="13.5"`。取整只在「磅→像素」那一步做。
+- `src/style_scale.c` 已经不管字号了 —— 现在只缩放 **`line_gap`（行距，仍是像素）**，那套「原始值记在控件身上（widget prop）、可变样式按状态写当前态 + `normal`、`EVT_WIDGET_UPDATE_STYLE` 时补一遍」的做法照旧。`PIGUI_SCALE_DEBUG=1` 现在会把「几磅 → 几像素」都打出来。
+- 照旧的部分：`os_set_dpi_aware()` 必须在 `tk_init` 之前（否则窗口被 Windows 拉伸虚掉、拿不到真 DPI）；对话框**几何尺寸**（x/y/w/h）仍按比例放大（`w="-48"`、`h="-104"`、`x="m"` 这种写法对尺寸是线性的）；代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天 `PAD/GAP/INNER_PAD`）照旧走 `SC(v)`；动态建的行开窗后 150ms 仍补扫一次（`scale_fixup_timer`），现在只补行距。
+- `res/assets/default/raw/styles/default.xml` 里 54 处字号按本机 96dpi 换过（`磅 = 像素 × 0.75`）：`14→10  15→11  16→12  17→13  18→14  20→15`；96dpi 下每一处跟原来的像素值只差 ≤1 像素，视觉上没动过。代码里的常量同一口径：`RAIL_ICON_FONT 15`、`MENU_FS 13`、`MENU_FS_HINT 10`（单位磅）。代码里拿字号算几何要用 `font_px(pt)`（里面已含 DPI 和用户倍数），**不能再乘 `SC()`**，否则双重放大。
+- awtk fork 里 `TK_DEFAULT_FONT_SIZE` = **16 磅**（96dpi 下约 21 像素 = 原来 18 像素再放大 20%）。不调 `font_set_dpi()` 的程序行为跟以前一模一样（`TK_FONT_DEFAULT_DPI = 72` ⇒ 1 磅 == 1 像素）。
+- 接线（`src/app.c`）：
+  - `os_window_dpi()`（`src/util.c`）是唯一向系统要 DPI 的地方（`GetDpiForWindow`，降级 `GetDeviceCaps(LOGPIXELSX)`，再兜底 96）。Windows 那一段关在 `util.c` 里；AWTK 保持平台无关，只接一个数。
+  - `scale_compute()` 里 `font_set_dpi(os_window_dpi() × s_user_zoom)`；布局尺寸照旧走 `SC()`（`s_scale = 屏幕DPI比例 × 用户倍数`）。所以跳屏、按 `Ctrl+=` 只改**一个数**，XML 里的磅数不用动。
+  - `PIGUI_FONT_DPI=144` 直接指定 DPI（测试用）；`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` 照旧。
+- 测试：`bash tools/test_font_pt.sh` 断言 16 磅在 DPI 72 / 96 / 144 下分别是 16 / 21 / 32 像素，用户倍数确实打包进了 DPI（96 × 1.5 = 144 → 32 像素），以及 DPI 真是从系统取的（把同一个值喂回去，像素数一致）。
+- 快捷键没变：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置（用户倍数 0.6–2.0）；`dpi_timer`（800ms）负责跳屏/改缩放后重算。聊天行的重建重活仍延到「手停下来 150ms 后」由 `pump_timer` 做一次，重排后按比例恢复阅读位置。
+- 这些改动在 submodule 里，所以 `awtk.dll` 要重编（`cmake --build third_party/awtk/build_be -j8`）并 bump 父仓库的 submodule 指针；新函数在 `dllexports/awtk.def` 里（后端插件 dll 也用 `font_*_px`，改了 `.def` 要重跑 `cmake build_be` 才会重新生成导出表）。
 
 ## 界面语言（i18n）：代码里的英文就是 key
 
@@ -726,6 +715,10 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
 
 ## 踩过的坑（改代码前先看）
 
+- **字号：进的是磅、用的是像素，别换算两次。** XML 样式 / `style_get_int("font_size")` / `font_get_glyph()` 都是**磅**；
+  `canvas->font_size`、`glyphs->font_size`、`lcd_set_font_size()` 和所有 `font_*_px()` 都是**设备像素**。
+  `src/app.c` 里算几何要用 `font_px(pt)`（里面已经含 DPI × 用户倍数），再套一层 `SC()` 就是双重放大，
+  高分屏上字会跟着长大。手里已经是像素的地方（字体加载器、`src/fonts.c` 的回退链）必须走 `_px` 版。
 - **侧栏时间全是“刚刚”：AWTK 的 `time_now_ms()` 不是墙钟**。它是 `stm_now()`（QPC，自开机的单调计数），
   拿去跟文件 mtime（自 1970 的毫秒）比永远是负的，`format_relative_time` 一夹零就全变“刚刚”。
   现在分开：`now_ms()` 只量“隔了多久”（工具耗时、重连退避），墙钟用 `now_epoch_ms()`

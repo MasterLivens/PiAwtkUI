@@ -31,14 +31,15 @@
 #define MAX_LEVELS 8
 #define INPUT_BUF 65536
 
-/* AWTK 的 font_size 只有像素（没有 point/pt，nanovg 直接按 px 加载 TTF），
- * 也没有内建 DPI 缩放。所以这里自己做比例缩放：
- * 1) 样式里的字号/行距按比例覆盖到每个控件（style_scale.h，不换主题）；
- * 2) 代码里的度量（行高/内边距/列宽）同比例放大；对话框开窗时几何尺寸一起放大。
- * 缩放比例 = 屏幕 DPI × 用户倍数（持久化在 %LOCALAPPDATA%\piGui\scale.txt，或 PIGUI_SCALE） */
+/* 字号不写死像素：样式和代码里的字号一律是磅（point），AWTK 自己换算：
+ * 像素 = 磅 × DPI ÷ 72，DPI = 屏幕真 DPI × 用户倍数（见 scale_compute / os_window_dpi）。
+ * 所以换屏幕、按 Ctrl+= 都不用改 XML 里的字号。
+ * 布局尺寸（行高/内边距/列宽）还是像素，按 SC() 乘：缩放比例 = 屏幕 DPI × 用户倍数
+ *（持久化在 %LOCALAPPDATA%\piGui\scale.txt，或 PIGUI_SCALE）。行距也按这个比例走（style_scale.h）。 */
 static float s_scale = 1.0f;
 static float s_user_zoom = 1.0f;  /* 用户自己调的倍数（持久化）；屏幕比例另算 */
 static float s_dpi = 1.0f;
+static float s_font_dpi = 72.0f;  /* 递给 AWTK 的字号 DPI（磅→像素就用它，含用户倍数） */
 static uint64_t s_scale_at = 0;   /* 缩放后隔 150ms 没人再按才真重排 */
 static bool_t s_scale_pending = FALSE;
 static char* s_res_root = NULL;
@@ -52,6 +53,12 @@ const char* app_res_root(void) {
 }
 
 #define SC(v) ((int32_t)((v) * app_scale()))
+
+/* 磅字号 → 当前屏幕上的像素（里面已经含 DPI 和用户倍数）。
+ * 拿字号算几何（菜单宽、图标基线、行高）就用它，别再乘 SC()，否则双重放大。 */
+static int32_t font_px(float_t point) {
+  return (int32_t)font_pointf_to_pixel(point);
+}
 
 static void relayout_window(void);
 static void update_attach_ui(void);
@@ -561,7 +568,7 @@ static const struct {
     {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
     {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
 };
-#define RAIL_ICON_FONT 20 /* 图标比文字大一号才看得清（在 style_scale 扫之前设，会被当原始字号记住） */
+#define RAIL_ICON_FONT 15 /* 图标比文字大一号才看得清（单位：磅，96dpi 下就是原来的 20 像素） */
 
 static void rail_apply_icons(widget_t* win) {
   int32_t i = 0;
@@ -3342,8 +3349,8 @@ static int32_t s_menu_y = -1;
    Linear 表里那 13/14px 是网页 CSS 像素，本界面的正文是 17-18，照搬过来菜单就比界面小一圈，
    看着像脚注。这两个值只用来**算菜单宽度**；画出来靠 styles/default.xml 里的
    menuitem* / mhead / mkbd，改字号两边要一起改。 */
-#define MENU_FS 17
-#define MENU_FS_HINT 14
+#define MENU_FS 13      /* 菜单项字号（磅）：跟 styles/default.xml 的 menuitem 一致 */
+#define MENU_FS_HINT 10 /* 快捷键提示字号（磅），同上 mkbd */
 #define MENU_ITEM_H ((int32_t)(34 * app_scale())) /* 行高（17px 字 + 上下 8） */
 #define MENU_SEP_H ((int32_t)(1 * app_scale()))
 #define MENU_SEP_GAP ((int32_t)(4 * app_scale())) /* 分区线上下各留这么多 */
@@ -3554,8 +3561,8 @@ static void menu_show(const char* title, int32_t n) {
 
   /* 宽：最长那行文案 + 两侧内边距（+ 右边那栁提示）。
      utf8_disp_width：CJK 算两格，一格按当前字号折成像素（latin 平均约 0.6 个字高）。 */
-  per_col = SC((int32_t)(MENU_FS * 0.6f));
-  per_hint = SC((int32_t)(MENU_FS_HINT * 0.62f));
+  per_col = (int32_t)(font_px((float_t)MENU_FS) * 0.6f);
+  per_hint = (int32_t)(font_px((float_t)MENU_FS_HINT) * 0.62f);
   for (i = 0; i < n; i++) {
     int32_t tw, kw;
     if (tk_str_eq(s_row_act[i].id, "-")) continue;
@@ -5176,6 +5183,21 @@ static void scale_percent_write_file(int32_t pct) {
   TKMEM_FREE(dir);
 }
 
+/* 字号不写死像素：XML 和代码里的字号都是磅（point），磅→像素由 AWTK 拿下面这个 DPI 换算：
+ *   pixel = round(point * dpi / 72)
+ * dpi 从系统取（os_window_dpi，不写死 96），用户放大倍数打包进去：所以 XML 里那套磅数是固定的，
+ * 换屏幕 / 按 Ctrl+= 只改这一个值。PIGUI_FONT_DPI 是给回归测试用的（固定 DPI，不靠本机设置）。 */
+static float scale_font_dpi(void) {
+  float dpi = 0;
+  char* v = env_get("PIGUI_FONT_DPI");
+  if (v != NULL) {
+    dpi = (float)atof(v);
+    TKMEM_FREE(v);
+  }
+  if (dpi <= 0) dpi = os_window_dpi();
+  return dpi * s_user_zoom;
+}
+
 /* 字号不写死像素：比例 = 当前屏 DPI × 用户倍数。跳屏（DPI 变）后重算。 */
 static void scale_compute(void) {
   s_dpi = (a.win != NULL ? os_window_dpi_scale() : os_dpi_scale());
@@ -5183,6 +5205,8 @@ static void scale_compute(void) {
   s_scale = s_dpi * s_user_zoom;
   if (s_scale < 0.5f) s_scale = 0.5f;
   if (s_scale > 2.5f) s_scale = 2.5f; /* 再大布局就摆不下了 */
+  s_font_dpi = scale_font_dpi();
+  font_set_dpi(s_font_dpi);
 }
 
 static void scale_init(void) {
@@ -5199,7 +5223,9 @@ static void scale_init(void) {
   if (s <= 0) s = 1.0f; /* 用户默认倍数：主题里的字号就是调好的，屏幕比例另算 */
   s_user_zoom = s;
   scale_compute();
-  log_debug("piGui: DPI=%.2f 用户倍数=%.2f 字号比例=%.2f\n", s_dpi, s_user_zoom, s_scale);
+  log_debug("piGui: DPI=%.2f 用户倍数=%.2f 字号比例=%.2f 字号DPI=%.1f（磅→像素：%d磅=%d像素）\n", s_dpi,
+            s_user_zoom, s_scale, s_font_dpi, (int32_t)TK_DEFAULT_FONT_SIZE,
+            (int32_t)font_point_to_pixel(TK_DEFAULT_FONT_SIZE));
 }
 
 /* 对话框是运行时才建的（开机那次扫不到）：字号按当前比例盖，几何尺寸也一起放大。
@@ -5874,9 +5900,9 @@ ret_t app_open(int argc, char* argv[]) {
   cache_layout_widgets();
   i18n_apply_tree(a.win); /* XML 里的英文 key -> 当前语言（只要一次） */
   rail_apply_icons(a.win);
-  rail_icon_fonts(a.win); /* 图标字号要在 style_scale_apply_tree 之前设，它会把这个当“原始字号”记住 */
+  rail_icon_fonts(a.win); /* 左栅图标字号（15 磅）：表情符号比文字小，要大一号才看得清 */
   style_scale_set(s_scale);
-  style_scale_apply_tree(a.win); /* 先把静态控件的字号按比例盖好，再做布局 */
+  style_scale_apply_tree(a.win); /* 把样式里的行距按比例盖好（字号已由 AWTK 按 DPI 换算） */
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
   relayout_window();
   disable_im_recursive(a.win);

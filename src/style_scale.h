@@ -1,6 +1,10 @@
 /**
  * \file style_scale.h
- * \brief 运行时字号缩放：不换主题，改控件自己的样式。
+ * \brief 运行时行距缩放：不换主题，改控件自己的样式。
+ *
+ * 字号不在这里：AWTK 的字号单位是磅（point），磅→像素由 AWTK 自己按
+ * font_set_dpi() 给的 DPI 换算（app.c 的 scale_compute 里设）。
+ * 样式里只有 line_gap（行距）还是像素，需要在这里按比例覆盖。
  *
  * 换主题（assets_manager_set_theme）会 assets_manager_clear_all_cache()：
  * 样式数据被释放、font_manager 还会上门 unload_all 把注册的字体摘掉，
@@ -19,16 +23,16 @@ BEGIN_C_DECLS
 /** 设置当前比例（屏幕 DPI × 用户倍数）。 */
 void style_scale_set(float scale);
 
-/** 按当前比例换算一个原始值（四舍五入，最小 1）。 */
+/** 按当前比例换算一个原始值（四舍五入，最小 1）。用于行距这种像素量。 */
 int32_t style_scale_value(int32_t orig);
 
-/** 处理一个控件：记下原始字号（第一次）并覆盖成缩放后的值。 */
+/** 处理一个控件：记下原始行距（第一次）并覆盖成缩放后的值。 */
 void style_scale_visit(widget_t* w);
 
 /** 整棵树来一遍（含 root 自己）。 */
 void style_scale_apply_tree(widget_t* root);
 
-/** 打印整棵树上每个控件当前的字号（PIGUI_SCALE_DEBUG=1 才干活），排查"改了没生效"用。 */
+/** 打印整棵树上每个控件当前的字号（磅）/行距（PIGUI_SCALE_DEBUG=1 才干活），排查"改了没生效"用。 */
 void style_scale_dump(widget_t* root);
 
 END_C_DECLS

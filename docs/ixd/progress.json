@@ -57,6 +57,8 @@
              "dlg_fit": "tools/test_dlg_fit.sh 全过（关于框 / 右键菜单 / M02）",
              "hover": "tools/test_hover.sh 全过（悬停 / 菜单开着 / 关掉后 / 换行）——把 hover_reapply 注掉跑就红，断言不空",
              "side_times": "全过", "lang": "全过", "new_folder": "全过",
+             "font_pt": "tools/test_font_pt.sh 全过（16 磅 = 16/21/32 像素 @DPI 72/96/144；用户倍数算进 DPI；DPI 取自系统 GetDpiForWindow）",
              "i18n": "python tools/gen_i18n.py --check 无缺键（另有 2 条信息性未用键）" },
+  "font_unit": "字号单位改成磅（point）：awtk fork 里 font_set_dpi()/font_pointf_to_pixel()/font_*_px；样式与公开 API 用磅，canvas/glyphs/lcd 用设备像素；piGui 递 font_set_dpi(系统DPI×用户倍数)，style_scale.c 只管 line_gap，XML 字号按 96dpi 换成磅；TK_DEFAULT_FONT_SIZE 18→16",
   "next": "发布前再跑一轮全量；菜单动效（淡入/位移）本轮没做 —— 现在链接的 awtk.dll 取不到 widget_animator_*"
 }

@@ -51,14 +51,19 @@
 不管选 A/B/C，只换 `--color-state-*` 三个变量，其余不变。
 
 ## 6.2 字体
-| 用途 | 字号（未缩放） | 说明 |
+字号单位是**磅（point）**：像素 = 磅 × DPI ÷ 72（DPI = 系统真 DPI × 用户倍数，由应用递给
+`font_set_dpi()`，见 README「字号」一节）。96dpi 下磅比像素少四分之一。
+
+| 用途 | 字号（磅） | 说明 |
 |---|---|---|
-| 对话框标题 | 19 `t_head` | 已有 |
-| 会话行标题 / 菜单项 | 16 | 已有 `button.side` / 新 `button.menuitem` |
-| 时间、说明、快捷键 | 14 `foot` | 已有 |
-| 状态词（运行中…） | 13 | 新 `label.status` |
-| 计数（已选 N 项） | 15 | 等宽数字（`tabular-nums`，AWTK 里用等宽字体或固定宽度列） |
-中文正文最小 14px、英文 13px；行高 1.5（多行名单区 `mledit` 的 `line_spacing`）。
+| 对话框标题 | 15 `t_head`（≈20 像素） | 已有 |
+| 会话行标题 / 菜单项 | 13（≈17 像素） | 已有 `button.side` / 新 `button.menuitem` |
+| 时间、说明、快捷键 | 10（≈13 像素） | `foot` / `mhead` / `mkbd` |
+| 状态词（运行中…） | 12（≈16 像素） | 新 `label.status` |
+| 计数（已选 N 项） | 11-12 | 等宽数字（`tabular-nums`，AWTK 里用等宽字体或固定宽度列） |
+
+中文正文最小 10 磅（≈14 像素）、英文 10 磅（≈13 像素）；行高 1.5（多行名单区 `mledit` 的行距，
+行距仍是像素，由 `src/style_scale.c` 按比例覆盖）。
 
 ## 6.3 图标
 | 图标 | 尺寸 | 来源 |
@@ -107,10 +112,10 @@
 |---|---|---|
 | `surface-1 / menu 面` | `#18191A` | `popup` 风格 `menu` |
 | `border-hairline` | `#23252A` | 菜单边框、`msep` |
-| `surface-hover` | `#34343A` | `menuitem_hl` 的 4px 圆角高亮块（项字号 17，跟界面正文同档，不用 Linear 的 13/14px） |
+| `surface-hover` | `#34343A` | `menuitem_hl` 的 4px 圆角高亮块（项字号 13 磅，跟界面正文同档，不用 Linear 的 13/14px） |
 | `text-primary` | `#F7F8F8` | 菜单项文字 |
-| `text-secondary` | `#8A8F98`（14px） | 顶部标题行 `mhead` |
-| `text-tertiary` | `#62666D` | 禁用项 `menuitem_dis`（`mkbd` 用 secondary 色、14px 等宽） |
+| `text-secondary` | `#8A8F98`（10 磅） | 顶部标题行 `mhead` |
+| `text-tertiary` | `#62666D` | 禁用项 `menuitem_dis`（`mkbd` 用 secondary 色、10 磅等宽） |
 | radius-4 / radius-8 | 4 / 8 | 高亮块 / 菜单容器 |
 | destructive text | `#E8B4B4`（自取十六进制） | 危险项 `menuitem_d` |
 

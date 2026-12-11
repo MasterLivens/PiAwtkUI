@@ -1195,6 +1195,30 @@ void os_hide_console(void) {
 
 typedef UINT (*GetDpiForWindow_fn)(HWND);
 
+/* 真 DPI（不是比例）：字号按物理尺寸走（磅→像素）要用它。
+   窗口拿不到就退到屏幕 DPI，再拿不到才算 96（那等于系统 100%）。 */
+float os_window_dpi(void) {
+  HWND hwnd = my_hwnd();
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (hwnd != NULL && user32 != NULL) {
+    GetDpiForWindow_fn fn = (GetDpiForWindow_fn)GetProcAddress(user32, "GetDpiForWindow");
+    if (fn != NULL) {
+      UINT dpi = fn(hwnd);
+      if (dpi > 0) return (float)dpi;
+    }
+  }
+  {
+    HDC dc = GetDC(NULL);
+    float dpi = 96.0f;
+    if (dc != NULL) {
+      int32_t v = GetDeviceCaps(dc, LOGPIXELSX);
+      ReleaseDC(NULL, dc);
+      if (v > 0) dpi = (float)v;
+    }
+    return dpi;
+  }
+}
+
 float os_window_dpi_scale(void) {
   HWND hwnd = my_hwnd();
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -1228,6 +1252,12 @@ void os_hide_console(void) {
 
 float os_window_dpi_scale(void) {
   return 1.0f;
+}
+
+/* 这个平台还查不到 DPI（本项目先走 Windows）。要接别的平台就在渲染层那个口子上取，
+   上层只要 os_window_dpi() 给得出数。 */
+float os_window_dpi(void) {
+  return 96.0f;
 }
 #endif
 
