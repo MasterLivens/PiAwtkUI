@@ -165,7 +165,7 @@ function(pigui_target name awtk_lib out_name)
     # comdlg32：附件按钮的文件框（GetOpenFileNameW 多选）；user32/gdi32：剪贴板图片（Ctrl+V 截图存 PNG）
     # uuid：CLSID/IID（选文件夹对话框的 IFileOpenDialog）
     target_link_libraries(${name} PRIVATE ${awtk_lib} ws2_32 ole32 shell32 comdlg32 uuid user32 gdi32
-      "${FREETYPE_BUILD}/libfreetype.a")
+      advapi32 "${FREETYPE_BUILD}/libfreetype.a")
   else()
     target_link_libraries(${name} PRIVATE ${awtk_lib} pthread "${FREETYPE_BUILD}/libfreetype.a")
   endif()

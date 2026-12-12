@@ -1370,7 +1370,26 @@ float os_window_dpi_scale(void) {
   }
   return os_dpi_scale();
 }
+
+/* 系统“文本大小”（设置 → 辅助功能 → 让文本更大 / Make text bigger）。
+ * 这条跟显示缩放是两套：GetDpiForWindow 不体它，它在注册表里
+ *（HKCU\Software\Microsoft\Accessibility\TextScaleFactor，100 = 不放大，滑杆最大 225）。
+ * 不跟它走的话，用户在系统里把字调大，本程序照旧小字。
+ * 读注册表而不是 SPI_GETNONCLIENTMETRICS：后者的 lfHeight 跟着进程 DPI 感知变，算不出这个倍数。 */
+float os_text_scale(void) {
+  DWORD pct = 0;
+  DWORD cb = sizeof(pct); /* RegGetValue：传了 pvData 就必须给 pcbData，否则直接 ERROR_INVALID_PARAMETER(87) */
+  LSTATUS st = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility",
+                            L"TextScaleFactor", RRF_RT_REG_DWORD, NULL, &pct, &cb);
+  if (st != ERROR_SUCCESS || pct < 100) return 1.0f; /* 没设过 / 老系统：就是 100% */
+  if (pct > 400) pct = 400;
+  return (float)pct / 100.0f;
+}
 #else
+float os_text_scale(void) {
+  return 1.0f; /* 其它平台还没接（以 Windows 为主） */
+}
+
 bool_t os_maximize_window(void) {
   return FALSE;
 }

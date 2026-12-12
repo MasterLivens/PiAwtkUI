@@ -38,6 +38,7 @@
  *（持久化在 %LOCALAPPDATA%\piGui\scale.txt，或 PIGUI_SCALE）。行距也按这个比例走（style_scale.h）。 */
 static float s_scale = 1.0f;
 static float s_user_zoom = 1.0f;  /* 用户自己调的倍数（持久化）；屏幕比例另算 */
+static float s_text_scale = 1.0f; /* 系统“文本大小”（辅助功能→让文本更大）倍数；PIGUI_NO_TEXT_SCALE=1 可不跟 */
 static float s_dpi = 1.0f;
 static float s_font_dpi = 72.0f;  /* 递给 AWTK 的字号 DPI（磅→像素就用它，含用户倍数） */
 static uint64_t s_scale_at = 0;   /* 缩放后隔 150ms 没人再按才真重排 */
@@ -5490,10 +5491,11 @@ static void scale_percent_write_file(int32_t pct) {
   TKMEM_FREE(dir);
 }
 
-/* 字号不写死像素：XML 和代码里的字号都是磅（point），磅→像素由 AWTK 拿下面这个 DPI 换算：
+/* 字号不写死像素：XML 和代码里的字号一律是磅（point），磅→像素由 AWTK 拿下面这个 DPI 换算：
  *   pixel = round(point * dpi / 72)
- * dpi 从系统取（os_window_dpi，不写死 96），用户放大倍数打包进去：所以 XML 里那套磅数是固定的，
- * 换屏幕 / 按 Ctrl+= 只改这一个值。PIGUI_FONT_DPI 是给回归测试用的（固定 DPI，不靠本机设置）。 */
+ * dpi 从系统取（os_window_dpi，不写死 96），用户放大倍数和系统“文本大小”倍数打包进去：
+ * 所以 XML 里那套磅数是固定的，换屏幕 / 按 Ctrl+= / 在系统里调大文本都只改这一个值。
+ * PIGUI_FONT_DPI 是给回归测试用的（固定 DPI，不靠本机设置）。 */
 static float scale_font_dpi(void) {
   float dpi = 0;
   char* v = env_get("PIGUI_FONT_DPI");
@@ -5502,14 +5504,31 @@ static float scale_font_dpi(void) {
     TKMEM_FREE(v);
   }
   if (dpi <= 0) dpi = os_window_dpi();
-  return dpi * s_user_zoom;
+  return dpi * s_user_zoom * s_text_scale;
 }
 
-/* 字号不写死像素：比例 = 当前屏 DPI × 用户倍数。跳屏（DPI 变）后重算。 */
+/* 系统“文本大小”（Win：设置→辅助功能→让文本更大，注册表 TextScaleFactor）。
+ * 显示缩放（DPI）早就跟着走了，这条是另一个滑杆，GetDpiForWindow 里看不出来。
+ * PIGUI_TEXT_SCALE=1.25 强制指定；PIGUI_NO_TEXT_SCALE=1 完全不跟（回归测试用固定值）。 */
+static float text_scale_get(void) {
+  float v = 0;
+  char* e = env_get("PIGUI_TEXT_SCALE");
+  if (e != NULL) {
+    v = (float)atof(e);
+    TKMEM_FREE(e);
+  }
+  if (v > 0) return v;
+  if (env_get_bool("PIGUI_NO_TEXT_SCALE")) return 1.0f;
+  v = os_text_scale();
+  return v < 1.0f ? 1.0f : v;
+}
+
+/* 字号不写死像素：比例 = 当前屏 DPI × 用户倍数 × 系统文本倍数。跳屏（DPI 变）后重算。 */
 static void scale_compute(void) {
   s_dpi = (a.win != NULL ? os_window_dpi_scale() : os_dpi_scale());
   if (s_dpi < 0.5f) s_dpi = 1.0f;
-  s_scale = s_dpi * s_user_zoom;
+  s_text_scale = text_scale_get();
+  s_scale = s_dpi * s_user_zoom * s_text_scale;
   if (s_scale < 0.5f) s_scale = 0.5f;
   if (s_scale > 2.5f) s_scale = 2.5f; /* 再大布局就摆不下了 */
   s_font_dpi = scale_font_dpi();
@@ -5530,8 +5549,8 @@ static void scale_init(void) {
   if (s <= 0) s = 1.0f; /* 用户默认倍数：主题里的字号就是调好的，屏幕比例另算 */
   s_user_zoom = s;
   scale_compute();
-  log_debug("piGui: DPI=%.2f 用户倍数=%.2f 字号比例=%.2f 字号DPI=%.1f（磅→像素：%d磅=%d像素）\n", s_dpi,
-            s_user_zoom, s_scale, s_font_dpi, (int32_t)TK_DEFAULT_FONT_SIZE,
+  log_debug("piGui: DPI=%.2f 用户倍数=%.2f 系统文本倍数=%.2f 字号比例=%.2f 字号DPI=%.1f（磅→像素：%d磅=%d像素）\n",
+            s_dpi, s_user_zoom, s_text_scale, s_scale, s_font_dpi, (int32_t)TK_DEFAULT_FONT_SIZE,
             (int32_t)font_point_to_pixel(TK_DEFAULT_FONT_SIZE));
 }
 

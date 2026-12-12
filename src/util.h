@@ -102,6 +102,10 @@ void os_hide_console(void);
 /** 当前窗口所在显示器的 DPI 比例（96dpi = 1.0）。跨屏拖动后会变。 */
 float os_window_dpi_scale(void);
 
+/** 系统“文本大小”倍数（设置→辅助功能→让文本更大）：1.0 = 没调。
+ * 跟显示缩放（os_window_dpi_scale）是两回事，两者要相乘。 */
+float os_text_scale(void);
+
 /** 系统 DPI 缩放比例（>=1）。布局尺寸（SC()）按它乘。
  *  字号另走磅：磅→像素用 os_window_dpi()，见下。 */
 float os_dpi_scale(void);
