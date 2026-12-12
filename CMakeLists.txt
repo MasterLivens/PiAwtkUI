@@ -122,6 +122,7 @@ set(PIGUI_SRC
   src/fonts.c
   src/style_scale.c
   src/coloremoji.c
+  src/highlight.c
   third_party/md4c/src/md4c.c
   "${JSON_SRC}")
 

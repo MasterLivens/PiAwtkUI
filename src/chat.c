@@ -5,6 +5,7 @@
 #include "i18n.h"
 #include "style_scale.h"
 #include "fonts.h"
+#include "highlight.h"
 #include "util.h"
 
 float chat_scale(void);
@@ -229,10 +230,18 @@ static widget_t* ensure_row(item_t* it, widget_t* parent) {
 /* 行内样式（**粗体** / `代码` / 链接 / ~~删除~~）：一段文字用哪个样式画。
  * AWTK 的 label 一个控件只能一个样式，所以带样式的段落按样式切成若干段，
  * 每段一个 label，自己按实测像素宽排到同一行（换行也自己判）。 */
-enum { RUN_PLAIN = 0, RUN_BOLD, RUN_EM, RUN_CODE, RUN_LINK, RUN_STRIKE, RUN_N };
+enum { RUN_PLAIN = 0, RUN_BOLD, RUN_EM, RUN_CODE, RUN_LINK, RUN_STRIKE, RUN_MARKER, RUN_N };
 #define MD_MAX_RUNS 96
 #define MD_MAX_SPAN 8
 #define MD_MAX_PIECE 256 /* 宽屏下中文一行可达百余 piece：64 会丢字（满了也已有折行兑底） */
+#define MD_MAX_CELL_SPANS 512
+
+typedef struct _md_cell_span {
+  uint16_t cell;
+  uint16_t off;
+  uint16_t len;
+  uint8_t kind; /* hl_tok_kind_t */
+} md_cell_span_t;
 
 typedef struct _md_run {
   sb_t s;
@@ -263,12 +272,15 @@ typedef struct _md_state {
   int32_t ncell;
   int32_t col_align[MD_MAX_TABLE_COLS];
   sb_t cell[MD_MAX_TABLE_CELLS];
+  md_cell_span_t cell_sp[MD_MAX_CELL_SPANS];
+  int32_t n_cell_sp;
   md_run_t run[MD_MAX_RUNS];
   int32_t nrun;
   int32_t span[MD_MAX_SPAN];
   int32_t span_n;
   widget_t* meas[RUN_N]; /* 量宽度用的隐藏 label，一种样式一个 */
   const char* meas_style[RUN_N]; /* 当初建它时用的样式；base 换了要重套样式 */
+  char code_lang[32]; /* 当前代码块语言（md4c MD_BLOCK_CODE_DETAIL::lang） */
 } md_state_t;
 
 static int32_t s_piece_debug = -1;
@@ -303,26 +315,261 @@ static void md_emit(md_state_t* st, const char* style, int32_t indent_px) {
   sb_clear(&st->text);
 }
 
+/* ---------- 自绘语法高亮代码块（整块仅 1 个 view，不建几百个 label） ---------- */
+typedef struct _code_paint_ctx_t {
+  hl_doc_t* doc;
+  char font_name[32];
+  int32_t base_font_size;
+  int32_t line_h;
+  int32_t max_w;
+} code_paint_ctx_t;
+
+static ret_t on_code_destroy(void* ctx, event_t* e) {
+  code_paint_ctx_t* c = (code_paint_ctx_t*)ctx;
+  (void)e;
+  if (c != NULL) {
+    hl_doc_free(c->doc);
+    TKMEM_FREE(c);
+  }
+  return RET_OK;
+}
+
+static void code_draw_span(canvas_t* c, const char* s, uint32_t len, uint8_t kind, int32_t* px,
+                           int32_t* py, int32_t max_w, int32_t line_h) {
+  wchar_t wbuf[256];
+  uint32_t off = 0;
+  canvas_set_text_color(c, hl_color(kind));
+  while (off < len) {
+    uint32_t chunk = len - off;
+    uint32_t wlen = 0;
+    float_t tw = 0.0f;
+    char tmp[384];
+    if (chunk > sizeof(tmp) - 1) {
+      chunk = (uint32_t)(sizeof(tmp) - 1);
+      /* 别切在 UTF-8 续字节中间 */
+      while (chunk > 1 && (((unsigned char)s[off + chunk]) & 0xC0) == 0x80) chunk--;
+    }
+    memcpy(tmp, s + off, chunk);
+    tmp[chunk] = '\0';
+    tk_utf8_to_utf16(tmp, wbuf, (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0])));
+    wlen = (uint32_t)wcslen(wbuf);
+    if (wlen > 0) {
+      tw = canvas_measure_text(c, wbuf, wlen);
+      if (*px > 0 && max_w > 0 && (*px + (int32_t)tw) > max_w) {
+        *px = 0;
+        *py += line_h;
+      }
+      canvas_draw_text(c, wbuf, wlen, (xy_t)(*px), (xy_t)(*py));
+      *px += (int32_t)(tw + 0.5f);
+    }
+    off += chunk;
+  }
+}
+
+static ret_t on_code_paint(void* ctx, event_t* e) {
+  code_paint_ctx_t* pc = (code_paint_ctx_t*)ctx;
+  paint_event_t* pe = paint_event_cast(e);
+  canvas_t* c = pe != NULL ? pe->c : NULL;
+  uint32_t li = 0;
+  int32_t y = 0;
+  if (pc == NULL || pc->doc == NULL || c == NULL) return RET_OK;
+  canvas_set_font(c, pc->font_name, (font_size_t)pc->base_font_size);
+  for (li = 0; li < pc->doc->n_lines; li++) {
+    const hl_line_t* ln = pc->doc->lines + li;
+    int32_t x = 0;
+    uint32_t si = 0;
+    for (si = 0; si < ln->count; si++) {
+      const hl_span_t* sp = pc->doc->spans + (ln->first + si);
+      code_draw_span(c, pc->doc->text + sp->off, sp->len, sp->kind, &x, &y, pc->max_w, pc->line_h);
+    }
+    y += pc->line_h;
+  }
+  return RET_OK;
+}
+
+/* 读取 t_code 的字体/字号/行距，并估算软折行后的总高度（与 on_code_paint 口径一致） */
+static int32_t code_measure_doc(widget_t* parent, const char* style_name, const hl_doc_t* doc,
+                                int32_t max_w, char* out_font, size_t font_cap, int32_t* out_fs,
+                                int32_t* out_lh) {
+  widget_t* probe = add_label(parent, style_name, "Ag");
+  const char* fname = "default";
+  int32_t fsize = 15;
+  int32_t lgap = 4;
+  int32_t lh = 22;
+  font_manager_t* fm = font_manager();
+  font_t* font = NULL;
+  int32_t px = 15;
+  uint32_t total_vis_lines = 0;
+  uint32_t li = 0;
+
+  if (probe != NULL) {
+    style_t* st = NULL;
+    label_resize_to_content(probe, 0, 0xffff, 0, 0xffff);
+    st = probe->astyle;
+    if (st != NULL) {
+      const char* fn = style_get_str(st, STYLE_ID_FONT_NAME, NULL);
+      if (fn != NULL && fn[0] != '\0') fname = fn;
+      fsize = style_get_int(st, STYLE_ID_FONT_SIZE, 15);
+      lgap = style_get_int(st, "line_gap", 4);
+    }
+    widget_destroy(probe);
+  }
+  tk_strncpy_s(out_font, font_cap, fname, strlen(fname));
+  *out_fs = fsize;
+
+  if (fm != NULL) {
+    const char* fixed = system_info_fix_font_name(fname);
+    font = font_manager_get_font(fm, fixed, (font_size_t)fsize);
+    if (font != NULL) {
+      float_t base = (float_t)fsize;
+      if (font_manager_get_standard_font_size(fm)) {
+        font_vmetrics_t vm0 = font_get_vmetrics(font, (font_size_t)fsize);
+        if (vm0.units_per_em > 0 && vm0.font_ascender > vm0.font_descender) {
+          base = (float_t)fsize * (float_t)(vm0.font_ascender - vm0.font_descender) /
+                 (float_t)vm0.units_per_em;
+        }
+      }
+      px = tk_roundi(system_info()->font_scale * base);
+      if (px < 1) px = 1;
+      if (px > 0xFFFF) px = 0xFFFF;
+      {
+        font_vmetrics_t vm = font_get_vmetrics(font, (font_size_t)px);
+        int32_t fh = (int32_t)(vm.ascent - vm.descent);
+        if (fh > 0) lh = fh + lgap;
+      }
+    }
+  }
+  if (lh < 14) lh = 14;
+  *out_lh = lh;
+
+  /* 按每行实际文本宽度计算软折行后的可见行数 */
+  for (li = 0; li < doc->n_lines; li++) {
+    const hl_line_t* ln = doc->lines + li;
+    int32_t x = 0;
+    uint32_t rows = 1;
+    uint32_t si = 0;
+    for (si = 0; si < ln->count; si++) {
+      const hl_span_t* sp = doc->spans + (ln->first + si);
+      uint32_t off = 0;
+      while (off < sp->len) {
+        uint32_t chunk = sp->len - off;
+        char tmp[384];
+        wchar_t wbuf[256];
+        uint32_t wlen = 0;
+        int32_t tw = 0;
+        if (chunk > sizeof(tmp) - 1) {
+          chunk = (uint32_t)(sizeof(tmp) - 1);
+          while (chunk > 1 && (((unsigned char)doc->text[sp->off + off + chunk]) & 0xC0) == 0x80)
+            chunk--;
+        }
+        memcpy(tmp, doc->text + sp->off + off, chunk);
+        tmp[chunk] = '\0';
+        tk_utf8_to_utf16(tmp, wbuf, (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0])));
+        wlen = (uint32_t)wcslen(wbuf);
+        if (wlen > 0 && font != NULL) {
+          glyphs_t gs;
+          if (font_init_glyphs(font, &gs, wbuf, wlen, (font_size_t)px, NULL) == RET_OK) {
+            tw = (int32_t)(glyphs_measure(&gs, 0, glyphs_get_length(&gs)) + 0.5f);
+            glyphs_deinit(&gs);
+          }
+        }
+        if (x > 0 && max_w > 0 && x + tw > max_w) {
+          x = 0;
+          rows++;
+        }
+        x += tw;
+        off += chunk;
+      }
+    }
+    total_vis_lines += rows;
+  }
+  if (total_vis_lines == 0) total_vis_lines = 1;
+  return (int32_t)(total_vis_lines * (uint32_t)lh);
+}
+
+/* 通用自绘高亮视图工厂：整块/整行只建 1 个 view，EVT_PAINT 逐 token 上色，EVT_DESTROY 释放 doc。
+ * sensitive=FALSE 使点击穿透给父行（例如 IT_TOOL 点击展开/收起）。 */
+static widget_t* code_create_view(widget_t* parent, const char* style_name, hl_doc_t* doc,
+                                  int32_t x, int32_t y, int32_t max_w, int32_t* out_h) {
+  code_paint_ctx_t* pc = NULL;
+  widget_t* cv = NULL;
+  int32_t h = 0;
+  if (out_h != NULL) *out_h = 0;
+  if (parent == NULL || doc == NULL || max_w <= 0) {
+    hl_doc_free(doc);
+    return NULL;
+  }
+  pc = (code_paint_ctx_t*)TKMEM_ZALLOC(code_paint_ctx_t);
+  if (pc == NULL) {
+    hl_doc_free(doc);
+    return NULL;
+  }
+  pc->doc = doc;
+  pc->max_w = max_w;
+  h = code_measure_doc(parent, style_name, doc, max_w, pc->font_name, sizeof(pc->font_name),
+                       &pc->base_font_size, &pc->line_h);
+  cv = view_create(parent, x, y, max_w, h);
+  if (cv == NULL) {
+    hl_doc_free(doc);
+    TKMEM_FREE(pc);
+    return NULL;
+  }
+  widget_set_sensitive(cv, FALSE);
+  widget_on(cv, EVT_PAINT, on_code_paint, pc);
+  widget_on(cv, EVT_DESTROY, on_code_destroy, pc);
+  if (out_h != NULL) *out_h = h;
+  return cv;
+}
+
 static void md_emit_code(md_state_t* st) {
   widget_t* well;
-  widget_t* lb;
-  sb_t ind;
-  int32_t h;
+  widget_t* cv;
+  sb_t clean;
+  hl_doc_t* doc = NULL;
+  int32_t avail = st->content_w - 2 * PAD - 2 * INNER_PAD;
+  int32_t h = 0;
+  int32_t top_extra = 0;
   if (st->text.len == 0) return;
-  sb_init(&ind);
-  code_text_keep_indent(sb_str(&st->text), &ind);
+
+  sb_init(&clean);
+  fonts_sanitize(sb_str(&st->text), &clean);
+  doc = hl_parse(sb_str(&clean), st->code_lang);
+  sb_free(&clean);
+
   well = view_create(st->row, 0, 0, 10, 10);
-  if (well == NULL) {
-    sb_free(&ind);
-    return; /* 建不出容器：这段代码块不显示，别把 NULL 当控件往下递 */
+  if (well == NULL || doc == NULL) {
+    hl_doc_free(doc);
+    if (well != NULL) widget_destroy(well);
+    sb_clear(&st->text);
+    st->code_lang[0] = '\0';
+    return;
   }
   widget_use_style(well, "code_well");
-  lb = add_label(well, md_code_style(), sb_str(&ind));
-  h = label_layout(lb, INNER_PAD, INNER_PAD, st->content_w - 2 * PAD - 2 * INNER_PAD);
-  widget_move_resize(well, PAD, st->y, st->content_w - 2 * PAD, h + 2 * INNER_PAD);
-  st->y += h + 2 * INNER_PAD + 6;
-  sb_free(&ind);
+
+  /* 有语言标记时在右上角挂一个小标签（c / bash / json ...） */
+  if (doc->lang[0] != '\0') {
+    widget_t* lb_lang = add_label(well, "code_lang", doc->lang);
+    if (lb_lang != NULL) {
+      int32_t lw = tk_max(48, (int32_t)(80 * s_chat_scale));
+      int32_t lh_tag = tk_max(16, (int32_t)(18 * s_chat_scale));
+      widget_move_resize(lb_lang, st->content_w - 2 * PAD - INNER_PAD - lw,
+                         tk_max(4, (int32_t)(6 * s_chat_scale)), lw, lh_tag);
+      top_extra = tk_max(10, (int32_t)(12 * s_chat_scale));
+    }
+  }
+
+  cv = code_create_view(well, md_code_style(), doc, INNER_PAD, INNER_PAD + top_extra, avail, &h);
+  if (cv == NULL) {
+    widget_destroy(well);
+    sb_clear(&st->text);
+    st->code_lang[0] = '\0';
+    return;
+  }
+
+  widget_move_resize(well, PAD, st->y, st->content_w - 2 * PAD, h + top_extra + 2 * INNER_PAD);
+  st->y += h + top_extra + 2 * INNER_PAD + 6;
   sb_clear(&st->text);
+  st->code_lang[0] = '\0';
 }
 
 
@@ -349,6 +596,8 @@ static const char* md_run_style(const char* base, int32_t rs) {
       return dim ? "t_dim_link" : "t_md_link";
     case RUN_STRIKE:
       return dim ? "t_dim_strike" : "t_md_strike";
+    case RUN_MARKER:
+      return "t_md_marker";
     default:
       return base;
   }
@@ -718,8 +967,17 @@ static void md_flush(md_state_t* st) {
     default:
       break;
   }
-  if (md_inline_needed(st)) md_emit_inline(st, style, indent);
-  else md_emit(st, style, indent);
+  {
+    int32_t y_before = st->y;
+    if (md_inline_needed(st)) md_emit_inline(st, style, indent);
+    else md_emit(st, style, indent);
+    if (st->quote > 0 && st->y > y_before + 6) {
+      int32_t bx = PAD + (st->quote - 1) * (int32_t)(14 * chat_scale());
+      int32_t bw = tk_max(3, (int32_t)(3 * chat_scale()));
+      widget_t* bar = view_create(st->row, bx, y_before, bw, st->y - y_before - 6);
+      if (bar != NULL) widget_use_style(bar, "quote_bar");
+    }
+  }
   md_run_reset(st);
   st->kind = MD_KIND_PLAIN;
 }
@@ -755,13 +1013,19 @@ static int md_enter_block(MD_BLOCKTYPE type, void* detail, void* ud) {
       st->kind = MD_KIND_LI;
       st->level = lvl + st->quote;
       if (d != NULL && d->is_task) {
+        if (st->span_n < MD_MAX_SPAN) st->span[st->span_n++] = RUN_MARKER;
         md_add(st, d->task_mark == ' ' ? "☐ " : "☑ ");
+        if (st->span_n > 0) st->span_n--;
       } else if (lvl < MD_MAX_LIST_LEVEL && st->list_kind[lvl] == 1) {
         char num[32];
         tk_snprintf(num, sizeof(num), "%d. ", st->ol_no[lvl]++);
+        if (st->span_n < MD_MAX_SPAN) st->span[st->span_n++] = RUN_MARKER;
         md_add(st, num);
+        if (st->span_n > 0) st->span_n--;
       } else {
+        if (st->span_n < MD_MAX_SPAN) st->span[st->span_n++] = RUN_MARKER;
         md_add(st, "\xe2\x80\xa2 ");
+        if (st->span_n > 0) st->span_n--;
       }
       break;
     }
@@ -776,10 +1040,23 @@ static int md_enter_block(MD_BLOCKTYPE type, void* detail, void* ud) {
       md_flush(st);
       st->kind = MD_KIND_PARA;
       break;
-    case MD_BLOCK_CODE:
+    case MD_BLOCK_CODE: {
+      MD_BLOCK_CODE_DETAIL* d = (MD_BLOCK_CODE_DETAIL*)detail;
+      md_flush(st);
+      st->kind = MD_KIND_CODE;
+      st->code_lang[0] = '\0';
+      if (d != NULL && d->lang.text != NULL && d->lang.size > 0) {
+        size_t n = d->lang.size < sizeof(st->code_lang) - 1 ? d->lang.size
+                                                            : sizeof(st->code_lang) - 1;
+        memcpy(st->code_lang, d->lang.text, n);
+        st->code_lang[n] = '\0';
+      }
+      break;
+    }
     case MD_BLOCK_HTML:
       md_flush(st);
       st->kind = MD_KIND_CODE;
+      st->code_lang[0] = '\0';
       break;
     case MD_BLOCK_HR:
       md_flush(st);
@@ -793,6 +1070,7 @@ static int md_enter_block(MD_BLOCKTYPE type, void* detail, void* ud) {
       st->in_table = TRUE;
       st->tbl_fail = FALSE;
       st->ncell = 0;
+      st->n_cell_sp = 0;
       st->cols = d != NULL ? (int32_t)d->col_count : 0;
       st->head_rows = d != NULL ? (int32_t)d->head_row_count : 1;
       if (st->cols <= 0 || st->cols > MD_MAX_TABLE_COLS) st->tbl_fail = TRUE;
@@ -861,6 +1139,98 @@ static void md_add_rule(widget_t* parent, const char* style, int32_t x, int32_t 
                         int32_t h) {
   widget_t* line = view_create(parent, x, y, w, h);
   if (line != NULL) widget_use_style(line, style);
+}
+
+/* 若表格单元格里有行内样式（`代码` / **粗体** / [链接] / ~~删除~~），组装 1 行 hl_doc_t 自绘 */
+static hl_doc_t* md_build_cell_hl(const md_state_t* st, int32_t cell_idx, const char* text,
+                                  bool_t is_head) {
+  bool_t has_rich = FALSE;
+  int32_t i = 0;
+  uint32_t len = 0;
+  uint32_t pos = 0;
+  hl_doc_t* doc = NULL;
+  uint8_t def_kind = is_head ? HL_BRIGHT : HL_PLAIN;
+
+  for (i = 0; i < st->n_cell_sp; i++) {
+    if ((int32_t)st->cell_sp[i].cell == cell_idx) {
+      has_rich = TRUE;
+      break;
+    }
+  }
+  if (!has_rich || text == NULL || *text == '\0') return NULL;
+  len = (uint32_t)strlen(text);
+  doc = (hl_doc_t*)TKMEM_ZALLOC(hl_doc_t);
+  if (doc == NULL) return NULL;
+  doc->text = xstrdup(text);
+  doc->lines = (hl_line_t*)TKMEM_ZALLOC(hl_line_t);
+  if (doc->text == NULL || doc->lines == NULL) {
+    hl_doc_free(doc);
+    return NULL;
+  }
+  doc->n_lines = 1;
+  doc->cap_lines = 1;
+  doc->cap_spans = 32;
+  doc->spans = (hl_span_t*)TKMEM_ALLOC(sizeof(hl_span_t) * doc->cap_spans);
+  if (doc->spans == NULL) {
+    hl_doc_free(doc);
+    return NULL;
+  }
+
+  for (i = 0; i < st->n_cell_sp; i++) {
+    if ((int32_t)st->cell_sp[i].cell != cell_idx) continue;
+    {
+      uint32_t so = st->cell_sp[i].off;
+      uint32_t sl = st->cell_sp[i].len;
+      if (so >= len) continue;
+      if (so + sl > len) sl = len - so;
+      if (so > pos) {
+        if (doc->n_spans >= doc->cap_spans) {
+          uint32_t nc = doc->cap_spans * 2u;
+          hl_span_t* ns = (hl_span_t*)TKMEM_REALLOC(doc->spans, sizeof(hl_span_t) * nc);
+          if (ns == NULL) break;
+          doc->spans = ns;
+          doc->cap_spans = nc;
+        }
+        doc->spans[doc->n_spans].off = pos;
+        doc->spans[doc->n_spans].len = so - pos;
+        doc->spans[doc->n_spans].kind = def_kind;
+        doc->n_spans++;
+      }
+      if (sl > 0 && so >= pos) {
+        if (doc->n_spans >= doc->cap_spans) {
+          uint32_t nc = doc->cap_spans * 2u;
+          hl_span_t* ns = (hl_span_t*)TKMEM_REALLOC(doc->spans, sizeof(hl_span_t) * nc);
+          if (ns == NULL) break;
+          doc->spans = ns;
+          doc->cap_spans = nc;
+        }
+        doc->spans[doc->n_spans].off = so;
+        doc->spans[doc->n_spans].len = sl;
+        doc->spans[doc->n_spans].kind = st->cell_sp[i].kind;
+        doc->n_spans++;
+        pos = so + sl;
+      }
+    }
+  }
+  if (pos < len) {
+    if (doc->n_spans >= doc->cap_spans) {
+      uint32_t nc = doc->cap_spans * 2u;
+      hl_span_t* ns = (hl_span_t*)TKMEM_REALLOC(doc->spans, sizeof(hl_span_t) * nc);
+      if (ns != NULL) {
+        doc->spans = ns;
+        doc->cap_spans = nc;
+      }
+    }
+    if (doc->n_spans < doc->cap_spans) {
+      doc->spans[doc->n_spans].off = pos;
+      doc->spans[doc->n_spans].len = len - pos;
+      doc->spans[doc->n_spans].kind = def_kind;
+      doc->n_spans++;
+    }
+  }
+  doc->lines[0].first = 0;
+  doc->lines[0].count = doc->n_spans;
+  return doc;
 }
 
 /* 表格按列像素坐标排版：每格独立 label + 1px view 网格线。
@@ -961,23 +1331,52 @@ static void md_render_table(md_state_t* st) {
   for (r = 0; r < rows; r++) {
     int32_t row_top = y;
     int32_t row_h = 0;
-    widget_t* row_lbs[MD_MAX_TABLE_COLS];
+    bool_t is_head = (r < st->head_rows) ? TRUE : FALSE;
+    const char* cell_style = is_head ? "t_table_head" : style;
+    widget_t* head_bg = NULL;
+    widget_t* row_ws[MD_MAX_TABLE_COLS];
+    int32_t row_wh[MD_MAX_TABLE_COLS];
+    bool_t row_is_cv[MD_MAX_TABLE_COLS];
+    if (is_head) {
+      head_bg = view_create(well, INNER_PAD + rule_w, row_top, tbl_w - 2 * rule_w, 10);
+      if (head_bg != NULL) widget_use_style(head_bg, "tbl_head_bg");
+    }
     for (c = 0; c < cols; c++) {
-      const char* cell = sb_str(&st->cell[r * st->cols + c]);
-      widget_t* lb = add_label(well, style, cell);
+      int32_t ci = r * st->cols + c;
+      const char* cell = sb_str(&st->cell[ci]);
+      hl_doc_t* cdoc = md_build_cell_hl(st, ci, cell, is_head);
       int32_t h = 0;
-      row_lbs[c] = lb;
-      if (lb != NULL) {
-        h = label_layout(lb, col_x[c] + pad_x, row_top + pad_y, col_w[c]);
-        if (h > row_h) row_h = h;
+      row_ws[c] = NULL;
+      row_wh[c] = 0;
+      row_is_cv[c] = FALSE;
+      if (cdoc != NULL) {
+        row_ws[c] = code_create_view(well, cell_style, cdoc, col_x[c] + pad_x, row_top + pad_y,
+                                     col_w[c], &h);
+        row_is_cv[c] = TRUE;
+      } else {
+        widget_t* lb = add_label(well, cell_style, cell);
+        row_ws[c] = lb;
+        if (lb != NULL) h = label_layout(lb, col_x[c] + pad_x, row_top + pad_y, col_w[c]);
       }
+      row_wh[c] = h;
+      if (h > row_h) row_h = h;
     }
     if (row_h <= 0) row_h = tk_max(16, (int32_t)(18 * s_chat_scale));
-    /* 把每个单元格拉满整行净高并垂直居中（t_table 是 text_align_v="middle"）：
-     * 单行与多行同行时都严格垂直居中，不会偏上。 */
+    if (head_bg != NULL) {
+      widget_move_resize(head_bg, INNER_PAD + rule_w, row_top, tbl_w - 2 * rule_w,
+                         row_h + 2 * pad_y);
+    }
+    /* 把每个单元格垂直居中：label 拉满 row_h（text_align_v="middle"），自绘 cv 按差值下移居中 */
     for (c = 0; c < cols; c++) {
-      if (row_lbs[c] != NULL) {
-        widget_move_resize(row_lbs[c], col_x[c] + pad_x, row_top + pad_y, col_w[c], row_h);
+      if (row_ws[c] != NULL) {
+        if (row_is_cv[c]) {
+          int32_t dy = (row_h - row_wh[c]) / 2;
+          if (dy < 0) dy = 0;
+          widget_move_resize(row_ws[c], col_x[c] + pad_x, row_top + pad_y + dy, col_w[c],
+                             row_wh[c]);
+        } else {
+          widget_move_resize(row_ws[c], col_x[c] + pad_x, row_top + pad_y, col_w[c], row_h);
+        }
       }
     }
     y = row_top + row_h + 2 * pad_y;
@@ -1092,7 +1491,24 @@ static int md_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* ud
   }
   if (text == NULL || size == 0) return 0;
   if (st->in_cell && st->ncell < MD_MAX_TABLE_CELLS) {
+    uint32_t off = (uint32_t)st->cell[st->ncell].len;
     sb_append_n(&st->cell[st->ncell], text, (size_t)size);
+    if (st->span_n > 0 && st->n_cell_sp < MD_MAX_CELL_SPANS && off < 65000u && size < 65000u) {
+      int32_t sp_style = st->span[st->span_n - 1];
+      uint8_t hk = HL_PLAIN;
+      if (sp_style == RUN_CODE) hk = HL_ACCENT;
+      else if (sp_style == RUN_BOLD) hk = HL_BRIGHT;
+      else if (sp_style == RUN_LINK) hk = HL_FUNC;
+      else if (sp_style == RUN_EM) hk = HL_TYPE;
+      else if (sp_style == RUN_STRIKE) hk = HL_COMMENT;
+      if (hk != HL_PLAIN) {
+        st->cell_sp[st->n_cell_sp].cell = (uint16_t)st->ncell;
+        st->cell_sp[st->n_cell_sp].off = (uint16_t)off;
+        st->cell_sp[st->n_cell_sp].len = (uint16_t)size;
+        st->cell_sp[st->n_cell_sp].kind = hk;
+        st->n_cell_sp++;
+      }
+    }
   } else {
     sb_append_n(&st->text, text, (size_t)size);
     md_run_add(st, text, (uint32_t)size);
@@ -1215,49 +1631,89 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
       y += h + 2 * INNER_PAD + 6;
     }
   } else if (it->type == IT_TOOL) {
-    sb_t line;
-    widget_t* lb;
-    sb_init(&line);
-    sb_appendf(&line, "%s %s", status_mark(it), it->tool == NULL ? TR("Tool") : it->tool);
-    if (it->meta.len > 0) sb_appendf(&line, " · %s", sb_str(&(it->meta)));
+    char dur[64] = {0};
+    const char* tog = row_expandable(it) ? (it->expanded ? "[-]" : "[+]") : NULL;
+    uint8_t st_kind = (it->status == ST_ERROR) ? HL_DEL
+                                               : (it->status == ST_RUNNING ? HL_NUM : HL_STR);
+    hl_doc_t* tdoc = NULL;
+    widget_t* cv = NULL;
+    int32_t th = 0;
+
     if (it->status == ST_DONE && it->end_ms > it->start_ms) {
-      char dur[64];
       format_duration(it->end_ms - it->start_ms, dur, sizeof(dur));
-      sb_appendf(&line, " · %s", dur);
     }
-    if (row_expandable(it)) sb_appendf(&line, "  [%s]", it->expanded ? "-" : "+");
-    lb = add_label(row, "t_tool", sb_str(&line));
-    it->lb_meta = lb;
-    y += label_layout(lb, PAD, y, inner_w);
-    sb_free(&line);
+    tdoc = hl_parse_tool_line(status_mark(it), st_kind,
+                              it->tool == NULL ? TR("Tool") : it->tool,
+                              it->meta.len > 0 ? sb_str(&(it->meta)) : NULL,
+                              dur[0] != '\0' ? dur : NULL, tog);
+    if (tdoc != NULL) {
+      cv = code_create_view(row, "t_tool", tdoc, PAD, y, inner_w, &th);
+      it->lb_meta = cv;
+      y += th;
+    } else {
+      widget_t* lb = add_label(row, "t_tool", it->tool == NULL ? TR("Tool") : it->tool);
+      it->lb_meta = lb;
+      y += label_layout(lb, PAD, y, inner_w);
+    }
 
     if (it->expanded) {
-      sb_t detail;
-      widget_t* well;
-      widget_t* lb2;
-      int32_t h;
-      sb_init(&detail);
-      if (it->args.len > 0) {
-        sb_append(&detail, TR("Input:"));
-        sb_append(&detail, "\n");
-        append_capped(&detail, sb_str(&(it->args)), 2000);
-      }
-      if (it->result.len > 0) {
-        if (detail.len > 0) sb_append(&detail, "\n\n");
-        sb_append(&detail, TR("Result:"));
-        sb_append(&detail, "\n");
-        append_capped(&detail, sb_str(&(it->result)), MAX_DETAIL_CHARS);
-      }
-      if (detail.len == 0) sb_append(&detail, TR("(no record)"));
-      well = view_create(row, 0, 0, 10, 10);
+      widget_t* well = view_create(row, 0, 0, 10, 10);
       if (well != NULL) {
+        int32_t avail_w = content_w - 2 * PAD - 2 * INNER_PAD;
+        int32_t wy = INNER_PAD;
         widget_use_style(well, "code_well");
-        lb2 = add_label(well, "t_code", sb_str(&detail));
-        h = label_layout(lb2, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);
-        widget_move_resize(well, PAD, y + 6, content_w - 2 * PAD, h + 2 * INNER_PAD);
-        y += h + 2 * INNER_PAD + 6;
+        if (it->args.len > 0) {
+          sb_t cap;
+          const char* raw;
+          const char* lang = "";
+          hl_doc_t* adoc = NULL;
+          int32_t ah = 0;
+          widget_t* hdr = add_label(well, "t_dim", TR("Input:"));
+          wy += label_layout(hdr, INNER_PAD, wy, avail_w) + 4;
+          sb_init(&cap);
+          append_capped(&cap, sb_str(&(it->args)), 2000);
+          raw = sb_str(&cap);
+          if (raw[0] == '{' || raw[0] == '[') lang = "json";
+          else if (it->tool != NULL && (tk_str_eq(it->tool, "bash") || tk_str_eq(it->tool, "shell")))
+            lang = "bash";
+          adoc = hl_parse(raw, lang);
+          if (adoc != NULL) {
+            code_create_view(well, md_code_style(), adoc, INNER_PAD, wy, avail_w, &ah);
+            wy += ah + 8;
+          }
+          sb_free(&cap);
+        }
+        if (it->result.len > 0) {
+          sb_t cap;
+          const char* raw;
+          const char* lang = "";
+          hl_doc_t* rdoc = NULL;
+          int32_t rh = 0;
+          widget_t* hdr = add_label(well, "t_dim", TR("Result:"));
+          wy += label_layout(hdr, INNER_PAD, wy, avail_w) + 4;
+          sb_init(&cap);
+          append_capped(&cap, sb_str(&(it->result)), MAX_DETAIL_CHARS);
+          raw = sb_str(&cap);
+          if (strstr(raw, "\n@@ ") != NULL || strncmp(raw, "--- ", 4) == 0 ||
+              strncmp(raw, "diff ", 5) == 0) {
+            lang = "diff";
+          } else if (raw[0] == '{' || raw[0] == '[') {
+            lang = "json";
+          }
+          rdoc = hl_parse(raw, lang);
+          if (rdoc != NULL) {
+            code_create_view(well, md_code_style(), rdoc, INNER_PAD, wy, avail_w, &rh);
+            wy += rh;
+          }
+          sb_free(&cap);
+        }
+        if (it->args.len == 0 && it->result.len == 0) {
+          widget_t* lb2 = add_label(well, "t_dim", TR("(no record)"));
+          wy += label_layout(lb2, INNER_PAD, wy, avail_w);
+        }
+        widget_move_resize(well, PAD, y + 6, content_w - 2 * PAD, wy + INNER_PAD);
+        y += wy + INNER_PAD + 6;
       }
-      sb_free(&detail);
     }
   } else { /* IT_SYSTEM */
     widget_t* lb = add_label(row, "t_meta", sb_str(&it->text));

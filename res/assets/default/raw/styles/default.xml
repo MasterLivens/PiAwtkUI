@@ -82,6 +82,13 @@
   <style name="tbl_rule_head">
     <normal bg_color="#6E6E6E"/>
   </style>
+  <style name="tbl_head_bg">
+    <normal bg_color="#1E2128"/>
+  </style>
+  <!-- 引用块左侧竖条 -->
+  <style name="quote_bar">
+    <normal bg_color="#61AFEF"/>
+  </style>
 </view>
 
 <label>
@@ -128,9 +135,19 @@
             text_align_v="top" line_gap="4"/>
   </style>
 
+  <!-- 代码块右上角语言标签（c / bash / json ...） -->
+  <style name="code_lang">
+    <normal text_color="#7A8490" font_name="default" font_size="12" text_align_h="right"
+            text_align_v="top"/>
+  </style>
+
   <!-- Markdown 表格单元格：垂直居中 + 紧凑行距，避免单行/多行内容偏上 -->
   <style name="t_table">
     <normal text_color="#DCDCDC" font_name="default" font_size="15" text_align_h="left"
+            text_align_v="middle" line_gap="2"/>
+  </style>
+  <style name="t_table_head">
+    <normal text_color="#F5F5F5" font_name="default_bold" font_size="15" text_align_h="left"
             text_align_v="middle" line_gap="2"/>
   </style>
 
@@ -147,7 +164,7 @@
   </style>
 
   <style name="t_md_code">
-    <normal text_color="#E4C79B" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#DF7DBB" font_name="default" font_size="16" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
@@ -158,6 +175,11 @@
 
   <style name="t_md_strike">
     <normal text_color="#8B8B8B" font_name="default" font_size="17" text_align_h="left"
+            text_align_v="top" line_gap="7"/>
+  </style>
+  <!-- 列表序号（1. / 2. / •）品红强调色 -->
+  <style name="t_md_marker">
+    <normal text_color="#DF7DBB" font_name="default_bold" font_size="17" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
@@ -172,7 +194,7 @@
   </style>
 
   <style name="t_dim_code">
-    <normal text_color="#D5BB93" font_name="default" font_size="14" text_align_h="left"
+    <normal text_color="#C875A8" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
