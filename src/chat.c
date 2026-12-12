@@ -468,11 +468,49 @@ static int32_t md_measure(md_state_t* st, const char* base, int32_t rs, const ch
   }
 }
 
+/* 取该 label 实际渲染时的字体基线高度（ascent，像素）：
+ * 正文（雅黑，ascent≈1.06 EM）与行内代码（Consolas，ascent≈0.74 EM）即使字号接近，
+ * 顶对齐时基线也相差 5~6px，导致行内代码看着一直偏上。按真实 ascent 对齐基线。 */
+static int32_t md_label_ascent(widget_t* lb) {
+  style_t* st = lb != NULL ? lb->astyle : NULL;
+  font_manager_t* fm = font_manager();
+  const char* fname = NULL;
+  int32_t fsize = 0;
+  font_t* font = NULL;
+  float_t base_size = 0.0f;
+  int32_t px = 0;
+  font_vmetrics_t vm;
+  if (st == NULL || fm == NULL) return 0;
+  fname = style_get_str(st, STYLE_ID_FONT_NAME, NULL);
+  fname = system_info_fix_font_name(fname);
+  fsize = style_get_int(st, STYLE_ID_FONT_SIZE, TK_DEFAULT_FONT_SIZE);
+  if (fsize <= 0) return 0;
+  font = font_manager_get_font(fm, fname, (font_size_t)fsize);
+  if (font == NULL) return 0;
+  base_size = (float_t)fsize;
+  if (font_manager_get_standard_font_size(fm)) {
+    vm = font_get_vmetrics(font, (font_size_t)fsize);
+    if (vm.units_per_em > 0 && vm.font_ascender > vm.font_descender) {
+      base_size =
+          (float_t)fsize * (float_t)(vm.font_ascender - vm.font_descender) / (float_t)vm.units_per_em;
+    }
+  }
+  px = tk_roundi(system_info()->font_scale * base_size);
+  if (px < 1) px = 1;
+  if (px > 0xFFFF) px = 0xFFFF;
+  vm = font_get_vmetrics(font, (font_size_t)px);
+  return vm.ascent > 0 ? (int32_t)vm.ascent : 0;
+}
+
 static void md_line_flush(md_state_t* st, const char* base, int32_t x, int32_t maxw,
                           const md_piece_t* pc, int32_t np) {
   int32_t px = x;
   int32_t lh = 0;
+  int32_t max_asc = 0;
   int32_t i = 0;
+  widget_t* lbs[MD_MAX_PIECE];
+  int32_t asc[MD_MAX_PIECE];
+  int32_t nlb = 0;
   while (i < np) {
     const md_run_t* r = st->run + pc[i].run;
     int32_t j = i;
@@ -505,12 +543,34 @@ static void md_line_flush(md_state_t* st, const char* base, int32_t x, int32_t m
         if (avail < w + ml + mr + 4) avail = w + ml + mr + 4;
         h = label_layout(lb, px - ml, st->y, avail);
         if (h > lh) lh = h;
+        if (nlb < MD_MAX_PIECE) {
+          int32_t a = md_label_ascent(lb);
+          lbs[nlb] = lb;
+          asc[nlb] = a;
+          if (a > max_asc) max_asc = a;
+          nlb++;
+        }
         if (st->out_body != NULL && *st->out_body == NULL) *st->out_body = lb;
       }
       TKMEM_FREE(txt);
     }
     px += w;
     i = j + 1;
+  }
+  /* 按真实字体基线（ascent）对齐本行所有分段，彻底解决等宽行内代码比正文偏上的问题。 */
+  for (i = 0; i < nlb; i++) {
+    if (lbs[i] != NULL) {
+      int32_t dy = 0;
+      if (max_asc > 0 && asc[i] > 0) {
+        dy = max_asc - asc[i];
+      } else if (lbs[i]->h < lh) {
+        dy = (lh - lbs[i]->h) / 2;
+      }
+      if (dy > 0) {
+        widget_move(lbs[i], lbs[i]->x, st->y + dy);
+        if (dy + lbs[i]->h > lh) lh = dy + lbs[i]->h;
+      }
+    }
   }
   if (lh > 0) st->y += lh;
 }
@@ -797,116 +857,144 @@ static int32_t md_px(widget_t* row, const char* style, const char* s) {
 }
 
 /* 单元格太宽就按格数截断（只在超长单元格上触发，估算够用）。 */
-static char* md_cut_cell(const char* s, int32_t maxw, int32_t space_px) {
-  const char* p = s;
-  int32_t cells = 0;
-  int32_t limit = space_px > 0 ? (int32_t)(maxw / space_px) : 0;
-  char* out;
-  while (*p != '\0' && cells < limit) {
-    /* 只算当前这个字占几格：以前把剩下的整串宽度算到第一个字头上，截断早一半 */
-    int32_t used = 1;
-    int32_t cw = utf8_char_cells(p, &used);
-    if (used <= 0) break;
-    p += used;
-    cells += cw > 1 ? 2 : 1;
-  }
-  out = (char*)TKMEM_ALLOC((uint32_t)(p - s) + 1);
-  if (out == NULL) return NULL;
-  memcpy(out, s, (size_t)(p - s));
-  out[p - s] = '\0';
-  return out;
+static void md_add_rule(widget_t* parent, const char* style, int32_t x, int32_t y, int32_t w,
+                        int32_t h) {
+  widget_t* line = view_create(parent, x, y, w, h);
+  if (line != NULL) widget_use_style(line, style);
 }
 
-/* 表格横线：表头下面用 ┼ 十字（和 pi 的终端渲染一样，整张表是网格） */
-static void md_hr(sb_t* buf, const int32_t* col_w, int32_t cols, int32_t dash_px, bool_t cross) {
-  int32_t c = 0;
-  for (c = 0; c < cols; c++) {
-    int32_t k = (col_w[c] + dash_px / 2) / dash_px;
-    for (; k > 0; k--) sb_append(buf, "\xe2\x94\x80");
-    if (c + 1 < cols) {
-      (void)cross; /* 表头那行也用 ┼：区分靠颜色/位置，不靠特殊十字（有的字体没有 ╂） */
-      sb_append(buf, "\xe2\x94\x80\xe2\x94\xbc\xe2\x94\x80");
-    }
-  }
-  sb_append_char(buf, '\n');
-}
-
+/* 表格按列像素坐标排版：每格独立 label + 1px view 网格线。
+ * 以前拼成一个纯文本字符串靠补 ASCII 空格对齐，但中文与 Consolas 空格不是整数倍关系、
+ * 横线 ─ 与空格宽度也不一致，竖线 │ 和 ┼ 必然错位半格。改成真按列排布后像素级对齐，
+ * 长单元格也能在各自列内自然换行，不截断文案。 */
 static void md_render_table(md_state_t* st) {
-  int32_t i = 0;
-  int32_t rows = st->cols > 0 ? st->ncell / st->cols : 0;
+  int32_t c = 0;
+  int32_t r = 0;
+  int32_t cols = st->cols;
+  int32_t rows = cols > 0 ? st->ncell / cols : 0;
+  int32_t nat_w[MD_MAX_TABLE_COLS];
   int32_t col_w[MD_MAX_TABLE_COLS];
+  int32_t col_x[MD_MAX_TABLE_COLS];
   int32_t avail = st->content_w - 2 * PAD - 2 * INNER_PAD;
-  int32_t space_px;
-  int32_t sep_px;
-  int32_t dash_px;
-  const char* style = md_code_style();
-  bool_t fitted = TRUE;
-  sb_t buf;
-  widget_t* well;
-  widget_t* lb;
-  int32_t h;
-  int32_t total = 0;
-  sb_init(&buf);
-  if (rows <= 0 || st->tbl_fail) {
-    sb_free(&buf);
-    return;
-  }
-  space_px = md_px(st->row, style, "0000");
-  if (space_px > 0) space_px /= 4;
-  sep_px = md_px(st->row, style, " \xe2\x94\x82 ");
-  dash_px = md_px(st->row, style, "\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80");
-  if (dash_px > 0) dash_px /= 4;
-  if (space_px <= 0) space_px = 1;
-  if (dash_px <= 0) dash_px = space_px;
-  for (i = 0; i < st->cols; i++) {
-    int32_t r = 0;
+  int32_t pad_x = tk_max(8, (int32_t)(10 * s_chat_scale));
+  int32_t pad_y = tk_max(5, (int32_t)(6 * s_chat_scale));
+  /* 网格线 2px（高缩放可到 3px），且左右外边框封口 */
+  int32_t rule_w = tk_max(2, (int32_t)(1.6f * s_chat_scale + 0.5f));
+  int32_t text_avail = 0;
+  int32_t nat_sum = 0;
+  int32_t tbl_w = 0;
+  int32_t top_y = INNER_PAD;
+  int32_t y = INNER_PAD;
+  const char* style = tk_str_eq(md_code_style(), "t_code") ? "t_table" : md_code_style();
+  widget_t* well = NULL;
+
+  if (rows <= 0 || cols <= 0 || st->tbl_fail || avail <= 0) return;
+  if (cols > MD_MAX_TABLE_COLS) cols = MD_MAX_TABLE_COLS;
+
+  /* 1. 实测每列自然宽度（按该列最宽单元格） */
+  for (c = 0; c < cols; c++) {
     int32_t w = 0;
     for (r = 0; r < rows; r++) {
-      int32_t cw = md_px(st->row, style, sb_str(&st->cell[r * st->cols + i]));
+      int32_t cw = md_px(st->row, style, sb_str(&st->cell[r * st->cols + c]));
       if (cw > w) w = cw;
     }
-    col_w[i] = tk_min(w, (int32_t)(avail * 0.45));
-    total += col_w[i];
+    nat_w[c] = tk_max(tk_max(20, (int32_t)(24 * s_chat_scale)), w + 6);
+    nat_sum += nat_w[c];
   }
-  total += (st->cols - 1) * sep_px;
-  if (total > avail) fitted = FALSE; /* 塞不下：不补齐，让它自然换行 */
-  if (fitted) md_hr(&buf, col_w, st->cols, dash_px, FALSE); /* 顶部边框 */
-  for (i = 0; i < rows; i++) {
-    int32_t c = 0;
-    for (c = 0; c < st->cols; c++) {
-      const char* cell = sb_str(&st->cell[i * st->cols + c]);
-      char* cut = NULL;
-      int32_t cw = md_px(st->row, style, cell);
-      int32_t pad = 0;
-      if (cw > col_w[c]) {
-        cut = md_cut_cell(cell, col_w[c], space_px);
-        if (cut != NULL) {
-          cell = cut;
-          cw = md_px(st->row, style, cell);
+
+  /* 2. 分配每列实际宽度：留出左右封口边框（2 * rule_w）和列间分隔线（(cols-1) * rule_w） */
+  text_avail = avail - cols * (2 * pad_x) - (cols + 1) * rule_w;
+  if (text_avail < cols * 20) text_avail = cols * 20;
+
+  if (nat_sum <= text_avail) {
+    for (c = 0; c < cols; c++) col_w[c] = nat_w[c];
+    col_w[cols - 1] += (text_avail - nat_sum);
+  } else {
+    int32_t rem_w = text_avail;
+    int32_t wide_sum = 0;
+    int32_t fair = text_avail / cols;
+    bool_t fixed[MD_MAX_TABLE_COLS];
+    for (c = 0; c < cols; c++) {
+      if (nat_w[c] <= fair) {
+        col_w[c] = nat_w[c];
+        rem_w -= col_w[c];
+        fixed[c] = TRUE;
+      } else {
+        fixed[c] = FALSE;
+        wide_sum += nat_w[c];
+      }
+    }
+    if (wide_sum > 0) {
+      int32_t used = 0;
+      int32_t last_wide = -1;
+      for (c = 0; c < cols; c++) {
+        if (!fixed[c]) {
+          int32_t w = (int32_t)(((int64_t)rem_w * nat_w[c]) / wide_sum);
+          if (w < 24) w = 24;
+          col_w[c] = w;
+          used += w;
+          last_wide = c;
         }
       }
-      sb_append(&buf, cell);
-      if (fitted && c + 1 < st->cols) {
-        pad = (col_w[c] - cw + space_px / 2) / space_px;
-        for (; pad > 0; pad--) sb_append_char(&buf, ' ');
-      }
-      if (c + 1 < st->cols) sb_append(&buf, " \xe2\x94\x82 ");
-      TKMEM_FREE(cut);
+      if (last_wide >= 0 && rem_w > used) col_w[last_wide] += (rem_w - used);
     }
-    sb_append_char(&buf, '\n');
-    if (fitted) md_hr(&buf, col_w, st->cols, dash_px, i + 1 == st->head_rows);
   }
+
+  /* 3. 算每列起始 x 与总宽（含左右外边框） */
+  {
+    int32_t x = INNER_PAD + rule_w;
+    for (c = 0; c < cols; c++) {
+      col_x[c] = x;
+      x += pad_x + col_w[c] + pad_x + rule_w;
+    }
+    tbl_w = x - INNER_PAD;
+  }
+
   well = view_create(st->row, 0, 0, 10, 10);
-  if (well == NULL) {
-    sb_free(&buf);
-    return; /* 表格容器建不出来：整段不显示，别把 NULL 往下递 */
-  }
+  if (well == NULL) return; /* 表格容器建不出来：整段不显示，别把 NULL 往下递 */
   widget_use_style(well, "code_well");
-  lb = add_label(well, style, sb_str(&buf));
-  h = label_layout(lb, INNER_PAD, INNER_PAD, avail);
-  widget_move_resize(well, PAD, st->y, st->content_w - 2 * PAD, h + 2 * INNER_PAD);
-  st->y += h + 2 * INNER_PAD + 6;
-  sb_free(&buf);
+
+  /* 顶部横线 */
+  md_add_rule(well, "tbl_rule", INNER_PAD, y, tbl_w, rule_w);
+  y += rule_w;
+
+  for (r = 0; r < rows; r++) {
+    int32_t row_top = y;
+    int32_t row_h = 0;
+    widget_t* row_lbs[MD_MAX_TABLE_COLS];
+    for (c = 0; c < cols; c++) {
+      const char* cell = sb_str(&st->cell[r * st->cols + c]);
+      widget_t* lb = add_label(well, style, cell);
+      int32_t h = 0;
+      row_lbs[c] = lb;
+      if (lb != NULL) {
+        h = label_layout(lb, col_x[c] + pad_x, row_top + pad_y, col_w[c]);
+        if (h > row_h) row_h = h;
+      }
+    }
+    if (row_h <= 0) row_h = tk_max(16, (int32_t)(18 * s_chat_scale));
+    /* 把每个单元格拉满整行净高并垂直居中（t_table 是 text_align_v="middle"）：
+     * 单行与多行同行时都严格垂直居中，不会偏上。 */
+    for (c = 0; c < cols; c++) {
+      if (row_lbs[c] != NULL) {
+        widget_move_resize(row_lbs[c], col_x[c] + pad_x, row_top + pad_y, col_w[c], row_h);
+      }
+    }
+    y = row_top + row_h + 2 * pad_y;
+    md_add_rule(well, (r + 1 == st->head_rows) ? "tbl_rule_head" : "tbl_rule", INNER_PAD, y, tbl_w,
+                rule_w);
+    y += rule_w;
+  }
+
+  /* 竖线：左封口 + 列间分隔线 + 右封口，全部从顶线贯通到底线 */
+  md_add_rule(well, "tbl_rule", INNER_PAD, top_y, rule_w, y - top_y);
+  for (c = 1; c < cols; c++) {
+    md_add_rule(well, "tbl_rule", col_x[c] - rule_w, top_y, rule_w, y - top_y);
+  }
+  md_add_rule(well, "tbl_rule", INNER_PAD + tbl_w - rule_w, top_y, rule_w, y - top_y);
+
+  widget_move_resize(well, PAD, st->y, st->content_w - 2 * PAD, y + INNER_PAD);
+  st->y += y + INNER_PAD + 6;
 }
 
 static int md_leave_block(MD_BLOCKTYPE type, void* detail, void* ud) {

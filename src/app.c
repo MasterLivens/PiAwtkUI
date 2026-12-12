@@ -576,7 +576,7 @@ static const struct {
     {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
     {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
 };
-#define RAIL_ICON_FONT 15 /* 图标比文字大一号才看得清（100% 基准像素，字身 EM） */
+#define RAIL_ICON_FONT 18 /* 图标比文字大一号才看得清（100% 基准像素，字身 EM） */
 
 static void rail_apply_icons(widget_t* win) {
   int32_t i = 0;
@@ -3458,8 +3458,8 @@ static int32_t s_menu_y = -1;
    Linear 表里那 13/14px 是网页 CSS 像素，本界面的正文是 17-18，照搬过来菜单就比界面小一圈，
    看着像脚注。这两个值只用来**算菜单宽度**；画出来靠 styles/default.xml 里的
    menuitem* / mhead / mkbd，改字号两边要一起改。 */
-#define MENU_FS 13      /* 菜单项字号（100% 基准像素）：跟 styles/default.xml 的 menuitem 一致 */
-#define MENU_FS_HINT 10 /* 快捷键提示字号（同上 mkbd） */
+#define MENU_FS 16      /* 菜单项字号（100% 基准像素）：跟 styles/default.xml 的 menuitem 一致 */
+#define MENU_FS_HINT 12 /* 快捷键提示字号（同上 mkbd） */
 #define MENU_ITEM_H ((int32_t)(34 * app_scale())) /* 行高（17px 字 + 上下 8） */
 #define MENU_SEP_H ((int32_t)(1 * app_scale()))
 #define MENU_SEP_GAP ((int32_t)(4 * app_scale())) /* 分区线上下各留这么多 */
