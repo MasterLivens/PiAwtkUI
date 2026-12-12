@@ -6,7 +6,23 @@
 #include "style_scale.h"
 #include "fonts.h"
 #include "highlight.h"
+#include "clip.h"
 #include "util.h"
+/* label 的折行就是拿这个算的（header-only），选区要算到字一级就得用同一套，
+   自己另写一套折行必然跟画出来的对不上。 */
+#include "base/line_parser.h"
+
+/* 聊天区拖选复制（实现在“============ 文字选择 ============”那一节）：
+   label 一建出来就得挂上选区绘制/销毁钩子，所以先往前声明。 */
+static ret_t on_leaf_before_paint(void* ctx, event_t* e);
+static ret_t on_leaf_destroy(void* ctx, event_t* e);
+static void leaf_tag(widget_t* w);
+static bool_t sel_debug_on(void);
+static void sel_invalidate(void);
+static widget_t* leaf_by_key(int64_t key);
+typedef struct _code_paint_ctx_t code_paint_ctx_t; /* 真定义在下面，这里先挂上 */
+static void code_paint_selection(widget_t* cvw, canvas_t* c, code_paint_ctx_t* pc);
+static int32_t leaf_font_px(widget_t* w, char* out_name, size_t cap, font_t** out_font);
 
 float chat_scale(void);
 
@@ -82,6 +98,10 @@ static ret_t on_row_click(void* ctx, event_t* e) {
 static widget_t* add_label(widget_t* parent, const char* style, const char* text) {
   widget_t* lb = label_create(parent, 0, 0, 10, 10);
   if (lb == NULL) return NULL;
+  /* 选区用：标成“可选文本叶子”，并挂上“文字背面画选区底”和“销毁时清选区”。 */
+  leaf_tag(lb);
+  widget_on(lb, EVT_BEFORE_PAINT, on_leaf_before_paint, NULL);
+  widget_on(lb, EVT_DESTROY, on_leaf_destroy, NULL);
   /* 字体回退现在由 src/fonts.c 的“回退链”逐字做（default / mono 都是链），
    * 这里不再按内容切样式；只把“任何字体都画不出来”的码点剔掉，免得出现空白/方框。 */
   widget_use_style(lb, style);
@@ -316,19 +336,34 @@ static void md_emit(md_state_t* st, const char* style, int32_t indent_px) {
 }
 
 /* ---------- 自绘语法高亮代码块（整块仅 1 个 view，不建几百个 label） ---------- */
-typedef struct _code_paint_ctx_t {
+/* 软折行后“画出来的一行”。一条软折行在 doc->text 里总是一段连续字节
+   （真换行符自己就在里面），所以记下字节区间就能回到原文。 */
+typedef struct _code_vis_t {
+  uint32_t off;    /* 在 doc->text 里的起始字节 */
+  uint32_t len;    /* 字节长度（不含行尾换行符） */
+  int32_t y;       /* 相对 code_view 顶部的 y */
+  uint32_t doc_line; /* 属于 doc 里的第几个硬行（拼选中文本时要不要补 \n） */
+} code_vis_t;
+
+struct _code_paint_ctx_t {
   hl_doc_t* doc;
   char font_name[32];
   int32_t base_font_size;
   int32_t line_h;
   int32_t max_w;
-} code_paint_ctx_t;
+  /* 选区/命中测试用：code_measure_doc 折行时顺手记下的视觉行表（和行高同源） */
+  code_vis_t* vis;
+  int32_t n_vis;
+  int32_t vis_cap;
+  int32_t font_px; /* 折算后的真像素字号（量字宽要用这个） */
+};
 
 static ret_t on_code_destroy(void* ctx, event_t* e) {
   code_paint_ctx_t* c = (code_paint_ctx_t*)ctx;
-  (void)e;
+  if (e != NULL) chat_clear_selection_for(WIDGET(e->target));
   if (c != NULL) {
     hl_doc_free(c->doc);
+    TKMEM_FREE(c->vis);
     TKMEM_FREE(c);
   }
   return RET_OK;
@@ -409,6 +444,8 @@ static ret_t on_code_paint(void* ctx, event_t* e) {
   uint32_t li = 0;
   int32_t y = 0;
   if (pc == NULL || pc->doc == NULL || c == NULL) return RET_OK;
+  /* 选区底先画，字盖在上面（自绘控件，层次自己定） */
+  code_paint_selection(WIDGET(e->target), c, pc);
   canvas_set_font(c, pc->font_name, (font_size_t)pc->base_font_size);
   for (li = 0; li < pc->doc->n_lines; li++) {
     const hl_line_t* ln = pc->doc->lines + li;
@@ -434,10 +471,64 @@ static int32_t code_measure_wstr(font_t* font, int32_t px, const wchar_t* wbuf, 
   return tw;
 }
 
+/* wbuf 下标 → chunk 里的字节偏移（一个码点不管 UTF-16 占几个 wchar 都指向它起始字节）。
+   末尾填 nbytes 当哨兵，所以 w2b[wlen] 能直接拿来算“这一段到 chunk 尾”的字节数。 */
+static void build_w2b(const char* tmp, uint32_t nbytes, uint16_t* w2b, uint32_t cap) {
+  uint32_t i = 0;
+  uint32_t w = 0;
+  while (i < nbytes && w + 2 < cap) {
+    unsigned char b = (unsigned char)tmp[i];
+    uint32_t n = (b >= 0xF0) ? 4 : ((b >= 0xE0) ? 3 : ((b >= 0xC0) ? 2 : 1));
+    if (i + n > nbytes) n = 1; /* 截断的多字节序列：按一字节走，别跑出去了 */
+    w2b[w++] = (uint16_t)i;
+    if (n >= 4) w2b[w++] = (uint16_t)i; /* 代理对占两个 wchar */
+    i += n;
+  }
+  while (w < cap) w2b[w++] = (uint16_t)nbytes; /* 填平：编码对不上时也不会读到未初始化 */
+}
+
+static void code_vis_add(code_paint_ctx_t* pc, uint32_t off, uint32_t len, int32_t y,
+                         uint32_t doc_line) {
+  code_vis_t* v;
+  int32_t cap;
+  if (pc == NULL || len == 0) return;
+  if (pc->n_vis >= pc->vis_cap) {
+    cap = pc->vis_cap == 0 ? 64 : pc->vis_cap * 2;
+    v = (code_vis_t*)TKMEM_REALLOCT(code_vis_t, pc->vis, (size_t)cap);
+    if (v == NULL) return;
+    pc->vis = v;
+    pc->vis_cap = cap;
+  }
+  pc->vis[pc->n_vis].off = off;
+  pc->vis[pc->n_vis].len = len;
+  pc->vis[pc->n_vis].y = y;
+  pc->vis[pc->n_vis].doc_line = doc_line;
+  pc->n_vis++;
+}
+
+/* 正在积累的那一条视觉行：字节往后接 */
+static void code_vis_note(code_paint_ctx_t* pc, uint32_t off, uint32_t len, int32_t y, uint32_t* s,
+                          uint32_t* e, bool_t* open) {
+  if (pc == NULL || len == 0) return;
+  if (!*open) {
+    *open = TRUE;
+    *s = off;
+  }
+  *e = off + len;
+  (void)y;
+}
+
+static void code_vis_flush(code_paint_ctx_t* pc, uint32_t* s, uint32_t* e, bool_t* open, int32_t y,
+                           uint32_t doc_line) {
+  if (pc == NULL || !*open) return;
+  code_vis_add(pc, *s, *e - *s, y, doc_line);
+  *open = FALSE;
+}
+
 /* 读取 t_code 的字体/字号/行距，并估算软折行后的总高度（与 on_code_paint 口径一致） */
 static int32_t code_measure_doc(widget_t* parent, const char* style_name, const hl_doc_t* doc,
                                 int32_t max_w, char* out_font, size_t font_cap, int32_t* out_fs,
-                                int32_t* out_lh) {
+                                int32_t* out_lh, code_paint_ctx_t* pc) {
   widget_t* probe = add_label(parent, style_name, "Ag");
   const char* fname = "default";
   int32_t fsize = 15;
@@ -488,13 +579,18 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
   }
   if (lh < 14) lh = 14;
   *out_lh = lh;
+  if (pc != NULL) pc->font_px = px;
 
-  /* 按每行实际文本宽度计算软折行后的可见行数 */
+  /* 按每行实际文本宽度计算软折行后的可见行数；顺手把每个视觉行记进 pc->vis
+     （选区、命中测试要用，必须和这里算高度用的是同一次折行）。 */
   for (li = 0; li < doc->n_lines; li++) {
     const hl_line_t* ln = doc->lines + li;
     int32_t x = 0;
     uint32_t rows = 1;
     uint32_t si = 0;
+    uint32_t vl_s = 0;
+    uint32_t vl_e = 0;
+    bool_t vl_open = FALSE;
     for (si = 0; si < ln->count; si++) {
       const hl_span_t* sp = doc->spans + (ln->first + si);
       uint32_t off = 0;
@@ -502,6 +598,7 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
         uint32_t chunk = sp->len - off;
         char tmp[255];
         wchar_t wbuf[256];
+        uint16_t w2b[258];
         uint32_t wlen = 0;
         uint32_t pos = 0;
         if (chunk > sizeof(tmp) - 1) {
@@ -513,11 +610,14 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
         tmp[chunk] = '\0';
         tk_utf8_to_utf16(tmp, wbuf, (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0])));
         wlen = (uint32_t)wcslen(wbuf);
+        build_w2b(tmp, chunk, w2b, (uint32_t)(sizeof(w2b) / sizeof(w2b[0])));
         while (pos < wlen) {
           uint32_t rem = wlen - pos;
           int32_t tw = code_measure_wstr(font, px, wbuf + pos, rem);
           if (max_w <= 0 || x + tw <= max_w) {
             x += tw;
+            code_vis_note(pc, sp->off + off + w2b[pos], (uint32_t)w2b[wlen] - w2b[pos],
+                          (int32_t)(rows - 1) * lh, &vl_s, &vl_e, &vl_open);
             break;
           }
           {
@@ -537,6 +637,7 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
             }
             if (take == 0) {
               if (x > 0) {
+                code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(rows - 1) * lh, li);
                 x = 0;
                 rows++;
                 continue;
@@ -544,8 +645,14 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
               take = 1;
               if (rem >= 2 && wbuf[pos] >= 0xD800 && wbuf[pos] <= 0xDBFF) take = 2;
             }
-            pos += take;
+            {
+              uint32_t p0 = pos;
+              pos += take;
+              code_vis_note(pc, sp->off + off + w2b[p0], (uint32_t)w2b[pos] - w2b[p0],
+                            (int32_t)(rows - 1) * lh, &vl_s, &vl_e, &vl_open);
+            }
             if (pos < wlen) {
+              code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(rows - 1) * lh, li);
               x = 0;
               rows++;
             } else {
@@ -556,6 +663,7 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
         off += chunk;
       }
     }
+    code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(rows - 1) * lh, li);
     total_vis_lines += rows;
   }
   if (total_vis_lines == 0) total_vis_lines = 1;
@@ -582,7 +690,7 @@ static widget_t* code_create_view(widget_t* parent, const char* style_name, hl_d
   pc->doc = doc;
   pc->max_w = max_w;
   h = code_measure_doc(parent, style_name, doc, max_w, pc->font_name, sizeof(pc->font_name),
-                       &pc->base_font_size, &pc->line_h);
+                       &pc->base_font_size, &pc->line_h, pc);
   cv = view_create(parent, x, y, max_w, h);
   if (cv == NULL) {
     hl_doc_free(doc);
@@ -590,10 +698,96 @@ static widget_t* code_create_view(widget_t* parent, const char* style_name, hl_d
     return NULL;
   }
   widget_set_sensitive(cv, FALSE);
+  widget_set_name(cv, "code_view"); /* 测试脚本按名字在控件树里找它 */
+  /* 选区用：这个 view 是个叶子，命中测试/取文本要靠 pc（doc + 视觉行表）。 */
+  widget_set_prop_pointer(cv, "pi_pc", pc);
+  leaf_tag(cv);
   widget_on(cv, EVT_PAINT, on_code_paint, pc);
   widget_on(cv, EVT_DESTROY, on_code_destroy, pc);
   if (out_h != NULL) *out_h = h;
   return cv;
+}
+
+/* ---------- 代码块右上角的「复制」按钮 ---------- */
+
+/* 按钮挂在 well 右上角，doc 跟 code_view 共用同一个（只读）：两个控件同生共死，
+   点得着就还活着，所以不存在“doc 已销毁才点”这种时序。 */
+typedef struct _copy_btn_t {
+  hl_doc_t* doc;
+  char label[64]; /* 原本文案（TR("Copy")），1.2 秒后还原 */
+  int32_t right;  /* 右边在 well 里的 x（换文案时要贴着右边站） */
+  int32_t y;
+  int32_t h;
+} copy_btn_t;
+
+/* 换文案（Copy ↔ Copied）：各语言长短不一，所以量一下宽度再摆位置 */
+static void copy_btn_set_label(widget_t* btn, copy_btn_t* cb, const char* txt) {
+  char tmp[192];
+  wchar_t wb[64];
+  char fname[64];
+  font_t* fnt = NULL;
+  int32_t fpx;
+  int32_t bw;
+  int32_t n;
+  if (btn == NULL || cb == NULL || txt == NULL) return;
+  widget_set_text_utf8(btn, txt);
+  n = (int32_t)strlen(txt);
+  if (n > (int)sizeof(tmp) - 1) n = (int)sizeof(tmp) - 1;
+  /* 别切在 UTF-8 续字节中间 */
+  while (n > 0 && (((unsigned char)txt[n]) & 0xC0) == 0x80) n--;
+  memcpy(tmp, txt, (size_t)n);
+  tmp[n] = '\0';
+  tk_utf8_to_utf16(tmp, wb, (uint32_t)(sizeof(wb) / sizeof(wb[0]) - 1));
+  fpx = leaf_font_px(btn, fname, sizeof(fname), &fnt);
+  bw = (int32_t)(44 * s_chat_scale);
+  if (fpx > 0 && fnt != NULL) bw = tk_max(bw, code_measure_wstr(fnt, fpx, wb, (uint32_t)wcslen(wb)) +
+                                               (int32_t)(18 * s_chat_scale));
+  cb->h = tk_max(cb->h, (int32_t)(20 * s_chat_scale));
+  widget_resize(btn, (wh_t)bw, (wh_t)cb->h);
+  widget_move(btn, (xy_t)(cb->right - bw), (xy_t)cb->y);
+}
+
+static ret_t on_copy_btn_tick(const timer_info_t* info) {
+  widget_t* btn = info != NULL ? WIDGET(info->ctx) : NULL;
+  copy_btn_t* cb = NULL;
+  if (btn == NULL) return RET_REMOVE;
+  cb = (copy_btn_t*)widget_get_prop_pointer(btn, "pi_copybtn");
+  if (cb != NULL) {
+    copy_btn_set_label(btn, cb, cb->label);
+    TKMEM_FREE(cb);
+    widget_set_prop_pointer(btn, "pi_copybtn", NULL);
+  }
+  return RET_REMOVE; /* 只跑一次（控件销毁时 AWTK 会自己拔掉定时器） */
+}
+
+static ret_t on_copy_btn_destroy(void* ctx, event_t* e) {
+  widget_t* btn = NULL;
+  copy_btn_t* cb = NULL;
+  (void)ctx;
+  if (e == NULL) return RET_OK;
+  btn = WIDGET(e->target);
+  cb = (copy_btn_t*)widget_get_prop_pointer(btn, "pi_copybtn");
+  if (cb != NULL) {
+    TKMEM_FREE(cb);
+    widget_set_prop_pointer(btn, "pi_copybtn", NULL);
+  }
+  return RET_OK;
+}
+
+static ret_t on_copy_btn_click(void* ctx, event_t* e) {
+  copy_btn_t* cb = (copy_btn_t*)ctx;
+  widget_t* btn = NULL;
+  (void)e;
+  if (cb == NULL || cb->doc == NULL || cb->doc->text == NULL) return RET_OK;
+  btn = e != NULL ? WIDGET(e->target) : NULL;
+  if (clip_set_text_utf8(cb->doc->text)) {
+    log_debug("piGui: 代码块一键复制 %d 字节\n", (int)strlen(cb->doc->text));
+    if (btn != NULL) {
+      copy_btn_set_label(btn, cb, TR("Copied"));
+      widget_add_timer(btn, on_copy_btn_tick, 1200);
+    }
+  }
+  return RET_STOP;
 }
 
 static void md_emit_code(md_state_t* st) {
@@ -604,6 +798,7 @@ static void md_emit_code(md_state_t* st) {
   int32_t avail = st->content_w - 2 * PAD - 2 * INNER_PAD;
   int32_t h = 0;
   int32_t top_extra = 0;
+  int32_t lang_w = 0; /* 右上角那个语言标签占多宽（「复制」按钮要往左避让） */
   if (st->text.len == 0) return;
 
   sb_init(&clean);
@@ -620,6 +815,7 @@ static void md_emit_code(md_state_t* st) {
     return;
   }
   widget_use_style(well, "code_well");
+  widget_set_name(well, "code_well"); /* 测试脚本按名字在控件树里找它 */
 
   /* 有语言标记时在右上角挂一个小标签（c / bash / json ...） */
   if (doc->lang[0] != '\0') {
@@ -630,6 +826,40 @@ static void md_emit_code(md_state_t* st) {
       widget_move_resize(lb_lang, st->content_w - 2 * PAD - INNER_PAD - lw,
                          tk_max(4, (int32_t)(6 * s_chat_scale)), lw, lh_tag);
       top_extra = tk_max(10, (int32_t)(12 * s_chat_scale));
+      lang_w = lw;
+    }
+  }
+
+  /* 右上角「复制」：整块代码原文进剪贴板，不用拖选就能拿干净代码 */
+  {
+    int32_t bw0 = tk_max(56, (int32_t)(76 * s_chat_scale));
+    int32_t bh0 = tk_max(20, (int32_t)(22 * s_chat_scale));
+    int32_t bx = st->content_w - 2 * PAD - INNER_PAD - bw0 - lang_w -
+                 (lang_w > 0 ? (int32_t)(6 * s_chat_scale) : 0);
+    int32_t by = tk_max(3, (int32_t)(5 * s_chat_scale));
+    widget_t* btn = button_create(well, bx, by, bw0, bh0);
+    if (btn != NULL) {
+      copy_btn_t* cb = (copy_btn_t*)TKMEM_ZALLOC(copy_btn_t);
+      const char* txt = TR("Copy");
+      if (txt == NULL) txt = "Copy";
+      widget_set_name(btn, "code_copy");
+      widget_use_style(btn, "code_copy");
+      style_scale_visit(btn);
+      if (cb != NULL) {
+        cb->doc = doc;
+        cb->right = st->content_w - 2 * PAD - INNER_PAD - lang_w -
+                    (lang_w > 0 ? (int32_t)(6 * s_chat_scale) : 0);
+        cb->y = by;
+        cb->h = bh0;
+        tk_strncpy_s(cb->label, sizeof(cb->label), txt, strlen(txt));
+        widget_set_prop_pointer(btn, "pi_copybtn", cb);
+        widget_on(btn, EVT_CLICK, on_copy_btn_click, cb);
+        widget_on(btn, EVT_DESTROY, on_copy_btn_destroy, NULL);
+        copy_btn_set_label(btn, cb, txt);
+      } else {
+        widget_set_text_utf8(btn, txt);
+      }
+      top_extra = tk_max(top_extra, tk_max(10, (int32_t)(12 * s_chat_scale)));
     }
   }
 
@@ -647,6 +877,1050 @@ static void md_emit_code(md_state_t* st) {
   st->code_lang[0] = '\0';
 }
 
+
+/* ============================ 文字选择（拖选 + Ctrl+C） ============================
+ *
+ * 聊天区里的正文（label）和自绘代码块/工具行（code_view）都能鼠标拖选，
+ * Ctrl+C 或右键「复制选区」写进系统剪贴板。要点：
+ * - 全聊天区只有一份活动选区（两处高亮会让人分不清在选哪儿）；
+ * - 选区两端 = 叶子控件 + 该控件文本里的一个序号：
+ *     code_view 用 doc->text 里的字节偏移，label 用 text.str 里的 UTF-16 下标。
+ *     （两套单位各自最顺手，取文本时各自转，免得每帧来回换算）
+ * - 谁在前谁在后比 pi_seq（行号×100000 + 行内序号），不用每帧走树；
+ * - 高亮在叶子自己的 EVT_BEFORE_PAINT 里画，画在文字底下，不用换算滚动偏移。
+ *
+ * 坑（都验证过）：
+ * - 事件必须挂窗口的 POINTER_*_BEFORE_CHILDREN：工具行的 on_row_click 会 RET_STOP，
+ *   挂普通 POINTER_DOWN 一个事件也收不到（实测 0 条日志）。
+ * - 字号不能拿样式里的数：AWTK 在 canvas_set_font 里把样式字号按字体度量折算再乘
+ *   font_scale，命中测试和高亮必须用同一个口径，否则字宽对不上。
+ * - 选区不存控件指针，只存「叶子键」= 条目 uid × 100000 + 行内第几个叶子。
+ *   pi 流式刷新时行一直在重建（控件是新的、键还是那个键），存指针的话选区会
+ *   跟着销毁钩子被清掉（表现为“刚选了几个字就没了”），慢一步还是野指针。
+ */
+
+#define SEL_UNIT_MAX 0x7FFFFFFF
+#define SEQ_ROW_STRIDE 100000
+#define LEAF_MAX_LINES 96
+
+typedef struct _chat_sel_t {
+  bool_t has;             /* 有非空选区 */
+  bool_t dragging;        /* 左键按下去了 */
+  bool_t moved;           /* 过了拖动阈值：这一下是选字，不是点行 */
+  int32_t down_x, down_y; /* 窗口坐标（判阈值用） */
+  int64_t key_a;          /* 按下那头落在哪个叶子（键，不是控件） */
+  int32_t a_off;
+  int64_t key_f;          /* 现在拖到哪儿 */
+  int32_t f_off;
+} chat_sel_t;
+
+/* 连击计数（2=选词，3=选整行）单独存：清选区太常见（点空白、Esc、行销毁），
+   一起清掉就数不出第二下了（实测双击选词不生效就是这个）。 */
+typedef struct _chat_click_t {
+  int32_t n;
+  uint32_t t;
+  int32_t x, y;
+  int64_t key; /* 同一个叶子（按键比，重建后也算同一个） */
+} chat_click_t;
+
+static chat_click_t s_click;
+
+static chat_sel_t s_sel;
+static widget_t* s_sv = NULL; /* sv_chat */
+static int32_t s_seq_row = 0; /* 当前渲染的行号（= transcript 下标） */
+static int32_t s_seq_n = 0;   /* 行内叶子计数 */
+static int64_t s_seq_key = 0; /* 当前行的键起点 = 条目 uid × SEQ_ROW_STRIDE */
+
+static void leaf_tag(widget_t* w) {
+  int64_t key = s_seq_key;
+  if (s_seq_n < SEQ_ROW_STRIDE) key += s_seq_n++;
+  else key += SEQ_ROW_STRIDE - 1;
+  widget_set_prop_bool(w, "pi_leaf", TRUE);
+  widget_set_prop_int(w, "pi_seq", key);
+}
+
+static bool_t is_leaf(widget_t* w) {
+  return w != NULL && widget_get_prop_bool(w, "pi_leaf", FALSE);
+}
+
+static int64_t leaf_seq(widget_t* w) {
+  return widget_get_prop_int(w, "pi_seq", -1);
+}
+
+static code_paint_ctx_t* leaf_pc(widget_t* w) {
+  return (code_paint_ctx_t*)widget_get_prop_pointer(w, "pi_pc");
+}
+
+static bool_t leaf_is_code(widget_t* w) {
+  return leaf_pc(w) != NULL;
+}
+
+void chat_clear_selection(void) {
+  memset(&s_sel, 0, sizeof(s_sel));
+  s_sel.key_a = -1;
+  s_sel.key_f = -1;
+}
+
+/* 叶子销毁时叫这里：只清连击计数，不清选区。
+   选区存的是键，行重建完对新叶子照样能接上（流式刷新时每几帧就换一批控件）。 */
+void chat_clear_selection_for(widget_t* w) {
+  if (w == NULL) return;
+  if (s_click.key == leaf_seq(w)) {
+    s_click.n = 0;
+    s_click.t = 0;
+    s_click.key = -1;
+  }
+  if (s_sel.has) sel_invalidate();
+}
+
+bool_t chat_has_selection(chat_view_t* cv) {
+  (void)cv;
+  return s_sel.has;
+}
+
+/* ---------------- UTF-8 码点小工具（code_view 那套用字节，得自己走码点） ---------------- */
+
+/* s[i] 起的这个码点：写进 wbuf（最多 2 个 UTF-16 单元），返回字节数；*out_wlen 是单元数 */
+static uint32_t cp_to_w(const char* s, uint32_t n, uint32_t i, wchar_t* wbuf, uint32_t* out_wlen) {
+  char tmp[6];
+  wchar_t one[3];
+  unsigned char c = (unsigned char)s[i];
+  uint32_t k = 1;
+  if (out_wlen != NULL) *out_wlen = 1;
+  wbuf[0] = 0;
+  wbuf[1] = 0;
+  if ((c & 0xE0) == 0xC0) k = 2;
+  else if ((c & 0xF0) == 0xE0) k = 3;
+  else if ((c & 0xF8) == 0xF0) k = 4;
+  if (i + k > n) k = n - i; /* 截断：别越界 */
+  if (k == 0 || k > 4) return 0;
+  memcpy(tmp, s + i, k);
+  tmp[k] = '\0';
+  one[0] = 0;
+  one[1] = 0;
+  one[2] = 0;
+  tk_utf8_to_utf16(tmp, one, 3);
+  wbuf[0] = one[0];
+  wbuf[1] = one[1];
+  if (out_wlen != NULL) *out_wlen = (one[1] != 0) ? 2 : 1;
+  return k;
+}
+
+/* 码点 -> 是不是“词”的一部分。中日韩整段当一个词（拖一个汉字一词太碎）。 */
+static bool_t cp_is_word(uint32_t cp) {
+  if (cp == '_' || cp == '$') return TRUE;
+  if (cp >= '0' && cp <= '9') return TRUE;
+  if (cp >= 'a' && cp <= 'z') return TRUE;
+  if (cp >= 'A' && cp <= 'Z') return TRUE;
+  if (cp >= 0x80) return TRUE;
+  return FALSE;
+}
+
+/* ---------------- 叶子几何：label ---------------- */
+
+/* label 实际用的像素字号：AWTK 的 canvas_set_font 把样式字号按字体度量折算再乘 font_scale。
+   选区要量到字一级，必须用同一个口径。 */
+static int32_t leaf_font_px(widget_t* w, char* out_name, size_t cap, font_t** out_font) {
+  style_t* st = w->astyle;
+  const char* fname = NULL;
+  int32_t fsize = 15;
+  int32_t px;
+  float_t base;
+  font_manager_t* fm = font_manager();
+  font_t* font = NULL;
+  const char* fixed;
+  font_vmetrics_t vm0;
+
+  if (out_font != NULL) *out_font = NULL;
+  if (out_name != NULL && cap > 0) out_name[0] = '\0';
+  if (st == NULL || fm == NULL) return 0;
+  fname = style_get_str(st, STYLE_ID_FONT_NAME, NULL);
+  fsize = style_get_int(st, STYLE_ID_FONT_SIZE, 15);
+  if (out_name != NULL && cap > 0) {
+    if (fname != NULL && fname[0] != '\0') tk_strncpy_s(out_name, cap, fname, strlen(fname));
+    else tk_strncpy_s(out_name, cap, "default", 7);
+  }
+  fixed = system_info_fix_font_name(out_name);
+  font = font_manager_get_font(fm, fixed, (font_size_t)fsize);
+  if (font == NULL) return 0;
+  base = (float_t)fsize;
+  if (font_manager_get_standard_font_size(fm)) {
+    vm0 = font_get_vmetrics(font, (font_size_t)fsize);
+    if (vm0.units_per_em > 0 && vm0.font_ascender > vm0.font_descender) {
+      base = (float_t)fsize * (float_t)(vm0.font_ascender - vm0.font_descender) /
+             (float_t)vm0.units_per_em;
+    }
+  }
+  px = tk_roundi(system_info()->font_scale * base);
+  if (px < 1) px = 1;
+  if (px > 0xFFFF) px = 0xFFFF;
+  if (out_font != NULL) {
+    font_t* scaled = font_manager_get_font(fm, fixed, (font_size_t)px);
+    *out_font = scaled != NULL ? scaled : font;
+  }
+  return px;
+}
+
+/* 和 AWTK 的 widget_get_content_area_ex(w, 0) 一致（那个函数没导出，公式就这几行） */
+static rect_t leaf_content_area(widget_t* w) {
+  style_t* st = w->astyle;
+  if (st != NULL) {
+    int32_t margin = style_get_int(st, STYLE_ID_MARGIN, 0);
+    int32_t mt = style_get_int(st, STYLE_ID_MARGIN_TOP, margin);
+    int32_t ml = style_get_int(st, STYLE_ID_MARGIN_LEFT, margin);
+    int32_t mr = style_get_int(st, STYLE_ID_MARGIN_RIGHT, margin);
+    int32_t mb = style_get_int(st, STYLE_ID_MARGIN_BOTTOM, margin);
+    return rect_init(ml, mt, w->w - ml - mr, w->h - mt - mb);
+  }
+  return rect_init(0, 0, w->w, w->h);
+}
+
+/* 一个视觉行（软折行后画出来的一行）：UTF-16 下标区间 + y + 行高 */
+typedef struct _leaf_line_t {
+  uint32_t from, to; /* label->text.str 里的 [from,to) */
+  int32_t y, h;
+} leaf_line_t;
+
+/* 用 label 自己那套折行（line_parser）算出视觉行，位置和 label_on_paint_self 完全同源：
+   line_height = 字号 + spacer，align_v 决定起点，超内容的行不画。
+   g 优先用 label 缓存的 glyphs；口径不对就临时建一份（*out_own=TRUE，调用方 deinit）。 */
+static int32_t leaf_lines(widget_t* lb, glyphs_t** out_g, glyphs_t* tmp_g, bool_t* out_own,
+                          leaf_line_t* lines, int32_t max_lines) {
+  label_t* lab = LABEL(lb);
+  glyphs_t* g = NULL;
+  line_parser_t p;
+  rect_t r;
+  int32_t px;
+  int32_t spacer;
+  int32_t line_h;
+  int32_t h_text;
+  int32_t y, top, bottom;
+  int32_t n = 0;
+  align_v_t av;
+  font_t* font = NULL;
+  char fname[64];
+
+  *out_own = FALSE;
+  *out_g = NULL;
+  if (lb->text.size == 0) return 0;
+  px = leaf_font_px(lb, fname, sizeof(fname), &font);
+  if (px <= 0 || font == NULL) return 0;
+
+  g = lab->glyphs;
+  if (g == NULL || !glyphs_get_valid(g) || (int32_t)g->font_size != px || g->font != font) {
+    if (font_init_glyphs(font, tmp_g, lb->text.str, lb->text.size, (font_size_t)px, NULL) != RET_OK) {
+      return 0;
+    }
+    g = tmp_g;
+    *out_own = TRUE;
+  }
+  *out_g = g;
+
+  r = leaf_content_area(lb);
+  if (r.w <= 0) r.w = lb->w > 0 ? lb->w : 1;
+  if (line_parser_init(&p, g, (uint32_t)px, (uint32_t)r.w, lab->line_wrap, lab->word_wrap) != RET_OK) {
+    if (*out_own) glyphs_deinit(g);
+    return 0;
+  }
+
+  spacer = style_get_int(lb->astyle, STYLE_ID_SPACER, 2);
+  line_h = px + spacer;
+  h_text = (int32_t)p.total_lines * line_h - spacer;
+  top = r.y;
+  bottom = r.y + r.h;
+  y = r.y;
+  av = (align_v_t)style_get_int(lb->astyle, STYLE_ID_TEXT_ALIGN_V, ALIGN_V_MIDDLE);
+  if (p.total_lines > 1) {
+    /* 多行：AWTK 在 label_paint_text_mlines 里自己排版，默认垂直居中 */
+    if (av == ALIGN_V_MIDDLE) y = (lb->h - h_text) / 2;
+    else if (av == ALIGN_V_BOTTOM) y = r.y + r.h - h_text;
+    if (y < top) y = top;
+  } else {
+    /* 单行：走 text_paint，align_v 也认，默认居中 */
+    if (av == ALIGN_V_BOTTOM) y = r.y + r.h - px;
+    else if (av != ALIGN_V_TOP) y = r.y + (r.h - px) / 2;
+    if (y < top) y = top;
+  }
+
+  while (line_parser_next(&p) == RET_OK && n < max_lines) {
+    if ((y + px) > bottom) break;
+    lines[n].from = p.line_index;
+    lines[n].to = p.line_index + p.line_size;
+    if (lines[n].to > lb->text.size) lines[n].to = lb->text.size;
+    lines[n].y = y;
+    lines[n].h = (p.total_lines > 1) ? line_h : px;
+    n++;
+    y += line_h;
+  }
+  line_parser_deinit(&p);
+  /* 注：临时建的那份 glyphs 不在这里放——调用方还要拿它量字宽。
+     用完必须叫 leaf_lines_done（在这儿放就是 use-after-free：字宽量出来是乱的）。 */
+  return n;
+}
+
+static void leaf_lines_done(glyphs_t* g, bool_t own) {
+  if (own && g != NULL) glyphs_deinit(g);
+}
+
+/* label 里 [from,to) 这段的字宽：先拿 str 下标换 glyphs 下标（处理连字/组合符） */
+static int32_t leaf_measure(glyphs_t* g, uint32_t from, uint32_t to) {
+  int32_t a;
+  int32_t b;
+  const glyph_t* gl;
+  if (g == NULL || to <= from) return 0;
+  a = glyphs_get_glyph_index_from_str_index(g, from);
+  b = glyphs_get_glyph_index_from_str_index(g, to - 1);
+  gl = glyphs_get(g, (uint32_t)b);
+  if (a < 0 || b < 0 || gl == NULL) return 0;
+  b += (int32_t)gl->glyph_count;
+  if (b <= a) return 0;
+  return tk_roundi(glyphs_measure(g, (uint32_t)a, (uint32_t)(b - a)));
+}
+
+/* label：把控件局部坐标落到一个 UTF-16 下标（半格四舍五入，不拆代理对） */
+static bool_t label_hit(widget_t* lb, int32_t lx, int32_t ly, int32_t* out_off) {
+  leaf_line_t lines[LEAF_MAX_LINES];
+  glyphs_t tmp;
+  glyphs_t* g = NULL;
+  bool_t own = FALSE;
+  int32_t n;
+  int32_t i;
+  int32_t ln;
+
+  n = leaf_lines(lb, &g, &tmp, &own, lines, LEAF_MAX_LINES);
+  if (n <= 0 || g == NULL) {
+    leaf_lines_done(g, own);
+    return FALSE;
+  }
+  ln = -1;
+  for (i = 0; i < n; i++) {
+    if (ly >= lines[i].y && ly < lines[i].y + lines[i].h) {
+      ln = i;
+      break;
+    }
+  }
+  if (ln < 0) ln = (ly < lines[0].y) ? 0 : n - 1; /* 上下越界：归到最近一行 */
+  {
+    int32_t x0 = leaf_content_area(lb).x;
+    int32_t want = lx - x0;
+    int32_t line0 = (int32_t)lines[ln].from;
+    int32_t line1 = (int32_t)lines[ln].to;
+    int32_t lo, hi, best, got, wl, full;
+    full = leaf_measure(g, lines[ln].from, lines[ln].to);
+    *out_off = line0;
+    if (want <= 0) {
+      got = line0;
+    } else if (want >= full) {
+      got = line1;
+    } else {
+      /* 先找“左边界还没过光标”的那个下标，再看光标到了这个字宽的一半没 */
+      lo = line0;
+      hi = line1;
+      best = line0;
+      while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        if (leaf_measure(g, lines[ln].from, (uint32_t)mid) <= want) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      wl = leaf_measure(g, lines[ln].from, (uint32_t)best);
+      if (best < line1) {
+        int32_t wr = leaf_measure(g, lines[ln].from, (uint32_t)(best + 1));
+        if (want - wl > wr - want) best = best + 1; /* 过了这个字的一半 → 算进去 */
+      }
+      got = best;
+    }
+    *out_off = got;
+    if (sel_debug_on())
+      log_debug("piGui: 选区 命中 label 局部=%d,%d want=%d 行[%d,%d) 行宽=%d 字号=%d → %d\n", lx, ly,
+                want, line0, line1, full, (int)g->font_size, got);
+  }
+  leaf_lines_done(g, own);
+  return TRUE;
+}
+
+/* ---------------- 叶子几何：code_view ---------------- */
+
+static font_t* code_font_of(code_paint_ctx_t* pc) {
+  font_manager_t* fm = font_manager();
+  if (fm == NULL || pc == NULL) return NULL;
+  return font_manager_get_font(fm, system_info_fix_font_name(pc->font_name),
+                               (font_size_t)pc->font_px);
+}
+
+/* 视觉行 v 上，从行首走到字节 stop 为止的 x 宽度（逐码点量，和折行同一口径） */
+static int32_t code_x_at(code_paint_ctx_t* pc, font_t* font, const code_vis_t* v, uint32_t stop) {
+  int32_t x = 0;
+  uint32_t i = v->off;
+  uint32_t end = v->off + v->len;
+  wchar_t wbuf[3];
+  if (stop > end) stop = end;
+  while (i < stop) {
+    uint32_t wl = 1;
+    uint32_t nb = cp_to_w(pc->doc->text, end, i, wbuf, &wl);
+    if (nb == 0) break;
+    x += code_measure_wstr(font, pc->font_px, wbuf, wl);
+    i += nb;
+  }
+  return x;
+}
+
+/* code_view：把控件局部坐标落到一个字节偏移 */
+static bool_t code_hit(widget_t* cv, int32_t lx, int32_t ly, int32_t* out_off) {
+  code_paint_ctx_t* pc = leaf_pc(cv);
+  font_t* font;
+  int32_t i;
+  int32_t vi;
+  const code_vis_t* v;
+  uint32_t end;
+  int32_t x;
+  if (pc == NULL || pc->doc == NULL || pc->doc->text == NULL || pc->n_vis <= 0) return FALSE;
+  font = code_font_of(pc);
+  if (font == NULL) return FALSE;
+  vi = -1;
+  for (i = 0; i < pc->n_vis; i++) {
+    if (ly >= pc->vis[i].y && ly < pc->vis[i].y + pc->line_h) {
+      vi = i;
+      break;
+    }
+  }
+  if (vi < 0) vi = (ly < pc->vis[0].y) ? 0 : pc->n_vis - 1; /* 上下越界：归到最近一行 */
+  v = pc->vis + vi;
+  end = v->off + v->len;
+  if (lx <= 0) {
+    *out_off = (int32_t)v->off;
+    return TRUE;
+  }
+  i = v->off;
+  x = 0;
+  while (i < end) {
+    wchar_t wb[3];
+    uint32_t wl = 1;
+    uint32_t nb = cp_to_w(pc->doc->text, end, i, wb, &wl);
+    int32_t cw;
+    if (nb == 0) break;
+    cw = code_measure_wstr(font, pc->font_px, wb, wl);
+    if (x + cw > lx) {
+      /* 这个字跨过了光标：左半算前面、右半算后面 */
+      *out_off = (int32_t)((lx - x < x + cw - lx) ? i : i + nb);
+      return TRUE;
+    }
+    x += cw;
+    i += nb;
+  }
+  *out_off = (int32_t)end;
+  return TRUE;
+}
+
+/* 统一入口：把控件局部坐标落到一个序号（单位随控件类型） */
+static bool_t leaf_hit(widget_t* w, int32_t lx, int32_t ly, int32_t* out_off) {
+  if (!is_leaf(w)) return FALSE;
+  if (leaf_is_code(w)) return code_hit(w, lx, ly, out_off);
+  return label_hit(w, lx, ly, out_off);
+}
+
+/* ---------------- 命中：点落在哪个叶子上 ---------------- */
+
+static void sv_point(widget_t* sv, int32_t wx, int32_t wy, int32_t* ox, int32_t* oy) {
+  point_t p;
+  p.x = wx;
+  p.y = wy;
+  widget_to_local(sv, &p);
+  *ox = (int32_t)p.x;
+  *oy = (int32_t)p.y;
+}
+
+/* 深度优先、先试后画的孩子（children 末尾在上层），命中最深的那个叶子 */
+static widget_t* leaf_at(widget_t* w, int32_t svx, int32_t svy, int32_t acc_x, int32_t acc_y,
+                         int32_t* out_lx, int32_t* out_ly) {
+  int32_t i;
+  int32_t cx = acc_x + w->x;
+  int32_t cy = acc_y + w->y;
+  if (!w->visible) return NULL;
+  if (is_leaf(w)) {
+    if (w->w <= 0 || w->h <= 0) return NULL;
+    if (svx < cx || svx >= cx + w->w || svy < cy || svy >= cy + w->h) return NULL;
+    if (out_lx != NULL) *out_lx = svx - cx;
+    if (out_ly != NULL) *out_ly = svy - cy;
+    return w;
+  }
+  if (w->children != NULL) {
+    for (i = (int32_t)w->children->size - 1; i >= 0; i--) {
+      widget_t* it = WIDGET(w->children->elms[i]);
+      widget_t* got = leaf_at(it, svx, svy, cx, cy, out_lx, out_ly);
+      if (got != NULL) return got;
+    }
+  }
+  return NULL;
+}
+
+static widget_t* leaf_at_sv(widget_t* sv, int32_t svx, int32_t svy, int32_t* out_lx,
+                            int32_t* out_ly) {
+  int32_t i;
+  if (sv == NULL || sv->children == NULL) return NULL;
+  for (i = (int32_t)sv->children->size - 1; i >= 0; i--) {
+    widget_t* it = WIDGET(sv->children->elms[i]);
+    widget_t* got = leaf_at(it, svx, svy, 0, 0, out_lx, out_ly);
+    if (got != NULL) return got;
+  }
+  return NULL;
+}
+
+/* ---------------- 选区范围：某个控件里该画哪一段 ---------------- */
+
+/* TRUE 表示这个控件在选区里；[a,b) 用该控件自己的单位 */
+static bool_t sel_range_of(widget_t* w, int32_t* a, int32_t* b) {
+  int64_t seq;
+  int64_t lo, hi;
+  int32_t off_lo, off_hi;
+  if (!s_sel.has) return FALSE;
+  if (!is_leaf(w)) return FALSE;
+  seq = leaf_seq(w);
+  if (seq < 0) return FALSE;
+  if (s_sel.key_a <= s_sel.key_f) {
+    lo = s_sel.key_a;
+    hi = s_sel.key_f;
+    off_lo = s_sel.a_off;
+    off_hi = s_sel.f_off;
+  } else {
+    lo = s_sel.key_f;
+    hi = s_sel.key_a;
+    off_lo = s_sel.f_off;
+    off_hi = s_sel.a_off;
+  }
+  if (seq < lo || seq > hi) return FALSE;
+  *a = (seq == lo) ? off_lo : 0;
+  *b = (seq == hi) ? off_hi : SEL_UNIT_MAX;
+  if (lo == hi && *a > *b) {
+    int32_t t = *a;
+    *a = *b;
+    *b = t;
+  }
+  return *a < *b;
+}
+
+/* ---------------- 画选区底 ---------------- */
+
+/* 和 VS Code 的选中底一个路子：半透明蓝，字在上头 */
+#define SEL_BG_R 0x26
+#define SEL_BG_G 0x4F
+#define SEL_BG_B 0x78
+#define SEL_BG_A 0xCC
+
+static void sel_fill(canvas_t* c, int32_t x, int32_t y, int32_t w, int32_t h) {
+  if (w <= 0 || h <= 0) return;
+  canvas_set_fill_color(c, color_init(SEL_BG_R, SEL_BG_G, SEL_BG_B, SEL_BG_A));
+  canvas_fill_rect(c, (xy_t)x, (xy_t)y, (wh_t)w, (wh_t)h);
+}
+
+/* label：画在文字底下（半透明），不用换算滚动偏移 */
+static ret_t on_leaf_before_paint(void* ctx, event_t* e) {
+  widget_t* lb;
+  paint_event_t* pe;
+  canvas_t* c;
+  int32_t a = 0, b = 0;
+  leaf_line_t lines[LEAF_MAX_LINES];
+  glyphs_t tmp;
+  glyphs_t* g = NULL;
+  bool_t own = FALSE;
+  int32_t n;
+  int32_t i;
+  int32_t x0;
+  (void)ctx;
+  if (!s_sel.has) return RET_OK;
+  lb = WIDGET(e->target);
+  if (lb == NULL || leaf_is_code(lb)) return RET_OK;
+  if (LABEL(lb)->glyphs == NULL) return RET_OK; /* 还没算过 glyphs：这帧不画，下帧补 */
+  if (!sel_range_of(lb, &a, &b)) return RET_OK;
+  pe = paint_event_cast(e);
+  c = (pe != NULL ? pe->c : NULL);
+  if (c == NULL) return RET_OK;
+  n = leaf_lines(lb, &g, &tmp, &own, lines, LEAF_MAX_LINES);
+  if (n <= 0 || g == NULL) {
+    leaf_lines_done(g, own);
+    return RET_OK;
+  }
+  x0 = leaf_content_area(lb).x;
+  for (i = 0; i < n; i++) {
+    int32_t from, to;
+    if ((int32_t)lines[i].from >= b || (int32_t)lines[i].to <= a) continue;
+    from = tk_max((int32_t)lines[i].from, a);
+    to = tk_min((int32_t)lines[i].to, b);
+    sel_fill(c, x0 + leaf_measure(g, lines[i].from, (uint32_t)from), lines[i].y,
+             leaf_measure(g, (uint32_t)from, (uint32_t)to), lines[i].h);
+  }
+  leaf_lines_done(g, own);
+  return RET_OK;
+}
+
+static ret_t on_leaf_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  if (e != NULL) chat_clear_selection_for(WIDGET(e->target));
+  return RET_OK;
+}
+
+/* code_view：画文字前把选区底画出来（自绘控件，自己控制层次） */
+static void code_paint_selection(widget_t* cvw, canvas_t* c, code_paint_ctx_t* pc) {
+  int32_t a = 0, b = 0;
+  int32_t i;
+  font_t* font;
+  if (pc == NULL || pc->n_vis <= 0) return;
+  if (!sel_range_of(cvw, &a, &b)) return;
+  font = code_font_of(pc);
+  if (font == NULL) return;
+  for (i = 0; i < pc->n_vis; i++) {
+    const code_vis_t* v = pc->vis + i;
+    uint32_t from, to;
+    int32_t x0, x1;
+    if ((int32_t)v->off >= b || (int32_t)(v->off + v->len) <= a) continue;
+    from = tk_max((int32_t)v->off, (uint32_t)a);
+    to = tk_min((int32_t)(v->off + v->len), (uint32_t)b);
+    x0 = code_x_at(pc, font, v, from);
+    x1 = code_x_at(pc, font, v, to);
+    sel_fill(c, x0, v->y, x1 - x0, pc->line_h);
+  }
+}
+
+/* ---------------- 复制 ---------------- */
+
+static void u16cp_to_u8(uint32_t cp, sb_t* out) {
+  char buf[4];
+  int32_t n = 0;
+  if (cp < 0x80) {
+    buf[n++] = (char)cp;
+  } else if (cp < 0x800) {
+    buf[n++] = (char)(0xC0 | (cp >> 6));
+    buf[n++] = (char)(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    buf[n++] = (char)(0xE0 | (cp >> 12));
+    buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[n++] = (char)(0x80 | (cp & 0x3F));
+  } else {
+    buf[n++] = (char)(0xF0 | (cp >> 18));
+    buf[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    buf[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    buf[n++] = (char)(0x80 | (cp & 0x3F));
+  }
+  sb_append_n(out, buf, (size_t)n);
+}
+
+/* 把叶子里 [a,b) 这段文本追加到 out（单位随控件类型） */
+static void leaf_append(widget_t* w, int32_t a, int32_t b, sb_t* out) {
+  if (w == NULL || out == NULL || b <= a) return;
+  if (leaf_is_code(w)) {
+    code_paint_ctx_t* pc = leaf_pc(w);
+    uint32_t len;
+    if (pc == NULL || pc->doc == NULL || pc->doc->text == NULL) return;
+    len = (uint32_t)strlen(pc->doc->text);
+    if ((uint32_t)a >= len) return;
+    if ((uint32_t)b > len) b = (int32_t)len;
+    sb_append_n(out, pc->doc->text + a, (size_t)(b - a));
+    return;
+  }
+  {
+    int32_t i;
+    int32_t n = (int32_t)w->text.size;
+    if (a < 0) a = 0;
+    if (b > n) b = n;
+    for (i = a; i < b; i++) {
+      uint32_t cp = (uint32_t)w->text.str[i];
+      if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < b) {
+        uint32_t lo = (uint32_t)w->text.str[i + 1];
+        if (lo >= 0xDC00 && lo <= 0xDFFF) {
+          cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+          i++;
+        }
+      }
+      u16cp_to_u8(cp, out);
+    }
+  }
+}
+
+typedef struct _copy_walk_t {
+  sb_t out;
+  int64_t lo, hi; /* 叶子键范围（含） */
+  int32_t a, b;   /* 落在 lo/hi 那两个控件里的起止 */
+  int32_t n_pieces;
+} copy_walk_t;
+
+static void copy_walk(widget_t* w, copy_walk_t* s) {
+  int32_t i;
+  int64_t seq;
+  int32_t a, b;
+  if (w == NULL) return;
+  if (is_leaf(w)) {
+    seq = leaf_seq(w);
+    if (seq >= s->lo && seq <= s->hi) {
+      a = (seq == s->lo) ? s->a : 0;
+      b = (seq == s->hi) ? s->b : SEL_UNIT_MAX;
+      if (s->n_pieces > 0) sb_append(&s->out, "\n");
+      leaf_append(w, a, b, &s->out);
+      s->n_pieces++;
+    }
+  }
+  if (w->children != NULL) {
+    for (i = 0; i < (int32_t)w->children->size; i++) copy_walk(WIDGET(w->children->elms[i]), s);
+  }
+}
+
+bool_t chat_copy_selection(chat_view_t* cv) {
+  copy_walk_t s;
+  int32_t lo, hi, a, b;
+  bool_t ok = FALSE;
+  int32_t nbytes;
+  (void)cv;
+  if (!s_sel.has) return FALSE;
+  if (s_sel.key_a <= s_sel.key_f) {
+    lo = s_sel.key_a;
+    hi = s_sel.key_f;
+    a = s_sel.a_off;
+    b = s_sel.f_off;
+  } else {
+    lo = s_sel.key_f;
+    hi = s_sel.key_a;
+    a = s_sel.f_off;
+    b = s_sel.a_off;
+  }
+  if (lo < 0 || hi < 0) return FALSE;
+  memset(&s, 0, sizeof(s));
+  s.lo = lo;
+  s.hi = hi;
+  s.a = a;
+  s.b = b;
+  copy_walk(s_sv, &s);
+  nbytes = (int32_t)s.out.len;
+  if (s.n_pieces > 0 && s.out.len > 0) ok = clip_set_text_utf8(sb_str(&s.out));
+  sb_free(&s.out);
+  log_debug("piGui: 复制选区：%d 段 %d 字节 ok=%d\n", s.n_pieces, nbytes, (int)ok);
+  return ok;
+}
+
+/* 右键菜单用：复制鼠标所在那条消息的原文 */
+bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy) {
+  int32_t svx = 0, svy = 0;
+  int32_t i;
+  if (cv == NULL || cv->tr == NULL || s_sv == NULL) return FALSE;
+  sv_point(s_sv, wx, wy, &svx, &svy);
+  for (i = 0; i < cv->tr->n; i++) {
+    item_t* it = cv->tr->v[i];
+    widget_t* row;
+    sb_t out;
+    bool_t ok = FALSE;
+    if (it == NULL || it->row == NULL) continue;
+    row = it->row;
+    if (svx < row->x || svx >= row->x + row->w) continue;
+    if (svy < row->y || svy >= row->y + row->h) continue;
+    sb_init(&out);
+    if (sb_str(&it->text)[0] != '\0') sb_append(&out, sb_str(&it->text));
+    if (it->type == IT_TOOL || it->type == IT_THINKING) {
+      if (sb_str(&it->meta)[0] != '\0') {
+        if (out.len > 0) sb_append(&out, "\n");
+        sb_append(&out, sb_str(&it->meta));
+      }
+      if (it->expanded) {
+        if (sb_str(&it->args)[0] != '\0') {
+          if (out.len > 0) sb_append(&out, "\n");
+          sb_append(&out, sb_str(&it->args));
+        }
+        if (sb_str(&it->result)[0] != '\0') {
+          if (out.len > 0) sb_append(&out, "\n");
+          sb_append(&out, sb_str(&it->result));
+        }
+      }
+    }
+    if (out.len > 0) ok = clip_set_text_utf8(sb_str(&out));
+    sb_free(&out);
+    log_debug("piGui: 复制整条消息 seq=%d type=%d ok=%d\n", it->seq, (int)it->type, (int)ok);
+    return ok;
+  }
+  return FALSE;
+}
+
+/* ---------------- 鼠标 ---------------- */
+
+#define SEL_DRAG_MIN 4   /* 超过这个距离才算“在选字”：不然工具行点一下就不能展开了 */
+#define CLICK_GAP_MS 350 /* 连击间隔（双击/三击） */
+#define CLICK_GAP_PX 8   /* 连击允许的位置抖动 */
+
+static widget_t* sel_hit(widget_t* sv, int32_t wx, int32_t wy, int32_t* lx, int32_t* ly) {
+  int32_t svx = 0, svy = 0;
+  if (sv == NULL) return NULL;
+  sv_point(sv, wx, wy, &svx, &svy);
+  if (svx < 0 || svy < 0 || svx >= sv->w || svy >= sv->h) return NULL;
+  return leaf_at_sv(sv, svx, svy, lx, ly);
+}
+
+/* “选区怎么没对上当鼠标位置看”：PIGUI_SELDEBUG=1 才打（只在按下/起来时打，不一帧一条） */
+static int32_t s_sel_debug = -1;
+
+static bool_t sel_debug_on(void) {
+  if (s_sel_debug < 0) s_sel_debug = env_exists("PIGUI_SELDEBUG") ? 1 : 0;
+  return s_sel_debug == 1;
+}
+
+static void sel_dbg(const char* what, widget_t* sv, int32_t wx, int32_t wy, widget_t* leaf,
+                    int32_t lx, int32_t ly, int32_t off) {
+  point_t g;
+  int32_t svx = 0, svy = 0;
+  if (!sel_debug_on()) return;
+  sv_point(sv, wx, wy, &svx, &svy);
+  g.x = 0;
+  g.y = 0;
+  if (leaf != NULL) widget_to_global(leaf, &g);
+  log_debug("piGui: 选区 %s 窗口=%d,%d sv局部=%d,%d 叶=%s 叶全局=%d,%d 叶局部=%d,%d 序号=%d\n", what,
+            (int)wx, (int)wy, svx, svy,
+            (leaf != NULL && widget_get_type(leaf) != NULL) ? widget_get_type(leaf) : "-", (int)g.x,
+            (int)g.y, lx, ly, off);
+}
+
+static void sel_set(widget_t* w_a, int32_t a_off, widget_t* w_f, int32_t f_off) {
+  int64_t ka = leaf_seq(w_a);
+  int64_t kf = leaf_seq(w_f);
+  s_sel.key_a = ka;
+  s_sel.a_off = a_off;
+  s_sel.key_f = kf;
+  s_sel.f_off = f_off;
+  s_sel.has = (ka != kf) || (a_off != f_off); /* 空选区不算选区 */
+}
+
+/* 拖动时只改“拖到哪头”，按下那头留着（不然每帧重新命中会把锚点碰小一跳） */
+static void sel_set_end(widget_t* w_f, int32_t f_off) {
+  int64_t kf = leaf_seq(w_f);
+  s_sel.key_f = kf;
+  s_sel.f_off = f_off;
+  s_sel.has = (s_sel.key_a != kf) || (s_sel.a_off != f_off);
+}
+
+static widget_t* walk_by_key(widget_t* w, int64_t key) {
+  int32_t i;
+  widget_t* got;
+  if (w == NULL) return NULL;
+  if (is_leaf(w) && leaf_seq(w) == key) return w;
+  if (w->children != NULL) {
+    for (i = 0; i < (int32_t)w->children->size; i++) {
+      got = walk_by_key(WIDGET(w->children->elms[i]), key);
+      if (got != NULL) return got;
+    }
+  }
+  return NULL;
+}
+
+static widget_t* leaf_by_key(int64_t key) {
+  return (key < 0) ? NULL : walk_by_key(s_sv, key);
+}
+
+static void sel_invalidate(void) {
+  if (s_sv != NULL) widget_invalidate_force(s_sv, NULL);
+}
+
+/* 拖到边缘外：跟着滚一点，让选区能超出可视区 */
+static void sel_autoscroll(widget_t* sv, int32_t svy) {
+  int32_t cur = widget_get_prop_int(sv, "yoffset", 0);
+  int32_t vh = widget_get_prop_int(sv, "virtual_h", 0);
+  int32_t max = (vh > sv->h) ? (vh - sv->h) : 0;
+  int32_t want = cur;
+  if (svy < 0) want = cur + 24;
+  else if (svy < 12) want = cur - (12 - tk_max(svy, 0));
+  else if (svy >= sv->h) want = cur + 16;
+  if (want < 0) want = 0;
+  if (want > max) want = max;
+  if (want != cur) {
+    widget_set_prop_int(sv, "yoffset", want);
+    sel_invalidate();
+  }
+}
+
+/* 选词 / 选整行：code_view 按字节，label 按 UTF-16 下标 */
+static void code_expand(code_paint_ctx_t* pc, int32_t* a, int32_t* b, bool_t whole_line) {
+  const char* t;
+  uint32_t len;
+  uint32_t i, j;
+  wchar_t wb[3];
+  if (pc == NULL || pc->doc == NULL || pc->doc->text == NULL) return;
+  t = pc->doc->text;
+  len = (uint32_t)strlen(t);
+  if ((uint32_t)*a >= len) return;
+  if (whole_line) {
+    i = (uint32_t)*a;
+    while (i > 0 && t[i - 1] != '\n') i--;
+    j = i;
+    while (j < len && t[j] != '\n') j++;
+    *a = (int32_t)i;
+    *b = (int32_t)j;
+    return;
+  }
+  {
+    uint32_t wl = 1;
+    uint32_t nb = cp_to_w(t, len, (uint32_t)*a, wb, &wl);
+    bool_t word = cp_is_word((uint32_t)wb[0]);
+    if (nb == 0) return;
+    i = (uint32_t)*a;
+    j = i + nb;
+    if (!word) {
+      *a = (int32_t)i;
+      *b = (int32_t)j;
+      return;
+    }
+    while (i > 0) {
+      uint32_t prev = i - 1;
+      wchar_t wb2[3];
+      uint32_t wl2 = 1;
+      uint32_t nb2;
+      while (prev > 0 && (((unsigned char)t[prev]) & 0xC0) == 0x80) prev--;
+      nb2 = cp_to_w(t, len, prev, wb2, &wl2);
+      if (nb2 == 0 || !cp_is_word((uint32_t)wb2[0])) break;
+      i = prev;
+    }
+    while (j < len) {
+      wchar_t wb2[3];
+      uint32_t wl2 = 1;
+      uint32_t nb2 = cp_to_w(t, len, j, wb2, &wl2);
+      if (nb2 == 0 || !cp_is_word((uint32_t)wb2[0])) break;
+      j += nb2;
+    }
+    *a = (int32_t)i;
+    *b = (int32_t)j;
+  }
+}
+
+static void label_expand(widget_t* lb, int32_t* a, int32_t* b, bool_t whole_line) {
+  int32_t n = (int32_t)lb->text.size;
+  int32_t i, j;
+  if (n <= 0 || *a < 0 || *a >= n) return;
+  if (whole_line) {
+    *a = 0;
+    *b = n;
+    return;
+  }
+  {
+    bool_t word = cp_is_word((uint32_t)lb->text.str[*a]);
+    i = *a;
+    j = *a + 1;
+    if (!word) {
+      *b = j;
+      return;
+    }
+    while (i > 0 && cp_is_word((uint32_t)lb->text.str[i - 1])) i--;
+    while (j < n && cp_is_word((uint32_t)lb->text.str[j])) j++;
+    *a = i;
+    *b = j;
+  }
+}
+
+static void leaf_expand(widget_t* w, int32_t* a, int32_t* b, bool_t whole_line) {
+  if (leaf_is_code(w)) code_expand(leaf_pc(w), a, b, whole_line);
+  else label_expand(w, a, b, whole_line);
+}
+
+static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
+  widget_t* sv = (widget_t*)ctx;
+  pointer_event_t* evt = pointer_event_cast(e);
+  widget_t* leaf;
+  int32_t lx = 0, ly = 0;
+  int32_t off = 0;
+  if (sv == NULL || evt == NULL) return RET_OK;
+  leaf = sel_hit(sv, (int32_t)evt->x, (int32_t)evt->y, &lx, &ly);
+  if (leaf == NULL) {
+    /* 点到聊天区里没文字的地方（或外面）：清掉选区，和浏览器点空白一样 */
+    if (s_sel.has) {
+      chat_clear_selection();
+      sel_invalidate();
+    }
+    return RET_OK;
+  }
+  if (!leaf_hit(leaf, lx, ly, &off)) return RET_OK;
+  s_sel.dragging = TRUE;
+  s_sel.moved = FALSE;
+  s_sel.down_x = (int32_t)evt->x;
+  s_sel.down_y = (int32_t)evt->y;
+  /* 连击计数：同一个叶子（按键比，行重建后也算同一个）、时间距离也对得上才累加 */
+  if (s_click.key == leaf_seq(leaf) && e->time != 0 && s_click.t != 0 &&
+      (int32_t)(e->time - s_click.t) < CLICK_GAP_MS &&
+      tk_abs((int32_t)evt->x - s_click.x) < CLICK_GAP_PX &&
+      tk_abs((int32_t)evt->y - s_click.y) < CLICK_GAP_PX) {
+    s_click.n++;
+  } else {
+    s_click.n = 1;
+  }
+  s_click.t = e->time;
+  s_click.x = (int32_t)evt->x;
+  s_click.y = (int32_t)evt->y;
+  s_click.key = leaf_seq(leaf);
+  sel_set(leaf, off, leaf, off);
+  sel_dbg("按下", sv, (int32_t)evt->x, (int32_t)evt->y, leaf, lx, ly, off);
+  sel_invalidate();
+  return RET_OK;
+}
+
+static ret_t on_chat_pointer_move(void* ctx, event_t* e) {
+  widget_t* sv = (widget_t*)ctx;
+  pointer_event_t* evt = pointer_event_cast(e);
+  int32_t dx, dy;
+  widget_t* leaf;
+  int32_t lx = 0, ly = 0;
+  int32_t off = 0;
+  int32_t svy = 0, svx = 0;
+  if (sv == NULL || evt == NULL || !s_sel.dragging) return RET_OK;
+  dx = (int32_t)evt->x - s_sel.down_x;
+  dy = (int32_t)evt->y - s_sel.down_y;
+  if (!s_sel.moved && (tk_abs(dx) + tk_abs(dy)) < SEL_DRAG_MIN) return RET_OK;
+  s_sel.moved = TRUE;
+  /* RET_STOP 让事件不再往下传：hover 那套（手型、行高亮）自然冻住 */
+  sv_point(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy);
+  leaf = (svx >= 0 && svy >= 0 && svx < sv->w && svy < sv->h)
+             ? leaf_at_sv(sv, svx, svy, &lx, &ly)
+             : NULL;
+  if (leaf == NULL) {
+    sel_autoscroll(sv, svy);
+    return RET_STOP;
+  }
+  if (leaf_hit(leaf, lx, ly, &off)) {
+    sel_set_end(leaf, off);
+    sel_invalidate();
+  }
+  return RET_STOP;
+}
+
+static ret_t on_chat_pointer_up(void* ctx, event_t* e) {
+  widget_t* sv = (widget_t*)ctx;
+  (void)e;
+  if (sv == NULL || !s_sel.dragging) return RET_OK;
+  s_sel.dragging = FALSE;
+  if (!s_sel.moved) {
+    if (s_click.n >= 2) {
+      widget_t* wa = leaf_by_key(s_sel.key_a);
+      if (wa != NULL) {
+        /* 双击选词 / 三击选整行 */
+        int32_t a = s_sel.a_off;
+        int32_t b = s_sel.a_off;
+        leaf_expand(wa, &a, &b, s_click.n >= 3 ? TRUE : FALSE);
+        sel_set(wa, a, wa, b);
+        if (sel_debug_on()) log_debug("piGui: 选区 连击 n=%d 范 [%d,%d)\n", s_click.n, a, b);
+        sel_invalidate();
+      }
+    } else {
+      /* 只是点了一下（展开/收起工具行）：清掉选区，让行点击照常生效 */
+      chat_clear_selection();
+      sel_invalidate();
+    }
+  }
+  return RET_STOP;
+}
+
+void chat_wire_selection(widget_t* sv) {
+  widget_t* win;
+  s_sv = sv;
+  chat_clear_selection();
+  if (sv == NULL) return;
+  win = widget_get_window(sv);
+  if (win == NULL) return;
+  widget_on(win, EVT_POINTER_DOWN_BEFORE_CHILDREN, on_chat_pointer_down, sv);
+  widget_on(win, EVT_POINTER_MOVE_BEFORE_CHILDREN, on_chat_pointer_move, sv);
+  widget_on(win, EVT_POINTER_UP_BEFORE_CHILDREN, on_chat_pointer_up, sv);
+}
 
 /* ---------- 行内样式：切段 + 自己按实测像素宽排版 ---------- */
 typedef struct _md_piece {
@@ -1398,6 +2672,7 @@ static void md_render_table(md_state_t* st) {
   well = view_create(st->row, 0, 0, 10, 10);
   if (well == NULL) return; /* 表格容器建不出来：整段不显示，别把 NULL 往下递 */
   widget_use_style(well, "code_well");
+  widget_set_name(well, "code_well"); /* 测试脚本按名字在控件树里找它 */
 
   /* 顶部横线 */
   md_add_rule(well, "tbl_rule", INNER_PAD, y, tbl_w, rule_w);
@@ -1700,6 +2975,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
         return content_w;
       }
       widget_use_style(well, "code_well");
+  widget_set_name(well, "code_well"); /* 测试脚本按名字在控件树里找它 */
       lb2 = add_label(well, "t_dim", sb_str(&it->text));
       h = label_layout(lb2, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);
       widget_move_resize(well, PAD, y + 6, content_w - 2 * PAD, h + 2 * INNER_PAD);
@@ -1737,6 +3013,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
         int32_t avail_w = content_w - 2 * PAD - 2 * INNER_PAD;
         int32_t wy = INNER_PAD;
         widget_use_style(well, "code_well");
+  widget_set_name(well, "code_well"); /* 测试脚本按名字在控件树里找它 */
         if (it->args.len > 0) {
           sb_t cap;
           const char* raw;
@@ -1800,17 +3077,33 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
   return row_w;
 }
 
+/* 重新发号：没重排的行也要走一遍，删过行之后行号才对得上（很便宜） */
+static void leaf_retouch(widget_t* w) {
+  int32_t i;
+  if (w == NULL) return;
+  if (is_leaf(w)) {
+    leaf_tag(w);
+    return;
+  }
+  if (w->children != NULL) {
+    for (i = 0; i < (int32_t)w->children->size; i++) leaf_retouch(WIDGET(w->children->elms[i]));
+  }
+}
+
 void chat_init(chat_view_t* cv, widget_t* scroll, transcript_t* tr) {
   cv->scroll = scroll;
   cv->tr = tr;
   cv->width = scroll == NULL ? 600 : scroll->w;
   cv->total_h = 0;
   cv->follow = TRUE;
+  /* 拖选复制：事件挂在窗口上（BEFORE_CHILDREN），只有鼠标落在聊天区里才干活 */
+  chat_wire_selection(scroll);
 }
 
 void chat_rebuild(chat_view_t* cv) {
   int32_t i;
   if (cv == NULL || cv->scroll == NULL || cv->tr == NULL) return;
+  chat_clear_selection(); /* 行全要拆：选区里存的是控件指针 */
   for (i = 0; i < cv->tr->n; i++) {
     cv->tr->v[i]->row = NULL;
     cv->tr->v[i]->dirty = TRUE;
@@ -1856,6 +3149,11 @@ void chat_layout(chat_view_t* cv) {
     widget_t* row = ensure_row(it, cv->scroll);
     if (row == NULL) continue;
 
+    /* 选区要用“谁在前谁在后”：每行发一段号（行号×100000 + 行内序号）。
+       没重排的行也得重新发号——上头删过行时行号会整体错位。 */
+    s_seq_row = i;
+    s_seq_n = 0;
+    s_seq_key = (int64_t)it->uid * SEQ_ROW_STRIDE;
     {
       int32_t row_w;
       if (it->dirty) {
@@ -1863,6 +3161,7 @@ void chat_layout(chat_view_t* cv) {
         it->dirty = FALSE;
         changed = TRUE;
       } else {
+        leaf_retouch(row);
         row_w = (it->type == IT_USER) ? it->row->w : col_w;
       }
       if (it->row_h <= 0) {
@@ -1876,6 +3175,21 @@ void chat_layout(chat_view_t* cv) {
       }
     }
     y += it->row_h + GAP;
+  }
+
+  /* 选区锚的那条记录没了（删了、回退了、换会话了）：选区跟着作废，
+     不然拿旧键去套新内容，高亮会跑到不该去的地方。 */
+  if (s_sel.has) {
+    int64_t ua = s_sel.key_a / SEQ_ROW_STRIDE;
+    int64_t uf = s_sel.key_f / SEQ_ROW_STRIDE;
+    bool_t fa = FALSE, ff = FALSE;
+    for (i = 0; i < cv->tr->n; i++) {
+      int64_t u = cv->tr->v[i]->uid;
+      if (u == ua) fa = TRUE;
+      if (u == uf) ff = TRUE;
+      if (fa && ff) break;
+    }
+    if (!fa || !ff) chat_clear_selection();
   }
 
   /* 移除不属于当前模型的行 */

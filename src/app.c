@@ -83,6 +83,7 @@ static int32_t undo_last_delete(void);
 static ret_t undo_tick(const timer_info_t* timer);
 static void dlg_pin(widget_t* w, int32_t x, int32_t y, int32_t cw, int32_t ch);
 static bool_t ui_is_typing(void);
+static widget_t* ui_focus_widget(void);
 static void focus_row_move(int32_t dir);
 static int32_t sel_ordered_paths(char*** out_paths, int32_t max);
 
@@ -326,6 +327,29 @@ static void set_state(const char* text) {
   TKMEM_FREE(a.state_text);
   a.state_text = xstrdup(text);
   update_header();
+}
+
+/* 状态行闪一句再回到原本那句（复制完成这类瞬时反馈用）。
+ * 中间要是 pi 那边也改了状态行，就不插手了（下面这个判断就是防这个）。 */
+static char s_state_flash[96];
+static char s_state_saved[128];
+
+static ret_t state_flash_tick(const timer_info_t* info) {
+  (void)info;
+  if (s_state_flash[0] != '\0' && a.state_text != NULL && tk_str_eq(a.state_text, s_state_flash)) {
+    set_state(s_state_saved);
+  }
+  s_state_flash[0] = '\0';
+  return RET_REMOVE;
+}
+
+static void state_flash(const char* text) {
+  const char* cur = (a.state_text == NULL) ? "" : a.state_text;
+  if (text == NULL) return;
+  tk_strncpy_s(s_state_saved, sizeof(s_state_saved), cur, strlen(cur));
+  tk_strncpy_s(s_state_flash, sizeof(s_state_flash), text, strlen(text));
+  set_state(text);
+  if (a.win != NULL) widget_add_timer(a.win, state_flash_tick, 1500);
 }
 
 /* ------------------------------------------------------------ 命令 */
@@ -3796,7 +3820,7 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
     }
     if (!s_sel_mode) {
       menu_add_kbd("d1", TR("Delete (move to trash)"), s->path, NULL, "Del");
-      menu_add_kbd("s1", TR("Select sessions to delete…"), s->path, NULL, "Space");
+      menu_add("s1", TR("Select sessions to delete…"), s->path, NULL);
     } else {
       if (s_sel_n > 0) {
         tk_snprintf(buf, sizeof(buf), TR("Delete selected (%d)"), (int)s_sel_n);
@@ -3834,7 +3858,7 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
     menu_add_kbd("fo", TR("Open project folder…"), NULL, NULL, "Ctrl+O");
     menu_sep();
     if (!s_sel_mode) {
-      menu_add_kbd("sm", TR("Select sessions to delete…"), NULL, NULL, "Space");
+      menu_add("sm", TR("Select sessions to delete…"), NULL, NULL);
     } else {
       if (s_sel_n > 0) {
         tk_snprintf(buf, sizeof(buf), TR("Delete selected (%d)"), (int)s_sel_n);
@@ -3851,6 +3875,10 @@ static void row_menu_show(const char* title, bool_t on_session, session_info_t* 
   if (s_row_act_n <= 0) return;
   menu_show(title, s_row_act_n);
 }
+
+/* 聊天区右键菜单要记得鼠标点在哪（选区在不在都靠这两个坐标找那条消息） */
+static int32_t s_chat_menu_x = 0;
+static int32_t s_chat_menu_y = 0;
 
 static void row_menu_act(const char* id) {
   row_act_t* act = row_act_find(id);
@@ -3915,7 +3943,42 @@ static void row_menu_act(const char* id) {
     sel_refresh();
   } else if (tk_str_eq(act->id, "un")) {
     undo_last_delete();
+  } else if (tk_str_eq(act->id, "cc")) {
+    /* 聊天区右键：复制拖选的那段 */
+    if (chat_copy_selection(&a.chat)) state_flash(TR("Copied to clipboard"));
+  } else if (tk_str_eq(act->id, "cm")) {
+    /* 聊天区右键：复制鼠标点所在那条消息的原文 */
+    if (chat_copy_message_at(&a.chat, s_chat_menu_x, s_chat_menu_y)) {
+      state_flash(TR("Copied to clipboard"));
+    } else {
+      log_debug("piGui: 右键复制整条：这点没落在任何消息上\n");
+    }
   }
+}
+
+/* ==================== 聊天区右键：复制 ====================
+ * 这份 AWTK 里 SDL 的右键是 EVT_CONTEXT_MENU（main_loop_sdl.c 里右键抬起时发，
+ * 是个 pointer_event_t，带窗口坐标），会往下找到最里面的控件再往上冒，
+ * 挂在 sv_chat 上就能收到（行、代码块都不管这个事件）。
+ * 选区不会被弄掉：右键不产生 pointer 按下，不会触发“点空白处清选区”。
+ */
+static ret_t on_chat_context(void* ctx, event_t* e) {
+  pointer_event_t* pe = pointer_event_cast(e);
+  int32_t i;
+  (void)ctx;
+  row_acts_free();
+  if (chat_has_selection(&a.chat)) menu_add_kbd("cc", TR("Copy selection"), NULL, NULL, "Ctrl+C");
+  menu_add("cm", TR("Copy message"), NULL, NULL);
+  if (pe != NULL) {
+    s_chat_menu_x = (int32_t)pe->x;
+    s_chat_menu_y = (int32_t)pe->y;
+  }
+  log_debug("piGui: 聊天区右键菜单 x=%d y=%d 有选区=%d\n", s_chat_menu_x, s_chat_menu_y,
+            (int)chat_has_selection(&a.chat));
+  /* 键盘 ↑↓ 走菜单靠这张 id 表（侧栏那个菜单在 list_menu_for 里填，这里自己填） */
+  for (i = 0; i < s_row_act_n; i++) s_menu_ids[i] = s_row_act[i].id;
+  menu_show("", s_row_act_n);
+  return RET_STOP;
 }
 
 static ret_t on_session_context(void* ctx, event_t* e) {
@@ -4584,6 +4647,11 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
   s_mod_ctrl = evt->ctrl;
   s_mod_shift = evt->shift; /* 鼠标点的时候要看这两个（pointer 事件不带） */
   if (evt->ctrl) {
+    if (env_get_bool("PIGUI_KEYDEBUG")) {
+      widget_t* t = ui_focus_widget();
+      log_debug("piGui: Ctrl+键 时焦点=%s / %s 打字中=%d\n", t == NULL ? "-" : widget_get_type(t),
+                t == NULL ? "-" : t->name, (int)ui_is_typing());
+    }
     switch (evt->key) {
       case TK_KEY_n:
         new_chat();
@@ -4631,13 +4699,25 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
           return RET_STOP;
         }
         break;
+      case TK_KEY_c:
+        /* 聊天区有选区才接管：焦点在输入框/过滤框时让 mledit/edit 自己复制它自己的选区 */
+        if (!ui_is_typing() && chat_has_selection(&a.chat)) {
+          if (chat_copy_selection(&a.chat)) {
+            log_debug("piGui: Ctrl+C 已复制聊天选区\n");
+            state_flash(TR("Copied to clipboard"));
+          }
+          return RET_STOP;
+        }
+        break;
       default:
         break;
     }
     return RET_OK;
   }
 
-  /* 没摁 Ctrl 的列表键盘：Esc 退多选、Del 删、Space 勾选、↑↓ 走焦点行。
+  /* 没摁 Ctrl 的列表键盘：Esc 退多选、Del 删、↑↓ 走焦点行。
+     勾选/多选只靠鼠标（点复选框、Ctrl+点、Shift+点、右键菜单「多选…」）——
+     空格不当多选开关：在列表里按下空格却把一整列变成勾选态，误触了还不知道怎么退。
      在输入框/过滤框里打字时不抢这些键。 */
   if (ui_is_typing()) return RET_OK;
   switch (evt->key) {
@@ -4653,6 +4733,12 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
         undo_bar_hide();
         return RET_STOP;
       }
+      if (chat_has_selection(&a.chat)) {
+        log_debug("piGui: Esc：清掉聊天区选区\n");
+        chat_clear_selection();
+        if (a.sv_chat != NULL) widget_invalidate_force(a.sv_chat, NULL);
+        return RET_STOP;
+      }
       return RET_OK;
     case TK_KEY_DELETE:
       if (s_sel_n > 0) {
@@ -4665,18 +4751,6 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
         one[0] = s_focus_path;
         log_debug("piGui: Del：删焦点行\n");
         delete_or_ask(one, 1);
-        return RET_STOP;
-      }
-      return RET_OK;
-    case TK_KEY_SPACE:
-      if (s_focus_path[0] != '\0') {
-        if (sel_has(s_focus_path))
-          sel_drop(s_focus_path);
-        else
-          sel_add(s_focus_path);
-        s_sel_mode = TRUE;
-        tk_snprintf(s_sel_anchor, sizeof(s_sel_anchor), "%s", s_focus_path);
-        sel_refresh();
         return RET_STOP;
       }
       return RET_OK;
@@ -4710,11 +4784,32 @@ static ret_t on_win_bg(void* ctx, event_t* e) {
 }
 
 /* 界面上正在打字吗（输入框/过滤框）：在打字就别抢方向键/Delete */
+/* “正在打字”看哪个控件在接文字：IME 目标（点输入框只会设它，不会设 key_target）。
+   光看 a.win->key_target 会错：实测点在输入框上，key_target 是个 view，
+   于是“在框里 Ctrl+A”被当成“全选会话”。 */
+static widget_t* ui_focus_widget(void) {
+  input_method_t* im = input_method();
+  widget_t* t = (im != NULL) ? im->widget : NULL;
+  if (t == NULL && a.win != NULL) t = a.win->key_target;
+  return t;
+}
+
 static bool_t ui_is_typing(void) {
-  widget_t* t = a.win == NULL ? NULL : a.win->key_target;
-  widget_t* filter = a.win == NULL ? NULL : widget_lookup(a.win, "filter", TRUE);
+  widget_t* t = ui_focus_widget();
+  const char* type;
   if (t == NULL) return FALSE;
-  return (t == a.input || t == filter) ? TRUE : FALSE;
+  if (t == a.input) return TRUE;
+  /* 输入框之外还可能落在别的可打字控件上（过滤框、下拉框里的编辑区）：
+     那些地方 Ctrl+A/C 这类键得留给控件自己，不然“在框里全选”会变成“全选会话”。 */
+  type = widget_get_type(t);
+  if (type != NULL && (tk_str_eq(type, WIDGET_TYPE_EDIT) || tk_str_eq(type, WIDGET_TYPE_MLEDIT) ||
+                       tk_str_eq(type, WIDGET_TYPE_EDIT_EX) ||
+                       tk_str_eq(type, WIDGET_TYPE_COMBO_BOX) ||
+                       tk_str_eq(type, WIDGET_TYPE_COMBO_BOX_EX) ||
+                       tk_str_eq(type, WIDGET_TYPE_SPIN_BOX))) {
+    return TRUE;
+  }
+  return FALSE;
 }
 
 /* ↑↓ 移动焦点行（不需要控件焦点：窗口层接键，自己记路径） */
@@ -6404,6 +6499,7 @@ ret_t app_open(int argc, char* argv[]) {
   relayout_window();
   disable_im_recursive(a.win);
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
+  if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
   chat_set_dirty_hook(app_mark_chat_dirty_hook);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 

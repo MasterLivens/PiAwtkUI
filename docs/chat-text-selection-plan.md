@@ -1,6 +1,8 @@
 # 施工单：聊天区与代码块文字拖选复制（含代码块一键复制）
 
-> **目标**：让用户能像浏览器/终端/VS Code 一样，在 `piGui` 聊天区（正文、行内代码、表格、代码块、`IT_TOOL` 工具行与展开框）里用**鼠标左键拖选任意文字**并按 **`Ctrl+C`（或右键「复制」）** 复制到系统剪贴板，同时给代码块右上角加上**一键「复制」按钮**。
+> **目标**：
+> 1. 让用户能像浏览器/终端/VS Code 一样，在 `piGui` 聊天区（正文、行内代码、表格、代码块、思考过程、`IT_TOOL` 工具行与展开框）里用**鼠标左键拖选任意文字**并按 **`Ctrl+C`（或右键「复制」）** 复制到系统剪贴板，同时给代码块右上角加上**一键「复制」按钮**。
+> 2. 让展开后的**「思考过程（`IT_THINKING`）」**也走 Markdown 与语法高亮渲染（保留暗灰主次层次，不再把 `` `GetRect` ``、`*owning*`、```` ``` ```` 原样显示成纯文本）。
 >
 > **前置现状**：
 > - `src/chat.c` 中正文/表格普通格用的是 AWTK `label`（AWTK `label` 原生不支持鼠标选字），代码块/`IT_TOOL`/富文本表格格用的是自绘 `code_view`（`EVT_PAINT` + `hl_doc_t`）。
@@ -123,6 +125,18 @@
 4. **拖到可视区边缘自动滚动（加分项）**
    - 拖选时若鼠标移到 `sv_chat` 顶部/底部外，可起一个 30ms 定时器小步调整 `scroll_view_set_offset`，同时更新选区终点。
 
+### 阶段 5：展开后的「思考过程（`IT_THINKING`）」接入 Markdown 与代码高亮渲染
+
+当前 [src/chat.c](file:///d:/Work/piGui/src/chat.c) 中 `IT_THINKING` 展开后直接用单色 `add_label(well, "t_dim", sb_str(&it->text))`，导致里面的 `` `行内代码` ``、`*斜体*`、```` ```代码块``` ```` 全部原样输出无配色。
+
+- **实现要点**：
+  1. 给 `chat_render_markdown(...)` 增加一个可选参数 `bool_t dim_base`（或直接在 `md_state_t` 里设 `st.quote = 1` / 新增 `bool_t dim_mode`，让默认正文样式用 `t_dim`、`t_dim_bold`、`t_dim_em`、`t_dim_code`、`t_dim_link`、`t_dim_strike`，这些暗灰系行内样式在 `default.xml` 里**已经全部配好**！注意不要画出 `quote_bar` 竖条）。
+  2. 在 `row_render()` 的 `IT_THINKING` 展开分支中：
+     - 当 `it->status != ST_RUNNING`（已生成完）且 `#ifdef WITH_MD4C` 时，调用 `chat_render_markdown(well, sb_str(&it->text), INNER_PAD, well_w, well_w - 2 * INNER_PAD, NULL, TRUE)`；
+     - 当 `it->status == ST_RUNNING`（正在流式思考中）时保持单色 `add_label(well, "t_dim", ...)`，保证流式性能；
+     - 按返回值 `y_end` 调整 `well` 高度为 `y_end + INNER_PAD`。
+  3. 渲染出的 `label` 与 `code_view` 自动纳入阶段 2/3 的聊天区选字复制范围，用户也能直接在「思考过程」里拖选文字和复制代码块。
+
 ---
 
 ## 二、涉及文件清单
@@ -150,4 +164,5 @@
    - 滚轮与右侧滚动条 `bar_chat` 滚动完全正常；
    - 输入框 `a.input` 选中文字后按 `Ctrl+C` 仍复制输入框内容；
    - 拖选过程中按 `Ctrl+=/-` 缩放或切换会话不崩溃、无残留选区。
-5. **i18n 检查**：`python tools/gen_i18n.py --check` 通过。
+5. **思考过程 Markdown 高亮**：展开已完成的「思考过程」，内部 `` `行内代码` ``、`*斜体*`、`**粗体**`、```` ```代码块``` ```` 均正常着色（整体保持暗灰系主次感，不与正式回答抢视觉），且支持拖选复制；流式思考中保持流畅不卡顿。
+6. **i18n 检查**：`python tools/gen_i18n.py --check` 通过。

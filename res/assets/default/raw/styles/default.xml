@@ -141,6 +141,16 @@
             text_align_v="top"/>
   </style>
 
+  <!-- 代码块右上角「复制」：平时低调，鼠标上去才亮（不跟代码本身抢视觉） -->
+  <style name="code_copy" text_color="#8B94A0" font_name="default" font_size="12"
+         text_align_h="center" text_align_v="middle" margin_left="6" margin_right="6">
+    <normal bg_color="#16181C" border="all" border_color="#353A42" round_radius="4" border_width="1"/>
+    <over bg_color="#22262D" border="all" border_color="#4C5561" round_radius="4" border_width="1"
+          text_color="#D8DDE4"/>
+    <pressed bg_color="#2C313A" border="all" border_color="#5A6472" round_radius="4" border_width="1"
+             text_color="#E6EAEF"/>
+  </style>
+
   <!-- Markdown 表格单元格：垂直居中 + 紧凑行距，避免单行/多行内容偏上 -->
   <style name="t_table">
     <normal text_color="#DCDCDC" font_name="default" font_size="15" text_align_h="left"

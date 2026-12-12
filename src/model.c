@@ -53,10 +53,13 @@ static bool_t tr_push(transcript_t* tr, item_t* it) {
   return TRUE;
 }
 
+static int64_t s_item_uid = 0; /* 进程内不重复：只有 tr_append 发号，换会话也不从头数 */
+
 item_t* tr_append(transcript_t* tr, item_type_t type, const char* key) {
   item_t* it = TKMEM_ZALLOC(item_t);
   if (it == NULL) return NULL;
   it->seq = tr->next_seq++;
+  it->uid = ++s_item_uid;
   it->type = type;
   it->status = ST_DONE;
   it->dirty = TRUE;

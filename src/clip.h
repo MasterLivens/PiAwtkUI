@@ -48,6 +48,14 @@ int32_t clip_paste(char*** out);
  */
 int32_t clip_pick(const char* init_dir, char*** out);
 
+/**
+ * @method clip_set_text_utf8
+ * 把 UTF-8 文本写进系统剪贴板。Windows 走 CF_UNICODETEXT（不写 CF_TEXT，否则中文乱码）。
+ * @param utf8 要写的文本（NUL 结尾）
+ * @return 成功则 TRUE
+ */
+bool_t clip_set_text_utf8(const char* utf8);
+
 #ifdef __cplusplus
 }
 #endif

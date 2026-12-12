@@ -29,12 +29,30 @@ void chat_destroy_rows(widget_t* sv);
 bool_t chat_at_bottom(chat_view_t* cv);
 void chat_set_width(chat_view_t* cv, int32_t width);
 
-/** 字号/间距整体缩放（AWTK 的 font_size 是像素，靠比例放大适配大屏）。 */
+/** 间距缩放（字号不在这儿：字号走 AWTK 原生 system_info()->font_scale，见 style_scale.h）。 */
 void chat_set_scale(float s);
 float chat_scale(void);
 
 /** 行被点击（展开/收起）后需要重排时回调应用主循环。 */
 typedef void (*chat_dirty_hook_t)(void);
 void chat_set_dirty_hook(chat_dirty_hook_t hook);
+
+/* ---------- 文字选择（拖选 + Ctrl+C，详见 chat.c “文字选择”那一节） ---------- */
+
+/** 把鼠标拖选挂到窗口上（只需一次；事件在窗口级 BEFORE_CHILDREN）。 */
+void chat_wire_selection(widget_t* sv);
+
+/** 清掉选区（不重画）。行销毁时必须调下面那个。 */
+void chat_clear_selection(void);
+void chat_clear_selection_for(widget_t* w);
+
+/** 有没有非空选区（Ctrl+C 可用性、右键菜单置灰用）。 */
+bool_t chat_has_selection(chat_view_t* cv);
+
+/** 把选区写成系统剪贴板文本（跨叶子时段之间补换行）。 */
+bool_t chat_copy_selection(chat_view_t* cv);
+
+/** 复制鼠标点所在那条消息的原文（wx/wy 是窗口坐标）。 */
+bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy);
 
 #endif /*PIGUI_CHAT_H*/

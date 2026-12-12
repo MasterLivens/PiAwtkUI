@@ -572,4 +572,62 @@ int32_t clip_pick(const char* init_dir, char*** out) {
   return n;
 }
 
+/* ------------------------------------------------------------ 写纯文本 */
+
+bool_t clip_set_text_utf8(const char* utf8) {
+  wchar_t* w;
+  size_t wbytes;
+  HGLOBAL h = NULL;
+  void* p = NULL;
+  if (utf8 == NULL) return FALSE;
+  w = u8_to_w(utf8); /* 带结尾 \0：别的程序读 CF_UNICODETEXT 时按 \0 截断 */
+  if (w == NULL) return FALSE;
+  wbytes = (wcslen(w) + 1) * sizeof(wchar_t);
+  if (!OpenClipboard(NULL)) {
+    log_debug("piGui: 写剪贴板：打不开（正被别的进程占着？）\n");
+    TKMEM_FREE(w);
+    return FALSE;
+  }
+  if (EmptyClipboard() == 0) {
+    log_debug("piGui: 写剪贴板：清空失败（没窗口焦点？）\n");
+    CloseClipboard();
+    TKMEM_FREE(w);
+    return FALSE;
+  }
+  /* 必须是 GMEM_MOVEABLE：SetClipboardData 之后这块归系统所有，自己不能再动。 */
+  h = GlobalAlloc(GMEM_MOVEABLE, wbytes);
+  if (h == NULL) {
+    CloseClipboard();
+    TKMEM_FREE(w);
+    return FALSE;
+  }
+  p = GlobalLock(h);
+  if (p == NULL) {
+    GlobalFree(h);
+    CloseClipboard();
+    TKMEM_FREE(w);
+    return FALSE;
+  }
+  memcpy(p, w, wbytes);
+  GlobalUnlock(h);
+  TKMEM_FREE(w);
+  if (SetClipboardData(CF_UNICODETEXT, h) == NULL) {
+    /* 失败才自己收；成功之后句柄归系统，GlobalFree 就是踩别人内存。 */
+    GlobalFree(h);
+    CloseClipboard();
+    log_debug("piGui: 写剪贴板：SetClipboardData 失败 err=%u\n", (unsigned)GetLastError());
+    return FALSE;
+  }
+  CloseClipboard();
+  return TRUE;
+}
+
+#else /*_WIN32*/
+
+bool_t clip_set_text_utf8(const char* utf8) {
+  clip_board_t* cb = clip_board();
+  if (cb == NULL || utf8 == NULL) return FALSE;
+  return clip_board_set_text(cb, utf8) == RET_OK ? TRUE : FALSE;
+}
+
 #endif /*_WIN32*/

@@ -25,6 +25,7 @@ typedef enum _item_status {
 
 typedef struct _item {
   int32_t seq;
+  int64_t uid;    /* 进程内唯一号：选区靠它认「还是刚才那条」（seq 换会话会从头数） */
   item_type_t type;
   item_status_t status;
   bool_t streaming;

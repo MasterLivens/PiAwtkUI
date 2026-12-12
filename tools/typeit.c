@@ -17,6 +17,8 @@
  *   tools/typeit.exe --movewin 28 30                       同上但只挪鼠标、不按键（测悬停用）
  *   tools/typeit.exe --rclickwin 28 30                     同上但是右键（AWTK 里等于 EVT_CONTEXT_MENU）
  *                                                        = AWTK 里的坐标（日志里 widget_to_global 那种）
+ *   tools/typeit.exe --dragwin 120 300 420 300             客户区坐标拖一程（按住左键挪过去再松开，测拖选）
+ *   tools/typeit.exe --dblwin 200 300                      客户区坐标连点两下（测双击选词）
  *   tools/typeit.exe --clickshot 101 127                   在截图坐标点一下（和 tools/shot.ps1 对得上）
  *   tools/typeit.exe --title "选择文件夹" --clickwin 787 340 换目标窗口
  *   tools/typeit.exe --key ctrl+z | --key del | --key space  真按键/组合键（测键盘撤销、删除、勾选）
@@ -174,6 +176,64 @@ static void move_client(const wchar_t* title, int x, int y) {
   } else {
     printf("ClientToScreen 失败 err=%lu\n", (unsigned long)GetLastError());
   }
+}
+
+/* 拖一程：按住左键从 (x1,y1) 挪到 (x2,y2) 再松开（坐标同 --clickwin：AWTK 客户区坐标）。
+   中间分几步走，AWTK 才收得到 POINTER_MOVE（一步跨过去就没过程了）。 */
+static void drag_client(const wchar_t* title, int x1, int y1, int x2, int y2) {
+  HWND hwnd = find_win(title);
+  POINT o;
+  int i, steps = 14;
+  if (hwnd == NULL) return;
+  raise_win(hwnd);
+  o.x = 0;
+  o.y = 0;
+  if (!ClientToScreen(hwnd, &o)) {
+    printf("ClientToScreen 失败 err=%lu\n", (unsigned long)GetLastError());
+    return;
+  }
+  x1 += (int)o.x;
+  y1 += (int)o.y;
+  x2 += (int)o.x;
+  y2 += (int)o.y;
+  if (!SetCursorPos(x1, y1)) {
+    printf("SetCursorPos(%d,%d) 失败 err=%lu\n", x1, y1, (unsigned long)GetLastError());
+    return;
+  }
+  Sleep(80);
+  mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+  Sleep(90);
+  for (i = 1; i <= steps; i++) {
+    int mx = x1 + (x2 - x1) * i / steps;
+    int my = y1 + (y2 - y1) * i / steps;
+    if (!SetCursorPos(mx, my)) {
+      printf("SetCursorPos(%d,%d) 失败 err=%lu\n", mx, my, (unsigned long)GetLastError());
+      break;
+    }
+    Sleep(40);
+  }
+  Sleep(90);
+  mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+  printf("拖拽 屏幕 %d,%d -> %d,%d\n", x1, y1, x2, y2);
+  Sleep(90);
+}
+
+/* 连点两下（隔 100 毫秒，让应用自己数出“第二次点击”） */
+static void dbl_client(const wchar_t* title, int x, int y) {
+  HWND hwnd = find_win(title);
+  POINT o;
+  if (hwnd == NULL) return;
+  raise_win(hwnd);
+  o.x = 0;
+  o.y = 0;
+  if (!ClientToScreen(hwnd, &o)) {
+    printf("ClientToScreen 失败 err=%lu\n", (unsigned long)GetLastError());
+    return;
+  }
+  click_at((int)o.x + x, (int)o.y + y, hwnd);
+  Sleep(100);
+  click_at((int)o.x + x, (int)o.y + y, hwnd);
+  printf("连点两下 客户区 %d,%d\n", x, y);
 }
 
 static void click_window(const wchar_t* title, int x, int y) {
@@ -368,6 +428,16 @@ int main(int argc, char** argv) {
       g_btn = RIGHT;
       click_client(g_title, x, y);
       g_btn = LEFT;
+    } else if (strcmp(a, "--dragwin") == 0 && i + 4 < argc) {
+      int x1 = atoi(argv[++i]);
+      int y1 = atoi(argv[++i]);
+      int x2 = atoi(argv[++i]);
+      int y2 = atoi(argv[++i]);
+      drag_client(g_title, x1, y1, x2, y2);
+    } else if (strcmp(a, "--dblwin") == 0 && i + 2 < argc) {
+      int x = atoi(argv[++i]);
+      int y = atoi(argv[++i]);
+      dbl_client(g_title, x, y);
     } else {
       const unsigned char* p = (const unsigned char*)a;
       while (*p != '\0') {
