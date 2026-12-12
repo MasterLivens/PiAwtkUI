@@ -342,8 +342,9 @@ static void code_draw_span(canvas_t* c, const char* s, uint32_t len, uint8_t kin
   while (off < len) {
     uint32_t chunk = len - off;
     uint32_t wlen = 0;
-    float_t tw = 0.0f;
-    char tmp[384];
+    uint32_t pos = 0;
+    /* UTF-8 字节数 >= UTF-16 单元数：tmp 上限 <= wbuf 单元数，保证 tk_utf8_to_utf16 绝不截断 */
+    char tmp[255];
     if (chunk > sizeof(tmp) - 1) {
       chunk = (uint32_t)(sizeof(tmp) - 1);
       /* 别切在 UTF-8 续字节中间 */
@@ -353,14 +354,49 @@ static void code_draw_span(canvas_t* c, const char* s, uint32_t len, uint8_t kin
     tmp[chunk] = '\0';
     tk_utf8_to_utf16(tmp, wbuf, (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0])));
     wlen = (uint32_t)wcslen(wbuf);
-    if (wlen > 0) {
-      tw = canvas_measure_text(c, wbuf, wlen);
-      if (*px > 0 && max_w > 0 && (*px + (int32_t)tw) > max_w) {
-        *px = 0;
-        *py += line_h;
+    while (pos < wlen) {
+      uint32_t rem = wlen - pos;
+      float_t tw = canvas_measure_text(c, wbuf + pos, rem);
+      if (max_w <= 0 || (*px + (int32_t)tw) <= max_w) {
+        canvas_draw_text(c, wbuf + pos, rem, (xy_t)(*px), (xy_t)(*py));
+        *px += (int32_t)(tw + 0.5f);
+        break;
       }
-      canvas_draw_text(c, wbuf, wlen, (xy_t)(*px), (xy_t)(*py));
-      *px += (int32_t)(tw + 0.5f);
+      {
+        /* 单个 token 超过本行剩余宽度：在 token 内部按可用宽度二分切行，绝不画出右边界 */
+        int32_t avail = max_w - *px;
+        uint32_t lo = 0;
+        uint32_t hi = rem;
+        uint32_t take = 0;
+        while (lo < hi) {
+          uint32_t mid = lo + (hi - lo + 1u) / 2u;
+          if ((int32_t)canvas_measure_text(c, wbuf + pos, mid) <= avail) lo = mid;
+          else hi = mid - 1u;
+        }
+        take = lo;
+        /* 不拆断 UTF-16 代理对（emoji） */
+        if (take > 0 && take < rem && wbuf[pos + take - 1] >= 0xD800 &&
+            wbuf[pos + take - 1] <= 0xDBFF) {
+          take--;
+        }
+        if (take == 0) {
+          if (*px > 0) {
+            *px = 0;
+            *py += line_h;
+            continue;
+          }
+          take = 1;
+          if (rem >= 2 && wbuf[pos] >= 0xD800 && wbuf[pos] <= 0xDBFF) take = 2;
+        }
+        canvas_draw_text(c, wbuf + pos, take, (xy_t)(*px), (xy_t)(*py));
+        pos += take;
+        if (pos < wlen) {
+          *px = 0;
+          *py += line_h;
+        } else {
+          *px += (int32_t)(canvas_measure_text(c, wbuf + pos - take, take) + 0.5f);
+        }
+      }
     }
     off += chunk;
   }
@@ -385,6 +421,17 @@ static ret_t on_code_paint(void* ctx, event_t* e) {
     y += pc->line_h;
   }
   return RET_OK;
+}
+
+static int32_t code_measure_wstr(font_t* font, int32_t px, const wchar_t* wbuf, uint32_t wlen) {
+  glyphs_t gs;
+  int32_t tw = 0;
+  if (font == NULL || wbuf == NULL || wlen == 0) return 0;
+  if (font_init_glyphs(font, &gs, wbuf, wlen, (font_size_t)px, NULL) == RET_OK) {
+    tw = (int32_t)(glyphs_measure(&gs, 0, glyphs_get_length(&gs)) + 0.5f);
+    glyphs_deinit(&gs);
+  }
+  return tw;
 }
 
 /* 读取 t_code 的字体/字号/行距，并估算软折行后的总高度（与 on_code_paint 口径一致） */
@@ -453,10 +500,10 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
       uint32_t off = 0;
       while (off < sp->len) {
         uint32_t chunk = sp->len - off;
-        char tmp[384];
+        char tmp[255];
         wchar_t wbuf[256];
         uint32_t wlen = 0;
-        int32_t tw = 0;
+        uint32_t pos = 0;
         if (chunk > sizeof(tmp) - 1) {
           chunk = (uint32_t)(sizeof(tmp) - 1);
           while (chunk > 1 && (((unsigned char)doc->text[sp->off + off + chunk]) & 0xC0) == 0x80)
@@ -466,18 +513,46 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
         tmp[chunk] = '\0';
         tk_utf8_to_utf16(tmp, wbuf, (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0])));
         wlen = (uint32_t)wcslen(wbuf);
-        if (wlen > 0 && font != NULL) {
-          glyphs_t gs;
-          if (font_init_glyphs(font, &gs, wbuf, wlen, (font_size_t)px, NULL) == RET_OK) {
-            tw = (int32_t)(glyphs_measure(&gs, 0, glyphs_get_length(&gs)) + 0.5f);
-            glyphs_deinit(&gs);
+        while (pos < wlen) {
+          uint32_t rem = wlen - pos;
+          int32_t tw = code_measure_wstr(font, px, wbuf + pos, rem);
+          if (max_w <= 0 || x + tw <= max_w) {
+            x += tw;
+            break;
+          }
+          {
+            int32_t avail = max_w - x;
+            uint32_t lo = 0;
+            uint32_t hi = rem;
+            uint32_t take = 0;
+            while (lo < hi) {
+              uint32_t mid = lo + (hi - lo + 1u) / 2u;
+              if (code_measure_wstr(font, px, wbuf + pos, mid) <= avail) lo = mid;
+              else hi = mid - 1u;
+            }
+            take = lo;
+            if (take > 0 && take < rem && wbuf[pos + take - 1] >= 0xD800 &&
+                wbuf[pos + take - 1] <= 0xDBFF) {
+              take--;
+            }
+            if (take == 0) {
+              if (x > 0) {
+                x = 0;
+                rows++;
+                continue;
+              }
+              take = 1;
+              if (rem >= 2 && wbuf[pos] >= 0xD800 && wbuf[pos] <= 0xDBFF) take = 2;
+            }
+            pos += take;
+            if (pos < wlen) {
+              x = 0;
+              rows++;
+            } else {
+              x += code_measure_wstr(font, px, wbuf + pos - take, take);
+            }
           }
         }
-        if (x > 0 && max_w > 0 && x + tw > max_w) {
-          x = 0;
-          rows++;
-        }
-        x += tw;
         off += chunk;
       }
     }
