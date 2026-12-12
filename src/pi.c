@@ -17,6 +17,7 @@
 
 #define READ_CHUNK 16384
 #define MAX_QUEUED 50000
+#define PI_MAX_LINE (8 * 1024 * 1024) /* 单行上限：无上限时一条坏输出能把内存吃光 */
 
 typedef struct _line_node {
   struct _line_node* next;
@@ -30,6 +31,7 @@ struct _pi_t {
   HANDLE h_stdin_write;
   HANDLE h_stdout_read;
   HANDLE h_thread;
+  HANDLE h_job; /* 把 pi 连孙子进程一起管：句柄一关整棵进程树都被杀，管道必断 */
   PROCESS_INFORMATION proc_info;
 #endif
   CRITICAL_SECTION cs_write;
@@ -37,7 +39,11 @@ struct _pi_t {
   line_node_t* q_head;
   line_node_t* q_tail;
   int32_t q_count;
-  volatile bool_t alive;
+#ifdef _WIN32
+  volatile LONG alive; /* 必须 4 字节：InterlockedExchange 写 4 字节，bool_t(1 字节) 会被强转覆盖掉隔壁的 exit_reported */
+#else
+  volatile int32_t alive;
+#endif
   volatile bool_t exit_reported;
   int32_t exit_code;
   int64_t started_ms;
@@ -50,6 +56,22 @@ struct _pi_t {
 };
 
 #ifdef _WIN32
+static bool_t pi_alive_get(pi_t* pi) {
+  return InterlockedCompareExchange(&(pi->alive), 0, 0) != 0;
+}
+static void pi_alive_set(pi_t* pi, bool_t v) {
+  InterlockedExchange(&(pi->alive), v ? 1 : 0);
+}
+#else
+static bool_t pi_alive_get(pi_t* pi) {
+  return pi->alive != 0;
+}
+static void pi_alive_set(pi_t* pi, bool_t v) {
+  pi->alive = v ? 1 : 0;
+}
+#endif
+
+#ifdef _WIN32
 #define utf8_to_utf16(s) ((wchar_t*)win_utf8_to_utf16(s))
 
 static char* find_in_path(const char* name) {
@@ -58,6 +80,33 @@ static char* find_in_path(const char* name) {
 
 static bool_t file_exists_utf8(const char* path) {
   return win_file_exists(path);
+}
+
+/* 把拼进 cmd.exe 命令行的参数里的元字符替掉，封死命令注入。
+ * 合法的会话路径里不会出现这些；真碰上了宁可替成 _ 也不能送进 cmd。
+ * （cmd 在引号内仍会展开 %var%、断开 & | ^ < > 等，% 没有可靠转义形式。） */
+static char* sanitize_for_cmd(const char* s) {
+  char* out;
+  size_t i, j = 0;
+  bool_t bad = FALSE;
+  if (s == NULL) return NULL;
+  out = (char*)TKMEM_ALLOC(strlen(s) + 1);
+  if (out == NULL) return NULL;
+  for (i = 0; s[i] != '\0'; i++) {
+    char c = s[i];
+    /* 不禁 "（extra_args 自带的参数包裹引号要用）；但元字符一禁，
+     * 就算路径里塞了 " 也拼不出 & | ^ 这类操作符，注不进来。 */
+    if (c == '%' || c == '&' || c == '|' || c == '^' || c == '<' || c == '>' ||
+        c == '(' || c == ')' || c == '!' || c == '\n' || c == '\r' || (unsigned char)c < 0x20) {
+      out[j++] = '_';
+      bad = TRUE;
+    } else {
+      out[j++] = c;
+    }
+  }
+  out[j] = '\0';
+  if (bad) log_warn("piGui: 参数里有 cmd 元字符，已替成 _（防注入）：%s\n", s);
+  return out;
 }
 
 /* 解析 pi 启动方式：优先 node + pi-launcher.js（只有一个子进程，管道干净），
@@ -75,8 +124,13 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
     char* custom = env_get("PIGUI_PI_CMD");
     if (custom != NULL && *custom != '\0') {
       *describe = xstrdup(custom);
-      return xstrdupf("%s%s%s", custom, extra_args == NULL ? "" : " ",
-                      extra_args == NULL ? "" : extra_args);
+      {
+        char* line = xstrdupf("%s%s%s", custom, extra_args == NULL ? "" : " ",
+                              extra_args == NULL ? "" : extra_args);
+        TKMEM_FREE(custom);
+        TKMEM_FREE(profile);
+        return line;
+      }
     }
     TKMEM_FREE(custom);
   }
@@ -109,9 +163,12 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
       *exe_path = node;
       *describe = xstrdupf("node %s", launcher);
       {
+        /* 直连 node，不经 cmd.exe：不能洗参数，否则 C:\Program Files (x86) 这类合法路径会被洗坏。 */
         char* cmdline = xstrdupf("\"%s\" \"%s\" --mode rpc%s%s", node, launcher,
-                                 extra_args == NULL ? "" : " ", extra_args == NULL ? "" : extra_args);
+                                 extra_args == NULL ? "" : " ",
+                                 extra_args == NULL ? "" : extra_args);
         TKMEM_FREE(launcher);
+        TKMEM_FREE(profile);
         return cmdline;
       }
     }
@@ -130,22 +187,32 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
       log_warn("piGui: 没找到 pi：~\\.pi\\agent\\bin\\pi-launcher.js 不在，PATH 里也没有 pi。"
                "先装 pi（或设置 PIGUI_PI_CMD 指定启动命令）\n");
       app_logf("步骤：找 pi：PATH 里没有 pi，~\\.pi\\agent\\bin 里也没有启动脚本 —— 这台机器没装 pi");
+      TKMEM_FREE(profile);
       return NULL;
     }
     {
       char* sys = env_get("SystemRoot");
       char* cmd_exe = path_join(sys == NULL ? "C:\\Windows\\System32" : sys, "cmd.exe");
       char* cmdline;
+      char* inner;
+      char* safe_extra = sanitize_for_cmd(extra_args); /* 只有这条路径过 cmd.exe，只在这洗 */
       if (!file_exists_utf8(cmd_exe)) {
         TKMEM_FREE(cmd_exe);
         cmd_exe = xstrdup("cmd.exe");
       }
       *describe = xstrdupf("cmd /c %s", pi_cmd);
-      cmdline = xstrdupf("\"%s\" /c \"%s\" --mode rpc%s%s", cmd_exe, pi_cmd,
-                         extra_args == NULL ? "" : " ", extra_args == NULL ? "" : extra_args);
+      /* /s /c "…"：外层只套一对引号，/s 保证 cmd 恰好剥掉这一对；
+       * inner 自带首尾引号，剥完正好剩下 "pi.cmd" --mode rpc …。
+       * 以前套两层（""%s""）剩个多余引号，带空格路径直接启动失败。 */
+      inner = xstrdupf("\"%s\" --mode rpc%s%s", pi_cmd, safe_extra == NULL ? "" : " ",
+                       safe_extra == NULL ? "" : safe_extra);
+      cmdline = xstrdupf("\"%s\" /s /c \"%s\"", cmd_exe, inner);
+      TKMEM_FREE(inner);
       *exe_path = cmd_exe;
       TKMEM_FREE(pi_cmd);
       TKMEM_FREE(sys);
+      TKMEM_FREE(safe_extra);
+      TKMEM_FREE(profile);
       return cmdline;
     }
   }
@@ -162,19 +229,16 @@ pi_t* pi_create(void) {
   pi->h_stdin_write = NULL;
   pi->h_stdout_read = NULL;
   pi->h_thread = NULL;
+  pi->h_job = NULL;
   memset(&(pi->proc_info), 0, sizeof(pi->proc_info));
   pi->proc_info.hProcess = NULL;
 #endif
-  pi->alive = FALSE;
+  pi->alive = 0;
   return pi;
 }
 
 static void queue_push(pi_t* pi, char* text) {
   line_node_t* node;
-  if (pi->q_count >= MAX_QUEUED) {
-    TKMEM_FREE(text);
-    return;
-  }
   node = TKMEM_ZALLOC(line_node_t);
   if (node == NULL) {
     TKMEM_FREE(text);
@@ -182,6 +246,13 @@ static void queue_push(pi_t* pi, char* text) {
   }
   node->text = text;
   EnterCriticalSection(&(pi->cs_queue));
+  /* 上限判断也得在锁里：锁外读 q_count 是数据竞争（reader 与 pump 两头同时在改） */
+  if (pi->q_count >= MAX_QUEUED) {
+    LeaveCriticalSection(&(pi->cs_queue));
+    TKMEM_FREE(node->text);
+    TKMEM_FREE(node);
+    return;
+  }
   if (pi->q_tail == NULL) {
     pi->q_head = pi->q_tail = node;
   } else {
@@ -228,12 +299,16 @@ static wchar_t* build_child_env_block(void) {
     if (entry[0] == L'=') continue; /* 跳过隐藏的工作目录映射项 */
     if (entry_len >= 3 && entry[0] == L'P' && entry[1] == L'I' && entry[2] == L'_') continue;
     if (out_len + entry_len + 2 > out_cap) {
+      wchar_t* nw;
       out_cap = (out_len + entry_len + 2) * 2;
-      out = (wchar_t*)TKMEM_REALLOC(out, sizeof(wchar_t) * out_cap);
-      if (out == NULL) {
+      /* 先赋临时指针：p = TKMEM_REALLOC(p,..) 失败时旧内容就丢了 */
+      nw = (wchar_t*)TKMEM_REALLOC(out, sizeof(wchar_t) * out_cap);
+      if (nw == NULL) {
+        TKMEM_FREE(out);
         FreeEnvironmentStringsW(raw);
         return NULL;
       }
+      out = nw;
     }
     memcpy(out + out_len, entry, sizeof(wchar_t) * (entry_len + 1));
     out_len += entry_len + 1;
@@ -251,23 +326,52 @@ static DWORD WINAPI reader_thread(LPVOID param) {
   size_t acc_cap = 0;
   char chunk[READ_CHUNK];
   DWORD got = 0;
+  bool_t toolong = FALSE; /* 单行超长（无上限会把内存吃光）：整行丢弃，不无限 realloc */
 
   while (ReadFile(pi->h_stdout_read, chunk, sizeof(chunk), &got, NULL) && got > 0) {
     size_t i = 0;
     size_t start = 0;
+    if (toolong) {
+      /* 超长行还没完：整块丢掉，直到撞上 \n 才重新开始计行。
+       * 不这么做的话后半截会被当成新行入队，送到 cJSON 里变垃圾记录。 */
+      while (i < got && chunk[i] != '\n') i++;
+      if (i >= got) continue;
+      start = i + 1;
+      i++;
+      toolong = FALSE;
+    }
     while (i < got) {
       if (chunk[i] == '\n') {
         size_t line_len = i - start;
         if (acc_len > 0) {
-          acc = (char*)TKMEM_REALLOC(acc, acc_len + line_len + 1);
-          memcpy(acc + acc_len, chunk + start, line_len);
-          acc_len += line_len;
-          acc[acc_len] = '\0';
-          if (acc_len > 0 && acc[acc_len - 1] == '\r') acc[--acc_len] = '\0';
-          queue_push(pi, acc);
-          acc = NULL;
-          acc_len = 0;
-          acc_cap = 0;
+          if (acc_len + line_len + 1 > PI_MAX_LINE) {
+            log_warn("piGui: 跳过超长行（>%d 字节）\n", PI_MAX_LINE);
+            TKMEM_FREE(acc);
+            acc = NULL;
+            acc_len = 0;
+            acc_cap = 0;
+            /* 这里不置 toolong：换行已经看到了，这一行完完整整丢掉了，
+             * 同一个块里后面的内容是新的一行，该照常处理。 */
+          } else {
+            char* na = (char*)TKMEM_REALLOC(acc, acc_len + line_len + 1);
+            if (na == NULL) {
+              log_warn("piGui: 行缓存分配失败，丢一行\n");
+              TKMEM_FREE(acc);
+              acc = NULL;
+              acc_len = 0;
+              acc_cap = 0;
+            } else {
+              acc = na;
+              memcpy(acc + acc_len, chunk + start, line_len);
+              acc_len += line_len;
+              acc[acc_len] = '\0';
+              if (acc_len > 0 && acc[acc_len - 1] == '\r') acc[--acc_len] = '\0';
+              queue_push(pi, acc);
+              acc = NULL;
+              acc_len = 0;
+              acc_cap = 0;
+            }
+          }
         } else {
           char* line = (char*)TKMEM_ALLOC(line_len + 1);
           if (line != NULL) {
@@ -283,24 +387,48 @@ static DWORD WINAPI reader_thread(LPVOID param) {
     }
     if (start < got) {
       size_t rest = got - start;
-      if (acc_len + rest + 1 > acc_cap) {
+      if (acc_len + rest + 1 > PI_MAX_LINE) {
+        log_warn("piGui: 丢弃超长行（>%d 字节）\n", PI_MAX_LINE);
+        TKMEM_FREE(acc);
+        acc = NULL;
+        acc_len = 0;
+        acc_cap = 0;
+        toolong = TRUE;
+      } else if (acc_len + rest + 1 > acc_cap) {
+        char* na;
         acc_cap = (acc_len + rest + 1) * 2;
-        acc = (char*)TKMEM_REALLOC(acc, acc_cap);
+        na = (char*)TKMEM_REALLOC(acc, acc_cap);
+        if (na == NULL) {
+          TKMEM_FREE(acc);
+          acc = NULL;
+          acc_len = 0;
+          acc_cap = 0;
+          toolong = TRUE;
+        } else {
+          acc = na;
+          memcpy(acc + acc_len, chunk + start, rest);
+          acc_len += rest;
+          acc[acc_len] = '\0';
+        }
+      } else {
+        memcpy(acc + acc_len, chunk + start, rest);
+        acc_len += rest;
+        acc[acc_len] = '\0';
       }
-      memcpy(acc + acc_len, chunk + start, rest);
-      acc_len += rest;
-      acc[acc_len] = '\0';
     }
   }
 
-  if (acc_len > 0) {
+  if (acc_len > 0 && !toolong) {
     queue_push(pi, acc);
+    acc = NULL;
+  } else if (acc != NULL) {
+    TKMEM_FREE(acc);
     acc = NULL;
   }
 
   log_warn("piGui: 读取线程结束 err=%lu got=%lu alive_ticks=%ld\n", (unsigned long)GetLastError(),
            (unsigned long)got, (long)(time_now_ms() - (pi->started_ms == 0 ? 0 : pi->started_ms)));
-  pi->alive = FALSE;
+  pi_alive_set(pi, FALSE); /* volatile 不够：跟主线程的读要原子 */
   return 0;
 }
 #endif /*_WIN32*/
@@ -403,6 +531,19 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   pi->h_proc = pi->proc_info.hProcess;
   CloseHandle(pi->proc_info.hThread);
   pi->proc_info.hThread = NULL;
+  /* 进 Job（关句柄即杀整棵进程树）：pi 派生工具子进程时，那些孙进程也继承了
+   * stdout 写端；单杀 pi 本身管道不断，reader 线程永远阻塞在 ReadFile 里。 */
+  pi->h_job = CreateJobObjectW(NULL, NULL);
+  if (pi->h_job != NULL) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(pi->h_job, JobObjectExtendedLimitInformation, &lim, sizeof(lim));
+    if (!AssignProcessToJobObject(pi->h_job, pi->h_proc)) {
+      CloseHandle(pi->h_job);
+      pi->h_job = NULL; /* 已经在别的 Job 里（Win8 前不支持嵌套）：退回逐层杀 */
+    }
+  }
   CloseHandle(h_stdout_write);
   h_stdout_write = NULL;
   CloseHandle(pi->h_stdin_read);
@@ -415,7 +556,7 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   pi->cb = cb;
   pi->cb_ctx = cb_ctx;
   pi->cwd = xstrdup(cwd);
-  pi->alive = TRUE;
+  pi_alive_set(pi, TRUE);
   pi->exit_reported = FALSE;
   pi->exit_code = 0;
   pi->record_count = 0;
@@ -428,6 +569,34 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   TKMEM_FREE(w_cwd);
 
   pi->h_thread = CreateThread(NULL, 0, reader_thread, pi, 0, NULL);
+  if (pi->h_thread == NULL) {
+    /* 没人读 stdout：管道迟早塞死，pi 会卡在写。当启动失败处理，
+     * 把刚起的进程树拆干（不能 goto fail：describe/cmdline 上面已经转移走了）。 */
+    log_warn("piGui: reader 线程没建起来（%lu）：当启动失败处理\n", (unsigned long)GetLastError());
+    if (err_msg != NULL) *err_msg = xstrdupf("Can't start the reader thread (%lu).", (unsigned long)GetLastError());
+    if (pi->h_job != NULL) {
+      CloseHandle(pi->h_job);
+      pi->h_job = NULL;
+    }
+    if (pi->h_proc != NULL) {
+      TerminateProcess(pi->h_proc, 1);
+      WaitForSingleObject(pi->h_proc, 1000);
+      CloseHandle(pi->h_proc);
+      pi->h_proc = NULL;
+    }
+    pi_alive_set(pi, FALSE);
+    if (pi->h_stdin_write != NULL) {
+      CloseHandle(pi->h_stdin_write);
+      pi->h_stdin_write = NULL;
+    }
+    if (pi->h_stdout_read != NULL) {
+      CloseHandle(pi->h_stdout_read);
+      pi->h_stdout_read = NULL;
+    }
+    TKMEM_FREE(log_path);
+    return FALSE;
+  }
+  TKMEM_FREE(log_path);
   return TRUE;
 
 fail:
@@ -436,7 +605,23 @@ fail:
     CloseHandle(pi->h_stdin_read);
     pi->h_stdin_read = NULL;
   }
+  if (pi->h_stdin_write != NULL) {
+    CloseHandle(pi->h_stdin_write);
+    pi->h_stdin_write = NULL;
+  }
+  if (pi->h_stdout_read != NULL) {
+    CloseHandle(pi->h_stdout_read);
+    pi->h_stdout_read = NULL;
+  }
+  if (h_stderr_write != NULL && h_stderr_write != h_log) CloseHandle(h_stderr_write);
+  h_stderr_write = NULL;
   if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
+  if (log_path != NULL) {
+    wchar_t* wlog = utf8_to_utf16(log_path);
+    if (wlog != NULL) { DeleteFileW(wlog); TKMEM_FREE(wlog); }
+    TKMEM_FREE(log_path);
+  }
+  TKMEM_FREE(describe);
   TKMEM_FREE(exe_path);
   TKMEM_FREE(cmdline);
   TKMEM_FREE(w_exe);
@@ -449,15 +634,16 @@ fail:
 #endif
 }
 
-char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
+static bool_t pi_send_impl(pi_t* pi, cJSON* command, const char* id_prefix, char** out_id) {
   char* text;
   char* id = NULL;
   size_t len;
   bool_t ok = FALSE;
 
+  if (out_id != NULL) *out_id = NULL;
   if (pi == NULL || command == NULL) {
     if (command != NULL) cJSON_Delete(command);
-    return NULL;
+    return FALSE;
   }
 
   if (id_prefix != NULL) {
@@ -468,7 +654,7 @@ char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
 
   text = cJSON_PrintUnformatted(command);
   cJSON_Delete(command);
-  if (text == NULL) return NULL;
+  if (text == NULL) return FALSE;
 
   /* 开发用：发出去的命令打出来（附件有没有把路径递到 pi 就靠这个看），截断到 500 字 */
   {
@@ -488,23 +674,52 @@ char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
   len = strlen(text);
 #ifdef _WIN32
   if (pi->h_stdin_write != NULL) {
-    DWORD written = 0;
+    DWORD total = (DWORD)len + 1, off = 0;
     char* buf = (char*)TKMEM_ALLOC(len + 1);
     if (buf != NULL) {
       memcpy(buf, text, len);
       buf[len] = '\n';
       EnterCriticalSection(&(pi->cs_write));
-      ok = WriteFile(pi->h_stdin_write, buf, (DWORD)(len + 1), &written, NULL) ? TRUE : FALSE;
+      /* 锁内再复查一次：pi_stop 可能在上面判空之后、拿到锁之前把句柄关了，
+       * 对已关句柄 WriteFile 是未定义行为。 */
+      if (pi->h_stdin_write == NULL) {
+        ok = FALSE;
+      } else {
+        /* 循环写到写完：单次 WriteFile 可能只吐一半（带 base64 图片的大消息），
+         * 只写一次会把 JSONL 帧弄断流。 */
+        ok = TRUE;
+        while (off < total) {
+          DWORD wr = 0;
+          if (!WriteFile(pi->h_stdin_write, buf + off, total - off, &wr, NULL) || wr == 0) {
+            ok = FALSE;
+            break;
+          }
+          off += wr;
+        }
+      }
       LeaveCriticalSection(&(pi->cs_write));
       TKMEM_FREE(buf);
     }
   }
 #endif
-  TKMEM_FREE(text);
+  /* cJSON_PrintUnformatted 用 malloc：释放必须用 cJSON_free，
+   * TKMEM_FREE 是 awtk.dll 里的分配器，跨 DLL 堆必崩。 */
+  cJSON_free(text);
   if (!ok) {
     TKMEM_FREE(id);
-    return NULL;
+    return FALSE;
   }
+  if (out_id != NULL) {
+    *out_id = id;
+  } else {
+    TKMEM_FREE(id);
+  }
+  return TRUE;
+}
+
+char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
+  char* id = NULL;
+  pi_send_impl(pi, command, id_prefix, &id);
   return id;
 }
 
@@ -512,7 +727,9 @@ bool_t pi_send_simple(pi_t* pi, const char* type) {
   cJSON* cmd = cJSON_CreateObject();
   if (cmd == NULL) return FALSE;
   cJSON_AddStringToObject(cmd, "type", type);
-  return pi_send(pi, cmd, NULL) != NULL;
+  /* 以前写 pi_send(..., NULL) != NULL：不带 id 时 pi_send 成功也返 NULL，
+   * 这个函数永远报失败。现在直接看发送成没成。 */
+  return pi_send_impl(pi, cmd, NULL, NULL);
 }
 
 int32_t pi_pump(pi_t* pi, int32_t max) {
@@ -535,7 +752,13 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
     TKMEM_FREE(line);
   }
 
-  if (!pi->alive && !pi->exit_reported) {
+  if (!pi_alive_get(pi) && !pi->exit_reported) {
+    bool_t empty = FALSE;
+    EnterCriticalSection(&(pi->cs_queue));
+    empty = (pi->q_head == NULL);
+    LeaveCriticalSection(&(pi->cs_queue));
+    /* 队列里还有残留就先发完再报退出：早发 __process_exit 会把未消费的记录丢下 */
+    if (empty) {
     cJSON* rec;
     pi->exit_reported = TRUE;
 #ifdef _WIN32
@@ -552,6 +775,7 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
       if (pi->cb != NULL) pi->cb(pi->cb_ctx, rec);
       cJSON_Delete(rec);
     }
+    }
   }
   return n;
 }
@@ -559,29 +783,44 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
 void pi_stop(pi_t* pi) {
   if (pi == NULL) return;
 #ifdef _WIN32
+  /* 写 stdin 要在 cs_write 锁里关：另一边 pi_send 可能正拿同一句柄 WriteFile，
+   * 锁外关闭 = 往已关句柄里写（崩）。判空也放到锁内，跟 pi_send 的复查配对。 */
+  EnterCriticalSection(&(pi->cs_write));
   if (pi->h_stdin_write != NULL) {
     CloseHandle(pi->h_stdin_write);
     pi->h_stdin_write = NULL;
   }
+  LeaveCriticalSection(&(pi->cs_write));
   if (pi->h_proc != NULL) {
     if (WaitForSingleObject(pi->h_proc, 3000) != WAIT_OBJECT_0) {
       TerminateProcess(pi->h_proc, 1);
       WaitForSingleObject(pi->h_proc, 1000);
     }
-    CloseHandle(pi->h_proc);
-    pi->h_proc = NULL;
   }
+  /* 先断 Job：把继承了 stdout 写端的孙进程一并杀掉，管道才会真 EOF。
+   * （没 Job 时只杀了 pi 自己，孙进程还在，reader 的 ReadFile 永远阻塞，
+   * 后面销毁 cs/释放 pi 就是 UAF + 已销毁临界区崩溃。） */
+  if (pi->h_job != NULL) {
+    CloseHandle(pi->h_job);
+    pi->h_job = NULL;
+  }
+  /* 取消阻塞中的 ReadFile，再把 reader 线程真正等死：不等超时，不等完不往下走。 */
   if (pi->h_thread != NULL) {
-    WaitForSingleObject(pi->h_thread, 2000);
+    if (pi->h_stdout_read != NULL) CancelIoEx(pi->h_stdout_read, NULL);
+    WaitForSingleObject(pi->h_thread, INFINITE);
     CloseHandle(pi->h_thread);
     pi->h_thread = NULL;
+  }
+  if (pi->h_proc != NULL) {
+    CloseHandle(pi->h_proc);
+    pi->h_proc = NULL;
   }
   if (pi->h_stdout_read != NULL) {
     CloseHandle(pi->h_stdout_read);
     pi->h_stdout_read = NULL;
   }
 #endif
-  pi->alive = FALSE;
+  pi_alive_set(pi, FALSE);
 }
 
 void pi_destroy(pi_t* pi) {
@@ -599,7 +838,7 @@ void pi_destroy(pi_t* pi) {
 }
 
 bool_t pi_is_alive(pi_t* pi) {
-  return pi != NULL ? pi->alive : FALSE;
+  return pi != NULL ? pi_alive_get(pi) : FALSE;
 }
 
 const char* pi_cwd(pi_t* pi) {

@@ -104,17 +104,22 @@ static int32_t s_layout_debug = -1; /* -1 = 还没读环境变量 */
 
 /* 开发用：PIGUI_LAYOUT_DEBUG=1 时挨个打 label 的位置/尺寸，查排版错位 */
 static bool_t layout_debug_on(void) {
-  if (s_layout_debug < 0) s_layout_debug = env_get("PIGUI_LAYOUT_DEBUG") != NULL ? 1 : 0;
+  if (s_layout_debug < 0) {
+    char* e = env_get("PIGUI_LAYOUT_DEBUG");
+    s_layout_debug = e != NULL ? 1 : 0;
+    if (e != NULL) TKMEM_FREE(e);
+  }
   return s_layout_debug == 1;
 }
 
-static void layout_debug_dump(const widget_t* lb, int32_t x, int32_t y, int32_t max_w) {
-  const char* t;
-  char head[48];
+static void layout_debug_dump(widget_t* lb, int32_t x, int32_t y, int32_t max_w) {
+  char head[64];
   if (!layout_debug_on()) return;
-  t = lb->text.str == NULL ? "" : (const char*)lb->text.str;
-  tk_strncpy(head, t, sizeof(head) - 1);
-  log_warn("piGui: 排版 x=%d y=%d max_w=%d -> w=%d h=%d | %.24s\n", x, y, max_w, lb->w, lb->h, head);
+  /* lb->text.str 是 wchar_t*：以前当 char* 直接 %.24s 打，中文打出来是乱码/截半字符 */
+  head[0] = '\0';
+  widget_get_text_utf8(lb, head, sizeof(head));
+  log_warn("piGui: 排版 x=%d y=%d max_w=%d -> w=%d h=%d | %.24s\n", x, y, max_w, lb->w, lb->h,
+           head);
 }
 
 static int32_t label_layout(widget_t* lb, int32_t x, int32_t y, int32_t max_w) {
@@ -140,13 +145,14 @@ static void append_capped(sb_t* out, const char* text, int32_t max_chars) {
   const char* p = text;
   if (text == NULL) return;
   while (*p != '\0' && chars < max_chars) {
-    unsigned char b = (unsigned char)*p;
-    int32_t len = 1;
-    if (b >= 0xF0) len = 4;
-    else if (b >= 0xE0) len = 3;
-    else if (b >= 0xC0) len = 2;
-    sb_append_n(out, p, (size_t)len);
-    p += len;
+    /* 不能只凭首字节判长：末尾截断的多字节序列会让 p 跳过 \0 读到堆外。
+     * 逐字节确认续字节 (b & 0xC0) == 0x80，否则按实际能用的字节走。 */
+    const unsigned char* b = (const unsigned char*)p;
+    int32_t want = (b[0] >= 0xF0) ? 4 : ((b[0] >= 0xE0) ? 3 : ((b[0] >= 0xC0) ? 2 : 1));
+    int32_t k = 1;
+    while (k < want && (b[k] & 0xC0) == 0x80) k++; /* \0 不是续字节，自然停 */
+    sb_append_n(out, p, (size_t)k);
+    p += k;
     chars++;
   }
   if (*p != '\0') {
@@ -226,7 +232,7 @@ static widget_t* ensure_row(item_t* it, widget_t* parent) {
 enum { RUN_PLAIN = 0, RUN_BOLD, RUN_EM, RUN_CODE, RUN_LINK, RUN_STRIKE, RUN_N };
 #define MD_MAX_RUNS 96
 #define MD_MAX_SPAN 8
-#define MD_MAX_PIECE 64
+#define MD_MAX_PIECE 256 /* 宽屏下中文一行可达百余 piece：64 会丢字（满了也已有折行兑底） */
 
 typedef struct _md_run {
   sb_t s;
@@ -262,16 +268,28 @@ typedef struct _md_state {
   int32_t span[MD_MAX_SPAN];
   int32_t span_n;
   widget_t* meas[RUN_N]; /* 量宽度用的隐藏 label，一种样式一个 */
+  const char* meas_style[RUN_N]; /* 当初建它时用的样式；base 换了要重套样式 */
 } md_state_t;
 
 static int32_t s_piece_debug = -1;
 static bool_t piece_debug_on(void) {
-  if (s_piece_debug < 0) s_piece_debug = env_get("PIGUI_PIECE_DEBUG") != NULL ? 1 : 0;
+  if (s_piece_debug < 0) {
+    char* e = env_get("PIGUI_PIECE_DEBUG");
+    s_piece_debug = e != NULL ? 1 : 0;
+    if (e != NULL) TKMEM_FREE(e);
+  }
   return s_piece_debug == 1;
 }
 
 static const char* md_code_style(void) {
-  return env_get("PIGUI_CODE_FONT_DEFAULT") != NULL ? "t_code_default" : "t_code";
+  /* 只读一次，结果缓存：以前每选一次代码样式就泄一个 env_get 的新串 */
+  static int s_code_style = -1;
+  if (s_code_style < 0) {
+    char* e = env_get("PIGUI_CODE_FONT_DEFAULT");
+    s_code_style = e != NULL ? 1 : 0;
+    if (e != NULL) TKMEM_FREE(e);
+  }
+  return s_code_style == 1 ? "t_code_default" : "t_code";
 }
 
 static void md_emit(md_state_t* st, const char* style, int32_t indent_px) {
@@ -294,6 +312,10 @@ static void md_emit_code(md_state_t* st) {
   sb_init(&ind);
   code_text_keep_indent(sb_str(&st->text), &ind);
   well = view_create(st->row, 0, 0, 10, 10);
+  if (well == NULL) {
+    sb_free(&ind);
+    return; /* 建不出容器：这段代码块不显示，别把 NULL 当控件往下递 */
+  }
   widget_use_style(well, "code_well");
   lb = add_label(well, md_code_style(), sb_str(&ind));
   h = label_layout(lb, INNER_PAD, INNER_PAD, st->content_w - 2 * PAD - 2 * INNER_PAD);
@@ -332,20 +354,37 @@ static const char* md_run_style(const char* base, int32_t rs) {
   }
 }
 
-static int32_t mdu8_len(uint32_t cp) {
-  return cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
-}
-
 static uint32_t mdu8_cp(const char* s, uint32_t n, uint32_t i) {
   uint8_t c = (uint8_t)s[i];
+  /* 续字节必须掩 & 0x3F 并验 (b & 0xC0) == 0x80：以前不掩码，
+   * '中' U+4E2D 会被解成 0x6EAD、'😀' 解成 0x9F680，判宽全乱。 */
   if (c < 0x80) return c;
-  if ((c & 0xE0) == 0xC0 && i + 1 < n) return ((uint32_t)(c & 0x1F) << 6) | (uint8_t)s[i + 1];
-  if ((c & 0xF0) == 0xE0 && i + 2 < n)
-    return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(uint8_t)s[i + 1] << 6) | (uint8_t)s[i + 2];
-  if ((c & 0xF8) == 0xF0 && i + 3 < n)
-    return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(uint8_t)s[i + 1] << 12) |
-           ((uint32_t)(uint8_t)s[i + 2] << 6) | (uint8_t)s[i + 3];
-  return c;
+  if ((c & 0xE0) == 0xC0 && i + 1 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80)
+    return ((uint32_t)(c & 0x1F) << 6) | ((uint8_t)s[i + 1] & 0x3F);
+  if ((c & 0xF0) == 0xE0 && i + 2 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
+      ((uint8_t)s[i + 2] & 0xC0) == 0x80)
+    return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 6) |
+           ((uint8_t)s[i + 2] & 0x3F);
+  if ((c & 0xF8) == 0xF0 && i + 3 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
+      ((uint8_t)s[i + 2] & 0xC0) == 0x80 && ((uint8_t)s[i + 3] & 0xC0) == 0x80)
+    return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 12) |
+           ((uint32_t)((uint8_t)s[i + 2] & 0x3F) << 6) | ((uint8_t)s[i + 3] & 0x3F);
+  return c; /* 非法/截断：当单字节 */
+}
+
+/* 实际该走几字节（和 mdu8_cp 的解码一致）。拿 mdu8_len(cp) 反推长度在截断/非法
+ * 字节上会多走（1变2），把 j 推过 n → memcpy 越界读堆。 */
+static uint32_t mdu8_step(const char* s, uint32_t n, uint32_t i) {
+  uint8_t c = (uint8_t)s[i];
+  if (c < 0x80) return 1;
+  if ((c & 0xE0) == 0xC0 && i + 1 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80) return 2;
+  if ((c & 0xF0) == 0xE0 && i + 2 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
+      ((uint8_t)s[i + 2] & 0xC0) == 0x80)
+    return 3;
+  if ((c & 0xF8) == 0xF0 && i + 3 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
+      ((uint8_t)s[i + 2] & 0xC0) == 0x80 && ((uint8_t)s[i + 3] & 0xC0) == 0x80)
+    return 4;
+  return 1;
 }
 
 /* 中日韩 / 全角标点 / emoji：一个字就是一个换行单位；英文单词才整块换行 */
@@ -402,11 +441,18 @@ static void md_label_margins(widget_t* lb, int32_t* ml, int32_t* mr) {
 static int32_t md_measure(md_state_t* st, const char* base, int32_t rs, const char* text,
                           int32_t* h_out) {
   widget_t* lb = st->meas[rs];
+  const char* want = md_run_style(base, rs);
   if (text == NULL || *text == '\0') return 0;
   if (lb == NULL) {
-    lb = add_label(st->row, md_run_style(base, rs), "");
+    lb = add_label(st->row, want, "");
     st->meas[rs] = lb;
+    st->meas_style[rs] = want;
     if (lb != NULL) widget_set_visible(lb, FALSE);
+  } else if (st->meas_style[rs] == NULL || strcmp(st->meas_style[rs], want) != 0) {
+    /* 同一个槽位被不同 base（t_md / t_dim / t_code…）重用：不重套样式
+     * 量出来的宽度按的是上一个段落的字体。 */
+    st->meas_style[rs] = want;
+    widget_use_style(lb, want);
   }
   if (lb == NULL) return 0;
   widget_set_text_utf8(lb, text);
@@ -513,13 +559,13 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
         while (j < n && (txt[j] == ' ' || txt[j] == '\t')) j++;
         space = TRUE;
       } else if (md_wide(cp)) {
-        j = i + (uint32_t)mdu8_len(cp);
+        j = i + mdu8_step(txt, n, i);
       } else {
         j = i;
         while (j < n) {
           uint32_t c2 = mdu8_cp(txt, n, j);
           if (c2 == ' ' || c2 == '\t' || c2 == '\n' || md_wide(c2)) break;
-          j += (uint32_t)mdu8_len(c2);
+          j += mdu8_step(txt, n, j);
         }
       }
       {
@@ -554,7 +600,18 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
           np++;
           cur_w += w;
         } else {
-          cur_w += w;
+          /* 宽屏下中文富文本一行极易超过 MD_MAX_PIECE：以前静默丢字。
+           * 满了就先把已攒的折成一行，这个字开新行接着算。 */
+          md_line_flush(st, style, x, maxw, pc, np);
+          np = 0;
+          cur_w = 0;
+          pc[0].run = r;
+          pc[0].off = (int32_t)i;
+          pc[0].len = (int32_t)(j - i);
+          pc[0].w = w;
+          pc[0].space = FALSE; /* 新行行首不留空白 */
+          np = 1;
+          cur_w = w;
         }
       }
       i = j;
@@ -746,9 +803,11 @@ static char* md_cut_cell(const char* s, int32_t maxw, int32_t space_px) {
   int32_t limit = space_px > 0 ? (int32_t)(maxw / space_px) : 0;
   char* out;
   while (*p != '\0' && cells < limit) {
-    int32_t cw = utf8_disp_width(p);
-    int32_t step = ((*p & 0xF0) == 0xE0) ? 3 : (((*p & 0xF0) == 0xF0) ? 4 : (((*p & 0xC0) == 0xC0) ? 2 : 1));
-    p += step;
+    /* 只算当前这个字占几格：以前把剩下的整串宽度算到第一个字头上，截断早一半 */
+    int32_t used = 1;
+    int32_t cw = utf8_char_cells(p, &used);
+    if (used <= 0) break;
+    p += used;
     cells += cw > 1 ? 2 : 1;
   }
   out = (char*)TKMEM_ALLOC((uint32_t)(p - s) + 1);
@@ -838,6 +897,10 @@ static void md_render_table(md_state_t* st) {
     if (fitted) md_hr(&buf, col_w, st->cols, dash_px, i + 1 == st->head_rows);
   }
   well = view_create(st->row, 0, 0, 10, 10);
+  if (well == NULL) {
+    sb_free(&buf);
+    return; /* 表格容器建不出来：整段不显示，别把 NULL 往下递 */
+  }
   widget_use_style(well, "code_well");
   lb = add_label(well, style, sb_str(&buf));
   h = label_layout(lb, INNER_PAD, INNER_PAD, avail);
@@ -977,6 +1040,10 @@ static int32_t chat_render_markdown(widget_t* row, const char* text, int32_t y, 
   sb_free(&st.text);
   for (i = 0; i < MD_MAX_RUNS; i++) sb_free(&st.run[i].s);
   for (i = 0; i < (uint32_t)st.ncell && i < MD_MAX_TABLE_CELLS; i++) sb_free(&st.cell[i]);
+  /* 量宽用的隐藏 label 用完就得拆：以前留在 row 上，每条 assistant 消息最多泄 6 个隐藏子控件 */
+  for (i = 0; i < (uint32_t)RUN_N; i++) {
+    if (st.meas[i] != NULL) widget_destroy(st.meas[i]);
+  }
   return st.y;
 }
 #endif /* WITH_MD4C */
@@ -993,7 +1060,12 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 
   if (it->type == IT_USER) {
     widget_t* lb = add_label(row, "t_user", sb_str(&it->text));
-    int32_t h = label_layout(lb, PAD, y, inner_w);
+    int32_t h;
+    if (lb == NULL) {
+      it->row_h = y;
+      return content_w;
+    }
+    h = label_layout(lb, PAD, y, inner_w);
     it->lb_body = lb;
     row_w = tk_min(content_w, lb->w + 2 * PAD);
     y += h + PAD;
@@ -1044,6 +1116,10 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
       widget_t* well = view_create(row, 0, 0, 10, 10);
       widget_t* lb2;
       int32_t h;
+      if (well == NULL) {
+        it->row_h = y;
+        return content_w;
+      }
       widget_use_style(well, "code_well");
       lb2 = add_label(well, "t_dim", sb_str(&it->text));
       h = label_layout(lb2, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);
@@ -1086,11 +1162,13 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
       }
       if (detail.len == 0) sb_append(&detail, TR("(no record)"));
       well = view_create(row, 0, 0, 10, 10);
-      widget_use_style(well, "code_well");
-      lb2 = add_label(well, "t_code", sb_str(&detail));
-      h = label_layout(lb2, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);
-      widget_move_resize(well, PAD, y + 6, content_w - 2 * PAD, h + 2 * INNER_PAD);
-      y += h + 2 * INNER_PAD + 6;
+      if (well != NULL) {
+        widget_use_style(well, "code_well");
+        lb2 = add_label(well, "t_code", sb_str(&detail));
+        h = label_layout(lb2, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);
+        widget_move_resize(well, PAD, y + 6, content_w - 2 * PAD, h + 2 * INNER_PAD);
+        y += h + 2 * INNER_PAD + 6;
+      }
       sb_free(&detail);
     }
   } else { /* IT_SYSTEM */
@@ -1135,15 +1213,19 @@ void chat_set_width(chat_view_t* cv, int32_t width) {
 void chat_layout(chat_view_t* cv) {
   int32_t i;
   int32_t y = GAP;
-  int32_t w = cv->width;
+  int32_t w = 0; /* 以前在这里就读 cv->width，可 cv 可能是 NULL（判空在下面） */
   int32_t col_w;
   int32_t col_x;
   bool_t changed = FALSE;
 
   if (cv == NULL || cv->scroll == NULL || cv->tr == NULL) return;
-  /* 宽度可能刚变过（例如窗口最大化/还原）：先同步，保证所有行都按新宽度重排 */
-  if (cv->scroll->w > 0 && cv->width != cv->scroll->w) chat_set_width(cv, cv->scroll->w);
-  if (w <= 0) w = cv->scroll->w;
+  /* 宽度可能刚变过（例如窗口最大化/还原）：先同步，保证所有行都按新宽度重排。
+   * 以前是 `if (w <= 0) w = cv->scroll->w; w = cv->width;` ——回退宽刚赋完就被盖掉，
+   * cv->width 无效时仍旧拿无效值去排版。 */
+  if (cv->scroll->w > 0 && (cv->width <= 0 || cv->width != cv->scroll->w)) {
+    chat_set_width(cv, cv->scroll->w);
+  }
+  if (cv->width <= 0) return; /* 拿不到有效宽度：这轮不排，别用 0/负数算坐标 */
   w = cv->width;
 
   /* 行太长不好读：内容列居中，最宽 MAX_COL_W。 */

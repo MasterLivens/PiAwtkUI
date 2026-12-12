@@ -76,7 +76,8 @@ static const uint8_t* cov_find_table(const uint8_t* dir, const uint8_t* rel, con
     }
     off = be32(rec + 8);
     len = be32(rec + 12);
-    if (rel + off + len > end || len == 0) return NULL;
+    /* 用 uint64 加：uint32 的 rel+off+len 会被恶意大 off 绕回“在界内” */
+    if (len == 0 || (uint64_t)off + (uint64_t)len > (uint64_t)(end - rel)) return NULL;
     *out_len = len;
     return rel + off;
   }
@@ -129,8 +130,11 @@ static void cov_parse_cmap(font_cov_t* fc, const uint8_t* cmap, uint32_t len) {
 
 static const uint8_t* cov_sfnt(font_cov_t* fc, const uint8_t* data, uint32_t size) {
   if (size >= 12 && data[0] == 't' && data[1] == 't' && data[2] == 'c' && data[3] == 'f') {
-    /* TTC 集合：取第一个字体（stb_truetype 也是取 index 0） */
-    uint32_t off = be32(data + 12);
+    /* TTC 集合：取第一个字体（stb_truetype 也是取 index 0）。
+     * 读偏移 12..15 得先确认 size 至少 16，不然正好 12 字节的假文件会越界读。 */
+    uint32_t off;
+    if (size < 16) return NULL;
+    off = be32(data + 12);
     if (off == 0 || off >= size) return NULL;
     return data + off;
   }
@@ -147,7 +151,10 @@ font_cov_t* font_cov_open(const char* path) {
 
   if (path == NULL) return NULL;
   raw = file_read_all(path, &len);
-  if (raw == NULL || len < 16) return NULL;
+  if (raw == NULL || len < 16) {
+    TKMEM_FREE(raw); /* 读到一半但头不够长：raw 不是 NULL，不能就这么抑掉 */
+    return NULL;
+  }
   fc = (font_cov_t*)TKMEM_ZALLOC(font_cov_t);
   if (fc == NULL) {
     TKMEM_FREE(raw);
@@ -281,6 +288,7 @@ static bool_t cov_has0(font_cov_t* fc, uint32_t cp) {
   if (s + 6 > fc->end) return TRUE;
   len = be16(s + 2);
   if (cp + 6 >= len || cp > 0xFF) return FALSE;
+  if (s + 6 + cp >= fc->end) return TRUE; /* 表被截断：保守当作“有”，不读堆外 */
   return s[6 + cp] != 0;
 }
 
@@ -444,14 +452,21 @@ void font_cov_shrink(font_cov_t* fc) {
 static uint32_t cov_gid(font_cov_t* fc, uint32_t cp) {
   if (fc->fmt12 != NULL) {
     const uint8_t* s = fc->fmt12;
-    uint32_t n = be32(s + 12);
+    uint32_t n;
     uint32_t lo = 0;
-    uint32_t hi = n;
+    uint32_t hi;
+    if (s + 16 > fc->end) return 0; /* 头都读不了：无边界检查就 be32 越读 */
+    n = be32(s + 12);
+    if (n > 1000000) n = 1000000; /* 假组数：先把二分区间限住，下面逐组验界 */
+    hi = n;
     while (lo < hi) {
       uint32_t mid = lo + (hi - lo) / 2;
       const uint8_t* g = s + 16 + mid * 12;
-      uint32_t start = be32(g);
-      uint32_t endCp = be32(g + 4);
+      uint32_t start;
+      uint32_t endCp;
+      if (g + 12 > fc->end) return 0; /* 组越出表尾：停，不读堆外 */
+      start = be32(g);
+      endCp = be32(g + 4);
       if (cp < start) {
         hi = mid;
       } else if (cp > endCp) {
@@ -463,14 +478,24 @@ static uint32_t cov_gid(font_cov_t* fc, uint32_t cp) {
   }
   if (fc->fmt4 != NULL && cp <= 0xFFFF) {
     const uint8_t* s = fc->fmt4;
-    uint32_t segx2 = be16(s + 6);
-    uint32_t seg = segx2 / 2;
-    const uint8_t* ends = s + 14;
-    const uint8_t* starts = ends + segx2 + 2;
-    const uint8_t* deltas = starts + segx2;
-    const uint8_t* ranges = deltas + segx2;
+    uint32_t segx2;
+    uint32_t seg;
+    const uint8_t* ends;
+    const uint8_t* starts;
+    const uint8_t* deltas;
+    const uint8_t* ranges;
     uint32_t lo = 0;
-    uint32_t hi = seg;
+    uint32_t hi;
+    if (s + 14 > fc->end) return 0;
+    segx2 = be16(s + 6);
+    if ((segx2 & 1) != 0 || segx2 == 0) return 0;
+    seg = segx2 / 2;
+    ends = s + 14;
+    starts = ends + segx2 + 2;
+    deltas = starts + segx2;
+    ranges = deltas + segx2;
+    if (ranges + segx2 > fc->end) return 0; /* 四张段表总长得超出表尾：假表 */
+    hi = seg;
     while (lo < hi) {
       uint32_t mid = lo + (hi - lo) / 2;
       if (be16(ends + mid * 2) < cp) {
@@ -942,19 +967,33 @@ static uint8_t* sfnt_extract(const uint8_t* data, uint32_t size, uint32_t index,
     /* ttcf: tag(4) version(4) numFonts(4) offsets[numFonts] */
     uint32_t num = be32(data + 8);
     if (index >= num) index = 0;
-    if (12 + (index + 1) * 4 > size) return NULL;
+    if ((uint64_t)12 + (uint64_t)(index + 1) * 4 > (uint64_t)size) return NULL;
     base_off = be32(data + 12 + index * 4);
   }
-  if (base_off + 12 > size) return NULL;
+  /* uint32 加法会绕：base_off 接近 4G 时 base_off+12 回成小值，下面 be16(base+4) 就跳堆外了 */
+  if ((uint64_t)base_off + 12 > (uint64_t)size) return NULL;
   base = data + base_off;
   num_tables = be16(base + 4);
   if (num_tables == 0 || num_tables > 64) return NULL;
-  if (base_off + 12 + num_tables * 16 > size) return NULL;
+  if ((uint64_t)base_off + 12 + (uint64_t)num_tables * 16 > size) return NULL;
 
   dir_size = 12 + num_tables * 16;
-  total = dir_size;
-  for (i = 0; i < num_tables; i++) {
-    total += ((be32(base + 12 + i * 16 + 12) + 3) / 4) * 4;
+  {
+    /* 总长用 uint64 累加再封顶：uint32 会被“每张表都接近 4G”的假表项绕回小值，
+     * 分配的 out 比实际要拷的小，后面 memmove 堆溢出。 */
+    uint64_t total64 = dir_size;
+    for (i = 0; i < num_tables; i++) {
+      uint32_t l = be32(base + 12 + i * 16 + 12);
+      /* 4 字节对齐用 uint64 算：uint32 下 l 接近 UINT32_MAX 时 l+4-(l&3) 会绕回 0 */
+      uint64_t la = ((uint64_t)l + 3) & ~(uint64_t)3;
+      total64 += la;
+      if (total64 > (uint64_t)UINT32_MAX) total64 = (uint64_t)UINT32_MAX; /* 稍后校验会拒掉 */
+    }
+    if (total64 > (uint64_t)size + (uint64_t)dir_size + (uint64_t)num_tables * (uint64_t)4 + 64u) {
+      /* 表内容不可能比源文件还长：假长度，直接拒 */
+      return NULL;
+    }
+    total = (uint32_t)total64;
   }
 
   out = (uint8_t*)TKMEM_ALLOC(total);
@@ -986,8 +1025,9 @@ static uint8_t* sfnt_extract(const uint8_t* data, uint32_t size, uint32_t index,
     uint32_t toff = be32(e + 8);
     uint32_t len = be32(e + 12);
     uint8_t* rec = out + 12 + i * 16;
-    /* TTC 里表偏移是“相对文件开头”的（不是相对 face），所以拷贝时用 data 做基准 */
-    if (data + toff + len > data + size || wpos + len > total) {
+    /* TTC 里表偏移是“相对文件开头”的（不是相对 face），所以拷贝时用 data 做基准。
+     * 边界用 uint64 算，防 data+toff 指针算术自身溢出。 */
+    if ((uint64_t)toff + (uint64_t)len > (uint64_t)size || (uint64_t)wpos + (uint64_t)len > (uint64_t)total) {
       TKMEM_FREE(out);
       return NULL;
     }
@@ -1141,6 +1181,7 @@ static font_vmetrics_t fb_get_vmetrics(font_t* f, font_size_t font_size) {
   fb_font_t* fb = (fb_font_t*)f;
   font_vmetrics_t v = {font_size, 0, 0, 0, 0, 0};
   int32_t i = 0;
+  if (fb == NULL) return v; /* 以前直接读 fb->n：判空前解引用 */
   /* 按链顺序取第一个能用的（链头就是正文/等宽主字体，通常第一个就中） */
   for (i = 0; i < fb->n; i++) {
     font_t* m = fb_member_font(fb, i);
@@ -1175,9 +1216,11 @@ static int32_t fb_find(fb_font_t* fb, uint32_t cp) {
 
 static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t* g) {
   fb_font_t* fb = (fb_font_t*)f;
-  int32_t idx = fb_find(fb, (uint32_t)(uint16_t)chr);
+  int32_t idx;
   font_t* m = NULL;
-  if (idx < 0 || g == NULL) return RET_NOT_FOUND;
+  if (fb == NULL || g == NULL) return RET_NOT_FOUND; /* 先判空再 fb_find */
+  idx = fb_find(fb, (uint32_t)(uint16_t)chr);
+  if (idx < 0) return RET_NOT_FOUND;
   m = fb_member_font(fb, idx);
   if (m == NULL) return RET_NOT_FOUND;
   return font_get_glyph_px(m, chr, font_size, g);
@@ -1258,7 +1301,7 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
                             font_size_t font_size, font_raster_params_t* params) {
   fb_font_t* fb = (fb_font_t*)f;
   font_raster_params_t local;
-  font_vmetrics_t vm = font_get_vmetrics_px(f, font_size);
+  font_vmetrics_t vm;
   fb_run_t* runs = NULL;
   uint32_t nr = 0;
   uint32_t ncap = 0;
@@ -1268,6 +1311,8 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   uint32_t k = 0;
 
   return_value_if_fail(f != NULL && glyphs != NULL && str != NULL && len > 0, RET_BAD_PARAMS);
+  /* 量度得在判空之后取：font_get_vmetrics_px 会进 fb_get_vmetrics 解引用 f */
+  vm = font_get_vmetrics_px(f, font_size);
   /* glyphs_init 内部用的是 wcslen(str)，字符串里要夹了个 0，它会比 len 短；
    * 我们后面按 len 写映射表就会写越界。这里先跟它对齐。 */
   {
@@ -1335,6 +1380,10 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
     }
   }
   if (total == 0) {
+    /* 成员字体可能已 init 出 length==0 的 glyphs_t（合法但空）：不收会泄内部数组 */
+    for (k = 0; k < nr; k++) {
+      if (runs[k].member >= 0) glyphs_deinit(&(runs[k].g));
+    }
     TKMEM_FREE(runs);
     return RET_FAIL;
   }
@@ -1438,7 +1487,11 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
       /* str_count == 0 会让 AWTK 的行解析器原地不动（index += 0），一直realloc 行号数组，
        * 内存从几百 MB 涨到几个 G 然后崩——实测就是这个（点开某个历史会话必现）。
        * 只有“同一个字符的后续字模”（next_glyph 链上的）才允许 0，其余一律至少占 1 个单元。 */
-      if (sc == 0 && g->next_glyph == NULL) sc = 1;
+      if (sc == 0 && g->next_glyph == NULL) {
+        sc = 1;
+        g->str_count = (uint16_t)sc; /* 必须同步写回：只改局部 sc，g->str_count 仍是 0，
+                                        AWTK 行解析器照样死循环 OOM */
+      }
       sum += sc;
       if (sp + sc > glyphs->str_length) {
         sc = sp < glyphs->str_length ? glyphs->str_length - sp : 0;
@@ -1632,8 +1685,16 @@ const fonts_info_t* fonts_install(const char* res_root) {
   font_t* chain_mono = NULL;
   int32_t text_total = cp_count(s_probe_text);
   int64_t t0 = now_ms();
-  bool_t no_chain = env_get("PIGUI_NO_FALLBACK") != NULL;
-  s_glyph_check = env_get("PIGUI_GLYPH_CHECK") != NULL ? 1 : 0;
+  bool_t no_chain = FALSE;
+  {
+    /* env_get 返新串：以前只判 NULL 不释放，启动就泄两份 */
+    char* e1 = env_get("PIGUI_NO_FALLBACK");
+    char* e2 = env_get("PIGUI_GLYPH_CHECK");
+    no_chain = (e1 != NULL);
+    s_glyph_check = (e2 != NULL) ? 1 : 0;
+    if (e1 != NULL) TKMEM_FREE(e1);
+    if (e2 != NULL) TKMEM_FREE(e2);
+  }
 
   if (g_installed) return &g_info;
   g_installed = TRUE;
@@ -1868,7 +1929,10 @@ const fonts_info_t* fonts_install(const char* res_root) {
    *     字体“没用了”而不装，非 emoji 的 BMP 外字符就没字形了。 */
   font_t* cemoji = NULL;
   font_cov_t* cemoji_cov = NULL;
-  if (!no_chain && ce_supported() && env_get("PIGUI_NO_COLOR_EMOJI") == NULL &&
+  char* e_noemoji = env_get("PIGUI_NO_COLOR_EMOJI");
+  bool_t no_emoji = (e_noemoji != NULL);
+  if (e_noemoji != NULL) TKMEM_FREE(e_noemoji);
+  if (!no_chain && ce_supported() && !no_emoji &&
       ce_init(cemoji_path)) {
     cemoji = ce_font();
     cemoji_cov = ce_cov();
@@ -1878,7 +1942,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
 
   if (no_chain) {
     /* A/B 用：不做回退链，直接把成员注册成样式名（老行为） */
-    font_manager_add_font(font_manager(), ui);
+    if (ui != NULL) font_manager_add_font(font_manager(), ui);
     if (mono != NULL) font_manager_add_font(font_manager(), mono);
     tk_strncpy(g_info.ui_name, "default", sizeof(g_info.ui_name) - 1);
     log_warn("piGui: 已按 PIGUI_NO_FALLBACK 关闭逐字回退\n");
@@ -1936,7 +2000,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
       }
       chain_def = fb_install("default", srcs, n);
       if (chain_def == NULL) {
-        font_manager_add_font(font_manager(), ui);
+        if (ui != NULL) font_manager_add_font(font_manager(), ui);
         log_warn("piGui: 正文回退链创建失败，只用正文字体\n");
       }
     }
@@ -2145,7 +2209,12 @@ static void fb_debug_report(void) {
   /* 一条混排样本，跑完整的“切段 -> 成员整形 -> 合并”流程，看每个字模是不是真出了位图。
    * 注意：这会真的把链上每张 face 读进来，所以只在 PIGUI_FONT_DEBUG=1 时跑，
    * 否则“用到才读”就白做了（启动就把所有字体读光）。 */
-  if (env_get("PIGUI_FONT_DEBUG") == NULL) return;
+  {
+    char* e = env_get("PIGUI_FONT_DEBUG");
+    bool_t on = (e != NULL);
+    if (e != NULL) TKMEM_FREE(e);
+    if (!on) return;
+  }
   static const wchar_t s_w[] = {0x4E2D, L' ',  0x2713, L' ',  0x2605, L' ',
                                 0x2500, L' ',  0x2460, L' ',  0xD83D, 0xDE00, 0}; /* 中 ✓ ★ ─ ① 😀 */
   int32_t c = 0;
@@ -2167,7 +2236,7 @@ static void fb_debug_report(void) {
                 (int32_t)g->advance, (int)g->format, (int)g->pitch, g->data != NULL ? "有位图" : "空");
     }
     log_debug("\n 宽=%dpx ascent=%d descent=%d\n", (int32_t)glyphs_measure(gl, 0, gl->length),
-              glyphs_get_font_ascent(gl), glyphs_get_physical_font_descent(gl));
+              glyphs_get_font_ascent(gl), gl->descent); /* AWTK 没 physical_font_descent，直接读字段 */
     glyphs_destroy(gl);
   }
 }
@@ -2233,7 +2302,7 @@ void fonts_sanitize(const char* in, sb_t* out) {
     /* 带上下文方便定位：是哪段文字里有脏东西 */
     char ctx[120];
     int32_t i = 0;
-    int32_t start = 0;
+    int32_t start = first_off < 0 ? 0 : first_off; /* 以前恒为 0：上下文永远从串头打，定位不到出事那段 */
     const char* q = in;
     int32_t pos = 0;
     ctx[0] = '\0';

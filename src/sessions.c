@@ -94,6 +94,7 @@ void catalog_free(catalog_t* c) {
   int32_t i;
   for (i = 0; i < c->n; i++) project_free(c->v[i]);
   TKMEM_FREE(c->v);
+  TKMEM_FREE(c->root); /* 以前没释放：每次换目录泄一份 */
   catalog_init(c);
 }
 
@@ -130,12 +131,22 @@ project_t* catalog_find_project(catalog_t* c, const char* dir) {
   return NULL;
 }
 
-static void catalog_push(catalog_t* c, project_t* p) {
+static bool_t catalog_push(catalog_t* c, project_t* p) {
   if (c->n == c->cap) {
-    c->cap = c->cap == 0 ? 8 : c->cap * 2;
-    c->v = (project_t**)TKMEM_REALLOC(c->v, sizeof(project_t*) * (size_t)c->cap);
+    project_t** nv;
+    int32_t ncap = c->cap == 0 ? 8 : c->cap * 2;
+    nv = (project_t**)TKMEM_REALLOC(c->v, sizeof(project_t*) * (size_t)ncap);
+    if (nv == NULL) {
+      /* 旧表保持原样可用；新对象没人接管，这里 free 并告知调用方失败
+       * （不告知的话 catalog_add_project 会把它当成已收录，返一个已释放的 p）。 */
+      project_free(p);
+      return FALSE;
+    }
+    c->v = nv;
+    c->cap = ncap;
   }
   c->v[c->n++] = p;
+  return TRUE;
 }
 
 project_t* catalog_add_project(catalog_t* c, const char* dir) {
@@ -149,26 +160,46 @@ project_t* catalog_add_project(catalog_t* c, const char* dir) {
   p->name = xstrdup(dir_basename(dir));
   p->added = TRUE;
   p->mtime_ms = 0;
-  catalog_push(c, p);
+  if (!catalog_push(c, p)) return NULL; /* p 已被释放，不能递回去 */
   return p;
 }
 
-static void project_push(project_t* p, session_info_t* s) {
+static bool_t project_push(project_t* p, session_info_t* s) {
   if (p->n == p->cap) {
-    p->cap = p->cap == 0 ? 8 : p->cap * 2;
-    p->items = (session_info_t**)TKMEM_REALLOC(p->items, sizeof(session_info_t*) * (size_t)p->cap);
+    session_info_t** nv;
+    int32_t ncap = p->cap == 0 ? 8 : p->cap * 2;
+    nv = (session_info_t**)TKMEM_REALLOC(p->items, sizeof(session_info_t*) * (size_t)ncap);
+    if (nv == NULL) {
+      session_info_free(s);
+      return FALSE; /* 先改 cap 后 realloc 的写法：失败时 cap 已被改大，下次会跳过扩容直接写越界 */
+    }
+    p->items = nv;
+    p->cap = ncap;
   }
   p->items[p->n++] = s;
+  return TRUE;
 }
 
 /* 只读取文件开头，解析会话头与首条用户消息作为标题。 */
 static void parse_session_head(const char* path, session_info_t* out) {
-  FILE* f = fopen(path, "rb");
+  FILE* f = NULL;
   char* buf;
   size_t got;
   char* p;
   char* line_end;
   int state = 0; /* 0=找 header，1=找首条用户消息 */
+
+#ifdef _WIN32
+  /* 会话目录在中文用户名下时 ANSI fopen 打不开，列表永远空 */
+  {
+    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
+    if (wp == NULL) return;
+    f = _wfopen(wp, L"rb");
+    TKMEM_FREE(wp);
+  }
+#else
+  f = fopen(path, "rb");
+#endif
 
   if (f == NULL) return;
   buf = (char*)TKMEM_ALLOC(HEAD_BYTES + 1);
@@ -225,12 +256,13 @@ static void parse_session_head(const char* path, session_info_t* out) {
                 size_t i = 0;
                 size_t chars = 0;
                 while (t[i] != '\0' && chars < MAX_TITLE) {
-                  unsigned char b = (unsigned char)t[i];
-                  int len = 1;
-                  if (b >= 0xF0) len = 4;
-                  else if (b >= 0xE0) len = 3;
-                  else if (b >= 0xC0) len = 2;
-                  i += (size_t)len;
+                  /* 只凭首字节判长会在末尾截断的多字节序列上跳过 \0，
+                   * xstrndup 就拷到堆外了：逐字节验续字节 (b & 0xC0)==0x80。 */
+                  const unsigned char* b = (const unsigned char*)(t + i);
+                  int32_t want = (b[0] >= 0xF0) ? 4 : ((b[0] >= 0xE0) ? 3 : ((b[0] >= 0xC0) ? 2 : 1));
+                  int32_t k = 1;
+                  while (k < want && (b[k] & 0xC0) == 0x80) k++; /* \0 不是续字节，自然停 */
+                  i += (size_t)k;
                   chars++;
                 }
                 out->title = xstrndup(t, i);
@@ -298,7 +330,7 @@ static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
           if (p != NULL) {
             p->dir = xstrdup(s->cwd != NULL ? s->cwd : dir_utf8);
             p->name = xstrdup(dir_basename(p->dir));
-            catalog_push(c, p);
+            if (!catalog_push(c, p)) p = NULL; /* 收录失败：p 已被释放，别拿它去 project_push */
           }
         }
         if (p != NULL) {
@@ -483,7 +515,9 @@ static bool_t win_move_file(const char* src, const char* dst) {
      同名的情况由 move_named 另起一个名字解决。 */
   ok = MoveFileExW((const wchar_t*)sw, (const wchar_t*)dw, 0);
   if (!ok && GetLastError() == ERROR_NOT_SAME_DEVICE) {
-    ok = CopyFileW((const wchar_t*)sw, (const wchar_t*)dw, FALSE);
+    /* bFailIfExists=TRUE：目标已存在就报错，不静默覆盖（同名由 move_named 另外起名，
+     * 这里再兜一层防竞态窗口里的覆盖） */
+    ok = CopyFileW((const wchar_t*)sw, (const wchar_t*)dw, TRUE);
     if (ok) DeleteFileW((const wchar_t*)sw);
   }
   if (!ok) log_warn("piGui: 挪文件失败 %s -> %s（gle=%lu）\n", src, dst, GetLastError());
@@ -524,14 +558,17 @@ static bool_t move_named(const char* src, const char* dstDir, const char* fname,
     const char* ext = dot == NULL ? (char*)"" : dot;
     int32_t n = 2;
     for (;;) {
-      char* t = xstrdupf("%.*s~%d%s", (int)base_len, fname, (int)n, ext);
-      if (t == NULL) break;
-      if (!file_exists_local(t)) {
+      /* 必须拼回目标目录：以前只造了文件名，文件会被挪到当前工作目录而不是回收目录 */
+      char* alt = xstrdupf("%.*s~%d%s", (int)base_len, fname, (int)n, ext);
+      char* cand = alt == NULL ? NULL : path_join(dstDir, alt);
+      TKMEM_FREE(alt);
+      if (cand == NULL) break;
+      if (!file_exists_local(cand)) {
         TKMEM_FREE(dst);
-        dst = t;
+        dst = cand;
         break;
       }
-      TKMEM_FREE(t);
+      TKMEM_FREE(cand);
       n++;
       if (n > 200) break;
     }
@@ -571,7 +608,8 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
   }
 
   parent = path_parent(path); /* <会话目录>/<项目名> */
-  proj = parent == NULL ? (char*)"?" : dir_basename(parent);
+  /* 回退名不能用 "?"：那是 Windows 非法路径字符，建目录会失败 */
+  proj = parent == NULL ? (char*)"misc" : dir_basename(parent);
   fname = dir_basename(path);
   {
     SYSTEMTIME st;

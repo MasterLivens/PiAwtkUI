@@ -45,7 +45,7 @@ void mem_probe(const char* tag) {
   static int probed = 0;
   pigui_pmc pmc;
 
-  if (getenv("PIGUI_MEM") == NULL) return;
+  if (!env_get_bool("PIGUI_MEM")) return; /* 没开 PIGUI_MEM 就不采样（以前取反写丢了，变成默认采样） */
   if (fn == NULL && !probed) {
     probed = 1;
     fn = (pigui_mem_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
@@ -76,13 +76,20 @@ void sb_free(sb_t* s) {
   sb_init(s);
 }
 
-static void sb_grow(sb_t* s, size_t need) {
+static bool_t sb_grow(sb_t* s, size_t need) {
   size_t cap = s->cap == 0 ? 64 : s->cap;
-  while (cap < s->len + need + 1) cap *= 2;
+  while (cap < s->len + need + 1) {
+    if (cap > (SIZE_MAX / 2)) { cap = SIZE_MAX / 2; break; } /* 防 size_t 翻倍溢出 */
+    cap *= 2;
+  }
+  if (cap < s->len + need + 1) return FALSE; /* 溢出封顶后仍不够：报失败 */
   if (cap != s->cap) {
-    s->p = (char*)TKMEM_REALLOC(s->p, cap);
+    char* np = (char*)TKMEM_REALLOC(s->p, cap); /* 先赋临时指针：失败时旧串不能丢 */
+    if (np == NULL) return FALSE;
+    s->p = np;
     s->cap = cap;
   }
+  return TRUE;
 }
 
 void sb_clear(sb_t* s) {
@@ -102,7 +109,7 @@ void sb_set(sb_t* s, const char* text) {
 
 void sb_append_n(sb_t* s, const char* text, size_t n) {
   if (s == NULL || text == NULL || n == 0) return;
-  sb_grow(s, n);
+  if (!sb_grow(s, n)) return; /* 扩不上去就整段不追加：否则 memcpy 会越界写 */
   memcpy(s->p + s->len, text, n);
   s->len += n;
   s->p[s->len] = '\0';
@@ -191,7 +198,17 @@ char* read_file_all(const char* path, size_t* out_len) {
   size_t got;
 
   if (path == NULL) return NULL;
+#ifdef _WIN32
+  /* ANSI fopen 只认系统码页：中文用户名/非 ASCII 路径直接打不开。走 UTF-16。 */
+  {
+    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
+    if (wp == NULL) return NULL;
+    f = _wfopen(wp, L"rb");
+    TKMEM_FREE(wp);
+  }
+#else
   f = fopen(path, "rb");
+#endif
   if (f == NULL) return NULL;
   fseek(f, 0, SEEK_END);
   size = ftell(f);
@@ -216,7 +233,16 @@ bool_t write_file_all(const char* path, const char* data, size_t len) {
   FILE* f;
   size_t got;
   if (path == NULL || data == NULL) return FALSE;
+#ifdef _WIN32
+  {
+    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
+    if (wp == NULL) return FALSE;
+    f = _wfopen(wp, L"wb");
+    TKMEM_FREE(wp);
+  }
+#else
   f = fopen(path, "wb");
+#endif
   if (f == NULL) return FALSE;
   got = fwrite(data, 1, len, f);
   fclose(f);
@@ -246,10 +272,23 @@ char* path_parent(const char* path) {
 }
 
 bool_t path_is_dir(const char* path) {
+#ifdef _WIN32
+  struct _stat64 st;
+  wchar_t* wp;
+  int rc;
+  if (path == NULL) return FALSE;
+  wp = (wchar_t*)win_utf8_to_utf16(path);
+  if (wp == NULL) return FALSE;
+  rc = _wstat64(wp, &st);
+  TKMEM_FREE(wp);
+  if (rc != 0) return FALSE;
+  return (st.st_mode & S_IFDIR) != 0 ? TRUE : FALSE;
+#else
   struct stat st;
   if (path == NULL) return FALSE;
   if (stat(path, &st) != 0) return FALSE;
   return (st.st_mode & S_IFDIR) != 0 ? TRUE : FALSE;
+#endif
 }
 
 char* path_join(const char* a, const char* b) {
@@ -339,9 +378,12 @@ char* user_profile_dir(void) {
 
 char* app_state_dir(void) {
   char* base = env_get("LOCALAPPDATA");
+  char* out;
   if (base == NULL) base = user_profile_dir();
   if (base == NULL) return xstrdup(".");
-  return path_join(base, "piGui");
+  out = path_join(base, "piGui");
+  TKMEM_FREE(base); /* 以前 base 没人释放：每次调用泄一份 */
+  return out;
 }
 
 /* ==================== 启动日志（每次都写；崩了也留现场） ==================== */
@@ -367,17 +409,23 @@ static HANDLE s_logf = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION s_log_lock;
 static bool_t s_log_lock_ok = FALSE;
 
-static void log_lock(void) {
-  if (s_log_lock_ok) EnterCriticalSection(&s_log_lock);
+static bool_t log_lock(void) {
+  if (!s_log_lock_ok) return FALSE;
+  /* 崩溃现场里可能正拿着这把锁的就是出事线程：用 Try，拿不到就直接裸写，
+   * 绝不能在这里等死（等锁 = 崩的时候日志一条都留不下）。 */
+  if (!TryEnterCriticalSection(&s_log_lock)) return FALSE;
+  return TRUE;
 }
 
-static void log_unlock(void) {
-  if (s_log_lock_ok) LeaveCriticalSection(&s_log_lock);
+static void log_unlock(bool_t locked) {
+  if (locked) LeaveCriticalSection(&s_log_lock);
 }
 
 static void log_write_raw(const char* s, int32_t n) {
+  DWORD wr = 0;
   if (s_logf == INVALID_HANDLE_VALUE || s == NULL || n <= 0) return;
-  WriteFile(s_logf, s, (DWORD)n, NULL, NULL);
+  /* 同步句柄不能传 NULL 的 lpNumberOfBytesWritten（Win32 约定） */
+  WriteFile(s_logf, s, (DWORD)n, &wr, NULL);
   FlushFileBuffers(s_logf);
 }
 
@@ -431,9 +479,11 @@ static ret_t log_hook(void* ctx, tk_log_level_t level, const char* format, va_li
   m = (int32_t)snprintf(line, sizeof(line), "%s [%-5s] %s\r\n", stamp, log_level_name(level), msg);
   if (m < 0 || m >= (int32_t)sizeof(line)) m = (int32_t)strlen(line);
   total = m;
-  log_lock();
-  log_write_raw(line, total);
-  log_unlock();
+  {
+    bool_t lk = log_lock();
+    log_write_raw(line, total);
+    log_unlock(lk);
+  }
   return RET_OK;
 }
 
@@ -463,9 +513,9 @@ static bool_t log_try_open(const char* path) {
 }
 
 static void log_puts_raw(const char* s) {
-  log_lock();
+  bool_t lk = log_lock();
   log_write_raw(s, (int32_t)strlen(s));
-  log_unlock();
+  log_unlock(lk);
 }
 
 void app_log_open(const char* argv0) {
@@ -475,14 +525,30 @@ void app_log_open(const char* argv0) {
   if (s_logf != INVALID_HANDLE_VALUE) return;
   InitializeCriticalSection(&s_log_lock);
   s_log_lock_ok = TRUE;
-  if (getenv("PIGUI_NOLOG") != NULL) return;
+  if (env_get_bool("PIGUI_NOLOG")) return;
 
   {
-    const char* env = getenv("PIGUI_LOG");
-    if (env != NULL && env[0] != '\0' && log_try_open(env)) goto ok;
+    char* env = env_get("PIGUI_LOG");
+    bool_t opened = FALSE;
+    if (env != NULL && env[0] != '\0') opened = log_try_open(env);
+    if (env != NULL) TKMEM_FREE(env);
+    if (opened) goto ok;
   }
   exe[0] = '\0';
-  n = GetModuleFileNameA(NULL, exe, sizeof(exe) - 1);
+  /* 模块路径要走宽字接口：exe 放在中文目录里时 GetModuleFileNameA 会乱码，
+   * 日志就写错了地方。 */
+  {
+    wchar_t wexe[MAX_PATH * 2];
+    DWORD wn = GetModuleFileNameW(NULL, wexe, (DWORD)(sizeof(wexe) / sizeof(wexe[0]) - 1));
+    if (wn > 0 && wn < (DWORD)(sizeof(wexe) / sizeof(wexe[0]) - 1)) {
+      char* u8 = win_utf16_to_utf8(wexe);
+      if (u8 != NULL) {
+        tk_strncpy(exe, u8, sizeof(exe) - 1);
+        TKMEM_FREE(u8);
+      }
+    }
+    n = (DWORD)strlen(exe);
+  }
   if (n > 0 && n < sizeof(exe) - 1) {
     char* slash = strrchr(exe, '\\');
     if (slash == NULL) slash = strrchr(exe, '/');
@@ -512,8 +578,11 @@ void app_log_open(const char* argv0) {
     }
   }
   {
-    const char* tv = getenv("TEMP");
-    char* tmp = tv == NULL ? NULL : xstrdup(tv);
+    char* tmp = env_get("TEMP"); /* ANSI getenv 对非 ASCII 路径会坏 */
+    if (tmp == NULL || tmp[0] == '\0') {
+      if (tmp != NULL) TKMEM_FREE(tmp);
+      tmp = env_get("TMP");
+    }
     if (tmp != NULL) {
       char* p = path_join(tmp, "piGui");
       char* q = path_join(p, "pigui.log");
@@ -556,9 +625,11 @@ void app_logf(const char* fmt, ...) {
   while (n > 0 && (msg[n - 1] == '\n' || msg[n - 1] == '\r')) msg[--n] = '\0';
   m = (int32_t)snprintf(line, sizeof(line), "%s [STEP ] %s\r\n", stamp, msg);
   if (m < 0 || m >= (int32_t)sizeof(line)) m = (int32_t)strlen(line);
-  log_lock();
-  log_write_raw(line, m);
-  log_unlock();
+  {
+    bool_t lk = log_lock();
+    log_write_raw(line, m);
+    log_unlock(lk);
+  }
   printf("%s\n", msg);
   fflush(stdout);
 }
@@ -595,11 +666,19 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
   const char* ver = NULL;
   const char* rend = NULL;
   const char* vend = NULL;
+  char ver_buf[64] = {0};
+  char rend_buf[128] = {0};
+  char vend_buf[128] = {0};
 
   if (major != NULL) *major = 0;
   if (minor != NULL) *minor = 0;
   if (renderer != NULL && cap > 0) renderer[0] = '\0';
-  if (gl == NULL || gdi == NULL) return FALSE;
+  if (gl == NULL || gdi == NULL) {
+    /* 只到一个得了另一个也得放：这两句柄一直拿着就是泄漏 */
+    if (gl != NULL) FreeLibrary(gl);
+    if (gdi != NULL) FreeLibrary(gdi);
+    return FALSE;
+  }
 
   memset(&wc, 0, sizeof(wc));
   wc.cbSize = sizeof(wc);
@@ -612,6 +691,8 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
                          64, 64, NULL, NULL, wc.hInstance, NULL);
   if (hwnd == NULL) {
     if (atom != 0) UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    FreeLibrary(gl);
+    FreeLibrary(gdi);
     return FALSE;
   }
   dc = GetDC(hwnd);
@@ -635,9 +716,14 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
     if (fmt != 0 && p_set != NULL && p_set(dc, fmt, &pfd) && p_create != NULL) {
       rc = p_create(dc);
       if (rc != NULL && p_current != NULL && p_current(dc, rc) && p_str != NULL) {
-        ver = p_str(GL_PROBE_VERSION);
-        rend = p_str(GL_PROBE_RENDERER);
-        vend = p_str(GL_PROBE_VENDOR);
+        /* glGetString 的字符串属于这个上下文：必须在删上下文之前拷走，
+         * 不然下面读的是已释放内存（UAF）。 */
+        const char* v = p_str(GL_PROBE_VERSION);
+        const char* r = p_str(GL_PROBE_RENDERER);
+        const char* vd = p_str(GL_PROBE_VENDOR);
+        if (v != NULL) { strncpy(ver_buf, v, sizeof(ver_buf) - 1); ver_buf[sizeof(ver_buf) - 1] = '\0'; ver = ver_buf; }
+        if (r != NULL) { strncpy(rend_buf, r, sizeof(rend_buf) - 1); rend_buf[sizeof(rend_buf) - 1] = '\0'; rend = rend_buf; }
+        if (vd != NULL) { strncpy(vend_buf, vd, sizeof(vend_buf) - 1); vend_buf[sizeof(vend_buf) - 1] = '\0'; vend = vend_buf; }
       }
     }
     if (rc != NULL) {
@@ -649,12 +735,18 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
   DestroyWindow(hwnd);
   if (atom != 0) UnregisterClassA(wc.lpszClassName, wc.hInstance);
 
-  if (ver == NULL) return FALSE;
+  if (ver == NULL) {
+    FreeLibrary(gl);
+    FreeLibrary(gdi);
+    return FALSE;
+  }
   if (major != NULL && minor != NULL) sscanf(ver, "%d.%d", (int*)major, (int*)minor);
   if (renderer != NULL && cap > 0) {
     snprintf(renderer, cap, "%s / %s（版本串 %s）", rend == NULL ? "?" : rend,
              vend == NULL ? "?" : vend, ver);
   }
+  FreeLibrary(gl); /* 探一次就完：dll 句柄别老拿着 */
+  FreeLibrary(gdi);
   return TRUE;
 }
 
@@ -733,9 +825,12 @@ typedef struct {
 } log_moduleinfo;
 typedef BOOL(WINAPI* fn_mod_info)(HANDLE, HMODULE, log_moduleinfo*, DWORD);
 
-/* 崩溃时不依赖编译期链接：psapi 现场取 */
+/* psapi 不编译期链接，但句柄在启动（app_log_install）时就预加载好：
+ * 崩的瞬间再 LoadLibraryA 很容易死锁（加载器锁可能正被出事线程拿着）。 */
+static HMODULE s_psapi = NULL;
+
 static void log_mods_refresh(void) {
-  HMODULE ps = LoadLibraryA("psapi.dll");
+  HMODULE ps;
   fn_enum_mods p_enum;
   fn_mod_name p_name;
   fn_mod_info p_info;
@@ -743,6 +838,8 @@ static void log_mods_refresh(void) {
   DWORD need = 0, cnt;
   int32_t i;
   s_nmods = 0;
+  if (s_psapi == NULL && s_logf != INVALID_HANDLE_VALUE) s_psapi = LoadLibraryA("psapi.dll");
+  ps = s_psapi;
   if (ps == NULL) return;
   p_enum = (fn_enum_mods)GetProcAddress(ps, "EnumProcessModules");
   p_name = (fn_mod_name)GetProcAddress(ps, "GetModuleFileNameExA");
@@ -798,8 +895,10 @@ static const char* log_exc_name(DWORD code) {
       return "断点/断言";
     case 0xC0000094:
       return "除以 0";
-    case 0xC0000096:
+    case 0xC0000095:
       return "整数溢出";
+    case 0xC0000096:
+      return "特权指令（普通程序碰了内核指令）";
     case 0xC000001D:
       return "这条机器不支持的指令（比如 CPU/显卡驱动太老）";
     case 0xC0000006:
@@ -922,7 +1021,7 @@ void format_relative_time(int64_t epoch_ms, char* out, size_t size) {
   int64_t diff = now_epoch_ms() - epoch_ms;
   if (diff < 0) diff = 0;
   if (diff < 60000) {
-    tk_snprintf(out, size, TR("Just now"));
+    tk_snprintf(out, size, "%s", TR("Just now"));
   } else if (diff < 3600000) {
     tk_snprintf(out, size, TR("%lld min ago"), (long long)(diff / 60000));
   } else if (diff < 86400000) {
@@ -1016,6 +1115,22 @@ int32_t utf8_disp_width(const char* s) {
   return w;
 }
 
+/* 单个字占的显示格（0=组合符不占格，2=全角）；*used 带出它占几字节。
+ * 表格截断这种逐字累计宽度的地方要用它 —— 拿 utf8_disp_width(整串) 会把
+ * 剩下的整串宽度算到第一个字头上，截断早一半。 */
+int32_t utf8_char_cells(const char* s, int32_t* used) {
+  int32_t u = 1;
+  uint32_t cp;
+  if (s == NULL || *s == '\0') {
+    if (used != NULL) *used = 0;
+    return 0;
+  }
+  cp = utf8_next_cp(s, &u);
+  if (used != NULL) *used = u;
+  if (cp_is_combining(cp)) return 0;
+  return cp_is_wide(cp) ? 2 : 1;
+}
+
 static void ascii_lower_copy(char* dst, size_t size, const char* src) {
   size_t i = 0;
   if (src == NULL || size == 0) {
@@ -1067,30 +1182,53 @@ bool_t env_get_bool(const char* name) {
   return ret;
 }
 
+bool_t env_exists(const char* name) {
+  /* 以前到处写 env_get(X) != NULL：取出来一个新串判完就扔，每处泄一份。
+   * 开关型环境变量就用这个。 */
+  char* v = env_get(name);
+  if (v == NULL) return FALSE;
+  TKMEM_FREE(v);
+  return TRUE;
+}
+
 #ifdef _WIN32
-static HWND g_my_hwnd = NULL;
+typedef struct _enum_win_ctx {
+  DWORD pid;
+  bool_t maximize;
+  HWND found;
+} enum_win_ctx_t;
 
 static BOOL CALLBACK pigui_enum_window(HWND hwnd, LPARAM lparam) {
+  enum_win_ctx_t* ctx = (enum_win_ctx_t*)lparam;
   DWORD pid = 0;
   wchar_t title[128] = {0};
   GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != (DWORD)(size_t)lparam) return TRUE;
+  if (pid != ctx->pid) return TRUE;
   if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != NULL) return TRUE;
   if (GetWindowTextW(hwnd, title, ARRAY_SIZE(title)) <= 0) return TRUE;
-  g_my_hwnd = hwnd;
-  if (lparam == 1) ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+  ctx->found = hwnd;
+  if (ctx->maximize) ShowWindow(hwnd, SW_SHOWMAXIMIZED);
   return FALSE;
 }
 
 static HWND my_hwnd(void) {
-  g_my_hwnd = NULL;
-  EnumWindows(pigui_enum_window, (LPARAM)(size_t)GetCurrentProcessId());
-  return g_my_hwnd;
+  enum_win_ctx_t ctx;
+  ctx.pid = GetCurrentProcessId();
+  ctx.maximize = FALSE;
+  ctx.found = NULL;
+  EnumWindows(pigui_enum_window, (LPARAM)&ctx);
+  return ctx.found;
 }
 
 bool_t os_maximize_window(void) {
-  g_my_hwnd = NULL;
-  return EnumWindows(pigui_enum_window, (LPARAM)1) == FALSE ? TRUE : FALSE;
+  /* 以前把进程 PID 和 1 比（传的是 (LPARAM)1）：永远找不到自己的窗口，
+   * 最大化从来没成功过。现在把 pid + 动作打包递进去。 */
+  enum_win_ctx_t ctx;
+  ctx.pid = GetCurrentProcessId();
+  ctx.maximize = TRUE;
+  ctx.found = NULL;
+  EnumWindows(pigui_enum_window, (LPARAM)&ctx);
+  return ctx.found != NULL ? TRUE : FALSE;
 }
 
 /* 选一个文件夹：Windows 原生对话框（IFileOpenDialog + FOS_PICKFOLDERS）。
@@ -1113,7 +1251,8 @@ char* os_pick_folder(const char* init_dir_utf8) {
   FILEOPENDIALOGOPTIONS opts = 0;
 
   hr_init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  we_init_com = (hr_init == S_OK) ? TRUE : FALSE; /* RPC_E_CHANGED_MODE：别人已初始化过，照用 */
+  /* S_FALSE = 本线程已初始化过：这次也得配对一个 CoUninitialize，不然计数漏增 */
+  we_init_com = (hr_init == S_OK || hr_init == S_FALSE) ? TRUE : FALSE;
 
   hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog,
                         (void**)&dlg);
@@ -1167,7 +1306,7 @@ char* os_pick_folder(const char* init_dir_utf8) {
 /* DPI 感知：必须在创建窗口之前调。
  * Per-Monitor V2：跨不同 DPI 屏幕时 Windows 会重发 WM_DPICHANGED，窗口像素尺寸跟着变，
  * 我们再用 GetDpiForWindow 重算字号 —— 而不是假设 96dpi 固定像素。 */
-typedef BOOL (*SetProcessDpiAwarenessContext_fn)(void* ctx);
+typedef BOOL(WINAPI* SetProcessDpiAwarenessContext_fn)(void* ctx);
 
 bool_t os_set_dpi_aware(void) {
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -1193,7 +1332,7 @@ void os_hide_console(void) {
   FreeConsole();
 }
 
-typedef UINT (*GetDpiForWindow_fn)(HWND);
+typedef UINT(WINAPI* GetDpiForWindow_fn)(HWND);
 
 /* 真 DPI（不是比例）：字号按物理尺寸走（磅→像素）要用它。
    窗口拿不到就退到屏幕 DPI，再拿不到才算 96（那等于系统 100%）。 */
@@ -1283,11 +1422,14 @@ static const char s_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 char* base64_encode(const void* data, int32_t len) {
   const unsigned char* p = (const unsigned char*)data;
-  int32_t o = 0;
+  size_t o = 0;
   int32_t n = 0;
+  size_t need;
   char* out = NULL;
   if (data == NULL || len < 0) return NULL;
-  out = (char*)TKMEM_ALLOC(4 * ((len + 2) / 3) + 1);
+  /* 用 size_t 算：int32_t 在 len > ~500MB 时 4*((len+2)/3) 会溢出成负数 */
+  need = (size_t)4 * (((size_t)len + 2) / 3) + 1;
+  out = (char*)TKMEM_ALLOC(need);
   if (out == NULL) return NULL;
   while (n < len) {
     unsigned int v = 0;
@@ -1309,7 +1451,16 @@ char* file_read_all(const char* path, int32_t* out_len) {
   char* buf = NULL;
   if (out_len != NULL) *out_len = 0;
   if (path == NULL) return NULL;
+#ifdef _WIN32
+  {
+    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
+    if (wp == NULL) return NULL;
+    fp = _wfopen(wp, L"rb");
+    TKMEM_FREE(wp);
+  }
+#else
   fp = fopen(path, "rb");
+#endif
   if (fp == NULL) return NULL;
   fseek(fp, 0, SEEK_END);
   sz = ftell(fp);
@@ -1323,6 +1474,7 @@ char* file_read_all(const char* path, int32_t* out_len) {
     TKMEM_FREE(buf);
     buf = NULL;
   }
+  if (buf != NULL) buf[sz] = '\0'; /* 不补末尾 \0：拿它当 C 串的调用方会读到堆外 */
   if (buf != NULL && out_len != NULL) *out_len = (int32_t)sz;
   fclose(fp);
   return buf;
@@ -1419,13 +1571,19 @@ bool_t str_ends_with(const char* text, const char* suffix) {
   tl = strlen(text);
   sl = strlen(suffix);
   if (sl > tl) return FALSE;
-  while (sl > 0) {
-    char a = text[tl - sl];
-    char b = suffix[sl - 1];
-    if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
-    if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
-    if (a != b) return FALSE;
-    sl--;
+  /* 以前把 text 尾部正序读、suffix 倒序读，等于跟“倒过来的后缀”比：
+   * str_ends_with(x, ".jsonl") 永远 FALSE，命令行直接开 .jsonl 从来没成功过。 */
+  {
+    const char* a = text + (tl - sl);
+    const char* b = suffix;
+    while (*a != '\0' && *b != '\0') {
+      char ca = *a, cb = *b;
+      if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+      if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+      if (ca != cb) return FALSE;
+      a++;
+      b++;
+    }
   }
   return TRUE;
 }

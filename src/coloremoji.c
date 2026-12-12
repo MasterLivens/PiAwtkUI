@@ -22,7 +22,9 @@
 
 #define CE_CACHE_MAX 700  /* 缓存多少个（码点,字号）组合 */
 #define CE_MAX_LAYER 40   /* 单个 emoji 最多合成多少个图层 */
-#define CE_MAX_SIDE 400   /* 合成位图边长上限，防病态字体 */
+/* 合成位图边长上限，防病态字体。上限必须是 255：
+ * glyph_t.pitch 是 uint8_t，宽度 ≥ 256 会截断回绕（257→1），缓冲区算小了必越界。 */
+#define CE_MAX_SIDE 255
 
 typedef struct _ce_layer {
   uint8_t* buf; /* 覆盖位图（8bit，256 级灰度） */
@@ -159,7 +161,6 @@ static bool_t ce_layer_render(uint32_t gid, FT_Color color, ce_layer_t* out) {
   FT_GlyphSlot glyf = NULL;
   FT_Bitmap* bm = NULL;
   int32_t rows = 0, pitch = 0, size = 0;
-  const uint8_t* src = NULL;
   uint8_t* buf = NULL;
 
   if (FT_Load_Glyph(s_face, (FT_UInt)gid,
@@ -174,16 +175,24 @@ static bool_t ce_layer_render(uint32_t gid, FT_Color color, ce_layer_t* out) {
 
   rows = (int32_t)bm->rows;
   pitch = (int32_t)bm->pitch;
-  src = bm->buffer;
-  if (pitch < 0) {
-    src += (rows - 1) * pitch;
-    pitch = -pitch;
-  }
-  if ((uint32_t)pitch * (uint32_t)rows > CE_MAX_SIDE * CE_MAX_SIDE) return FALSE;
-  size = pitch * rows;
+  if ((uint32_t)(pitch < 0 ? -pitch : pitch) * (uint32_t)rows > (uint32_t)CE_MAX_SIDE * (uint32_t)CE_MAX_SIDE) return FALSE;
+  size = (pitch < 0 ? -pitch : pitch) * rows;
   buf = (uint8_t*)TKMEM_ALLOC((uint32_t)size);
   if (buf == NULL) return FALSE;
-  memcpy(buf, src, (uint32_t)size);
+  if (pitch < 0) {
+    /* 负 pitch：bm->buffer 指的是最低地址那一行（底行），行从高处往低排。
+     * 以前 src += (rows-1)*pitch 把指针推到缓冲区头之前，逐行越界读堆。
+     * 正确做法：从 bm->buffer 按 -pitch 逐行倒序拷贝。 */
+    int32_t r = 0;
+    int32_t stride = -pitch;
+    for (r = 0; r < rows; r++) {
+      memcpy(buf + (size_t)r * (size_t)stride,
+             bm->buffer + (size_t)(rows - 1 - r) * (size_t)stride, (size_t)stride);
+    }
+    pitch = stride;
+  } else {
+    memcpy(buf, bm->buffer, (uint32_t)size);
+  }
 
   out->buf = buf;
   out->pitch = pitch;
@@ -302,7 +311,7 @@ static uint8_t* ce_compose(uint32_t cp, int32_t* io_w, int32_t* io_h, int32_t* i
 /* 开发用：把合成的 RGBA 存成 BMP（PIGUI_CE_DUMP=<目录>），用来看合成对不对 */
 static void ce_dump(const ce_item_t* it, uint32_t cp) {
   char path[MAX_PATH + 1] = {0};
-  const char* dir = env_get("PIGUI_CE_DUMP");
+  char* dir = env_get("PIGUI_CE_DUMP");
   FILE* fp = NULL;
   uint8_t* row = NULL;
   int32_t y = 0, x = 0;
@@ -311,8 +320,12 @@ static void ce_dump(const ce_item_t* it, uint32_t cp) {
   int32_t imgsize = stride * it->h;
   uint8_t hdr[14] = {'B', 'M', 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0};
   uint8_t info[40];
-  if (dir == NULL || it->rgba == NULL) return;
+  if (dir == NULL || dir[0] == '\0' || it->rgba == NULL) {
+    if (dir != NULL) TKMEM_FREE(dir); /* env_get 返新串：不开开关也要释放 */
+    return;
+  }
   tk_snprintf(path, sizeof(path), "%s/ce_dump_%04X_%d.bmp", dir, (unsigned)cp, (int)it->size);
+  TKMEM_FREE(dir);
   row = (uint8_t*)TKMEM_ALLOC((uint32_t)stride);
   if (row == NULL) return;
   fp = fopen(path, "wb");
@@ -322,8 +335,16 @@ static void ce_dump(const ce_item_t* it, uint32_t cp) {
   }
   memset(info, 0, sizeof(info));
   info[0] = 40;
-  info[4] = (uint8_t)it->w;
-  info[8] = (uint8_t)it->h;
+  /* BITMAPINFOHEADER 的宽高是 4 字节小端：以前只写了最低一字节，
+   * 宽或高 >= 256 时导出来的 BMP 尺寸不对（打不开或显示成花图）。 */
+  info[4] = (uint8_t)(it->w & 0xFF);
+  info[5] = (uint8_t)((it->w >> 8) & 0xFF);
+  info[6] = (uint8_t)((it->w >> 16) & 0xFF);
+  info[7] = (uint8_t)((it->w >> 24) & 0xFF);
+  info[8] = (uint8_t)(it->h & 0xFF);
+  info[9] = (uint8_t)((it->h >> 8) & 0xFF);
+  info[10] = (uint8_t)((it->h >> 16) & 0xFF);
+  info[11] = (uint8_t)((it->h >> 24) & 0xFF);
   info[12] = 1; /* planes */
   info[14] = 24; /* bpp */
   {
@@ -422,7 +443,9 @@ static font_vmetrics_t ce_get_vmetrics(font_t* f, font_size_t font_size) {
   height = FT_MulFix(s_face->height, s_face->size->metrics.y_scale);
   v.ascent = (int16_t)(FT_MulFix(s_face->ascender, s_face->size->metrics.y_scale) >> 6);
   v.descent = (int16_t)(FT_MulFix(s_face->descender, s_face->size->metrics.y_scale) >> 6);
-  v.line_gap = (int16_t)((height - (v.ascent - v.descent)) >> 6);
+  /* height 是 26.6 定点数，ascent/descent 已经 >>6 化成像素：以前直接相减再 >>6，
+   * line_gap 会虚高一大截。先各自化到像素再相减。 */
+  v.line_gap = (int16_t)((height >> 6) - (v.ascent - v.descent));
   v.font_ascender = (int16_t)s_face->ascender;
   v.font_descender = (int16_t)s_face->descender;
   v.units_per_em = (uint16_t)s_face->units_per_EM;
@@ -444,6 +467,17 @@ static ret_t ce_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   return RET_OK;
 }
 
+/* glyphs_t 的 destroy_glyph：释放字模自己拷的那份位图（见 ce_init_glyphs） */
+static ret_t ce_destroy_glyph(void* g) {
+  glyph_t* gg = (glyph_t*)g;
+  if (gg != NULL && gg->data != NULL) {
+    void* p = (void*)gg->data;
+    TKMEM_FREE(p);
+    gg->data = NULL;
+  }
+  return RET_OK;
+}
+
 static ret_t ce_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uint32_t len,
                             font_size_t font_size, font_raster_params_t* params) {
   font_vmetrics_t vm = ce_get_vmetrics(f, font_size);
@@ -457,7 +491,10 @@ static ret_t ce_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   if (ncp == 0) return RET_FAIL;
   if (glyphs_init(glyphs, (wchar_t*)str, ncp, len, TRUE, font_size, &vm) != RET_OK) return RET_FAIL;
   glyphs->font = f;
-  glyphs->destroy_glyph = NULL; /* 位图归本模块缓存管，glyphs 不拥有 */
+  /* 位图不能直接借缓存的 it->rgba：缓达到 CE_CACHE_MAX 后 LRU 淘汰会 TKMEM_FREE 掉它，
+   * 正在排版/渲染里的 glyph_t 就指向已释放内存（UAF）。这里给每个字模拷一份，
+   * 配套 destroy_glyph 释放。 */
+  glyphs->destroy_glyph = ce_destroy_glyph;
 
   i = 0;
   while (i < len && gi < ncp) {
@@ -468,6 +505,21 @@ static ret_t ce_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
     uint32_t q = 0;
     ce_fill_glyph(g, it, cp, (uint16_t)(uint16_t)str[i], (uint16_t)used,
                   FT_Get_Char_Index(s_face, (FT_Long)cp));
+    if (it != NULL && g->data != NULL) {
+      size_t bytes = (size_t)it->w * (size_t)it->h * 4;
+      uint8_t* own = (size_t)bytes > 0 ? (uint8_t*)TKMEM_ALLOC(bytes) : NULL;
+      if (own != NULL) {
+        memcpy(own, it->rgba, bytes);
+        g->data = own;
+      } else {
+        /* 拷不成就不能再指向缓存：ce_fill_glyph 已经把 g->data 指到 it->rgba，
+         * 现在挂的是 destroy_glyph，glyphs_deinit 会拿它去 TKMEM_FREE —— 直接释放活缓存（UAF/double-free）。 */
+        g->data = NULL;
+        g->w = 0;
+        g->h = 0;
+        g->pitch = 0;
+      }
+    }
     if (it == NULL) g->advance = (int16_t)(font_size / 2);
     if (glyphs->v2l_maps != NULL) glyphs->v2l_maps[gi] = (int32_t)i;
     if (glyphs->l2v_maps != NULL) {
@@ -511,20 +563,20 @@ bool_t ce_init(const char* font_path) {
 
   if (FT_Init_FreeType(&s_lib) != 0) {
     log_warn("piGui: FreeType 初始化失败（彩色 emoji 关闭）\n");
-    return FALSE;
+    goto fail;
   }
   if (FT_New_Memory_Face(s_lib, (const FT_Byte*)s_data, (FT_Long)len, 0, &s_face) != 0) {
     log_warn("piGui: 打不开彩色 emoji 字体 %s\n", font_path);
-    return FALSE;
+    goto fail;
   }
   if (FT_Select_Charmap(s_face, FT_ENCODING_UNICODE) != 0) {
     log_warn("piGui: 彩色 emoji 字体没有 unicode cmap\n");
-    return FALSE;
+    goto fail;
   }
   if (FT_Palette_Data_Get(s_face, &pd) != 0 || pd.num_palette_entries == 0 ||
       FT_Palette_Select(s_face, 0, &s_pal) != 0 || s_pal == NULL) {
     log_warn("piGui: 彩色 emoji 字体没有 CPAL 调色板\n");
-    return FALSE;
+    goto fail;
   }
   s_pal_n = (uint32_t)pd.num_palette_entries;
 
@@ -535,7 +587,7 @@ bool_t ce_init(const char* font_path) {
   if (probe == 0 ||
       FT_Get_Color_Glyph_Layer(s_face, probe, &layer_gid, &color_idx, &it) == 0) {
     log_warn("piGui: %s 里没有 COLRv0 图层（彩色 emoji 关闭）\n", font_path);
-    return FALSE;
+    goto fail;
   }
   gid = probe;
 
@@ -555,4 +607,23 @@ bool_t ce_init(const char* font_path) {
   log_warn("piGui: 彩色 emoji 字体 %s（调色板 %u 色，样例字形 gid=%u）\n", font_path,
            (unsigned)s_pal_n, (unsigned)gid);
   return TRUE;
+
+fail:
+  /* 半途而废就得全收干：face 指着 s_data，s_data 一放 face 就是悬空指针，
+   * 所以三个一起放，并且把状态归零，下次不会误用。 */
+  if (s_face != NULL) {
+    FT_Done_Face(s_face);
+    s_face = NULL;
+  }
+  if (s_lib != NULL) {
+    FT_Done_FreeType(s_lib);
+    s_lib = NULL;
+  }
+  TKMEM_FREE(s_data);
+  s_data = NULL;
+  s_data_len = 0;
+  s_pal = NULL;
+  s_pal_n = 0;
+  s_ready = FALSE;
+  return FALSE;
 }

@@ -119,7 +119,12 @@ static ret_t ss_dump_visit(void* ctx, const void* data) {
 }
 
 void style_scale_dump(widget_t* root) {
-  if (root == NULL || env_get("PIGUI_SCALE_DEBUG") == NULL) return;
+  char* e = env_get("PIGUI_SCALE_DEBUG");
+  if (root == NULL || e == NULL) {
+    if (e != NULL) TKMEM_FREE(e);
+    return;
+  }
+  TKMEM_FREE(e);
   log_debug("piGui: ==== 缩放dump 比例=%.2f ====\n", s_sc);
   widget_foreach(root, ss_dump_visit, NULL);
 }

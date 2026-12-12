@@ -696,6 +696,8 @@ static void picker_rebuild(void) {
   if (s_pick_sv == NULL) return;
   if (s_pick_filter != NULL) widget_get_text_utf8(s_pick_filter, filter, sizeof(filter));
   chat_destroy_rows(s_pick_sv);
+  pick_ctxs_free(); /* 旧按钮连带它们的 ctx 一起消失：不释放每过滤一字就泄一批，
+                       堆到 MAX_PICK_CTX 后 pick_ctx_new 返 NULL，条目点击全静默失效 */
   for (i = 0; i < s_pick_items_n; i++) {
     const char* text = s_pick_items[i];
     const char* id = s_pick_item_ids != NULL ? s_pick_item_ids[i] : s_pick_ext_id;
@@ -1751,7 +1753,7 @@ static void on_record(void* ctx, cJSON* rec) {
     cJSON* result = JGET(rec, "result");
     char buf[160];
     if (jbool(rec, "aborted")) {
-      tk_snprintf(buf, sizeof(buf), TR("Compaction cancelled"));
+      tk_snprintf(buf, sizeof(buf), "%s", TR("Compaction cancelled"));
     } else if (result != NULL) {
       tk_snprintf(buf, sizeof(buf), TR("Compacted context: %dk -> about %dk"),
                   (int)(jnum(result, "tokensBefore", 0) / 1000.0),
@@ -2392,8 +2394,8 @@ static ret_t on_project_row_click(void* ctx, event_t* e) {
  * 返回 RET_STOP 很关键：按下/抬起都落在子按钮身上，不挡住的话 list_item
  * 自己还会补发一次 EVT_CLICK，项目会顺手被折叠/展开。 */
 static ret_t on_project_row_new(void* ctx, event_t* e) {
-  project_t* p = (project_t*)ctx;
-  (void)e;
+  project_t* p = ev_project(e); /* 不用 ctx：重扫后那是废指针 */
+  (void)ctx;
   if (p == NULL) return RET_OK;
   log_debug("piGui: 项目行「+」：%s 下新建会话\n", p->dir == NULL ? "?" : p->dir);
   new_chat_in_folder(p->dir);
@@ -2680,7 +2682,7 @@ static ret_t on_row_leave(void* ctx, event_t* e) {
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   char when[64];
   if (s == NULL || lb2 == NULL) return RET_OK;
-  if (session_state(s->path) == SS_BUSY) tk_snprintf(when, sizeof(when), TR("running"));
+  if (session_state(s->path) == SS_BUSY) tk_snprintf(when, sizeof(when), "%s", TR("running"));
   else format_relative_time(s->mtime_ms, when, sizeof(when));
   set_text_safe(lb2, when);
   widget_invalidate_force(lb2, NULL);
@@ -3053,6 +3055,7 @@ static int32_t undo_last_delete(void) {
   undo_bar_hide();
   catalog_scan(&(a.catalog));
   refresh_sidebar_now(); /* 会话回来了：行要重建（sel_refresh 只重画勾） */
+  sel_refresh();         /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
   update_side_foot();
   log_debug("piGui: 撤销删除 回=%d 败=%d\n", (int)back, (int)fail);
   if (back > 0) add_system_item_f(TR("Restored %d session(s)."), (int)back);
@@ -3268,6 +3271,7 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
      旧行上的 ctx 是废指针（勾选状态存的是路径，重建后照样在）。 */
   (void)keep_sel;
   refresh_sidebar_now();
+  sel_refresh(); /* 同步多选条：计数/停止按钮禁用态/工具条显隐 */
   update_side_foot();
   if (stopped > 0) {
     char msg[256];
@@ -3410,6 +3414,7 @@ static void do_delete(char** paths, int32_t n) {
   s_sel_mode = FALSE;
   catalog_scan(&(a.catalog));
   refresh_sidebar_now(); /* 删掉的会话要从列表里消失：得重建行 */
+  sel_refresh();         /* 隐藏多选条、回收它占的 34px、还原「Sessions」标题 */
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   update_side_foot();
@@ -4002,7 +4007,7 @@ static void refresh_sidebar_now(void) {
          时间那一列在“真在跑”时直接写“运行中”；鼠标进来时那一列改成状态词（见 on_row_enter）。 */
       session_state_t st = session_state(s->path);
       if (st == SS_BUSY) {
-        tk_snprintf(when, sizeof(when), TR("running"));
+        tk_snprintf(when, sizeof(when), "%s", TR("running"));
       } else {
         format_relative_time(s->mtime_ms, when, sizeof(when));
       }
@@ -4211,6 +4216,7 @@ static void paste_as_attachment(void) {
   log_debug("piGui: 粘贴了 %d 个附件\n", n);
 }
 
+#ifdef PIGUI_ENABLE_TEST_HOOKS
 /* 开发用：PIGUI_PASTE=1 三秒后模拟一次“粘贴附件” */
 static ret_t paste_test_timer(const timer_info_t* timer) {
   log_debug("piGui: 测试：模拟粘贴附件\n");
@@ -4290,6 +4296,7 @@ static ret_t key_seq_timer(const timer_info_t* timer) {
   widget_on_keydown(a.win, &evt);
   return more ? RET_REPEAT : RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (paste/key 注入测试钩子) */
 
 static ret_t on_btn_clip(void* ctx, event_t* e) {
   char** paths = NULL;
@@ -4746,6 +4753,7 @@ static ret_t on_pointer_move_debug(void* ctx, event_t* e) {
 }
 #endif /* PIGUI_DEBUG_BUILD */
 
+#ifdef PIGUI_ENABLE_TEST_HOOKS
 /* 开发用：PIGUI_WHEEL=N 从 3s 起每 400ms 往窗口管理器注入一个滚轮事件（先上后下交替），
  * 走的是和真实滚轮一样的路由（window_manager_dispatch_input_event），
  * 用来验证 scroll_bar / 滚动视图那条链路，不依赖系统前台。 */
@@ -4799,6 +4807,7 @@ static ret_t wheel_test_timer(const timer_info_t* timer) {
             a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h);
   return s_test_wheel_left > 0 ? RET_REPEAT : RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (wheel 注入测试钩子) */
 
 /* 滚轮兜底：AWTK 里滚轮是靠 scroll_bar 在父控件上注册的 EVT_WHEEL_BEFORE_CHILDREN 处理
  * （scroll_bar_m 那个 mobile 变体压根没注册），实测某些情况下事件到了滚动视图也没滚。
@@ -4986,6 +4995,7 @@ static ret_t on_sv_bar_value(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+#ifdef PIGUI_ENABLE_TEST_HOOKS
 /* 开发用：PIGUI_BARDRAG=0.5 八秒后把聊天滚动条的 value 设到中间（等价于用户把滑块拖到中间），
    用来验证“拖滑块 -> 滚动视图跟着走”这条路（真鼠标注入在这台机器上被安全软件挡了，点不进去）。 */
 static ret_t bar_drag_test_timer(const timer_info_t* timer) {
@@ -4997,10 +5007,11 @@ static ret_t bar_drag_test_timer(const timer_info_t* timer) {
     int32_t value = (int32_t)(vh * f);
     log_debug("piGui: 测试拖滑块：value=%d/%d\n", value, vh);
     widget_set_value_int(bar, value);
-    TKMEM_FREE(v);
   }
+  if (v != NULL) TKMEM_FREE(v); /* env_get 返新串，早退也要释放 */
   return RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (bar_drag 测试钩子) */
 
 static void sv_wire(widget_t* sv) {
   widget_t* bar = sv_bar_of(sv);
@@ -5555,7 +5566,9 @@ static ret_t dlg_scale_geom_visit(void* ctx, const void* data) {
 
 static ret_t pos_visit(void* ctx, const void* data);
 static ret_t pos_dlg_timer(const timer_info_t* timer);
+#ifdef PIGUI_ENABLE_TEST_HOOKS
 static ret_t lang_pick_test_timer(const timer_info_t* timer);
+#endif
 
 /* 弹窗里的部件按名字重排一遍。
  * XML 里那些坐标是写死的（按钮在右下角某个像素上），语言一变文案变长、字号一放大、
@@ -5767,14 +5780,20 @@ static void scale_apply_now(void) {
   chat_rebuild(&(a.chat));
   t1 = now_ms();
   /* 保持原来的阅读位置（按比例），不要一律跳到底 */
-  if (sv != NULL && old_total > 0 && a.chat.total_h > 0) {
-    int32_t off = (int32_t)(((int64_t)old_off * a.chat.total_h) / old_total);
-    scroll_view_set_offset(sv, 0, off);
+  if (old_follow) {
+    /* 缩放前就在底部：直接贴回底部。按比例换算在取整误差下往往不等于
+       new_total - sv->h，会把跟底意外断开。 */
+    chat_scroll_to_bottom(&(a.chat));
+    a.chat.follow = TRUE;
+    update_jump_hint();
+  } else {
+    if (sv != NULL && old_total > 0 && a.chat.total_h > 0) {
+      int32_t off = (int32_t)(((int64_t)old_off * a.chat.total_h) / old_total);
+      scroll_view_set_offset(sv, 0, off);
+    }
+    a.chat.follow = FALSE; /* chat_rebuild 中间一律跳到底过（chat.c），在读历史得还回去 */
+    update_jump_hint();
   }
-  /* chat_rebuild 中间一律跳到底过（chat.c:1120），刚才在读历史（follow=FALSE）得还回去，
-     否则缩一次字号就被拽回底部，下一次有脏行就一直跟你抢。 */
-  a.chat.follow = old_follow;
-  chat_follow_note();
   refresh_sidebar_now();
   relayout_window();
   update_side_foot();
@@ -5869,6 +5888,11 @@ static ret_t dpi_timer(const timer_info_t* info) {
 /* 把缩放后的主题写到 res/assets/pis<N>/raw/styles/default.xml，并切到该主题 */
 
 
+
+#ifdef PIGUI_ENABLE_TEST_HOOKS
+/* ==================== 以下全部是开发用自动点击/自动删除测试钩子 ==========
+ * 只在 -DPIGUI_TEST_HOOKS=ON 的开发者构建里编译；发布版不带（PIGUI_DELTEST
+ * 会跳过确认框直接删会话，绝不能随发布二进制分发）。 */
 
 /* 开发用：PIGUI_SEND2=文本 + PIGUI_SEND2_MS=毫秒：隔一会儿再发一条，
  * 用来验证「上一轮还在跑时提交 → 排队，不打断」 */
@@ -6001,7 +6025,11 @@ static ret_t sel_test_timer(const timer_info_t* timer) {
   int32_t before = 0;
   int32_t after = 0;
   (void)timer;
-  if (sv == NULL || needle == NULL) return RET_REMOVE;
+  if (needle == NULL) return RET_REMOVE;
+  if (sv == NULL) {
+    TKMEM_FREE(needle); /* env_get 返新串，早退也要释放 */
+    return RET_REMOVE;
+  }
   s_sel_mode = TRUE; /* 多选模式里点行 = 勾选，不是打开会话 */
   scroll_view_set_offset(sv, 0, 400);
   before = (int32_t)SCROLL_VIEW(sv)->yoffset;
@@ -6154,6 +6182,9 @@ static ret_t pick_test_timer(const timer_info_t* timer) {
   on_btn_folder(NULL, NULL);
   return RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (send2/click/del/sel/pick 一族自动钩子) */
+
+/* （PIGUI_POS 控件树打印不是自动操作，不隔离） */
 
 /* 开发用：PIGUI_POS=1 打控件树（名字/类型/中心坐标），坐标就是 --clickwin 能用的那种。
  * 用真鼠标测的时候不用猜位置（侧栏行是动态建的，只能这样拿）。 */
@@ -6214,6 +6245,7 @@ static ret_t pos_dlg_timer(const timer_info_t* timer) {
   return RET_REMOVE;
 }
 
+#ifdef PIGUI_ENABLE_TEST_HOOKS
 /* 开发用：PIGUI_LANG_PICK=xx 几秒后换成那门语言（走与点列表项同一条路，不存盘） */
 static ret_t lang_pick_test_timer(const timer_info_t* timer) {
   char* code = env_get("PIGUI_LANG_PICK");
@@ -6227,11 +6259,13 @@ static ret_t lang_pick_test_timer(const timer_info_t* timer) {
   }
   return RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (lang_pick) */
 
 static void app_mark_chat_dirty_hook(void) {
   mark_chat_dirty();
 }
 
+#ifdef PIGUI_ENABLE_TEST_HOOKS
 /* 开发用：PIGUI_TOP=1 几秒后把聊天区滚到顶，验证“自动加载更早消息” */
 static ret_t scroll_top_test_timer(const timer_info_t* timer) {
   if (a.sv_chat != NULL) {
@@ -6242,17 +6276,12 @@ static ret_t scroll_top_test_timer(const timer_info_t* timer) {
   (void)timer;
   return RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (scroll_top) */
 
-static ret_t on_jump_click(void* ctx, event_t* e) {
-  (void)ctx;
-  (void)e;
-  a.chat.follow = TRUE;
-  chat_scroll_to_bottom(&(a.chat));
-  update_jump_hint();
-  return RET_STOP;
-}
+/* on_jump_click 已合并进 on_jump_to_bottom（cache_layout_widgets 里统一绑） */
 
-/* 开发用：PIGUI_ZOOM=N 从 3s 起每 1.2s 缩放一次，方呌一正一负来回切，用于复现即时缩放问题 */
+#ifdef PIGUI_ENABLE_TEST_HOOKS
+/* 开发用：PIGUI_ZOOM=N 从 3s 起每 1.2s 缩放一次，方叫一正一负来回切，用于复现即时缩放问题 */
 static int32_t s_test_zoom_left = 0;
 static int32_t s_test_zoom_sign = 1;
 
@@ -6282,6 +6311,7 @@ static ret_t zoom_test_timer(const timer_info_t* timer) {
   (void)timer;
   return RET_REMOVE;
 }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (zoom) */
 
 ret_t app_open(int argc, char* argv[]) {
   const char* env_project = NULL;
@@ -6370,7 +6400,10 @@ ret_t app_open(int argc, char* argv[]) {
   /* 滚动条与滚动视图之间那条线 AWTK 没接（见 sv_wire），自己接：滑块能拖、位置准 */
   sv_wire(a.sv_chat);
   sv_wire(a.sv_sessions);
-  if (env_get("PIGUI_BARDRAG") != NULL) widget_add_timer(a.win, bar_drag_test_timer, 8000);
+#ifdef PIGUI_ENABLE_TEST_HOOKS
+  if (env_exists("PIGUI_BARDRAG")) {
+    widget_add_timer(a.win, bar_drag_test_timer, 8000);
+  }
   {
     char* s = env_get("PIGUI_WHEEL");
     if (s != NULL) {
@@ -6379,18 +6412,19 @@ ret_t app_open(int argc, char* argv[]) {
       widget_add_timer(a.win, wheel_test_timer, 3000);
     }
   }
-  if (env_get("PIGUI_WHEEL_DEBUG") != NULL) {
+#endif /* PIGUI_ENABLE_TEST_HOOKS (bar_drag/wheel 注册) */
+  if (env_exists("PIGUI_WHEEL_DEBUG")) {
     widget_on(window_manager(), EVT_WHEEL, on_wheel_debug, NULL);
     widget_on(window_manager(), EVT_POINTER_MOVE, on_pointer_move_debug, NULL);
     if (a.sv_chat != NULL) {
-      widget_t* bar = widget_lookup(a.sv_chat, "scroll_bar", FALSE);
+      widget_t* bar = sv_bar_of(a.sv_chat); /* 滚动条已移出 scroll_view，按名字查会永远 (无) */
       widget_on(a.sv_chat, EVT_WHEEL_BEFORE_CHILDREN, on_wheel_before_debug, NULL);
       log_debug("piGui: 聊天滚动条 type=%s enable=%d sensitive=%d\n",
                 bar == NULL ? "(无)" : widget_get_type(bar), bar == NULL ? -1 : (int)bar->enable,
                 bar == NULL ? -1 : (int)bar->sensitive);
     }
   }
-  if (s_lbJump != NULL) widget_on(s_lbJump, EVT_POINTER_DOWN, on_jump_click, NULL);
+  /* lb_jump 的点击在 cache_layout_widgets 里绑（on_jump_to_bottom），这里别再绑一遍 */
   {
     widget_t* b = widget_lookup(a.win, "btn_refresh", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_refresh, NULL);
@@ -6411,6 +6445,7 @@ ret_t app_open(int argc, char* argv[]) {
   /* 轮询窗口 DPI：拖到另一块不同缩放的屏上时重算字号并重绘 */
   widget_add_timer(a.win, dpi_timer, 800);
   app_logf("步骤：主窗口控件/事件/定时器都接好了");
+#ifdef PIGUI_ENABLE_TEST_HOOKS
   if (env_get_bool("PIGUI_CRASH_TEST")) {
     /* 开发者用：看看崩了时日志里能不能留下现场（只有设了这个环境变量才会故意崩） */
     volatile int* p = NULL;
@@ -6418,7 +6453,9 @@ ret_t app_open(int argc, char* argv[]) {
     app_log_flush();
     *p = 1;
   }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (crash) */
   update_attach_ui();
+#ifdef PIGUI_ENABLE_TEST_HOOKS
   {
     /* 开发用：自动打开“关于”，看字体来源与署名行 */
     char* s = env_get("PIGUI_ABOUT");
@@ -6509,16 +6546,25 @@ ret_t app_open(int argc, char* argv[]) {
       widget_add_timer(a.win, click_test_timer, 2500);
     }
   }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (about/click2/jump/del/sel/send2/paste/key/many/click 注册) */
   {
     /* 开发用：PIGUI_POS=1 隔两秒打控件树位置（配合 tools/typeit.exe --clickwin） */
     if (env_get_bool("PIGUI_POS")) widget_add_timer(a.win, pos_test_timer, 2000);
   }
+#ifdef PIGUI_ENABLE_TEST_HOOKS
   {
     /* 开发用：PIGUI_PICK=1 几秒后自动弹“选文件夹”（验证「新建/打开」那条链路） */
     if (env_get_bool("PIGUI_PICK")) widget_add_timer(a.win, pick_test_timer, 2500);
     /* 开发用：PIGUI_LANG_PICK=de 几秒后换语言（验证换完界面会不会跟着变） */
-    if (env_get("PIGUI_LANG_PICK") != NULL) widget_add_timer(a.win, lang_pick_test_timer, 2500);
+    if (env_exists("PIGUI_LANG_PICK")) widget_add_timer(a.win, lang_pick_test_timer, 2500);
   }
+#else
+  {
+    char* s = env_get("PIGUI_LANG_PICK");
+    if (s != NULL) TKMEM_FREE(s);
+  }
+#endif
+#ifdef PIGUI_ENABLE_TEST_HOOKS
   {
     /* 开发用：PIGUI_CLICK_PLUS=N 或 "0,1,0"：隔几秒真点项目行的「+」（验证新建会话、且不折叠） */
     char* s = env_get("PIGUI_CLICK_PLUS");
@@ -6571,6 +6617,7 @@ ret_t app_open(int argc, char* argv[]) {
       widget_add_timer(a.win, zoom_test_timer, (uint32_t)ms);
     }
   }
+#endif /* PIGUI_ENABLE_TEST_HOOKS (about/click/del/sel/send2/paste/key/plus/attach/top/zoom 注册) */
 
   catalog_scan(&(a.catalog));
   app_logf("步骤：会话目录 %s，找到 %d 个项目 / %d 个会话",

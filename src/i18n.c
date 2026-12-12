@@ -90,12 +90,87 @@ static char* unescape_line(const char* s) {
   return out;
 }
 
-static void entry_add(const char* key, const char* val) {
+/* 译文里的转换符必须和 key 一模一样（%d/%s/%lld...）：
+ * 调用方把 TR() 的结果直接当 snprintf 格式串用，译文里多/少/错一个 %
+ * 就是崩溃或读栈内存。对不上就丢这条翻译，退回英文原文（安）。 */
+static bool_t next_spec(const char** pp, char* out, int32_t cap) {
+  const char* p = *pp;
+  int32_t i = 0;
+  while (*p != '\0') {
+    if (*p == '%') {
+      if (p[1] == '%') { p += 2; continue; }
+      out[i++] = *p++;
+      /* flags */
+      while (*p != '\0' && (strchr("-+ #0", *p) != NULL)) {
+        if (i < cap - 3) out[i++] = *p;
+        p++;
+      }
+      /* 宽度：数字或 * （以前把 0 归到上面 flags 里，%0*d 这类就错了） */
+      for (;;) {
+        if (*p == '*') { if (i < cap - 3) out[i++] = *p; p++; break; }
+        if (*p >= '1' && *p <= '9') { if (i < cap - 3) out[i++] = *p; p++; continue; }
+        break;
+      }
+      /* 精度 */
+      if (*p == '.') {
+        if (i < cap - 3) out[i++] = *p;
+        p++;
+        for (;;) {
+          if (*p == '*') { if (i < cap - 3) out[i++] = *p; p++; break; }
+          if (*p >= '0' && *p <= '9') { if (i < cap - 3) out[i++] = *p; p++; continue; }
+          break;
+        }
+      }
+      /* 长度修饰符：以前没跳，%lld 在第一个 l 就被当成结尾 → 译文写成 %ln 也能过关 */
+      if (strncmp(p, "I64", 3) == 0) {
+        int32_t k;
+        for (k = 0; k < 3; k++) {
+          if (i < cap - 2) out[i++] = *p;
+          p++;
+        }
+      } else if ((p[0] == 'h' && p[1] == 'h') || (p[0] == 'l' && p[1] == 'l')) {
+        if (i < cap - 2) out[i++] = *p;
+        p++;
+        if (i < cap - 2) out[i++] = *p;
+        p++;
+      } else if (strchr("hlLzjt", *p) != NULL) {
+        if (i < cap - 2) out[i++] = *p;
+        p++;
+      }
+      /* 转换字符 */
+      if (*p != '\0') {
+        if (i < cap - 1) out[i++] = *p;
+        p++;
+      }
+      out[i] = '\0';
+      *pp = p;
+      return TRUE;
+    }
+    p++;
+  }
+  *pp = p;
+  return FALSE;
+}
+
+static bool_t fmt_spec_eq(const char* key, const char* val) {
+  char ka[32], va[32];
+  const char* kp = key;
+  const char* vp = val;
+  for (;;) {
+    bool_t hk = next_spec(&kp, ka, sizeof(ka));
+    bool_t hv = next_spec(&vp, va, sizeof(va));
+    if (!hk && !hv) return TRUE;
+    if (hk != hv) return FALSE;
+    if (strcmp(ka, va) != 0) return FALSE;
+  }
+}
+
+static bool_t entry_add(const char* key, const char* val) {
   tr_entry_t* e;
   if (s_entries_n >= s_entries_cap) {
     int32_t cap = s_entries_cap == 0 ? 128 : s_entries_cap * 2;
     tr_entry_t* na = (tr_entry_t*)TKMEM_REALLOC(s_entries, sizeof(tr_entry_t) * (size_t)cap);
-    if (na == NULL) return;
+    if (na == NULL) return FALSE;
     s_entries = na;
     s_entries_cap = cap;
   }
@@ -105,9 +180,17 @@ static void entry_add(const char* key, const char* val) {
   if (e->key == NULL || e->val == NULL) {
     TKMEM_FREE(e->key);
     TKMEM_FREE(e->val);
-    return;
+    return FALSE;
+  }
+  if (!fmt_spec_eq(e->key, e->val)) {
+    /* 占位符对不上：这条翻译不能用，丢它退英文（见上） */
+    log_warn("piGui: 翻译占位符不匹配，忽略：%s\n", e->key);
+    TKMEM_FREE(e->key);
+    TKMEM_FREE(e->val);
+    return FALSE;
   }
   s_entries_n++;
+  return TRUE;
 }
 
 /* 找分隔符：第一个**没转义**的 =（key 里可能带 =，生成时写成 \=）。 */
@@ -128,9 +211,16 @@ static bool_t load_table(const char* path) {
   char* text = read_file_all(path, NULL);
   char* line;
   int32_t loaded = 0;
+  /* 先把旧表摘起来再装新表：以前一进来就 entries_clear()，
+   * 语言文件坏了/空的时候当前语言的翻译整张变空，界面全退回英文。 */
+  tr_entry_t* old = s_entries;
+  int32_t old_n = s_entries_n;
+  int32_t old_cap = s_entries_cap;
 
   if (text == NULL) return FALSE;
-  entries_clear();
+  s_entries = NULL;
+  s_entries_n = 0;
+  s_entries_cap = 0;
   line = text;
   /* 去掉 UTF-8 BOM（有些编辑器会加，加了第一条 key 就对不上） */
   if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
@@ -152,14 +242,37 @@ static bool_t load_table(const char* path) {
         while (tail > val && (tail[-1] == '\r' || tail[-1] == ' ' || tail[-1] == '\t')) *--tail =
             '\0';
         if (*key != '\0' && *val != '\0') {
-          entry_add(key, val);
-          loaded++;
+          /* 只数真正收进去的：以前被拒（占位符不对）也算 loaded，
+           * 满文件都是坏条目时 loaded!=0，旧翻译表就被一张空表掉了。 */
+          if (entry_add(key, val)) loaded++;
         }
       }
     }
     line = next;
   }
   TKMEM_FREE(text);
+  if (loaded == 0) {
+    /* 新表没装起来：把旧表原样接回去 */
+    int32_t i;
+    for (i = 0; i < s_entries_n; i++) {
+      TKMEM_FREE(s_entries[i].key);
+      TKMEM_FREE(s_entries[i].val);
+    }
+    TKMEM_FREE(s_entries);
+    s_entries = old;
+    s_entries_n = old_n;
+    s_entries_cap = old_cap;
+    log_debug("piGui: 语言表 %s：读到 0 条，保留原来的表\n", path);
+    return FALSE;
+  }
+  if (old != NULL) {
+    int32_t i;
+    for (i = 0; i < old_n; i++) {
+      TKMEM_FREE(old[i].key);
+      TKMEM_FREE(old[i].val);
+    }
+    TKMEM_FREE(old);
+  }
   if (s_entries_n > 1) qsort(s_entries, (size_t)s_entries_n, sizeof(tr_entry_t), entry_cmp);
   log_debug("piGui: 语言表 %s：读到 %d 条\n", path, loaded);
   return loaded > 0;
@@ -182,6 +295,8 @@ const lang_info_t* i18n_lang_info(const char* code) {
 }
 
 const char* i18n_lang_label(const lang_info_t* l) {
+  /* 每支笔用自己的缓冲：以前 current_label 和调用方手里上一次的结果共用一块，
+   * 同一个表达式里用两个 label 会互相盖掉。 */
   static char buf[96];
   if (l == NULL) return "";
   tk_snprintf(buf, sizeof(buf), "%s (%s)", l->native, l->code);
@@ -189,7 +304,11 @@ const char* i18n_lang_label(const lang_info_t* l) {
 }
 
 const char* i18n_current_label(void) {
-  return i18n_lang_label(i18n_lang_info(s_lang));
+  static char own[96];
+  const lang_info_t* l = i18n_lang_info(s_lang);
+  if (l == NULL) return "";
+  tk_snprintf(own, sizeof(own), "%s (%s)", l->native, l->code);
+  return own;
 }
 
 const lang_info_t* i18n_lang_by_label(const char* label) {
@@ -306,7 +425,8 @@ const char* i18n_system_lang(void) {
       return "es";
     case LANG_RUSSIAN:
       return "ru";
-    case 0x47 /* LANG_VIENAMESE，MinGW 各版本名字不一样，直接写号 */:
+    case 0x2a /* LANG_VIETNAMESE，MinGW 各版本名字不一样，直接写号；
+                  以前写的 0x47 是 LANG_GUJARATI（古吉拉特语），越南系统永远匹不上 */:
       return "vi";
     default:
       break;
@@ -330,6 +450,7 @@ void i18n_init(const char* res_root) {
     code = i18n_system_lang();
     if (!i18n_set_lang(code)) tk_strncpy(s_lang, "en", sizeof(s_lang) - 1);
   }
+  if (env != NULL) TKMEM_FREE(env); /* env_get 返新串，以前没人释放 */
   log_debug("piGui: 界面语言=%s（词条 %d 条）\n", s_lang, s_entries_n);
 }
 

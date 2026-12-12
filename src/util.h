@@ -51,6 +51,8 @@ char* win_find_in_path(const char* name_utf8);
 /** 不区分大小写的子串匹配（ASCII 大小写折叠，其余按字节）。 */
 /** 字符串占几个“格”（CJK/全角/emoji 记 2，组合符号 0），用来对齐表格。 */
 int32_t utf8_disp_width(const char* s);
+/* 单个字占的显示格（0=组合符，2=全角）；*used 带出字节长 */
+int32_t utf8_char_cells(const char* s, int32_t* used);
 
 bool_t str_contains_ci(const char* haystack, const char* needle);
 
@@ -64,6 +66,10 @@ char* env_get(const char* name);
 
 /** 读取布尔环境变量（1/true/on/yes）。 */
 bool_t env_get_bool(const char* name);
+
+/* 只想问“这个环境变量设过没”：别写 env_get(name) != NULL（返的是新串，那样没人释放）。
+ * 这个函数把串取出来、判完就释放。 */
+bool_t env_exists(const char* name);
 
 /** 把当前进程的主窗口最大化（Windows）。 */
 

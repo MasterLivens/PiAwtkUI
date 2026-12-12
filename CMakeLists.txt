@@ -6,7 +6,9 @@ project(pigui LANGUAGES C)
 # Phase 1: Windows (MinGW) against an already built AWTK (build_mingw).
 # ---------------------------------------------------------------------------
 
-set(AWTK_DIR "D:/Work/AWTK/awtk-master" CACHE PATH "AWTK source root")
+# 默认用仓内自带的 AWTK（third_party/awtk，带本项目需要的补丁 API）；
+# 外面那份 D:/Work/AWTK/awtk-master 没这些接口，编不过。
+set(AWTK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/awtk" CACHE PATH "AWTK source root")
 set(AWTK_BUILD "${AWTK_DIR}/build_be" CACHE PATH "AWTK cmake build dir")
 
 # 必须和编译 AWTK 时用的开关一致（否则结构体布局 / 可用字体接口不对）。
@@ -22,8 +24,8 @@ set(AWTK_BUILD "${AWTK_DIR}/build_be" CACHE PATH "AWTK cmake build dir")
 #     -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
 # 然后 pigui 这边：-DAWTK_DIR=.../third_party/awtk -DAWTK_BUILD=.../build_be \
 #   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz
-set(AWTK_FONT_LOADER "stb" CACHE STRING "AWTK font loader used in that build: stb|freetype|bitmap")
-set(AWTK_TEXT_SHAPING "no_text_shaping" CACHE STRING "AWTK text shaping used in that build: no_text_shaping|harfbuzz|harfbuzz_data")
+set(AWTK_FONT_LOADER "freetype" CACHE STRING "AWTK font loader used in that build: stb|freetype|bitmap")
+set(AWTK_TEXT_SHAPING "harfbuzz" CACHE STRING "AWTK text shaping used in that build: no_text_shaping|harfbuzz|harfbuzz_data")
 
 if(NOT EXISTS "${AWTK_BUILD}/libawtk.dll.a")
   message(FATAL_ERROR "AWTK import library not found in ${AWTK_BUILD}. Build AWTK first:
@@ -92,6 +94,14 @@ if(NOT EXISTS "${FREETYPE_BUILD}/libfreetype.a")
 endif()
 
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
+# 自动点击/自动删除类测试钩子（PIGUI_DELTEST / PIGUI_SELTEST / PIGUI_CLICK* …）：
+# DELTEST 会跳过确认框直接删会话，绝不能随发布二进制分发。
+# Release 配置默认关；其他配置默认开（开发者自己 -DPIGUI_TEST_HOOKS=OFF 可关）。
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  option(PIGUI_TEST_HOOKS "Compile PIGUI_* auto-click/auto-delete test hooks (dev only; release builds must be OFF)" OFF)
+else()
+  option(PIGUI_TEST_HOOKS "Compile PIGUI_* auto-click/auto-delete test hooks (dev only; release builds must be OFF)" ON)
+endif()
 # ON 就保留控制台子系统（在终端里启动能看到日志）；默认 OFF = GUI 子系统，不开黑框。
 option(PIGUI_CONSOLE "Link as a console-subsystem app so stdout logs show in a terminal" OFF)
 
@@ -161,6 +171,9 @@ function(pigui_target name awtk_lib out_name)
   endif()
   if(PIGUI_DEMO)
     target_compile_definitions(${name} PRIVATE PIGUI_DEMO_BUILT)
+  endif()
+  if(PIGUI_TEST_HOOKS)
+    target_compile_definitions(${name} PRIVATE PIGUI_ENABLE_TEST_HOOKS)
   endif()
 endfunction()
 

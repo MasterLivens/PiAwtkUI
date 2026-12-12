@@ -35,12 +35,22 @@ void tr_clear(transcript_t* tr) {
   tr->pending = 0;
 }
 
-static void tr_push(transcript_t* tr, item_t* it) {
+static bool_t tr_push(transcript_t* tr, item_t* it) {
   if (tr->n == tr->cap) {
+    item_t** nv;
     tr->cap = tr->cap == 0 ? 32 : tr->cap * 2;
-    tr->v = (item_t**)TKMEM_REALLOC(tr->v, sizeof(item_t*) * (size_t)tr->cap);
+    /* 先赋临时指针再判空：p = TKMEM_REALLOC(p,..) 失败时旧表连同里面全丢，
+     * 接着 tr->v[tr->n++] 还是空指针解引用。 */
+    nv = (item_t**)TKMEM_REALLOC(tr->v, sizeof(item_t*) * (size_t)tr->cap);
+    if (nv == NULL) {
+      tr->cap = tr->n;
+      item_free(it);
+      return FALSE;
+    }
+    tr->v = nv;
   }
   tr->v[tr->n++] = it;
+  return TRUE;
 }
 
 item_t* tr_append(transcript_t* tr, item_type_t type, const char* key) {
@@ -55,7 +65,7 @@ item_t* tr_append(transcript_t* tr, item_type_t type, const char* key) {
   sb_init(&(it->args));
   sb_init(&(it->result));
   if (key != NULL) tk_strncpy(it->key, key, sizeof(it->key) - 1);
-  tr_push(tr, it);
+  if (!tr_push(tr, it)) return NULL; /* 入不了表就已被释放：不能把废指针递回调用方 */
   return it;
 }
 
