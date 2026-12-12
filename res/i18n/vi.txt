@@ -10,6 +10,7 @@ Thinking=Suy nghĩ
 Thinking level=Mức suy nghĩ
 Model (%d)=Mô hình (%d)
 Sessions=Phiên
+Sessions (%d selected)=Phiên (%d đã chọn)
 Filter sessions…=Lọc phiên…
 Filter…=Lọc…
 No session open=Chưa mở phiên nào

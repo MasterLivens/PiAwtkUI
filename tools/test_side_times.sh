@@ -46,7 +46,7 @@ powershell -NoProfile -Command "\$d=Get-Date; \$m=@{'now.jsonl'=0;'7min.jsonl'=-
 ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/times/test.log" \
     PI_CODING_AGENT_SESSION_DIR="$ROOTW\.tmptest\times\sess" \
     PIGUI_PI_CMD="node $ROOTW/tools/fakepi.js notify" \
-    PIGUI_ROWS=1 PIGUI_LANG=en ./pigui.exe >/dev/null 2>&1 & )
+    PIGUI_ROWS=1 PIGUI_LANG=en PIGUI_SCALE=1.0 ./pigui.exe >/dev/null 2>&1 & )
 sleep 4
 for _ in $(seq 1 16); do
   if grep -qa "侧栏行 4 = " "$LOG" 2>/dev/null; then break; fi

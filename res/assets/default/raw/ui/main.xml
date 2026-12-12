@@ -23,9 +23,12 @@
     <label name="lb_side_title" x="16" y="14" w="140" h="28" style="side_action" text="Sessions"/>
     <edit name="filter" x="14" y="50" w="-28" h="34" state="default"
           text="" tips="Filter sessions…" open_im_when_focused="false"/>
-    <scroll_view name="sessions" x="0" y="94" w="100%" h="-122">
-      <scroll_bar_d name="scroll_bar" x="r" y="0" w="10" h="100%"/>
-    </scroll_view>
+    <scroll_view name="sessions" x="0" y="94" w="100%" h="-122"/>
+    <!-- 滚动条必须挂在 scroll_view 外面。scroll_view 绘子控件时是“整块按 -yoffset 平移再裁”
+         （awtk/src/ext_widgets/scroll_view/scroll_view.c:540-577），条子挂在里面就跟着内容
+         一起滚走：往上滚几屏后它完全滑到剪裁区外，界面上一个像素都不剩（实测滑块尺寸位置都算对了，
+         就是看不见）。挂在外面、盖在右边 10 像素上才对。 -->
+    <scroll_bar_d name="bar_sessions" x="r" y="94" w="10" h="-122"/>
     <label name="lb_side_foot" x="16" y="700" w="-32" h="20" style="foot" text=""/>
   </view>
 
@@ -38,11 +41,11 @@
       <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· not connected" ellipses="true"/>
     </view>
 
-    <scroll_view name="chat" x="0" y="52" w="100%" h="-240">
-      <scroll_bar_d name="scroll_bar" x="r" y="0" w="10" h="100%"/>
-    </scroll_view>
-    <label name="lb_jump" x="900" y="480" w="150" h="30" style="t_meta" text="Back to bottom"
-           visible="false" sensitive="true"/>
+    <scroll_view name="chat" x="0" y="52" w="100%" h="-240"/>
+    <!-- 同上：滚动条放在 scroll_view 外面，不然滚上去就跟着滑走（见上面侧栅那条注释） -->
+    <scroll_bar_d name="bar_chat" x="r" y="52" w="10" h="-240"/>
+    <label name="lb_jump" x="900" y="480" w="150" h="30" style="chip" text="Back to bottom"
+           visible="false" sensitive="true" clickable="true" cursor="hand"/>
 
     <view name="composer" x="24" y="620" w="-48" h="132" style="composer">
       <mledit name="input" x="12" y="8" w="-24" h="70" style="default" focus="true"

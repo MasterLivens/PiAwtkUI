@@ -56,7 +56,7 @@ start_app() {
   ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/del/test.log" \
       PI_CODING_AGENT_SESSION_DIR="$ROOTW\\.tmptest\\del\\sess" \
       PIGUI_PI_CMD="node $ROOTW/tools/fakepi.js notify" \
-      PIGUI_POS=1 PIGUI_POSLOOP=1 PIGUI_ROWS=1 PIGUI_LANG=en ./pigui.exe >/dev/null 2>&1 & )
+      PIGUI_POS=1 PIGUI_POSLOOP=1 PIGUI_ROWS=1 PIGUI_LANG=en PIGUI_SCALE=1.0 ./pigui.exe >/dev/null 2>&1 & )
   sleep 3
   "$TYPEIT" --raise >>"$TMP/typeit.log" 2>&1
   # 日志是分块刷盘的：等「位置」那批行真到磁盘上再抓坐标
@@ -134,6 +134,15 @@ wait_log() {  # 等日志里出现某句话
   return 1
 }
 
+wait_log2() {  # 等日志里出现两句中的任意一句（计数写在条里还是顶部标题里都算）
+  local k
+  for k in 1 2 3 4 5 6 7 8 9 10; do
+    if grep -qa "$1" "$LOG" || grep -qa "$2" "$LOG"; then return 0; fi
+    sleep 0.4
+  done
+  return 1
+}
+
 kill_app
 
 echo "== 用例 1：右键会话行 → 删一个（不弹确认）→ 菜单里撤销 =="
@@ -194,7 +203,12 @@ else
     if ! lclick_until "$1" "$2" "多选模式=1 已选=1"; then bad "进多选模式没生效"; else ok "进多选，右键那行已勾上"; fi
     # 顶上那条要等到「下一遍打位」才出现在日志里；这条也当“新的一遍坐标已经打出来了”的信号
     # （进多选后会话列表整体往下挪 34 像素，旧坐标会点到别的行上）
-    if wait_log "text=1 selected"; then ok "顶上那条写着「1 selected」（新的一遍坐标也打出来了）"; else bad "顶上那条没写已选几个"; fi
+    # 计数优先写在多选那条里；200% 那种缩放下三颟按钮占满一行，计数就搬到顶部「Sessions」标题上
+    if wait_log2 "text=1 selected" "text=Sessions (1 selected)"; then
+      ok "已选个数看得到（条里或顶部标题里）"
+    else
+      bad "顶上那条和顶部标题都没写已选几个"
+    fi
     if ! p=$(pos_of btn_sel_del); then bad "多选那条里没有「删除」按钮"; else
       # 进多选后会话列表整体往下挪了，坐标要重新抓
       if ! p2=$(txy delD); then bad "抓不到 delD 那行的新坐标（列表挪了？循环打位没开？）"; else

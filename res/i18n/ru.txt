@@ -10,6 +10,7 @@ Thinking=Размышление
 Thinking level=Уровень размышления
 Model (%d)=Модель (%d)
 Sessions=Сессии
+Sessions (%d selected)=Сессии (выбрано %d)
 Filter sessions…=Фильтр сессий…
 Filter…=Фильтр…
 No session open=Сессия не открыта

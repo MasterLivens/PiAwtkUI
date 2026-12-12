@@ -41,7 +41,7 @@ start_app() {  # $1 = PIGUI_LANG（要多加 env 就在调用处写 VAR=x start_
   ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/langtest/test.log" \
       PI_CODING_AGENT_SESSION_DIR="$ROOTW/.tmptest/sess" \
       PIGUI_PI_CMD="node $ROOTW/tools/fakepi.js notify" \
-      PIGUI_POS=1 PIGUI_LANG="$1" ./pigui.exe >"$TMP/run.err" 2>&1 & )
+      PIGUI_POS=1 PIGUI_SCALE=1.0 PIGUI_LANG="$1" ./pigui.exe >"$TMP/run.err" 2>&1 & )
   sleep 3
   # 日志文件得先出来（上一个实例的句柄可能还没关，rm 就会没删掉/新的建不出来）
   for _ in $(seq 1 10); do
@@ -72,7 +72,7 @@ start_app de ""
 if grep -qa "语言表 .*de.txt：读到" "$LOG"; then ok "读到 de 的语言表"; else bad "没读到 de 的语言表"; fi
 if grep -qa "界面语言=de" "$LOG"; then ok "界面语言=de"; else bad "界面语言不是 de"; fi
 RAIL=$(grep -a "位置 rail type=" "$LOG" | tail -1 | sed 's/.*尺=\([0-9]*\)x.*/\1/')
-if [ -n "$RAIL" ] && [ "$RAIL" -lt 90 ]; then ok "竖栏还是窄的那条（图标按钮，不跟语言变宽：$RAIL px）"; else bad "竖栏宽了（$RAIL px）：左边应该只有图标"; fi
+if [ -n "$RAIL" ] && [ "$RAIL" -lt 70 ]; then ok "竖栏还是窄的那条（图标按钮，不跟语言变宽：$RAIL px）"; else bad "竖栏宽了（$RAIL px）：左边应该只有图标"; fi
 kill_app
 
 echo "== 用例 2：点「语言」→ 选 Deutsch"

@@ -10,6 +10,7 @@ Thinking=推論
 Thinking level=推論レベル
 Model (%d)=モデル（%d）
 Sessions=セッション
+Sessions (%d selected)=セッション（%d 件選択）
 Filter sessions…=セッションを絞り込み…
 Filter…=絞り込み…
 No session open=セッションを開いていません

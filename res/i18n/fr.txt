@@ -10,6 +10,7 @@ Thinking=Raisonnement
 Thinking level=Niveau de raisonnement
 Model (%d)=Modèle (%d)
 Sessions=Sessions
+Sessions (%d selected)=Sessions (%d sélectionnées)
 Filter sessions…=Filtrer les sessions…
 Filter…=Filtre…
 No session open=Aucune session ouverte

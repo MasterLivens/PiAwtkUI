@@ -111,6 +111,11 @@ static void scale_compute(void);
 static void scale_apply(void);
 static ret_t on_scroll_view_wheel(void* ctx, event_t* e);
 static ret_t dpi_timer(const timer_info_t* info);
+static widget_t* sv_bar_of(widget_t* sv);
+static void sv_sync_bar(widget_t* sv, int32_t virtual_h);
+static void chat_follow_note(void);
+static void update_jump_hint(void);
+static ret_t on_jump_to_bottom(void* ctx, event_t* e);
 
 void app_set_res_root(const char* root) {
   TKMEM_FREE(s_res_root);
@@ -164,6 +169,7 @@ typedef struct _app {
   char* filter_text;
   char* pending_send;
   bool_t state_ready;
+  bool_t side_focus_row; /* 刚打开/切了会话：下次刷侧栅要把那一行滚进可视区 */
   attach_t attach[MAX_ATTACH];
   int32_t n_attach;
   char* pending_ui_id;
@@ -240,7 +246,8 @@ static void disable_im_recursive(widget_t* root) {
        tk_str_eq(root->vt->type, WIDGET_TYPE_MLEDIT))) {
     edit_set_open_im_when_focused(root, FALSE);
   }
-  for (i = 0; i < root->children->size; i++) {
+  if (root->children == NULL) return; /* 懒建的 children：没子控件时是 NULL */
+  for (i = 0; i < (int32_t)root->children->size; i++) {
     disable_im_recursive(WIDGET(root->children->elms[i]));
   }
 }
@@ -696,7 +703,7 @@ static void picker_rebuild(void) {
     {
       widget_t* btn = button_create(s_pick_sv, 0, y, s_pick_sv->w, 38);
       widget_set_name(btn, "pitem"); /* 测试脚本靠这个名 + text= 认菜单项 */
-      widget_use_style(btn, "chip");
+      widget_use_style(btn, "plist"); /* 列表条目靠左（chip 现在是动作按钮，文字居中） */
       widget_set_text_utf8(btn, text);
       widget_on(btn, EVT_CLICK, on_pick_item, pick_ctx_new(s_pick_kind, id, text));
       y += 40;
@@ -2146,6 +2153,7 @@ static void open_session(session_info_t* s) {
   worker_t* w;
   worker_t* fg;
   if (s == NULL || s->path == NULL) return;
+  a.side_focus_row = TRUE; /* 人主动切会话才滚到那一行（刷新时别老自动滚，见 refresh_sidebar_now） */
   log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd);
   worker_fg_sync();
 
@@ -2345,9 +2353,34 @@ static void pick_folder_and_open(void) {
 
 /* ------------------------------------------------------------ 侧栏 */
 
+/* 行上的身份记在控件属性里（会话行 spath、项目行 pdir），点击时现查 catalog。
+ * 不能再拿当初挂上去的 ctx（session_info_t* / project_t*）用：catalog_scan 是整表
+ * free 再重扫的（sessions.c:371），删会话、停进程、撤销删除、每 3 秒的补扫都会触发它，
+ * 之后老指针就是废的 —— 一点就崩（用户实测：删掉某个目录里 29 条之后列表还挂着那些行，
+ * 再点其中一条直接崩）。 */
+static const char* row_prop_path(widget_t* w, const char* prop) {
+  widget_t* p = w;
+  while (p != NULL) {
+    const char* v = widget_get_prop_str(p, prop, NULL);
+    if (v != NULL && *v != '\0') return v;
+    p = p->parent;
+  }
+  return NULL;
+}
+
+static session_info_t* ev_session(event_t* e) {
+  session_info_t* s = NULL;
+  catalog_find_session(row_prop_path(e == NULL ? NULL : WIDGET(e->target), "spath"), &s);
+  return s;
+}
+static project_t* ev_project(event_t* e) {
+  return catalog_find_project(&(a.catalog),
+                              row_prop_path(e == NULL ? NULL : WIDGET(e->target), "pdir"));
+}
+
 static ret_t on_project_row_click(void* ctx, event_t* e) {
-  project_t* p = (project_t*)ctx;
-  (void)e;
+  project_t* p = ev_project(e); /* 不用 ctx：重扫后那是废指针 */
+  (void)ctx;
   if (p == NULL) return RET_OK;
   p->collapsed = p->collapsed ? FALSE : TRUE;
   log_debug("piGui: 点了项目名 %s：折叠=%d\n", p->name, (int)p->collapsed);
@@ -2624,8 +2657,9 @@ static const char* sel_mark(bool_t on) {
 /* 鼠标进到会话行：时间那一列换成状态词（已打开/未打开），行首那个槽画出空框。
    不再另开一列放状态词——侧栏只 300px，多一列标题就剩几个字了。 */
 static ret_t on_row_enter(void* ctx, event_t* e) {
-  session_info_t* s = (session_info_t*)ctx;
+  session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
   widget_t* row = e == NULL ? NULL : WIDGET(e->target);
+  (void)ctx;
   widget_t* lb2 = row == NULL ? NULL : widget_lookup(row, "time", TRUE);
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   if (s == NULL || lb2 == NULL) return RET_OK;
@@ -2639,8 +2673,9 @@ static ret_t on_row_enter(void* ctx, event_t* e) {
 }
 
 static ret_t on_row_leave(void* ctx, event_t* e) {
-  session_info_t* s = (session_info_t*)ctx;
+  session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
   widget_t* row = e == NULL ? NULL : WIDGET(e->target);
+  (void)ctx;
   widget_t* lb2 = row == NULL ? NULL : widget_lookup(row, "time", TRUE);
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   char when[64];
@@ -2673,15 +2708,15 @@ static void sel_toggle(session_info_t* s, const char* how) {
    冒泡到行的点击事件带的是**那个 label 自己坐标系**的坐标，算下来会误判（实测把行中间
    点成了勾选）。一人一个控件、各接各的点击，比猜坐标靠谱。 */
 static ret_t on_cbox_click(void* ctx, event_t* e) {
-  session_info_t* s = (session_info_t*)ctx;
-  (void)e;
+  session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
+  (void)ctx;
   sel_toggle(s, "复选框");
   return RET_STOP; /* 别让这一发再冒泡到行上去（不然顺手把会话也打开了） */
 }
 
 static ret_t on_session_row_click(void* ctx, event_t* e) {
-  session_info_t* s = (session_info_t*)ctx;
-  (void)e;
+  session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
+  (void)ctx;
   if (s == NULL) return RET_OK;
   /* Ctrl+点 / Shift+点：AWTK 的 pointer 事件不带修饰键（SDL 主循环只填坐标和按钮），
      所以靠窗口层镜像的 s_mod_ctrl/s_mod_shift（见 on_key_mod）。 */
@@ -2744,6 +2779,7 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
               p->n == 0 ? TR("(no sessions)") : "");
   lb = label_create(row, 4, 0, row_w - btn - 14, SIDEBAR_HEAD_H);
   widget_set_name(row, "prow");
+  if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
   widget_use_style(row, "default");
   widget_use_style(lb, "side_project");
   widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
@@ -2763,6 +2799,20 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
 }
 
 /* ---------- 那条多选工具条 ---------- */
+/* 按钮该多宽：拿文案实测（widget_measure_text 走控件自己的样式字体，已经是按 DPI 换算过的像素）。
+ * 以前这里写死 SC(70)/SC(52)/SC(52)：200% 或者德语那种长文案时，整排宽度比侧栅行还宽，
+ * 就会从左边顶出去、“已选 N 项”被压在按钮底下 —— 看上去就是“按钮没跟左右边对齐”。 */
+static int32_t btn_pref_w(widget_t* b, int32_t min_w) {
+  const wchar_t* ws = NULL;
+  float_t w = 0.0f;
+  if (b == NULL) return min_w;
+  ws = widget_get_text(b);
+  if (ws == NULL || ws[0] == 0) return min_w;
+  w = widget_measure_text(b, ws);
+  /* chip 样式左右内边距 8+6，再留 4 像素余地 */
+  return tk_max(min_w, (int32_t)(w + SC(18)));
+}
+
 static void sel_bar_ensure(void) {
   if (s_wSelBar != NULL || s_wSidebar == NULL) return;
   s_wSelBar = view_create(s_wSidebar, SC(14), SC(86), SC(260), SC(34));
@@ -2770,6 +2820,7 @@ static void sel_bar_ensure(void) {
   widget_set_name(s_wSelBar, "selbar");
   s_lbSelCount = label_create(s_wSelBar, 0, 0, 80, 30);
   if (s_lbSelCount != NULL) {
+    widget_set_name(s_lbSelCount, "lb_sel_count"); /* 起了名才进得了 PIGUI_POS 日志，测试能查它有没有被按钮压住 */
     widget_use_style(s_lbSelCount, "side_action");
     widget_set_prop_bool(s_lbSelCount, WIDGET_PROP_ELLIPSES, TRUE);
   }
@@ -2802,22 +2853,74 @@ static void sel_bar_ensure(void) {
   style_scale_apply_tree(s_wSelBar); /* 动态建的控件得自己补一遍字号缩放 */
 }
 
+/* 条里给“已选 N 项”留的那段到底放得下吗（relayout 里算，放不下就撑到「Sessions」标题上） */
+static bool_t s_sel_lab_fit = TRUE;
+/* 我们接过的那些「Sessions」标题文案（只自己还原，不抓别人的修改） */
+static char s_title_override[160] = {0};
+
 static void sel_bar_text(void) {
-  char buf[128];
-  if (s_lbSelCount == NULL) return;
-  tk_snprintf(buf, sizeof(buf), TR("%d selected"), (int)s_sel_n);
-  set_text_safe(s_lbSelCount, buf);
+  char buf[160];
+  widget_t* title = a.win == NULL ? NULL : widget_lookup(a.win, "lb_side_title", TRUE);
+
+  if (s_lbSelCount != NULL && s_sel_lab_fit) {
+    tk_snprintf(buf, sizeof(buf), TR("%d selected"), (int)s_sel_n);
+    set_text_safe(s_lbSelCount, buf);
+  }
+  /* 200% 或德语那种长文案下，三颗按钮就把一行占满了，计数会被挤掉。
+   * 不能干脆不说——搬到侧栅顶部「Sessions」那颗标题上，信息不丢。 */
+  if (title == NULL) return;
+  if (s_sel_mode && !s_sel_lab_fit) {
+    tk_snprintf(buf, sizeof(buf), TR("Sessions (%d selected)"), (int)s_sel_n);
+    set_text_safe(title, buf);
+    tk_strncpy(s_title_override, buf, sizeof(s_title_override) - 1);
+  } else if (s_title_override[0] != '\0') {
+    char cur[190] = {0};
+    widget_get_text_utf8(title, cur, sizeof(cur));
+    if (tk_str_eq(cur, s_title_override)) set_text_safe(title, TR("Sessions"));
+    s_title_override[0] = '\0';
+  }
+}
+
+/* 只把每行行首那个勾重画一遍（不重建整列）。长列表里点一次勾就重建几百行控件，既卡，
+ * 又会把滚动位置弄没（见 refresh_sidebar_now 里 keep_off 那段），实测就是「在中间勾一条，
+ * 列表跳回开头」。行的会话路径记在控件身上的 spath 属性，所以能按行还原该显示什么。 */
+static ret_t sel_mark_visit(void* ctx, const void* data) {
+  widget_t* w = (widget_t*)data;
+  widget_t* cbx = NULL;
+  const char* path = NULL;
+  (void)ctx;
+  if (w == NULL || w->name == NULL || !tk_str_eq(w->name, "srow")) return RET_OK;
+  cbx = widget_lookup(w, "cbx", FALSE);
+  if (cbx == NULL) return RET_OK;
+  path = widget_get_prop_str(w, "spath", NULL);
+  if (path == NULL) return RET_OK;
+  if (s_sel_mode) {
+    set_text_safe(cbx, sel_mark(sel_has(path)));
+  } else if (s_focus_path[0] != '\0' && path_same(s_focus_path, path)) {
+    set_text_safe(cbx, project_mark(TRUE));
+  } else {
+    set_text_safe(cbx, "");
+  }
+  return RET_OK;
+}
+
+static void sel_paint_marks(void) {
+  if (a.sv_sessions == NULL) return;
+  widget_foreach(a.sv_sessions, sel_mark_visit, NULL);
 }
 
 static void sel_refresh(void) {
+  bool_t bar_was = (s_wSelBar != NULL) ? s_wSelBar->visible : FALSE;
   log_debug("piGui: 多选模式=%d 已选=%d\n", s_sel_mode ? 1 : 0, (int)s_sel_n);
   sel_prune();
   sel_bar_ensure();
   if (s_wSelBar != NULL) widget_set_visible(s_wSelBar, s_sel_mode);
   sel_bar_text();
   if (s_btnSelStop != NULL) widget_set_enable(s_btnSelStop, sel_open() > 0);
-  relayout_window(); /* 那条出来/收起来，会话列表的 y 要跟着挪 */
-  refresh_sidebar_now();
+  /* 只有那条工具条露出来/收回去才要重排（它占 34 像素，会话列表的 y 要挪）；
+     单纯勾一条不用重排，也不用重建列表。 */
+  if (bar_was != s_sel_mode) relayout_window();
+  sel_paint_marks();
 }
 
 static ret_t on_sel_bar_done(void* ctx, event_t* e) {
@@ -2949,7 +3052,7 @@ static int32_t undo_last_delete(void) {
   undo_clear();
   undo_bar_hide();
   catalog_scan(&(a.catalog));
-  sel_refresh();
+  refresh_sidebar_now(); /* 会话回来了：行要重建（sel_refresh 只重画勾） */
   update_side_foot();
   log_debug("piGui: 撤销删除 回=%d 败=%d\n", (int)back, (int)fail);
   if (back > 0) add_system_item_f(TR("Restored %d session(s)."), (int)back);
@@ -3161,10 +3264,10 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   catalog_scan(&(a.catalog));
-  if (keep_sel)
-    sel_refresh();
-  else
-    refresh_sidebar_now();
+  /* 不管勾不勾都要重建行：上面 catalog_scan 把老的 session_info_t 全 free 了，
+     旧行上的 ctx 是废指针（勾选状态存的是路径，重建后照样在）。 */
+  (void)keep_sel;
+  refresh_sidebar_now();
   update_side_foot();
   if (stopped > 0) {
     char msg[256];
@@ -3306,7 +3409,7 @@ static void do_delete(char** paths, int32_t n) {
   sel_clear();
   s_sel_mode = FALSE;
   catalog_scan(&(a.catalog));
-  sel_refresh();
+  refresh_sidebar_now(); /* 删掉的会话要从列表里消失：得重建行 */
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   update_side_foot();
@@ -3810,7 +3913,8 @@ static void row_menu_act(const char* id) {
 }
 
 static ret_t on_session_context(void* ctx, event_t* e) {
-  session_info_t* s = (session_info_t*)ctx;
+  session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
+  (void)ctx;
   if (e != NULL) {
     pointer_event_t* p = (pointer_event_t*)e;
     s_menu_x = p->x;
@@ -3828,7 +3932,8 @@ static ret_t on_session_context(void* ctx, event_t* e) {
 }
 
 static ret_t on_project_context(void* ctx, event_t* e) {
-  project_t* p = (project_t*)ctx;
+  project_t* p = ev_project(e); /* 不用 ctx：重扫后那是废指针 */
+  (void)ctx;
   if (e != NULL) {
     pointer_event_t* pe = (pointer_event_t*)e;
     s_menu_x = pe->x;
@@ -3856,6 +3961,7 @@ static void refresh_sidebar_now(void) {
   int32_t y = 4;
   int32_t i;
   int32_t row_no = 0; /* PIGUI_ROWS=1 时打出来，测试钩子按这个编号点行 */
+  int32_t keep_off = 0;
   widget_t* sv = a.sv_sessions;
   widget_t* cur_row = NULL;
   widget_t* fl = widget_lookup(a.win, "filter", TRUE);
@@ -3867,6 +3973,12 @@ static void refresh_sidebar_now(void) {
     a.filter_text = xstrdup(buf);
   }
 
+  /* 先把读到的滚动位置存下：chat_destroy_rows 把子控件全拆掉后，AWTK 排版时会把
+   * virtual_h 重算成“没内容”（=sv->h），yoffset 当场被限到 0（scroll_view.c:119-122）——
+   * 就是「长列表里勾一下，列表跳到开头」。重建完再按存下的位置装回去。 */
+  {
+    keep_off = (int32_t)SCROLL_VIEW(sv)->yoffset;
+  }
   chat_destroy_rows(sv);
 
   for (i = 0; i < a.catalog.n; i++) {
@@ -3910,6 +4022,8 @@ static void refresh_sidebar_now(void) {
         widget_t* lb = label_create(row, xt, 0, sv->w - 20 - xt - tw - bar, SIDEBAR_ROW_H);
         widget_t* lb2 = label_create(row, sv->w - 20 - tw - bar, 0, tw, SIDEBAR_ROW_H);
         widget_set_name(row, "srow");
+        /* 行属于哪条会话记在控件身上：勾/去勾只要按行重画那个槽就行，不必重建整列 */
+        if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
         widget_use_style(row, "default");
         widget_use_style(lbcb, "side_cbox");
         widget_use_style(lbdot, session_dot_style(st));
@@ -3953,8 +4067,14 @@ static void refresh_sidebar_now(void) {
 
   scroll_view_set_virtual_h(sv, y + 10);
 
-  /* 当前会话行不在可视区就滚过去（长列表里打开会话后能看到高亮那行） */
-  if (cur_row != NULL && cur_row->parent == sv) {
+  /* 重建前读到哪儿，重建后还在那儿（删一条之后不会整列跳回开头） */
+  if (keep_off > y + 10 - sv->h) keep_off = tk_max(0, y + 10 - sv->h);
+  if (keep_off != (int32_t)SCROLL_VIEW(sv)->yoffset) scroll_view_set_offset(sv, 0, keep_off);
+
+  /* 只有真的是“刚打开/切了会话”才把当前会话行滚进可视区。
+     以前每次刷新都滚：多选模式下点一下勾也要刷新，列表就跳到当前会话那行（长列表里
+     当前会话基本在顶上）——看上去就是“选中一次刷新一次、还跳到开头”。 */
+  if (a.side_focus_row && cur_row != NULL && cur_row->parent == sv) {
     int32_t off = (int32_t)SCROLL_VIEW(sv)->yoffset;
     if (cur_row->y < off) {
       scroll_view_set_offset(sv, 0, cur_row->y - 6);
@@ -3963,6 +4083,8 @@ static void refresh_sidebar_now(void) {
     }
   }
 
+  a.side_focus_row = FALSE;
+  sv_sync_bar(sv, y + 10); /* 行多了要告诉滚动条现在多高，不然滑块位置不对 */
   style_scale_apply_tree(sv); /* 侧栏行是动态建的，字号得按当前比例盖一遍 */
   widget_invalidate_force(sv, NULL);
   a.sidebar_dirty = FALSE;
@@ -4698,13 +4820,14 @@ static ret_t on_scroll_view_wheel(void* ctx, event_t* e) {
   if (off == (int32_t)SCROLL_VIEW(sv)->yoffset) return RET_STOP; /* 到头了，别再冒泡 */
   log_debug("piGui: 滚轮兜底 dy=%d -> yoff=%d/%d\n", w->dy, off, max_off);
   scroll_view_set_offset(sv, 0, off);
+  if (sv == a.sv_chat) chat_follow_note(); /* 往上滚了就别再自动跟底部（滑块由 EVT_PAGE_CHANGING 补） */
   return RET_STOP;
 }
 
 static ret_t on_chat_scroll(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
-  a.chat.follow = chat_at_bottom(&(a.chat));
+  chat_follow_note(); /* 拖内容滚的那条路：EVT_SCROLL 会发，跟追底部一起更新 */
   log_debug("piGui: 滚动 yoff=%d total=%d follow=%d\n", (int32_t)SCROLL_VIEW(a.sv_chat)->yoffset,
             a.chat.total_h, (int)a.chat.follow);
   return RET_OK;
@@ -4753,15 +4876,158 @@ static void cache_layout_widgets(void) {
   s_btnClipX = widget_lookup(a.win, "btn_clip_x", TRUE);
   s_lbAttach = widget_lookup(a.win, "lb_attach", TRUE);
   s_lbJump = widget_lookup(a.win, "lb_jump", TRUE);
+  if (s_lbJump != NULL) {
+    /* 按下就响应（浮动按钮手感），抬起那发也接一次：两条路哪条先到都算。
+       重复触发无害——on_jump_to_bottom 就是“滚到底 + 重新跟底”。 */
+    widget_on(s_lbJump, EVT_POINTER_DOWN, on_jump_to_bottom, NULL);
+    widget_on(s_lbJump, EVT_CLICK, on_jump_to_bottom, NULL);
+  }
+}
+
+/* “回到底部”那颗：以前只是显示/隐藏，没人接点击，看着能点其实点了没反应。 */
+static ret_t on_jump_to_bottom(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (a.sv_chat == NULL) return RET_OK;
+  a.chat.follow = TRUE;
+  chat_scroll_to_bottom(&(a.chat));
+  update_jump_hint();
+  log_debug("piGui: 点了回到底部\n");
+  return RET_STOP;
 }
 
 /* 滚动条是 XML 建的子控件，改变滚动区大小后它不会跟着走（会跑到左边把图标栏压住） */
 static void relayout_scroll_bar(widget_t* sv) {
-  widget_t* bar = NULL;
+  widget_t* bar = sv_bar_of(sv);
+  if (sv == NULL || bar == NULL) return;
+  if (bar->parent == sv) {
+    widget_move_resize(bar, sv->w - bar->w, 0, bar->w, sv->h);
+  } else {
+    /* 条子在 scroll_view 的父容器里：贴右边、高度跟滚动区一致 */
+    widget_move_resize(bar, sv->x + sv->w - bar->w, sv->y, bar->w, sv->h);
+  }
+  /* 高度变了滑块尺寸也要重算（sv_sync_bar 顺带把 virtual_size 写回去） */
+  sv_sync_bar(sv, (int32_t)SCROLL_VIEW(sv)->virtual_h);
+}
+
+/* ---------- 滚动条：自己接线 ----------
+ * AWTK 里普通 scroll_view 和它身上的 scroll_bar 之间没有线：全库只有 list_view /
+ * mledit / rich_text_view 会去 scroll_bar_set_params 并监听它的 EVT_VALUE_CHANGED。
+ * 聊天区/侧栅那个 scroll_bar_d 因此 virtual_size 一直是 0：滑块撑满整条、拖了没反应
+ * （scroll_bar.c:254/306：virtual_size 不超过控件高就算不出滑块、也不吃滚轮），能滚
+ * 全靠我们自己那层 on_scroll_view_wheel。这里把线接上：
+ *   · 内容或偏移一变 → sv_sync_bar 把 virtual_size 和滑块位置写回去
+ *   · 拖滑块 → EVT_VALUE_CHANGED → 换算成 yoffset 写回滚动视图
+ *   · 滑块自己的滚轮关掉（scroll_bar_set_wheel_scroll FALSE），滚轮只走
+ *     on_scroll_view_wheel 那一层，免得一次滚轮滚两下。
+ * value 域是 0..virtual_size，yoffset 域是 0..virtual_size-h，换算照 mledit
+ * （mledit.c:1144 与 mledit.c:1177）：value = off*vh/(vh-h)、off = value*(vh-h)/vh。 */
+static int32_t sv_wheel_step(void) {
+  return tk_max(24, (int32_t)(90 * app_scale()));
+}
+
+static widget_t* sv_bar_of(widget_t* sv) {
+  const char* name = NULL;
+  if (sv == NULL) return NULL;
+  if (sv == a.sv_chat) name = "bar_chat";
+  else if (sv == a.sv_sessions) name = "bar_sessions";
+  if (name != NULL && sv->parent != NULL) {
+    widget_t* bar = widget_child(sv->parent, name);
+    if (bar != NULL) return bar;
+  }
+  /* 老结构（条子挂在 scroll_view 里面）还认，免得哪里没改到直接空指针 */
+  return widget_lookup(sv, "scroll_bar", FALSE);
+}
+
+static void sv_sync_bar(widget_t* sv, int32_t virtual_h) {
+  widget_t* bar = sv_bar_of(sv);
+  int32_t vh = 0;
+  int32_t off = 0;
+  if (sv == NULL || bar == NULL) return;
+  vh = tk_max(virtual_h, sv->h);
+  scroll_bar_set_params(bar, vh, sv_wheel_step());
+  if (vh <= sv->h) {
+    scroll_bar_set_value_only(bar, 0);
+  } else {
+    off = (int32_t)SCROLL_VIEW(sv)->yoffset;
+    off = tk_max(0, tk_min(off, vh - sv->h));
+    scroll_bar_set_value_only(bar, (int32_t)(((int64_t)off * vh) / (vh - sv->h)));
+  }
+  widget_invalidate_force(bar, NULL);
+}
+
+/* 偏移一变（滚轮、拖内容、拖滑块、程序设的）就把滑块补一遍。
+ * scroll_view_set_yoffset 在发这个事件前已经把 yoffset 写好了，读得到新值。 */
+static ret_t on_sv_offset_changed(void* ctx, event_t* e) {
+  widget_t* sv = WIDGET(ctx);
+  (void)e;
+  sv_sync_bar(sv, (int32_t)SCROLL_VIEW(sv)->virtual_h);
+  return RET_OK;
+}
+
+/* 拖滑块 → 写回 yoffset。我们自己走的是 set_value_only（不发事件），所以不会来回打架。 */
+static ret_t on_sv_bar_value(void* ctx, event_t* e) {
+  widget_t* sv = WIDGET(ctx);
+  widget_t* bar = (e == NULL || e->target == NULL) ? NULL : WIDGET(e->target);
+  int32_t vh = 0;
+  int32_t value = 0;
+  int64_t off = 0;
+  if (sv == NULL || bar == NULL) return RET_OK;
+  vh = tk_max((int32_t)SCROLL_VIEW(sv)->virtual_h, sv->h);
+  if (vh <= sv->h) return RET_OK;
+  value = widget_get_value_int(bar);
+  off = ((int64_t)(vh - sv->h) * (int64_t)value) / (int64_t)vh;
+  off = tk_max(0, tk_min(off, (int64_t)(vh - sv->h)));
+  if ((int32_t)off == (int32_t)SCROLL_VIEW(sv)->yoffset) return RET_OK;
+  scroll_view_set_offset(sv, 0, (int32_t)off);
+  if (env_get_bool("PIGUI_DEBUG"))
+    log_debug("piGui: 拖滚动条 value=%d/%d -> %s yoff=%d\n", value, vh, sv->name, (int32_t)off);
+  if (sv == a.sv_chat) chat_follow_note();
+  return RET_OK;
+}
+
+/* 开发用：PIGUI_BARDRAG=0.5 八秒后把聊天滚动条的 value 设到中间（等价于用户把滑块拖到中间），
+   用来验证“拖滑块 -> 滚动视图跟着走”这条路（真鼠标注入在这台机器上被安全软件挡了，点不进去）。 */
+static ret_t bar_drag_test_timer(const timer_info_t* timer) {
+  widget_t* bar = sv_bar_of(a.sv_chat);
+  char* v = env_get("PIGUI_BARDRAG");
+  int32_t vh = a.sv_chat == NULL ? 0 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h;
+  if (bar != NULL && v != NULL && vh > 0) {
+    double f = atof(v);
+    int32_t value = (int32_t)(vh * f);
+    log_debug("piGui: 测试拖滑块：value=%d/%d\n", value, vh);
+    widget_set_value_int(bar, value);
+    TKMEM_FREE(v);
+  }
+  return RET_REMOVE;
+}
+
+static void sv_wire(widget_t* sv) {
+  widget_t* bar = sv_bar_of(sv);
   if (sv == NULL) return;
-  bar = widget_lookup(sv, "scroll_bar", FALSE);
-  if (bar == NULL) return;
-  widget_move_resize(bar, sv->w - bar->w, 0, bar->w, sv->h);
+  widget_on(sv, EVT_PAGE_CHANGING, on_sv_offset_changed, sv);
+  if (bar != NULL) {
+    scroll_bar_set_wheel_scroll(bar, FALSE); /* 滚轮只走 on_scroll_view_wheel，别双滚 */
+    widget_on(bar, EVT_VALUE_CHANGED, on_sv_bar_value, sv);
+    scroll_bar_set_params(bar, tk_max((int32_t)SCROLL_VIEW(sv)->virtual_h, sv->h),
+                          sv_wheel_step());
+  }
+}
+
+/* 用户手动往上滚了还剩不跟底部。
+ * 不能只靠 on_chat_scroll：这个 AWTK 里 scroll_view_set_offset() 不发 EVT_SCROLL
+ * （只有拖内容和 set_prop("yoffset") 才发，scroll_view.c:454/736/742），而滚轮、
+ * 加载历史、缩放都是我们直接调 set_offset 的 → follow 一直停在 TRUE，会话在跑时
+ * 每 30ms 一次 chat_layout 都把视图拽回底部（chat.c:1201），看上去就是“往上滚不动”。 */
+static void chat_follow_note(void) {
+  a.chat.follow = chat_at_bottom(&(a.chat));
+  update_jump_hint();
+}
+
+/* 不在底部就飘“回到底部”（XML 里默认 hidden，以前从来没人把它打开） */
+static void update_jump_hint(void) {
+  if (s_lbJump == NULL || a.sv_chat == NULL) return;
+  widget_set_visible(s_lbJump, (!a.chat.follow && a.chat.total_h > a.sv_chat->h) ? TRUE : FALSE);
 }
 
 static void relayout_window(void) {
@@ -4811,23 +5077,47 @@ static void relayout_window(void) {
     /* 多选模式才露出来的那条（几个已选 + 删除 + 好了），会话列表跟着往下摊 */
     int32_t barH = 0;
     if (s_wSelBar != NULL && s_sel_mode) {
-      int32_t wd = SC(70);
-      int32_t wn = SC(52);
-      int32_t ws = SC(52);
+      int32_t gap = SC(6);
       int32_t inner = side_w - SC(28);
+      int32_t wd = btn_pref_w(s_btnSelDel, SC(56));
+      int32_t wn = btn_pref_w(s_btnSelDone, SC(48));
+      int32_t ws = btn_pref_w(s_btnSelStop, SC(48));
+      int32_t group;
+      int32_t x, lab_w;
       barH = SC(34);
+      /* 三颗等宽（按最长那句定宽），整排右端对齐行的右边界；
+       * 宽到装不下就等比降到三等分，这样哪一档缩放、哪种语言都不会顶出侧栅。 */
+      wd = tk_max(wd, tk_max(wn, ws));
+      group = wd * 3 + gap + gap;
+      if (group > inner) {
+        wd = (inner - gap - gap) / 3;
+        if (wd < SC(28)) wd = SC(28);
+        group = wd * 3 + gap + gap;
+      }
       widget_set_visible(s_wSelBar, TRUE);
       widget_move_resize(s_wSelBar, SC(14), SC(86), inner, barH);
-      if (s_btnSelDel != NULL)
-        widget_move_resize(s_btnSelDel, inner - wd, SC(3), wd, barH - SC(6));
-      if (s_btnSelDone != NULL)
-        widget_move_resize(s_btnSelDone, inner - wd - SC(6) - wn, SC(3), wn, barH - SC(6));
-      if (s_btnSelStop != NULL)
-        widget_move_resize(s_btnSelStop, inner - wd - SC(6) - wn - SC(6) - ws, SC(3), ws,
-                           barH - SC(6));
-      if (s_lbSelCount != NULL)
-        widget_move_resize(s_lbSelCount, 0, 0,
-                           tk_max(SC(40), inner - wd - wn - ws - SC(6) - SC(6) - SC(10)), barH);
+      /* 从右往左排：删除 → 好了 → 停止（删除是危项，留在最右） */
+      x = inner;
+      if (s_btnSelDel != NULL) {
+        widget_move_resize(s_btnSelDel, x - wd, SC(3), wd, barH - SC(6));
+        x -= wd + gap;
+      }
+      if (s_btnSelDone != NULL) {
+        widget_move_resize(s_btnSelDone, x - wd, SC(3), wd, barH - SC(6));
+        x -= wd + gap;
+      }
+      if (s_btnSelStop != NULL) {
+        widget_move_resize(s_btnSelStop, x - wd, SC(3), wd, barH - SC(6));
+        x -= wd;
+      }
+      /* “已选 N 项”只占剩下的那段；连两个字都放不下就不显示，别叠在按钮底下 */
+      lab_w = x - gap;
+      if (s_lbSelCount != NULL) {
+        s_sel_lab_fit = lab_w >= SC(44);
+        widget_set_visible(s_lbSelCount, s_sel_lab_fit);
+        widget_move_resize(s_lbSelCount, 0, 0, tk_max(0, lab_w), barH);
+      }
+      sel_bar_text();
       widget_invalidate_force(s_wSelBar, NULL);
     }
     if (a.sv_sessions != NULL) {
@@ -4896,7 +5186,9 @@ static void relayout_window(void) {
   /* 刚删完飘那条「撤销」（F02）：坐在输入框上方，不推会话流（浮着） */
   if (s_wUndo != NULL) {
     int32_t uh = SC(38);
-    int32_t bw = SC(76);
+    int32_t bw = btn_pref_w(s_btnUndo, SC(76));
+    int32_t max_bw = comp_w - SC(24) - SC(12) - SC(80); /* 给文案留够地方 */
+    if (max_bw > 0 && bw > max_bw) bw = max_bw;
     widget_move_resize(s_wUndo, PAD_X, comp_y - uh - SC(8), comp_w, uh);
     if (s_btnUndo != NULL) widget_move_resize(s_btnUndo, comp_w - SC(12) - bw, SC(3), bw, uh - SC(6));
     if (s_lbUndo != NULL)
@@ -5112,6 +5404,10 @@ static ret_t pump_timer(const timer_info_t* timer) {
     if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
     chat_layout(&(a.chat));
     a.chat_dirty = FALSE;
+    /* 内容长高了但偏移没变时不会有 EVT_PAGE_CHANGING，这里补一次滑块；
+       顺便把“回到底部”的显隐跟上（追底部时新消息多出来也不算打断阅读） */
+    sv_sync_bar(a.sv_chat, a.chat.total_h);
+    update_jump_hint();
   }
   /* 缩放攒了一会儿没人再按了，才真去重排（见 scale_apply） */
   if (s_scale_pending && get_time_ms64() >= s_scale_at) {
@@ -5428,11 +5724,32 @@ static widget_t* open_dialog(const char* name) {
  * 千万别换主题：assets_manager_set_theme() 会 clear_all_cache（样式数据被释放、
  * font_manager 还 unload_all 把回退链摘掉），活着控件手里的旧样式指针全成野指针，
  * 实测连续缩放二十来次必崩。这里只往控件身上覆盖字号（见 style_scale.h）。 */
+/* 缩放一挡到底卡在哪：分两段量——重排（销毁重建全部消息行）和重绘（新字号的字模光栅）。
+ * 窗口自己的 EVT_AFTER_PAINT 在子控件都画完之后发，所以重绘那段量的是真的“界面不能动”。 */
+static int64_t s_zoom_paint_from = 0;
+static int64_t s_zoom_t_end = 0;
+static bool_t s_zoom_paint_wait = FALSE;
+
+static ret_t on_win_after_paint(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_zoom_paint_wait) {
+    int64_t t = now_ms();
+    s_zoom_paint_wait = FALSE;
+    log_debug("piGui: 缩放耗时：重排=%lldms 重绘=%lldms\n", (long long)(s_zoom_t_end - s_zoom_paint_from),
+              (long long)(t - s_zoom_t_end));
+  }
+  return RET_OK;
+}
+
 static void scale_apply_now(void) {
   static bool_t s_in_apply = FALSE;
   widget_t* sv = a.sv_chat;
   int32_t old_total = a.chat.total_h;
   int32_t old_off = sv != NULL ? (int32_t)SCROLL_VIEW(sv)->yoffset : 0;
+  const bool_t zdbg = env_get_bool("PIGUI_DEBUG");
+  int64_t t0 = now_ms(), t1 = t0, t2 = t0, t3 = t0;
+  bool_t old_follow = a.chat.follow;
 
   if (s_in_apply) return; /* 快捷键和 DPI 轮询可能碰一起，不可重入 */
   s_in_apply = TRUE;
@@ -5448,19 +5765,35 @@ static void scale_apply_now(void) {
   chat_set_scale(s_scale);
   if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
   chat_rebuild(&(a.chat));
+  t1 = now_ms();
   /* 保持原来的阅读位置（按比例），不要一律跳到底 */
   if (sv != NULL && old_total > 0 && a.chat.total_h > 0) {
     int32_t off = (int32_t)(((int64_t)old_off * a.chat.total_h) / old_total);
     scroll_view_set_offset(sv, 0, off);
   }
+  /* chat_rebuild 中间一律跳到底过（chat.c:1120），刚才在读历史（follow=FALSE）得还回去，
+     否则缩一次字号就被拽回底部，下一次有脏行就一直跟你抢。 */
+  a.chat.follow = old_follow;
+  chat_follow_note();
   refresh_sidebar_now();
   relayout_window();
   update_side_foot();
   update_header();
+  t2 = now_ms();
   /* 动态建的控件已经按新比例盖过了，这里把静态控件（按钮、输入框、标题…）也盖一遍 */
   style_scale_apply_tree(a.win);
   if (a.win != NULL) style_scale_dump(a.win);
   widget_invalidate_force(a.win, NULL);
+  t3 = now_ms();
+  if (zdbg) {
+    /* 重建聊天行（Markdown 重新排版 + 建控件）几乎都是大头；字模光栅在下一步的重绘里 */
+    log_debug("piGui: 缩放阶段：重建聊天行=%lldms 侧栅+排版=%lldms 样式=%lldms 小计=%lldms\n",
+              (long long)(t1 - t0), (long long)(t2 - t1), (long long)(t3 - t2),
+              (long long)(t3 - t0));
+    s_zoom_paint_from = t0;
+    s_zoom_t_end = t3;
+    s_zoom_paint_wait = TRUE;
+  }
   {
     static int32_t s_n = 0;
     char tag[40];
@@ -5577,7 +5910,9 @@ static ret_t click_test_cb(void* ctx, const void* data) {
       widget_t* lb = widget_lookup(w, "label", FALSE);
       char txt[96] = {0};
       if (lb != NULL) widget_get_text_utf8(lb, txt, sizeof(txt));
-      log_debug("piGui: 测试跳过第 %d 行 srow：%s\n", *idx, txt);
+      /* 行里那颗标题控件没起名，widget_lookup("label") 认不到；直接看行身上的 spath */
+      log_debug("piGui: 测试跳过第 %d 行 srow：%s | %s\n", *idx, txt,
+                widget_get_prop_str(w, "spath", "?"));
     }
     (*idx)--;
   }
@@ -5587,6 +5922,94 @@ static ret_t click_test_cb(void* ctx, const void* data) {
 static ret_t about_test_timer(const timer_info_t* timer) {
   (void)timer;
   on_btn_about(NULL, NULL);
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_SELTEST=会话路径子串。复现用户报的那个：“会话列表很长，多选勾一条，
+ * 列表刷新一下还跳回开头”。做法：先把侧栏滚到中间，记下 yoff，再对目标行发一发点击
+ * （走 on_session_row_click -> sel_toggle -> sel_refresh 这条真路），最后把前后 yoff 打出来。 */
+/* 开发用：PIGUI_JUMPTEST=1 给“回到底部”那颗发一发点击，验证它真接上了。 */
+static ret_t jump_test_timer(const timer_info_t* timer) {
+  (void)timer;
+  if (s_lbJump != NULL) {
+    pointer_event_t pe;
+    widget_set_visible(s_lbJump, TRUE);
+    log_debug("piGui: 测试点“回到底部” visible=%d sensitive=%d clickable=%d\n",
+              s_lbJump->visible, s_lbJump->sensitive, s_lbJump->enable);
+    pointer_event_init(&pe, EVT_POINTER_DOWN, s_lbJump, s_lbJump->w / 2, s_lbJump->h / 2);
+    pe.e.size = sizeof(pointer_event_t);
+    widget_dispatch(s_lbJump, &pe.e);
+    pointer_event_init(&pe, EVT_POINTER_UP, s_lbJump, s_lbJump->w / 2, s_lbJump->h / 2);
+    pe.e.size = sizeof(pointer_event_t);
+    widget_dispatch(s_lbJump, &pe.e);
+  }
+  return RET_REMOVE;
+}
+
+/* 开发用：PIGUI_DELTEST=路径子串。把 catalog 里路径含这个子串的会话全勾上，然后直接
+ * do_delete（跳过确认框），用来测“删一批 → 列表要更新 → 再点剩下的行不能崩”。
+ * 只在测试用的一次性会话目录上跑，别在真会话上用。 */
+static ret_t del_test_timer(const timer_info_t* timer) {
+  char* needle = env_get("PIGUI_DELTEST");
+  int32_t i, j, n = 0;
+  (void)timer;
+  if (needle == NULL) return RET_REMOVE;
+  sel_clear();
+  s_sel_mode = TRUE;
+  for (i = 0; i < a.catalog.n; i++) {
+    project_t* pj = a.catalog.v[i];
+    if (pj == NULL) continue;
+    for (j = 0; j < pj->n; j++) {
+      session_info_t* sess = pj->items[j];
+      if (sess != NULL && sess->path != NULL && strstr(sess->path, needle) != NULL && n < MAX_SEL) {
+        s_sel[n++] = xstrdup(sess->path);
+        s_sel_n = n;
+      }
+    }
+  }
+  log_debug("piGui: 删除测试：勾了 %d 个（关键字=%s）\n", (int)n, needle);
+  if (n > 0) do_delete(s_sel, n);
+  log_debug("piGui: 删除测试：catalog 现在 %d 个项目 / %d 个会话\n", (int)a.catalog.n,
+            (int)a.catalog.total);
+  TKMEM_FREE(needle);
+  return RET_REMOVE;
+}
+
+static ret_t sel_test_visit(void* ctx, const void* data) {
+  widget_t* w = WIDGET(data);
+  const char* needle = (const char*)ctx;
+  if (w->name != NULL && tk_str_eq(w->name, "srow")) {
+    const char* sp = widget_get_prop_str(w, "spath", NULL);
+    if (sp != NULL && strstr(sp, needle) != NULL) {
+      pointer_event_t pe;
+      log_debug("piGui: 多选测试：点行 %s y=%d\n", sp, w->y);
+      pointer_event_init(&pe, EVT_POINTER_DOWN, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      pointer_event_init(&pe, EVT_POINTER_UP, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      return RET_STOP;
+    }
+  }
+  return RET_OK;
+}
+
+static ret_t sel_test_timer(const timer_info_t* timer) {
+  widget_t* sv = a.sv_sessions;
+  char* needle = env_get("PIGUI_SELTEST");
+  int32_t before = 0;
+  int32_t after = 0;
+  (void)timer;
+  if (sv == NULL || needle == NULL) return RET_REMOVE;
+  s_sel_mode = TRUE; /* 多选模式里点行 = 勾选，不是打开会话 */
+  scroll_view_set_offset(sv, 0, 400);
+  before = (int32_t)SCROLL_VIEW(sv)->yoffset;
+  widget_foreach(sv, sel_test_visit, (void*)needle);
+  after = (int32_t)SCROLL_VIEW(sv)->yoffset;
+  log_debug("piGui: 多选测试 yoff %d -> %d（虚拟高=%d 勾了=%d）\n", before, after,
+            (int32_t)SCROLL_VIEW(sv)->virtual_h, (int)s_sel_n);
+  TKMEM_FREE(needle);
   return RET_REMOVE;
 }
 
@@ -5600,9 +6023,24 @@ static ret_t click_text_visit(void* ctx, const void* data) {
   if (w->name != NULL && tk_str_eq(w->name, "srow")) {
     widget_t* lb = widget_get_child(w, 0);
     char txt[256] = {0};
+    const char* sp = widget_get_prop_str(w, "spath", NULL);
     if (lb != NULL) widget_get_text_utf8(lb, txt, sizeof(txt));
     if (env_get_bool("PIGUI_ROWS"))
-      log_debug("piGui: 测试找标题：孩子=%s 文本=[%s]\n", lb == NULL ? "(无)" : lb->name, txt);
+      log_debug("piGui: 测试找标题：孩子=%s 文本=[%s] 路径=%s\n", lb == NULL ? "(无)" : lb->name, txt,
+                sp == NULL ? "?" : sp);
+    /* 也按会话文件路径匹：环境变量递中文会被系统码页弄乱（PowerShell/GBK），
+       测试脚本拿 ASCII 路径子串（如 2026-12-07T12-05）点行更靠谱。 */
+    if (sp != NULL && strstr(sp, needle) != NULL) {
+      pointer_event_t pe;
+      log_debug("piGui: 测试按路径点击：%s\n", sp);
+      pointer_event_init(&pe, EVT_POINTER_DOWN, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      pointer_event_init(&pe, EVT_POINTER_UP, w, 10, w->h / 2);
+      pe.e.size = sizeof(pointer_event_t);
+      widget_dispatch(w, &pe.e);
+      return RET_STOP;
+    }
     if (txt[0] != '\0' && strstr(txt, needle) != NULL) {
       pointer_event_t pe;
       log_debug("piGui: 测试按标题点击：%s\n", txt);
@@ -5810,6 +6248,7 @@ static ret_t on_jump_click(void* ctx, event_t* e) {
   (void)e;
   a.chat.follow = TRUE;
   chat_scroll_to_bottom(&(a.chat));
+  update_jump_hint();
   return RET_STOP;
 }
 
@@ -5915,6 +6354,7 @@ ret_t app_open(int argc, char* argv[]) {
   widget_on(a.win, EVT_WINDOW_TO_BACKGROUND, on_win_bg, NULL);
   widget_on(a.win, EVT_MOVE_RESIZE, on_window_resize, NULL);
   widget_on(a.win, EVT_DROP_FILE, on_drop_file, NULL);
+  widget_on(a.win, EVT_AFTER_PAINT, on_win_after_paint, NULL);
   if (s_btnClip != NULL) widget_on(s_btnClip, EVT_CLICK, on_btn_clip, NULL);
   if (s_btnClipX != NULL) widget_on(s_btnClipX, EVT_CLICK, on_btn_clip_clear, NULL);
   if (a.input != NULL) {
@@ -5927,6 +6367,10 @@ ret_t app_open(int argc, char* argv[]) {
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, a.sv_chat);
   if (a.sv_sessions != NULL)
     widget_on(a.sv_sessions, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, a.sv_sessions);
+  /* 滚动条与滚动视图之间那条线 AWTK 没接（见 sv_wire），自己接：滑块能拖、位置准 */
+  sv_wire(a.sv_chat);
+  sv_wire(a.sv_sessions);
+  if (env_get("PIGUI_BARDRAG") != NULL) widget_add_timer(a.win, bar_drag_test_timer, 8000);
   {
     char* s = env_get("PIGUI_WHEEL");
     if (s != NULL) {
@@ -5999,6 +6443,27 @@ ret_t app_open(int argc, char* argv[]) {
         TKMEM_FREE(tx);
       }
       widget_add_timer(a.win, click2_test_timer, d < 200 ? 200 : d);
+    }
+  }
+  {
+    char* s = env_get("PIGUI_JUMPTEST");
+    if (s != NULL) {
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, jump_test_timer, 8000);
+    }
+  }
+  {
+    char* s = env_get("PIGUI_DELTEST");
+    if (s != NULL) {
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, del_test_timer, 6000);
+    }
+  }
+  {
+    char* s = env_get("PIGUI_SELTEST");
+    if (s != NULL) {
+      TKMEM_FREE(s);
+      widget_add_timer(a.win, sel_test_timer, 9500);
     }
   }
   {

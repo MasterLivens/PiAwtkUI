@@ -54,7 +54,7 @@ start_app() {
   ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/nf/test.log" \
       PI_CODING_AGENT_SESSION_DIR="$SESS" \
       PIGUI_PI_CMD="node $ROOTW/tools/fakepi.js notify" \
-      PIGUI_POS=1 PIGUI_ROWS=1 PIGUI_LANG=zh ./pigui.exe >/dev/null 2>&1 & )
+      PIGUI_POS=1 PIGUI_ROWS=1 PIGUI_LANG=zh PIGUI_SCALE=1.0 ./pigui.exe >/dev/null 2>&1 & )
   sleep 3
   "$TYPEIT" --raise >>"$TMP/typeit.log" 2>&1   # 拉最前，不然后明白点了哪
   # 日志是分块刷盘的：等「位置」那批行真到磁盘上再抓坐标（不等一下就会“找不到坐标”）

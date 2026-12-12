@@ -45,7 +45,7 @@ start_app() {
   ( cd "$PWD/build_ft" && PIGUI_DEBUG=1 PIGUI_LOG="$ROOTW/.tmptest/hover/test.log" \
       PI_CODING_AGENT_SESSION_DIR="$ROOTW\\.tmptest\\hover\\sess" \
       PIGUI_PI_CMD="node $ROOTW/tools/fakepi.js notify" \
-      PIGUI_POS=1 PIGUI_POSLOOP=1 PIGUI_ROWS=1 PIGUI_LANG=en ./pigui.exe "$PROJW" >/dev/null 2>&1 & )
+      PIGUI_POS=1 PIGUI_POSLOOP=1 PIGUI_ROWS=1 PIGUI_LANG=en PIGUI_SCALE=1.0 ./pigui.exe "$PROJW" >/dev/null 2>&1 & )
   sleep 3
   "$TYPEIT" --raise >>"$TMP/typeit.log" 2>&1
   for _ in $(seq 1 25); do

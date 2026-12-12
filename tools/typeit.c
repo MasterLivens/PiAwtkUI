@@ -243,6 +243,10 @@ static int vk_named(const char* name) {
     if (c >= 'a' && c <= 'z') return 'A' + (c - 'a');
     if (c >= 'A' && c <= 'Z') return c;
     if (c >= '0' && c <= '9') return c;
+    /* Ctrl+= / Ctrl+- 缩放快捷键：这两个符号得自己映射（OEM 键位）。
+       `+` 和 `=` 是同一个物理键，发 scan code 时 SDL 那边都能认。 */
+    if (c == '=' || c == '+') return VK_OEM_PLUS;
+    if (c == '-') return VK_OEM_MINUS;
   }
   return 0;
 }

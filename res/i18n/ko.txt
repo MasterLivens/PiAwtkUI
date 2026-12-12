@@ -10,6 +10,7 @@ Thinking=사고
 Thinking level=사고 수준
 Model (%d)=모델 (%d)
 Sessions=세션
+Sessions (%d selected)=세션 (%d개 선택됨)
 Filter sessions…=세션 필터…
 Filter…=필터…
 No session open=세션 없음

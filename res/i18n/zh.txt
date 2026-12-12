@@ -10,6 +10,7 @@ Thinking=思考
 Thinking level=思考等级
 Model (%d)=模型（%d）
 Sessions=会话
+Sessions (%d selected)=会话（已选 %d 项）
 Filter sessions…=过滤会话…
 Filter…=过滤…
 No session open=未打开会话

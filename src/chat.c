@@ -44,8 +44,11 @@ static bool_t is_bar(widget_t* w) {
 
 void chat_destroy_rows(widget_t* sv) {
   int32_t k;
-  if (sv == NULL) return;
-  for (k = sv->children->size - 1; k >= 0; k--) {
+  /* AWTK 的 children 是懒建的（awtk/src/base/widget.c:1182）：XML 里那个 scroll_view 没写子控件
+     时 children 就是 NULL，不是空表。以前界面上永远有个 scroll_bar 挂在里面所以没踩到，
+     现在滚动条挪到外面了（见 main.xml 那条注释），这里不判就直接崩。 */
+  if (sv == NULL || sv->children == NULL) return;
+  for (k = (int32_t)sv->children->size - 1; k >= 0; k--) {
     widget_t* child = WIDGET(sv->children->elms[k]);
     if (!is_bar(child)) widget_destroy(child);
   }
@@ -1178,7 +1181,9 @@ void chat_layout(chat_view_t* cv) {
   {
     widget_t* sv = cv->scroll;
     int32_t k;
-    for (k = sv->children->size - 1; k >= 0; k--) {
+    /* 同上：children 没建时是 NULL */
+    int32_t nchild = (sv == NULL || sv->children == NULL) ? 0 : (int32_t)sv->children->size;
+    for (k = nchild - 1; k >= 0; k--) {
       widget_t* child = WIDGET(sv->children->elms[k]);
       bool_t found = FALSE;
       for (i = 0; i < cv->tr->n; i++) {
