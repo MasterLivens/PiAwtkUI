@@ -18,7 +18,7 @@ Behaviour follows the macOS/SwiftUI sibling project `D:\Work\Pie` (PiCode) as a 
   There is a filter box at the top.
 - **Session management**: a state dot per row (green running / yellow opened / grey hollow not open), right-click
   menu (`Open` / `Stop pi` / `Delete (move to trash)` / multi-select / `Undo last delete`), multi-select with
-  `Ctrl`/`Shift`/`Ctrl+A`/`Space`/`Del`, and deletions that go to a trash folder with a 10 s undo bar — see
+  `Ctrl`/`Shift`/`Ctrl+A`/`Del`, and deletions that go to a trash folder with a 10 s undo bar — see
   “Deleting / stopping sessions”.
 - **Left rail — four icon buttons** (icon-only, never translated, never resized for a language):
   **📂** pick a folder and start pi (and a new chat) in it — the same thing Ctrl+O does;
@@ -30,7 +30,9 @@ Behaviour follows the macOS/SwiftUI sibling project `D:\Work\Pie` (PiCode) as a 
   to a language you cannot read, and the rail no longer has to grow for Latin/Cyrillic words.
 - **Chat area**: user messages (right-aligned bubbles), assistant messages (block-level Markdown, monospace
   code blocks, indentation preserved), thinking blocks (click to expand), tool calls (click to expand
-  input/result, with duration and status), system messages (compaction, errors, …).
+  input/result, with duration and status), system messages (compaction, errors, …). Text is selectable: drag,
+  double-click a word, triple-click a line, `Ctrl+C`, right-click → copy, plus a `Copy` button on every code block
+  (see “Selecting and copying chat text”).
 - **Composer**: multiline input, Enter sends / Shift+Enter newline, model and thinking-level buttons
   (popup picker with a filter), Stop / Send.
 - **Attachments**: multi-select file dialog, drag files onto the window, **Ctrl+V paste** (files copied in
@@ -640,7 +642,9 @@ Deletion rules:
 - Real deletion only with `PIGUI_PURGE=1`. Nothing is ever overwritten in either direction.
 
 Selection and keyboard (sidebar, ignored while typing in the composer): `Ctrl+A` all, `Esc` leave selection mode,
-`Del` delete, `Space` toggle the focused row, `↑`/`↓` move row focus, `Ctrl+click` toggle, `Shift+click` range.
+`Del` delete, `↑`/`↓` move row focus, `Ctrl+click` toggle, `Shift+click` range. Checking rows is mouse-only on
+purpose: `Space` used to toggle the focused row and thereby switch the whole sidebar into multi-select mode, which
+was an easy mis-press with no obvious way out.
 The checkbox is a real widget with its own `EVT_CLICK` — coordinate-based hit testing on the row was unreliable
 (AWTK does not give a row-relative pointer x) and turned ordinary title clicks into toggles.
 Because the SDL main loop does not fill modifier flags on pointer events, `s_mod_ctrl`/`s_mod_shift` are mirrored
@@ -771,6 +775,48 @@ Details:
 - Leading indentation inside code blocks is preserved (`code_text_keep_indent`); markdown indented lists do not eat code
   indentation.
 
+## Selecting and copying chat text (drag, double-click, `Ctrl+C`)
+
+The chat area is a scroll view full of labels plus self-painted code views, so selection lives in `src/chat.c`
+(the “文字选择” section). What works: drag across half a line, across wrapped lines, or across leaves
+(paragraph → language tag → code block); double-click selects a word, triple-click the visual line; `Ctrl+C`,
+right-click → `Copy selection` / `Copy message`, and a `Copy` button on every code block (label turns into
+`Copied` for 1.2 s). A blank click or `Esc` clears the selection.
+
+Implementation notes (each of these was a bug):
+
+- **Events are grabbed on the window with `*_BEFORE_CHILDREN`** (`POINTER_DOWN/MOVE/UP`). Tool rows return
+  `RET_STOP` from their own pointer handlers, so a handler on the scroll view itself would receive nothing.
+- **The selection stores keys, not widget pointers**: key = `item_t::uid × 100000 + leaf index inside the row`
+  (stored in the `pi_seq` widget property; `uid` is a process-wide counter in `src/model.c`, because `seq` restarts
+  per session). Streaming re-renders rows every few frames, so widgets die constantly — keeping pointers meant the
+  selection vanished a second after selecting (“selected a few characters, then nothing”), and would have dangled.
+  `chat_layout()` re-checks that both anchor items still exist and drops the selection when a row was deleted or the
+  session switched.
+- **Offsets are per leaf type**: `code_view` uses byte offsets into `hl_doc_t::text`, labels use UTF-16 code-unit
+  indices into `widget_t::text`. Converted to UTF-8 only when copying; cross-leaf pieces are joined with `\n`.
+- **Order comes from the key**, not from walking the widget tree (`SEQ_ROW_STRIDE = 100000` > leaves per row).
+- **The highlight is painted by the leaf itself** — labels in `EVT_BEFORE_PAINT` (under the glyphs), `code_view` in
+  its own paint before the tokens — so no scroll-view coordinate translation is involved.
+- **Hit testing must repeat AWTK's runtime font size**, not the style number: `leaf_font_px()` redoes
+  `standard_font_size` + `font_scale` + metric conversion, and wrapped lines are recomputed with `line_parser`
+  (`leaf_lines()`), otherwise the blue band drifts per line.
+- **Temporary `glyphs_t` must outlive the measurement**: `leaf_lines()` hands them out, `leaf_lines_done()` frees
+  them — freeing inside was a use-after-free, because `leaf_measure()` still needs them.
+- **Double/triple-click counting is separate state** (`s_click`), keyed by leaf *key*: clearing the selection is
+  routine (blank click, `Esc`, rebuild), and clearing it together with the click chain made the second click never
+  count as two.
+- `Ctrl+C` is only taken over when there is a chat selection **and** the composer is not focused. “Focused” is read
+  from **the input method's target** (`input_method()->widget`), *not* `win->key_target`: clicking the composer only
+  sets the IM target (key_target stays a plain `view`), so the old check turned `Ctrl+A` / `Ctrl+C` typed inside the
+  composer into “select all sessions”.
+- Right-click does **not** clear the selection: in this SDL/AWTK build right-click produces `EVT_CONTEXT_MENU` with
+  no pointer-down sequence to hang a “clear” on.
+- Regression: `tools/test_sel_copy.sh` (11 real-mouse cases: half-line copy, word copy, code-block button,
+  right-click copy, blank click, `Esc`, cross-leaf, composer `Ctrl+C` untouched, `Space` must not enter multi-select,
+  selection surviving 6 s of streaming, no crash). `PIGUI_SELDEBUG=1` logs each pointer-down, the leaf hit offsets
+  and the click expansion ranges.
+
 ## Composer attachments (images / files): only paths go to pi
 
 - **Always paths only**: an attachment (including an image) is appended to the message text as an absolute path
@@ -818,7 +864,9 @@ Details:
 - `tools/typeit.c` (built as `typeit.exe`): injects **real** keyboard/mouse via `SendInput`. `--text/--enter/--esc`,
   `--click x y` (screen coordinates), `--clickwin x y` (**window client coordinates**, i.e. exactly what
   `PIGUI_POS=1` logs), `--clickshot x y` (screenshot/window-rect coordinates), `--move x y` / `--movewin x y`
-  (move the cursor **without** pressing a button — the only way to test hover), `--where` (window rect, client origin,
+  (move the cursor **without** pressing a button — the only way to test hover), `--dragwin x1 y1 x2 y2` (press,
+  move through 14 intermediate steps, release — text selection needs to see the motion), `--dblwin x y` (double
+  click), `--where` (window rect, client origin,
   DPI, foreground state), `--raise` (bring to front), `--text` for UTF-8 text. Why not `keys.ps1`'s `SendKeys`: those
   are synthetic WM_ key messages that never land in the native folder dialog. Build:
   `gcc -Wall -O1 tools/typeit.c -o tools/typeit.exe -luser32`.
@@ -826,6 +874,12 @@ Details:
   `PIGUI_POS=1` logs (nothing hardcoded, so a different scale cannot break it), then it clicks: 📂 → dialog → type the
   path → Enter, verifying “pick a folder → start pi in that folder”; then the project row's “+” (verifying it does not
   collapse the project on the way); then the project name (verifying collapse).
+- **`tools/test_sel_copy.sh`: text-selection regression with real mouse** (developers only). Uses a fake pi
+  (`tools/fakemd.js`) whose message contains a paragraph plus a code block, finds every coordinate from
+  `PIGUI_POS=1` logs, then asserts the **clipboard contents** after each gesture: drag half a line, double-click a
+  word, the code block's `Copy` button, right-click → `Copy selection`, blank click and `Esc` clearing the selection,
+  cross-leaf drag (joined with newlines), `Ctrl+C` inside the composer still belonging to the composer, `Space` not
+  switching the sidebar into multi-select, and a selection that must survive 6 s of streaming re-rendering.
 - **`tools/test_lang.sh`: multi-language real-mouse regression script** (developers only). Starts with `PIGUI_LANG=de`
   to verify the de table is loaded and the rail stays fixed-width (icon buttons must not grow with the language); then
   clicks 🌐 (`btn_lang`) → grabs the list item coordinates from the dialog → clicks Deutsch → verifies the language
