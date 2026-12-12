@@ -277,6 +277,8 @@ typedef struct _md_state {
   int32_t y;
   int32_t content_w;
   int32_t inner_w;
+  int32_t pad;
+  bool_t dim_base;
   sb_t text;
   int32_t kind;
   int32_t level;      /* 标题级别，或列表项缩进档 */
@@ -298,8 +300,15 @@ typedef struct _md_state {
   int32_t nrun;
   int32_t span[MD_MAX_SPAN];
   int32_t span_n;
-  widget_t* meas[RUN_N]; /* 量宽度用的隐藏 label，一种样式一个 */
+  widget_t* meas[RUN_N]; /* 量宽度用的隐藏 label，一种样式一个（只用来解析 astyle） */
   const char* meas_style[RUN_N]; /* 当初建它时用的样式；base 换了要重套样式 */
+  font_t* meas_font[RUN_N];      /* 缓存解析好的 font_t*，避免每字重走 widget/style */
+  int32_t meas_px[RUN_N];        /* 缓存实际渲染像素字号 */
+  int32_t meas_asc[RUN_N];       /* 缓存基线高度 ascent，md_line_flush 直接 O(1) 读取 */
+  int32_t meas_h[RUN_N];         /* 缓存单行基准高度 */
+  int32_t meas_ml[RUN_N];        /* 缓存左 margin，免去行内每个 label 重复 label_resize_to_content */
+  int32_t meas_mr[RUN_N];        /* 缓存右 margin */
+  int16_t meas_ascii[RUN_N][128]; /* ASCII 单字 advance 缓存（-1=未缓存） */
   char code_lang[32]; /* 当前代码块语言（md4c MD_BLOCK_CODE_DETAIL::lang） */
 } md_state_t;
 
@@ -326,7 +335,7 @@ static const char* md_code_style(void) {
 
 static void md_emit(md_state_t* st, const char* style, int32_t indent_px) {
   widget_t* lb;
-  int32_t x = PAD + indent_px;
+  int32_t x = st->pad + indent_px;
   int32_t maxw = st->inner_w - indent_px;
   if (st->text.len == 0) return;
   lb = add_label(st->row, style, sb_str(&st->text));
@@ -369,69 +378,32 @@ static ret_t on_code_destroy(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static void code_draw_span(canvas_t* c, const char* s, uint32_t len, uint8_t kind, int32_t* px,
-                           int32_t* py, int32_t max_w, int32_t line_h) {
+static font_t* code_font_of(code_paint_ctx_t* pc);
+static int32_t code_measure_wstr(font_t* font, int32_t px, const wchar_t* wbuf, uint32_t wlen);
+
+/* 绘制已折好行的单段着色文本（不做二次折行二分测宽，彻底消除滚屏卡顿） */
+static void code_draw_slice(canvas_t* c, font_t* font, int32_t font_px, const char* s, uint32_t len,
+                            uint8_t kind, int32_t* px, int32_t y) {
   wchar_t wbuf[256];
   uint32_t off = 0;
+  if (len == 0) return;
   canvas_set_text_color(c, hl_color(kind));
   while (off < len) {
     uint32_t chunk = len - off;
-    uint32_t wlen = 0;
-    uint32_t pos = 0;
-    /* UTF-8 字节数 >= UTF-16 单元数：tmp 上限 <= wbuf 单元数，保证 tk_utf8_to_utf16 绝不截断 */
     char tmp[255];
+    uint32_t wlen = 0;
     if (chunk > sizeof(tmp) - 1) {
       chunk = (uint32_t)(sizeof(tmp) - 1);
-      /* 别切在 UTF-8 续字节中间 */
       while (chunk > 1 && (((unsigned char)s[off + chunk]) & 0xC0) == 0x80) chunk--;
     }
     memcpy(tmp, s + off, chunk);
     tmp[chunk] = '\0';
     tk_utf8_to_utf16(tmp, wbuf, (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0])));
     wlen = (uint32_t)wcslen(wbuf);
-    while (pos < wlen) {
-      uint32_t rem = wlen - pos;
-      float_t tw = canvas_measure_text(c, wbuf + pos, rem);
-      if (max_w <= 0 || (*px + (int32_t)tw) <= max_w) {
-        canvas_draw_text(c, wbuf + pos, rem, (xy_t)(*px), (xy_t)(*py));
-        *px += (int32_t)(tw + 0.5f);
-        break;
-      }
-      {
-        /* 单个 token 超过本行剩余宽度：在 token 内部按可用宽度二分切行，绝不画出右边界 */
-        int32_t avail = max_w - *px;
-        uint32_t lo = 0;
-        uint32_t hi = rem;
-        uint32_t take = 0;
-        while (lo < hi) {
-          uint32_t mid = lo + (hi - lo + 1u) / 2u;
-          if ((int32_t)canvas_measure_text(c, wbuf + pos, mid) <= avail) lo = mid;
-          else hi = mid - 1u;
-        }
-        take = lo;
-        /* 不拆断 UTF-16 代理对（emoji） */
-        if (take > 0 && take < rem && wbuf[pos + take - 1] >= 0xD800 &&
-            wbuf[pos + take - 1] <= 0xDBFF) {
-          take--;
-        }
-        if (take == 0) {
-          if (*px > 0) {
-            *px = 0;
-            *py += line_h;
-            continue;
-          }
-          take = 1;
-          if (rem >= 2 && wbuf[pos] >= 0xD800 && wbuf[pos] <= 0xDBFF) take = 2;
-        }
-        canvas_draw_text(c, wbuf + pos, take, (xy_t)(*px), (xy_t)(*py));
-        pos += take;
-        if (pos < wlen) {
-          *px = 0;
-          *py += line_h;
-        } else {
-          *px += (int32_t)(canvas_measure_text(c, wbuf + pos - take, take) + 0.5f);
-        }
-      }
+    if (wlen > 0) {
+      canvas_draw_text(c, wbuf, wlen, (xy_t)(*px), (xy_t)y);
+      *px += (font != NULL) ? code_measure_wstr(font, font_px, wbuf, wlen)
+                            : (int32_t)(canvas_measure_text(c, wbuf, wlen) + 0.5f);
     }
     off += chunk;
   }
@@ -441,32 +413,96 @@ static ret_t on_code_paint(void* ctx, event_t* e) {
   code_paint_ctx_t* pc = (code_paint_ctx_t*)ctx;
   paint_event_t* pe = paint_event_cast(e);
   canvas_t* c = pe != NULL ? pe->c : NULL;
-  uint32_t li = 0;
-  int32_t y = 0;
-  if (pc == NULL || pc->doc == NULL || c == NULL) return RET_OK;
+  font_t* font = NULL;
+  rect_t clip;
+  int32_t vis_top = -0x3FFFFFFF;
+  int32_t vis_bot = 0x3FFFFFFF;
+  int32_t lo = 0, hi = 0, vi = 0;
+  if (pc == NULL || pc->doc == NULL || c == NULL || pc->n_vis <= 0) return RET_OK;
+  /* 视觉行级视口裁剪：即使单行超长 JSON 折成几百条视觉行，滚屏每帧也只画屏幕内可见的那几十条，
+   * 且完全复用 code_measure_doc 算好的折行结果，绘制期零二分测宽。 */
+  canvas_get_clip_rect(c, &clip);
+  if (clip.h > 0) {
+    vis_top = (int32_t)clip.y - (int32_t)c->oy;
+    vis_bot = vis_top + (int32_t)clip.h;
+  }
   /* 选区底先画，字盖在上面（自绘控件，层次自己定） */
   code_paint_selection(WIDGET(e->target), c, pc);
   canvas_set_font(c, pc->font_name, (font_size_t)pc->base_font_size);
-  for (li = 0; li < pc->doc->n_lines; li++) {
-    const hl_line_t* ln = pc->doc->lines + li;
+  font = code_font_of(pc);
+
+  /* 二分定位第一条底部进入视口的视觉行 */
+  lo = 0;
+  hi = pc->n_vis;
+  while (lo < hi) {
+    int32_t mid = lo + (hi - lo) / 2;
+    if (pc->vis[mid].y + pc->line_h <= vis_top) lo = mid + 1;
+    else hi = mid;
+  }
+  for (vi = lo; vi < pc->n_vis; vi++) {
+    const code_vis_t* v = pc->vis + vi;
+    const hl_line_t* ln;
+    uint32_t v0, v1, si;
     int32_t x = 0;
-    uint32_t si = 0;
+    if (v->y >= vis_bot) break;
+    if (v->doc_line >= pc->doc->n_lines) continue;
+    ln = pc->doc->lines + v->doc_line;
+    v0 = v->off;
+    v1 = v->off + v->len;
     for (si = 0; si < ln->count; si++) {
       const hl_span_t* sp = pc->doc->spans + (ln->first + si);
-      code_draw_span(c, pc->doc->text + sp->off, sp->len, sp->kind, &x, &y, pc->max_w, pc->line_h);
+      uint32_t s0, s1;
+      if (sp->off + sp->len <= v0) continue;
+      if (sp->off >= v1) break;
+      s0 = sp->off > v0 ? sp->off : v0;
+      s1 = (sp->off + sp->len) < v1 ? (sp->off + sp->len) : v1;
+      code_draw_slice(c, font, pc->font_px, pc->doc->text + s0, s1 - s0, sp->kind, &x, v->y);
     }
-    y += pc->line_h;
   }
   return RET_OK;
 }
 
+static float_t chat_dpr(void) {
+  if (system_info() != NULL && system_info()->device_pixel_ratio > 0.0f) {
+    return system_info()->device_pixel_ratio;
+  }
+  return 1.0f;
+}
+
 static int32_t code_measure_wstr(font_t* font, int32_t px, const wchar_t* wbuf, uint32_t wlen) {
-  glyphs_t gs;
+  uint32_t i;
   int32_t tw = 0;
+  bool_t fast = TRUE;
   if (font == NULL || wbuf == NULL || wlen == 0) return 0;
-  if (font_init_glyphs(font, &gs, wbuf, wlen, (font_size_t)px, NULL) == RET_OK) {
-    tw = (int32_t)(glyphs_measure(&gs, 0, glyphs_get_length(&gs)) + 0.5f);
-    glyphs_deinit(&gs);
+  /* 快速路径：纯 BMP 且无代理对/组合符时直接查字模 advance，免去 glyphs_t 堆分配 */
+  for (i = 0; i < wlen; i++) {
+    uint32_t c = (uint32_t)wbuf[i];
+    if ((c >= 0xD800 && c <= 0xDFFF) || (c >= 0x0300 && c <= 0x036F) || c == 0x200D ||
+        c == 0xFE0F) {
+      fast = FALSE;
+      break;
+    }
+  }
+  if (fast) {
+    glyph_t g;
+    float_t dpr = chat_dpr();
+    for (i = 0; i < wlen; i++) {
+      g.advance = 0;
+      /* 空格等无墨迹字符：font_ft_get_glyph 会填好真实的 g.advance，但因 data==NULL 返回 RET_NOT_FOUND */
+      if (font_get_glyph(font, wbuf[i], (font_size_t)px, &g) == RET_OK || g.advance > 0) {
+        tw += (int32_t)g.advance;
+      } else {
+        tw += tk_roundi((float_t)((wbuf[i] > 0xFF) ? px : (px / 2)) * dpr);
+      }
+    }
+    return tk_roundi((float_t)tw / dpr);
+  }
+  {
+    glyphs_t gs;
+    if (font_init_glyphs(font, &gs, wbuf, wlen, (font_size_t)px, NULL) == RET_OK) {
+      tw = (int32_t)(glyphs_measure(&gs, 0, glyphs_get_length(&gs)) + 0.5f);
+      glyphs_deinit(&gs);
+    }
   }
   return tw;
 }
@@ -582,7 +618,7 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
   if (pc != NULL) pc->font_px = px;
 
   /* 按每行实际文本宽度计算软折行后的可见行数；顺手把每个视觉行记进 pc->vis
-     （选区、命中测试要用，必须和这里算高度用的是同一次折行）。 */
+     （选区、命中测试与绘制共用同一次折行，y 必须是整块绝对纵坐标）。 */
   for (li = 0; li < doc->n_lines; li++) {
     const hl_line_t* ln = doc->lines + li;
     int32_t x = 0;
@@ -637,7 +673,8 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
             }
             if (take == 0) {
               if (x > 0) {
-                code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(rows - 1) * lh, li);
+                code_vis_flush(pc, &vl_s, &vl_e, &vl_open,
+                               (int32_t)(total_vis_lines + rows - 1) * lh, li);
                 x = 0;
                 rows++;
                 continue;
@@ -649,10 +686,11 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
               uint32_t p0 = pos;
               pos += take;
               code_vis_note(pc, sp->off + off + w2b[p0], (uint32_t)w2b[pos] - w2b[p0],
-                            (int32_t)(rows - 1) * lh, &vl_s, &vl_e, &vl_open);
+                            (int32_t)(total_vis_lines + rows - 1) * lh, &vl_s, &vl_e, &vl_open);
             }
             if (pos < wlen) {
-              code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(rows - 1) * lh, li);
+              code_vis_flush(pc, &vl_s, &vl_e, &vl_open,
+                             (int32_t)(total_vis_lines + rows - 1) * lh, li);
               x = 0;
               rows++;
             } else {
@@ -663,7 +701,7 @@ static int32_t code_measure_doc(widget_t* parent, const char* style_name, const 
         off += chunk;
       }
     }
-    code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(rows - 1) * lh, li);
+    code_vis_flush(pc, &vl_s, &vl_e, &vl_open, (int32_t)(total_vis_lines + rows - 1) * lh, li);
     total_vis_lines += rows;
   }
   if (total_vis_lines == 0) total_vis_lines = 1;
@@ -795,7 +833,7 @@ static void md_emit_code(md_state_t* st) {
   widget_t* cv;
   sb_t clean;
   hl_doc_t* doc = NULL;
-  int32_t avail = st->content_w - 2 * PAD - 2 * INNER_PAD;
+  int32_t avail = st->content_w - 2 * st->pad - 2 * INNER_PAD;
   int32_t h = 0;
   int32_t top_extra = 0;
   int32_t lang_w = 0; /* 右上角那个语言标签占多宽（「复制」按钮要往左避让） */
@@ -823,7 +861,7 @@ static void md_emit_code(md_state_t* st) {
     if (lb_lang != NULL) {
       int32_t lw = tk_max(48, (int32_t)(80 * s_chat_scale));
       int32_t lh_tag = tk_max(16, (int32_t)(18 * s_chat_scale));
-      widget_move_resize(lb_lang, st->content_w - 2 * PAD - INNER_PAD - lw,
+      widget_move_resize(lb_lang, st->content_w - 2 * st->pad - INNER_PAD - lw,
                          tk_max(4, (int32_t)(6 * s_chat_scale)), lw, lh_tag);
       top_extra = tk_max(10, (int32_t)(12 * s_chat_scale));
       lang_w = lw;
@@ -834,7 +872,7 @@ static void md_emit_code(md_state_t* st) {
   {
     int32_t bw0 = tk_max(56, (int32_t)(76 * s_chat_scale));
     int32_t bh0 = tk_max(20, (int32_t)(22 * s_chat_scale));
-    int32_t bx = st->content_w - 2 * PAD - INNER_PAD - bw0 - lang_w -
+    int32_t bx = st->content_w - 2 * st->pad - INNER_PAD - bw0 - lang_w -
                  (lang_w > 0 ? (int32_t)(6 * s_chat_scale) : 0);
     int32_t by = tk_max(3, (int32_t)(5 * s_chat_scale));
     widget_t* btn = button_create(well, bx, by, bw0, bh0);
@@ -847,7 +885,7 @@ static void md_emit_code(md_state_t* st) {
       style_scale_visit(btn);
       if (cb != NULL) {
         cb->doc = doc;
-        cb->right = st->content_w - 2 * PAD - INNER_PAD - lang_w -
+        cb->right = st->content_w - 2 * st->pad - INNER_PAD - lang_w -
                     (lang_w > 0 ? (int32_t)(6 * s_chat_scale) : 0);
         cb->y = by;
         cb->h = bh0;
@@ -871,7 +909,8 @@ static void md_emit_code(md_state_t* st) {
     return;
   }
 
-  widget_move_resize(well, PAD, st->y, st->content_w - 2 * PAD, h + top_extra + 2 * INNER_PAD);
+  widget_move_resize(well, st->pad, st->y, st->content_w - 2 * st->pad,
+                     h + top_extra + 2 * INNER_PAD);
   st->y += h + top_extra + 2 * INNER_PAD + 6;
   sb_clear(&st->text);
   st->code_lang[0] = '\0';
@@ -907,6 +946,7 @@ typedef struct _chat_sel_t {
   bool_t has;             /* 有非空选区 */
   bool_t dragging;        /* 左键按下去了 */
   bool_t moved;           /* 过了拖动阈值：这一下是选字，不是点行 */
+  bool_t down_exact;      /* 按下时是否精确点在叶子上（空白起拖不触发双击选词） */
   int32_t down_x, down_y; /* 窗口坐标（判阈值用） */
   int64_t key_a;          /* 按下那头落在哪个叶子（键，不是控件） */
   int32_t a_off;
@@ -933,10 +973,12 @@ static int64_t s_seq_key = 0; /* 当前行的键起点 = 条目 uid × SEQ_ROW_S
 
 static void leaf_tag(widget_t* w) {
   int64_t key = s_seq_key;
+  value_t v;
   if (s_seq_n < SEQ_ROW_STRIDE) key += s_seq_n++;
   else key += SEQ_ROW_STRIDE - 1;
   widget_set_prop_bool(w, "pi_leaf", TRUE);
-  widget_set_prop_int(w, "pi_seq", key);
+  value_set_int64(&v, key);
+  widget_set_prop(w, "pi_seq", &v);
 }
 
 static bool_t is_leaf(widget_t* w) {
@@ -944,7 +986,10 @@ static bool_t is_leaf(widget_t* w) {
 }
 
 static int64_t leaf_seq(widget_t* w) {
-  return widget_get_prop_int(w, "pi_seq", -1);
+  value_t v;
+  if (w == NULL) return -1;
+  if (widget_get_prop(w, "pi_seq", &v) != RET_OK) return -1;
+  return value_int64(&v);
 }
 
 static code_paint_ctx_t* leaf_pc(widget_t* w) {
@@ -1324,13 +1369,29 @@ static bool_t leaf_hit(widget_t* w, int32_t lx, int32_t ly, int32_t* out_off) {
 
 /* ---------------- 命中：点落在哪个叶子上 ---------------- */
 
-static void sv_point(widget_t* sv, int32_t wx, int32_t wy, int32_t* ox, int32_t* oy) {
+/* 将窗口坐标转为 sv 内容坐标（含 yoffset）与视口坐标（0..sv->h）。
+ * 注意：AWTK 的 widget_to_local(sv, &p) 会把 scroll_view 的 yoffset 加进去，
+ * 所以直接拿 p.y 跟 sv->h 比，只要聊天区滚过一屏（yoffset >= sv->h）就永远判在框外、选不了字！ */
+static void sv_point_both(widget_t* sv, int32_t wx, int32_t wy, int32_t* cx, int32_t* cy,
+                          int32_t* vx, int32_t* vy) {
   point_t p;
+  int32_t xoff = 0;
+  int32_t yoff = 0;
   p.x = wx;
   p.y = wy;
   widget_to_local(sv, &p);
-  *ox = (int32_t)p.x;
-  *oy = (int32_t)p.y;
+  if (sv != NULL) {
+    xoff = (int32_t)SCROLL_VIEW(sv)->xoffset;
+    yoff = (int32_t)SCROLL_VIEW(sv)->yoffset;
+  }
+  if (cx != NULL) *cx = (int32_t)p.x;
+  if (cy != NULL) *cy = (int32_t)p.y;
+  if (vx != NULL) *vx = (int32_t)p.x - xoff;
+  if (vy != NULL) *vy = (int32_t)p.y - yoff;
+}
+
+static void sv_point(widget_t* sv, int32_t wx, int32_t wy, int32_t* ox, int32_t* oy) {
+  sv_point_both(sv, wx, wy, ox, oy, NULL, NULL);
 }
 
 /* 深度优先、先试后画的孩子（children 末尾在上层），命中最深的那个叶子 */
@@ -1339,10 +1400,10 @@ static widget_t* leaf_at(widget_t* w, int32_t svx, int32_t svy, int32_t acc_x, i
   int32_t i;
   int32_t cx = acc_x + w->x;
   int32_t cy = acc_y + w->y;
-  if (!w->visible) return NULL;
+  if (!w->visible || w->w <= 0 || w->h <= 0) return NULL;
+  /* 剪枝：点不在当前容器/行内就直接跳过，不再递归遍历几十条屏外消息的几千个子控件 */
+  if (svx < cx || svx >= cx + w->w || svy < cy || svy >= cy + w->h) return NULL;
   if (is_leaf(w)) {
-    if (w->w <= 0 || w->h <= 0) return NULL;
-    if (svx < cx || svx >= cx + w->w || svy < cy || svy >= cy + w->h) return NULL;
     if (out_lx != NULL) *out_lx = svx - cx;
     if (out_ly != NULL) *out_ly = svy - cy;
     return w;
@@ -1367,6 +1428,64 @@ static widget_t* leaf_at_sv(widget_t* sv, int32_t svx, int32_t svy, int32_t* out
     if (got != NULL) return got;
   }
   return NULL;
+}
+
+/* 拖选时鼠标常划到行尾空白、段落间距或左右留白上：精确命中失败时吸附到最近的叶子，
+ * 这样跨行、跨段、拖到行尾空白处也能顺滑连续选字，不会卡住不动。 */
+typedef struct _nearest_leaf_ctx {
+  int32_t svx;
+  int32_t svy;
+  widget_t* best;
+  int32_t best_dx;
+  int32_t best_dy;
+  int32_t best_lx;
+  int32_t best_ly;
+} nearest_leaf_ctx_t;
+
+static void leaf_nearest_walk(widget_t* w, int32_t acc_x, int32_t acc_y, nearest_leaf_ctx_t* nc) {
+  int32_t i;
+  int32_t cx = acc_x + w->x;
+  int32_t cy = acc_y + w->y;
+  int32_t dy = 0;
+  int32_t dx = 0;
+  if (!w->visible || w->w <= 0 || w->h <= 0) return;
+  if (nc->svy < cy) dy = cy - nc->svy;
+  else if (nc->svy >= cy + w->h) dy = nc->svy - (cy + w->h - 1);
+  if (nc->svx < cx) dx = cx - nc->svx;
+  else if (nc->svx >= cx + w->w) dx = nc->svx - (cx + w->w - 1);
+  /* 剪枝：整块容器都比当前最优叶子更远，无需进子树 */
+  if (nc->best != NULL && (dy > nc->best_dy || (dy == nc->best_dy && dx >= nc->best_dx))) return;
+  if (is_leaf(w)) {
+    nc->best = w;
+    nc->best_dy = dy;
+    nc->best_dx = dx;
+    nc->best_lx = tk_max(0, tk_min(nc->svx - cx, w->w));
+    nc->best_ly = tk_max(0, tk_min(nc->svy - cy, w->h - 1));
+    return;
+  }
+  if (w->children != NULL) {
+    for (i = 0; i < (int32_t)w->children->size; i++) {
+      leaf_nearest_walk(WIDGET(w->children->elms[i]), cx, cy, nc);
+    }
+  }
+}
+
+static widget_t* leaf_nearest_sv(widget_t* sv, int32_t svx, int32_t svy, int32_t* out_lx,
+                                 int32_t* out_ly) {
+  nearest_leaf_ctx_t nc;
+  int32_t i;
+  memset(&nc, 0, sizeof(nc));
+  nc.svx = svx;
+  nc.svy = svy;
+  if (sv == NULL || sv->children == NULL) return NULL;
+  for (i = 0; i < (int32_t)sv->children->size; i++) {
+    leaf_nearest_walk(WIDGET(sv->children->elms[i]), 0, 0, &nc);
+  }
+  if (nc.best != NULL) {
+    if (out_lx != NULL) *out_lx = nc.best_lx;
+    if (out_ly != NULL) *out_ly = nc.best_ly;
+  }
+  return nc.best;
 }
 
 /* ---------------- 选区范围：某个控件里该画哪一段 ---------------- */
@@ -1467,14 +1586,24 @@ static void code_paint_selection(widget_t* cvw, canvas_t* c, code_paint_ctx_t* p
   int32_t a = 0, b = 0;
   int32_t i;
   font_t* font;
+  rect_t clip;
+  int32_t vis_top = -0x3FFFFFFF;
+  int32_t vis_bot = 0x3FFFFFFF;
   if (pc == NULL || pc->n_vis <= 0) return;
   if (!sel_range_of(cvw, &a, &b)) return;
   font = code_font_of(pc);
   if (font == NULL) return;
+  canvas_get_clip_rect(c, &clip);
+  if (clip.h > 0) {
+    vis_top = (int32_t)clip.y - (int32_t)c->oy;
+    vis_bot = vis_top + (int32_t)clip.h;
+  }
   for (i = 0; i < pc->n_vis; i++) {
     const code_vis_t* v = pc->vis + i;
     uint32_t from, to;
     int32_t x0, x1;
+    if (v->y + pc->line_h <= vis_top) continue;
+    if (v->y >= vis_bot) break;
     if ((int32_t)v->off >= b || (int32_t)(v->off + v->len) <= a) continue;
     from = tk_max((int32_t)v->off, (uint32_t)a);
     to = tk_min((int32_t)(v->off + v->len), (uint32_t)b);
@@ -1544,6 +1673,8 @@ typedef struct _copy_walk_t {
   int64_t lo, hi; /* 叶子键范围（含） */
   int32_t a, b;   /* 落在 lo/hi 那两个控件里的起止 */
   int32_t n_pieces;
+  widget_t* prev_parent;
+  int32_t prev_right;
 } copy_walk_t;
 
 static void copy_walk(widget_t* w, copy_walk_t* s) {
@@ -1556,8 +1687,15 @@ static void copy_walk(widget_t* w, copy_walk_t* s) {
     if (seq >= s->lo && seq <= s->hi) {
       a = (seq == s->lo) ? s->a : 0;
       b = (seq == s->hi) ? s->b : SEL_UNIT_MAX;
-      if (s->n_pieces > 0) sb_append(&s->out, "\n");
+      if (s->n_pieces > 0) {
+        /* 同一行内的多个行内样式片段（如正文 + 行内代码）直接拼接，不插多余换行 */
+        bool_t same_inline_row = (w->parent != NULL && w->parent == s->prev_parent &&
+                                  w->x >= s->prev_right - 4);
+        if (!same_inline_row) sb_append(&s->out, "\n");
+      }
       leaf_append(w, a, b, &s->out);
+      s->prev_parent = w->parent;
+      s->prev_right = w->x + w->w;
       s->n_pieces++;
     }
   }
@@ -1568,7 +1706,8 @@ static void copy_walk(widget_t* w, copy_walk_t* s) {
 
 bool_t chat_copy_selection(chat_view_t* cv) {
   copy_walk_t s;
-  int32_t lo, hi, a, b;
+  int64_t lo, hi;
+  int32_t a, b;
   bool_t ok = FALSE;
   int32_t nbytes;
   (void)cv;
@@ -1645,14 +1784,6 @@ bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy) {
 #define CLICK_GAP_MS 350 /* 连击间隔（双击/三击） */
 #define CLICK_GAP_PX 8   /* 连击允许的位置抖动 */
 
-static widget_t* sel_hit(widget_t* sv, int32_t wx, int32_t wy, int32_t* lx, int32_t* ly) {
-  int32_t svx = 0, svy = 0;
-  if (sv == NULL) return NULL;
-  sv_point(sv, wx, wy, &svx, &svy);
-  if (svx < 0 || svy < 0 || svx >= sv->w || svy >= sv->h) return NULL;
-  return leaf_at_sv(sv, svx, svy, lx, ly);
-}
-
 /* “选区怎么没对上当鼠标位置看”：PIGUI_SELDEBUG=1 才打（只在按下/起来时打，不一帧一条） */
 static int32_t s_sel_debug = -1;
 
@@ -1717,18 +1848,20 @@ static void sel_invalidate(void) {
 }
 
 /* 拖到边缘外：跟着滚一点，让选区能超出可视区 */
-static void sel_autoscroll(widget_t* sv, int32_t svy) {
-  int32_t cur = widget_get_prop_int(sv, "yoffset", 0);
-  int32_t vh = widget_get_prop_int(sv, "virtual_h", 0);
+static void sel_autoscroll(widget_t* sv, int32_t vpy) {
+  int32_t cur = (int32_t)SCROLL_VIEW(sv)->yoffset;
+  int32_t vh = (int32_t)SCROLL_VIEW(sv)->virtual_h;
   int32_t max = (vh > sv->h) ? (vh - sv->h) : 0;
   int32_t want = cur;
-  if (svy < 0) want = cur + 24;
-  else if (svy < 12) want = cur - (12 - tk_max(svy, 0));
-  else if (svy >= sv->h) want = cur + 16;
+  /* vpy 是视口坐标（0..sv->h）：拖到顶上（vpy < 0）应往上滚（减 yoffset），以前写反了 +24 */
+  if (vpy < 0) want = cur - 24;
+  else if (vpy < 12) want = cur - (12 - vpy);
+  else if (vpy >= sv->h) want = cur + 24;
+  else if (vpy > sv->h - 12) want = cur + (12 - (sv->h - vpy));
   if (want < 0) want = 0;
   if (want > max) want = max;
   if (want != cur) {
-    widget_set_prop_int(sv, "yoffset", want);
+    scroll_view_set_offset(sv, 0, want);
     sel_invalidate();
   }
 }
@@ -1815,16 +1948,70 @@ static void leaf_expand(widget_t* w, int32_t* a, int32_t* b, bool_t whole_line) 
   else label_expand(w, a, b, whole_line);
 }
 
+/* 聊天区一旦形成选区，把焦点从输入框/过滤框移开，避免 Ctrl+C 和 Esc 被输入框抢走 */
+static void sel_blur_input(void) {
+  input_method_t* im = input_method();
+  if (im != NULL && im->widget != NULL) {
+    widget_t* iw = im->widget;
+    widget_set_focused(iw, FALSE);
+    if (im->widget == iw) input_method_request(im, NULL);
+  }
+}
+
+/* 判断 (svx, svy) 是否落在聊天区内的可点击按钮（如代码块「复制」按钮）上 */
+static bool_t button_at_walk(widget_t* w, int32_t svx, int32_t svy, int32_t acc_x, int32_t acc_y) {
+  int32_t cx = acc_x + w->x;
+  int32_t cy = acc_y + w->y;
+  int32_t i;
+  if (!w->visible) return FALSE;
+  if (svx < cx || svx >= cx + w->w || svy < cy || svy >= cy + w->h) return FALSE;
+  if (tk_str_eq(widget_get_type(w), WIDGET_TYPE_BUTTON)) return TRUE;
+  if (w->children != NULL) {
+    for (i = (int32_t)w->children->size - 1; i >= 0; i--) {
+      if (button_at_walk(WIDGET(w->children->elms[i]), svx, svy, cx, cy)) return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+static bool_t button_at_sv(widget_t* sv, int32_t svx, int32_t svy) {
+  int32_t i;
+  if (sv == NULL || sv->children == NULL) return FALSE;
+  for (i = (int32_t)sv->children->size - 1; i >= 0; i--) {
+    if (button_at_walk(WIDGET(sv->children->elms[i]), svx, svy, 0, 0)) return TRUE;
+  }
+  return FALSE;
+}
+
 static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   widget_t* sv = (widget_t*)ctx;
   pointer_event_t* evt = pointer_event_cast(e);
   widget_t* leaf;
   int32_t lx = 0, ly = 0;
   int32_t off = 0;
+  int32_t svx = 0, svy = 0, vpx = 0, vpy = 0;
+  bool_t exact = TRUE;
   if (sv == NULL || evt == NULL) return RET_OK;
-  leaf = sel_hit(sv, (int32_t)evt->x, (int32_t)evt->y, &lx, &ly);
+  sv_point_both(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy, &vpx, &vpy);
+  if (vpx < 0 || vpy < 0 || vpx >= sv->w || vpy >= sv->h) {
+    /* 点在聊天区外面（比如侧栏、输入框）：清掉选区 */
+    if (s_sel.has) {
+      chat_clear_selection();
+      sel_invalidate();
+    }
+    return RET_OK;
+  }
+  if (button_at_sv(sv, svx, svy)) {
+    /* 点在代码块「复制」等按钮上：不抢按钮事件 */
+    return RET_OK;
+  }
+  leaf = leaf_at_sv(sv, svx, svy, &lx, &ly);
   if (leaf == NULL) {
-    /* 点到聊天区里没文字的地方（或外面）：清掉选区，和浏览器点空白一样 */
+    /* 点在聊天区行尾空白或段间距：吸附到最近叶子，允许从空白处起拖 */
+    exact = FALSE;
+    leaf = leaf_nearest_sv(sv, svx, svy, &lx, &ly);
+  }
+  if (leaf == NULL) {
     if (s_sel.has) {
       chat_clear_selection();
       sel_invalidate();
@@ -1834,21 +2021,22 @@ static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   if (!leaf_hit(leaf, lx, ly, &off)) return RET_OK;
   s_sel.dragging = TRUE;
   s_sel.moved = FALSE;
+  s_sel.down_exact = exact;
   s_sel.down_x = (int32_t)evt->x;
   s_sel.down_y = (int32_t)evt->y;
   /* 连击计数：同一个叶子（按键比，行重建后也算同一个）、时间距离也对得上才累加 */
-  if (s_click.key == leaf_seq(leaf) && e->time != 0 && s_click.t != 0 &&
+  if (exact && s_click.key == leaf_seq(leaf) && e->time != 0 && s_click.t != 0 &&
       (int32_t)(e->time - s_click.t) < CLICK_GAP_MS &&
       tk_abs((int32_t)evt->x - s_click.x) < CLICK_GAP_PX &&
       tk_abs((int32_t)evt->y - s_click.y) < CLICK_GAP_PX) {
     s_click.n++;
   } else {
-    s_click.n = 1;
+    s_click.n = exact ? 1 : 0;
   }
   s_click.t = e->time;
   s_click.x = (int32_t)evt->x;
   s_click.y = (int32_t)evt->y;
-  s_click.key = leaf_seq(leaf);
+  s_click.key = exact ? leaf_seq(leaf) : -1;
   sel_set(leaf, off, leaf, off);
   sel_dbg("按下", sv, (int32_t)evt->x, (int32_t)evt->y, leaf, lx, ly, off);
   sel_invalidate();
@@ -1862,35 +2050,49 @@ static ret_t on_chat_pointer_move(void* ctx, event_t* e) {
   widget_t* leaf;
   int32_t lx = 0, ly = 0;
   int32_t off = 0;
-  int32_t svy = 0, svx = 0;
+  int32_t svx = 0, svy = 0, vpx = 0, vpy = 0;
   if (sv == NULL || evt == NULL || !s_sel.dragging) return RET_OK;
   dx = (int32_t)evt->x - s_sel.down_x;
   dy = (int32_t)evt->y - s_sel.down_y;
   if (!s_sel.moved && (tk_abs(dx) + tk_abs(dy)) < SEL_DRAG_MIN) return RET_OK;
   s_sel.moved = TRUE;
   /* RET_STOP 让事件不再往下传：hover 那套（手型、行高亮）自然冻住 */
-  sv_point(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy);
-  leaf = (svx >= 0 && svy >= 0 && svx < sv->w && svy < sv->h)
+  sv_point_both(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy, &vpx, &vpy);
+  if (vpy < 12 || vpy > sv->h - 12) {
+    sel_autoscroll(sv, vpy);
+    sv_point_both(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy, &vpx, &vpy);
+  }
+  leaf = (vpx >= 0 && vpy >= 0 && vpx < sv->w && vpy < sv->h)
              ? leaf_at_sv(sv, svx, svy, &lx, &ly)
              : NULL;
+  /* 鼠标拖到行尾空白或段间距时，吸附到最近叶子，避免选区卡死 */
   if (leaf == NULL) {
-    sel_autoscroll(sv, svy);
-    return RET_STOP;
+    int32_t cl_svy = svy;
+    int32_t yoff = (int32_t)SCROLL_VIEW(sv)->yoffset;
+    if (vpy < 0) cl_svy = yoff;
+    else if (vpy >= sv->h) cl_svy = yoff + sv->h - 1;
+    leaf = leaf_nearest_sv(sv, svx, cl_svy, &lx, &ly);
   }
-  if (leaf_hit(leaf, lx, ly, &off)) {
+  if (leaf != NULL && leaf_hit(leaf, lx, ly, &off)) {
+    int64_t prev_k = s_sel.key_f;
+    int32_t prev_o = s_sel.f_off;
     sel_set_end(leaf, off);
-    sel_invalidate();
+    if (s_sel.has) sel_blur_input();
+    /* 只有选中终点真正变了才重画，避免在同一字符内每移动 1px 就整屏重绘 */
+    if (s_sel.key_f != prev_k || s_sel.f_off != prev_o) sel_invalidate();
   }
   return RET_STOP;
 }
 
 static ret_t on_chat_pointer_up(void* ctx, event_t* e) {
   widget_t* sv = (widget_t*)ctx;
+  bool_t was_moved = FALSE;
   (void)e;
   if (sv == NULL || !s_sel.dragging) return RET_OK;
+  was_moved = s_sel.moved;
   s_sel.dragging = FALSE;
-  if (!s_sel.moved) {
-    if (s_click.n >= 2) {
+  if (!was_moved) {
+    if (s_sel.down_exact && s_click.n >= 2) {
       widget_t* wa = leaf_by_key(s_sel.key_a);
       if (wa != NULL) {
         /* 双击选词 / 三击选整行 */
@@ -1898,13 +2100,16 @@ static ret_t on_chat_pointer_up(void* ctx, event_t* e) {
         int32_t b = s_sel.a_off;
         leaf_expand(wa, &a, &b, s_click.n >= 3 ? TRUE : FALSE);
         sel_set(wa, a, wa, b);
+        if (s_sel.has) sel_blur_input();
         if (sel_debug_on()) log_debug("piGui: 选区 连击 n=%d 范 [%d,%d)\n", s_click.n, a, b);
         sel_invalidate();
       }
+      return RET_STOP;
     } else {
-      /* 只是点了一下（展开/收起工具行）：清掉选区，让行点击照常生效 */
+      /* 只是点了一下（展开/收起工具行、点复制按钮）：清掉选区并放行 RET_OK，让子控件正常收到 UP/CLICK */
       chat_clear_selection();
       sel_invalidate();
+      return RET_OK;
     }
   }
   return RET_STOP;
@@ -1915,6 +2120,9 @@ void chat_wire_selection(widget_t* sv) {
   s_sv = sv;
   chat_clear_selection();
   if (sv == NULL) return;
+  /* 桌面端靠滚轮和右侧滚动条滚屏，关掉 scroll_view 左键内容拖拽，否则跟左键拖选文字打架 */
+  scroll_view_set_xslidable(sv, FALSE);
+  scroll_view_set_yslidable(sv, FALSE);
   win = widget_get_window(sv);
   if (win == NULL) return;
   widget_on(win, EVT_POINTER_DOWN_BEFORE_CHILDREN, on_chat_pointer_down, sv);
@@ -1932,7 +2140,7 @@ typedef struct _md_piece {
 } md_piece_t;
 
 static const char* md_run_style(const char* base, int32_t rs) {
-  bool_t dim = base != NULL && tk_str_eq(base, "t_dim");
+  bool_t dim = base != NULL && (tk_str_eq(base, "t_dim") || tk_str_eq(base, "t_dim_bold"));
   bool_t head = base != NULL && tk_str_eq(base, "t_head");
   switch (rs) {
     case RUN_BOLD:
@@ -2036,34 +2244,137 @@ static void md_label_margins(widget_t* lb, int32_t* ml, int32_t* mr) {
   }
 }
 
+/* 按 (base, rs) 解析并缓存字体对象、实际像素字号、基线高度与 ASCII 字宽表。
+ * 同一段落/消息内每种样式只走一次 AWTK 控件样式解析，后续测宽全部 O(1)/直查字模缓存，
+ * 不再逐字调用 widget_set_text_utf8 + label_resize_to_content。 */
+static bool_t md_ensure_meas(md_state_t* st, const char* base, int32_t rs) {
+  widget_t* lb;
+  const char* want;
+  char fname[64];
+  font_t* font = NULL;
+  int32_t px = 0;
+  int32_t i;
+  if (st == NULL || rs < 0 || rs >= RUN_N) return FALSE;
+  want = md_run_style(base, rs);
+  if (want == NULL) want = "t_md";
+  if (st->meas_font[rs] != NULL && st->meas_style[rs] != NULL &&
+      strcmp(st->meas_style[rs], want) == 0) {
+    return TRUE;
+  }
+  lb = st->meas[rs];
+  if (lb == NULL) {
+    lb = add_label(st->row, want, "Hx \xe4\xb8\x80");
+    st->meas[rs] = lb;
+    if (lb != NULL) widget_set_visible(lb, FALSE);
+  } else {
+    widget_use_style(lb, want);
+    widget_set_text_utf8(lb, "Hx \xe4\xb8\x80");
+  }
+  st->meas_style[rs] = want;
+  st->meas_font[rs] = NULL;
+  st->meas_px[rs] = 0;
+  st->meas_asc[rs] = 0;
+  st->meas_h[rs] = 0;
+  for (i = 0; i < 128; i++) st->meas_ascii[rs][i] = -1;
+  if (lb == NULL) return FALSE;
+  if (label_resize_to_content(lb, 0, 0xffff, 0, 0xffff) == RET_OK) {
+    st->meas_h[rs] = lb->h;
+  }
+  md_label_margins(lb, &st->meas_ml[rs], &st->meas_mr[rs]);
+  px = leaf_font_px(lb, fname, sizeof(fname), &font);
+  if (px <= 0 || font == NULL) return FALSE;
+  st->meas_font[rs] = font;
+  st->meas_px[rs] = px;
+  {
+    font_vmetrics_t vm = font_get_vmetrics(font, (font_size_t)px);
+    st->meas_asc[rs] = vm.ascent > 0 ? (int32_t)vm.ascent : 0;
+  }
+  return TRUE;
+}
+
+static int32_t md_measure_n(md_state_t* st, const char* base, int32_t rs, const char* text,
+                            uint32_t len, int32_t* h_out) {
+  font_t* font;
+  int32_t px;
+  uint32_t i;
+  bool_t all_ascii = TRUE;
+  if (text == NULL || len == 0) return 0;
+  if (!md_ensure_meas(st, base, rs)) return 0;
+  if (h_out != NULL) *h_out = st->meas_h[rs];
+  font = st->meas_font[rs];
+  px = st->meas_px[rs];
+
+  /* 快速路径 1：纯 ASCII 词（英文单词、空格、数字、符号），走 128 项字宽缓存 */
+  for (i = 0; i < len; i++) {
+    if (((unsigned char)text[i]) >= 0x80) {
+      all_ascii = FALSE;
+      break;
+    }
+  }
+  if (all_ascii) {
+    int32_t phys_w = 0;
+    float_t dpr = chat_dpr();
+    for (i = 0; i < len; i++) {
+      unsigned char ch = (unsigned char)text[i];
+      int16_t adv = st->meas_ascii[rs][ch];
+      if (adv < 0) {
+        glyph_t g;
+        g.advance = 0;
+        if (font_get_glyph(font, (wchar_t)ch, (font_size_t)px, &g) == RET_OK || g.advance > 0) {
+          adv = (int16_t)g.advance;
+        } else {
+          adv = (int16_t)tk_roundi((float_t)(px / 2) * dpr);
+        }
+        st->meas_ascii[rs][ch] = adv;
+      }
+      phys_w += (int32_t)adv;
+    }
+    return tk_roundi((float_t)phys_w / dpr);
+  }
+
+  /* 快速路径 2：单个 BMP 码点（绝大多数中文汉字、全角标点），零拷贝直查字模缓存 */
+  if (mdu8_step(text, len, 0) == len) {
+    uint32_t cp = mdu8_cp(text, len, 0);
+    if (cp < 0x10000) {
+      glyph_t g;
+      float_t dpr = chat_dpr();
+      g.advance = 0;
+      if (font_get_glyph(font, (wchar_t)cp, (font_size_t)px, &g) == RET_OK || g.advance > 0) {
+        return tk_roundi((float_t)g.advance / dpr);
+      }
+      return cp > 0xFF ? px : (px / 2);
+    }
+  }
+
+  /* 通用路径：emoji 代理对或混合非 ASCII 字符串（优先栈缓冲，零堆分配） */
+  {
+    char sbuf[256];
+    wchar_t wbuf[256];
+    char* tmp = sbuf;
+    wchar_t* wp = wbuf;
+    uint32_t wcap = (uint32_t)(sizeof(wbuf) / sizeof(wbuf[0]));
+    int32_t w = 0;
+    if (len >= sizeof(sbuf)) {
+      tmp = (char*)TKMEM_ALLOC((size_t)len + 1);
+      wcap = len + 2;
+      wp = (wchar_t*)TKMEM_ALLOC((size_t)wcap * sizeof(wchar_t));
+    }
+    if (tmp != NULL && wp != NULL) {
+      memcpy(tmp, text, (size_t)len);
+      tmp[len] = '\0';
+      tk_utf8_to_utf16(tmp, wp, wcap);
+      w = code_measure_wstr(font, px, wp, (uint32_t)wcslen(wp));
+    }
+    if (tmp != sbuf && tmp != NULL) TKMEM_FREE(tmp);
+    if (wp != wbuf && wp != NULL) TKMEM_FREE(wp);
+    return w;
+  }
+}
+
 static int32_t md_measure(md_state_t* st, const char* base, int32_t rs, const char* text,
                           int32_t* h_out) {
-  widget_t* lb = st->meas[rs];
-  const char* want = md_run_style(base, rs);
   if (text == NULL || *text == '\0') return 0;
-  if (lb == NULL) {
-    lb = add_label(st->row, want, "");
-    st->meas[rs] = lb;
-    st->meas_style[rs] = want;
-    if (lb != NULL) widget_set_visible(lb, FALSE);
-  } else if (st->meas_style[rs] == NULL || strcmp(st->meas_style[rs], want) != 0) {
-    /* 同一个槽位被不同 base（t_md / t_dim / t_code…）重用：不重套样式
-     * 量出来的宽度按的是上一个段落的字体。 */
-    st->meas_style[rs] = want;
-    widget_use_style(lb, want);
-  }
-  if (lb == NULL) return 0;
-  widget_set_text_utf8(lb, text);
-  if (label_resize_to_content(lb, 0, 0xffff, 0, 0xffff) != RET_OK) return 0;
-  if (h_out != NULL) *h_out = lb->h;
-  {
-    int32_t ml = 0;
-    int32_t mr = 0;
-    int32_t w = 0;
-    md_label_margins(lb, &ml, &mr);
-    w = (int32_t)lb->w - ml - mr - 1;
-    return w > 0 ? w : 0;
-  }
+  return md_measure_n(st, base, rs, text, (uint32_t)strlen(text), h_out);
 }
 
 /* 取该 label 实际渲染时的字体基线高度（ascent，像素）：
@@ -2128,29 +2439,46 @@ static void md_line_flush(md_state_t* st, const char* base, int32_t x, int32_t m
       w += pc[j].w;
     }
     len = pc[j].off + pc[j].len - pc[i].off;
-    txt = (char*)TKMEM_ALLOC((size_t)len + 1);
-    if (txt != NULL) {
-      memcpy(txt, sb_str(&r->s) + pc[i].off, (size_t)len);
-      txt[len] = '\0';
-      lb = add_label(st->row, md_run_style(base, r->style), txt);
-      if (lb != NULL) {
-        md_label_margins(lb, &ml, &mr);
-        /* 剩余宽度放不下也要给够：label 的可用宽度小于它第一个字符的宽度时，
-         * AWTK 的行解析器会原地打转（已在上游修），所以这里按整段宽度兜底。 */
-        avail = x + maxw - px;
-        if (avail < w + ml + mr + 4) avail = w + ml + mr + 4;
-        h = label_layout(lb, px - ml, st->y, avail);
-        if (h > lh) lh = h;
-        if (nlb < MD_MAX_PIECE) {
-          int32_t a = md_label_ascent(lb);
-          lbs[nlb] = lb;
-          asc[nlb] = a;
-          if (a > max_asc) max_asc = a;
-          nlb++;
+    {
+      char sbuf[512];
+      txt = (len < (int32_t)sizeof(sbuf)) ? sbuf : (char*)TKMEM_ALLOC((size_t)len + 1);
+      if (txt != NULL) {
+        memcpy(txt, sb_str(&r->s) + pc[i].off, (size_t)len);
+        txt[len] = '\0';
+        /* 对合并后的整段文本一次性算总宽，消除高分屏下逐字四舍五入累计误差 */
+        {
+          int32_t exact_w = md_measure_n(st, base, r->style, txt, (uint32_t)len, NULL);
+          if (exact_w > 0) w = exact_w;
         }
-        if (st->out_body != NULL && *st->out_body == NULL) *st->out_body = lb;
+        lb = add_label(st->row, md_run_style(base, r->style), txt);
+        if (lb != NULL) {
+          /* 已算好精确单行像素宽 w 与行高 meas_h：直接定位，省去每段 label_resize_to_content
+           * 重新做 glyphs_t 分配与行解析（长思考过程/长段落展开提速 5~10 倍） */
+          if (md_ensure_meas(st, base, r->style) && st->meas_h[r->style] > 0) {
+            ml = st->meas_ml[r->style];
+            mr = st->meas_mr[r->style];
+            h = st->meas_h[r->style];
+            widget_move_resize(lb, px - ml, st->y, w + ml + mr + 2, h);
+          } else {
+            md_label_margins(lb, &ml, &mr);
+            avail = x + maxw - px;
+            if (avail < w + ml + mr + 4) avail = w + ml + mr + 4;
+            h = label_layout(lb, px - ml, st->y, avail);
+          }
+          if (h > lh) lh = h;
+          if (nlb < MD_MAX_PIECE) {
+            int32_t a = (md_ensure_meas(st, base, r->style) && st->meas_asc[r->style] > 0)
+                            ? st->meas_asc[r->style]
+                            : md_label_ascent(lb);
+            lbs[nlb] = lb;
+            asc[nlb] = a;
+            if (a > max_asc) max_asc = a;
+            nlb++;
+          }
+          if (st->out_body != NULL && *st->out_body == NULL) *st->out_body = lb;
+        }
+        if (txt != sbuf) TKMEM_FREE(txt);
       }
-      TKMEM_FREE(txt);
     }
     px += w;
     i = j + 1;
@@ -2181,7 +2509,7 @@ static void md_trim_tail(md_state_t* st, md_piece_t* pc, int32_t* np, int32_t* c
 }
 
 static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px) {
-  int32_t x = PAD + indent_px;
+  int32_t x = st->pad + indent_px;
   int32_t maxw = st->inner_w - indent_px;
   md_piece_t pc[MD_MAX_PIECE];
   int32_t np = 0;
@@ -2227,14 +2555,7 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
         }
       }
       {
-        char* tmp = (char*)TKMEM_ALLOC((size_t)(j - i) + 1);
-        int32_t w = 0;
-        if (tmp != NULL) {
-          memcpy(tmp, txt + i, (size_t)(j - i));
-          tmp[j - i] = '\0';
-          w = md_measure(st, style, st->run[r].style, tmp, NULL);
-          TKMEM_FREE(tmp);
-        }
+        int32_t w = md_measure_n(st, style, st->run[r].style, txt + i, j - i, NULL);
         if (w <= 0) {
           i = j;
           continue;
@@ -2290,7 +2611,7 @@ static bool_t md_inline_needed(md_state_t* st) {
 
 static void md_flush(md_state_t* st) {
   int32_t sc = (int32_t)(14 * chat_scale());
-  const char* style = "t_md";
+  const char* style = st->dim_base ? "t_dim" : "t_md";
   int32_t indent = st->quote * sc;
   if (st->kind == MD_KIND_CODE) {
     md_emit_code(st);
@@ -2300,10 +2621,10 @@ static void md_flush(md_state_t* st) {
   }
   switch (st->kind) {
     case MD_KIND_HEAD:
-      style = st->level <= 3 ? "t_head" : "t_md";
+      style = st->dim_base ? "t_dim_bold" : (st->level <= 3 ? "t_head" : "t_md");
       break;
     case MD_KIND_LI:
-      style = "t_md";
+      style = st->dim_base ? "t_dim" : "t_md";
       indent = st->level * sc;
       break;
     case MD_KIND_QUOTE:
@@ -2321,7 +2642,7 @@ static void md_flush(md_state_t* st) {
     if (md_inline_needed(st)) md_emit_inline(st, style, indent);
     else md_emit(st, style, indent);
     if (st->quote > 0 && st->y > y_before + 6) {
-      int32_t bx = PAD + (st->quote - 1) * (int32_t)(14 * chat_scale());
+      int32_t bx = st->pad + (st->quote - 1) * (int32_t)(14 * chat_scale());
       int32_t bw = tk_max(3, (int32_t)(3 * chat_scale()));
       widget_t* bar = view_create(st->row, bx, y_before, bw, st->y - y_before - 6);
       if (bar != NULL) widget_use_style(bar, "quote_bar");
@@ -2467,22 +2788,6 @@ static void md_pad(sb_t* out, const char* s, int32_t w, int32_t align) {
 /* 表格列对齐按“实测像素宽”补空格，不按字符格数：
  * 单元格里 CJK 常常来自另一张 face，它的 advance 不是等宽拉丁的严格 2 倍，
  * 按字符格估算会整列错位。测量就用同一套样式 + 同一个回退链，量出来的就是画出来的。 */
-static int32_t md_px(widget_t* row, const char* style, const char* s) {
-  widget_t* lb;
-  int32_t w = 0;
-  if (s == NULL || *s == '\0') return 0;
-  lb = add_label(row, style, s);
-  if (lb == NULL) return 0;
-  if (label_resize_to_content(lb, 0, 0xffff, 0, 0xffff) == RET_OK) {
-    int32_t ml = 0;
-    int32_t mr = 0;
-    md_label_margins(lb, &ml, &mr);
-    w = (int32_t)lb->w - ml - mr - 1;
-  }
-  widget_destroy(lb);
-  return w;
-}
-
 /* 单元格太宽就按格数截断（只在超长单元格上触发，估算够用）。 */
 static void md_add_rule(widget_t* parent, const char* style, int32_t x, int32_t y, int32_t w,
                         int32_t h) {
@@ -2594,7 +2899,7 @@ static void md_render_table(md_state_t* st) {
   int32_t nat_w[MD_MAX_TABLE_COLS];
   int32_t col_w[MD_MAX_TABLE_COLS];
   int32_t col_x[MD_MAX_TABLE_COLS];
-  int32_t avail = st->content_w - 2 * PAD - 2 * INNER_PAD;
+  int32_t avail = st->content_w - 2 * st->pad - 2 * INNER_PAD;
   int32_t pad_x = tk_max(8, (int32_t)(10 * s_chat_scale));
   int32_t pad_y = tk_max(5, (int32_t)(6 * s_chat_scale));
   /* 网格线 2px（高缩放可到 3px），且左右外边框封口 */
@@ -2610,11 +2915,12 @@ static void md_render_table(md_state_t* st) {
   if (rows <= 0 || cols <= 0 || st->tbl_fail || avail <= 0) return;
   if (cols > MD_MAX_TABLE_COLS) cols = MD_MAX_TABLE_COLS;
 
-  /* 1. 实测每列自然宽度（按该列最宽单元格） */
+  /* 1. 实测每列自然宽度（按该列最宽单元格，走字模缓存免临时 label 建删） */
   for (c = 0; c < cols; c++) {
     int32_t w = 0;
     for (r = 0; r < rows; r++) {
-      int32_t cw = md_px(st->row, style, sb_str(&st->cell[r * st->cols + c]));
+      const char* cs = sb_str(&st->cell[r * st->cols + c]);
+      int32_t cw = md_measure_n(st, style, RUN_PLAIN, cs, (uint32_t)strlen(cs), NULL);
       if (cw > w) w = cw;
     }
     nat_w[c] = tk_max(tk_max(20, (int32_t)(24 * s_chat_scale)), w + 6);
@@ -2742,7 +3048,7 @@ static void md_render_table(md_state_t* st) {
   }
   md_add_rule(well, "tbl_rule", INNER_PAD + tbl_w - rule_w, top_y, rule_w, y - top_y);
 
-  widget_move_resize(well, PAD, st->y, st->content_w - 2 * PAD, y + INNER_PAD);
+  widget_move_resize(well, st->pad, st->y, st->content_w - 2 * st->pad, y + INNER_PAD);
   st->y += y + INNER_PAD + 6;
 }
 
@@ -2867,7 +3173,8 @@ static int md_text(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* ud
 }
 
 static int32_t chat_render_markdown(widget_t* row, const char* text, int32_t y, int32_t content_w,
-                                    int32_t inner_w, widget_t** out_body) {
+                                    int32_t inner_w, widget_t** out_body, bool_t dim_base,
+                                    int32_t pad) {
   static MD_PARSER s_parser;
   md_state_t st;
   uint32_t i = 0;
@@ -2887,6 +3194,8 @@ static int32_t chat_render_markdown(widget_t* row, const char* text, int32_t y, 
   st.y = y;
   st.content_w = content_w;
   st.inner_w = inner_w;
+  st.pad = pad;
+  st.dim_base = dim_base;
   sb_init(&st.text);
   for (i = 0; i < MD_MAX_RUNS; i++) sb_init(&st.run[i].s);
   md_parse(text, (MD_SIZE)strlen(text), &s_parser, &st);
@@ -2927,7 +3236,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 #ifdef WITH_MD4C
     if (it->settled) {
       widget_t* body = NULL;
-      y = chat_render_markdown(row, sb_str(&it->text), y, content_w, inner_w, &body);
+      y = chat_render_markdown(row, sb_str(&it->text), y, content_w, inner_w, &body, FALSE, PAD);
       it->lb_body = body;
     } else {
       widget_t* lb = add_label(row, "t_md", sb_str(&it->text));
@@ -2968,18 +3277,28 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     sb_free(&line);
     if (it->expanded && it->text.len > 0) {
       widget_t* well = view_create(row, 0, 0, 10, 10);
-      widget_t* lb2;
-      int32_t h;
+      int32_t well_w = content_w - 2 * PAD;
       if (well == NULL) {
         it->row_h = y;
         return content_w;
       }
       widget_use_style(well, "code_well");
-  widget_set_name(well, "code_well"); /* 测试脚本按名字在控件树里找它 */
-      lb2 = add_label(well, "t_dim", sb_str(&it->text));
-      h = label_layout(lb2, INNER_PAD, INNER_PAD, content_w - 2 * PAD - 2 * INNER_PAD);
-      widget_move_resize(well, PAD, y + 6, content_w - 2 * PAD, h + 2 * INNER_PAD);
-      y += h + 2 * INNER_PAD + 6;
+      widget_set_name(well, "code_well"); /* 测试脚本按名字在控件树里找它 */
+#ifdef WITH_MD4C
+      if (it->status != ST_RUNNING) {
+        int32_t y_end = chat_render_markdown(well, sb_str(&it->text), INNER_PAD, well_w,
+                                             well_w - 2 * INNER_PAD, NULL, TRUE, INNER_PAD);
+        int32_t well_h = tk_max(INNER_PAD * 2 + 16, y_end + tk_max(2, INNER_PAD - 6));
+        widget_move_resize(well, PAD, y + 6, well_w, well_h);
+        y += well_h + 6;
+      } else
+#endif
+      {
+        widget_t* lb2 = add_label(well, "t_dim", sb_str(&it->text));
+        int32_t h = label_layout(lb2, INNER_PAD, INNER_PAD, well_w - 2 * INNER_PAD);
+        widget_move_resize(well, PAD, y + 6, well_w, h + 2 * INNER_PAD);
+        y += h + 2 * INNER_PAD + 6;
+      }
     }
   } else if (it->type == IT_TOOL) {
     char dur[64] = {0};
@@ -3078,18 +3397,6 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 }
 
 /* 重新发号：没重排的行也要走一遍，删过行之后行号才对得上（很便宜） */
-static void leaf_retouch(widget_t* w) {
-  int32_t i;
-  if (w == NULL) return;
-  if (is_leaf(w)) {
-    leaf_tag(w);
-    return;
-  }
-  if (w->children != NULL) {
-    for (i = 0; i < (int32_t)w->children->size; i++) leaf_retouch(WIDGET(w->children->elms[i]));
-  }
-}
-
 void chat_init(chat_view_t* cv, widget_t* scroll, transcript_t* tr) {
   cv->scroll = scroll;
   cv->tr = tr;
@@ -3161,7 +3468,7 @@ void chat_layout(chat_view_t* cv) {
         it->dirty = FALSE;
         changed = TRUE;
       } else {
-        leaf_retouch(row);
+        /* 选区键按不变的 it->uid 编址，未脏行的 pi_seq 不会变，无需递归重标整棵控件树 */
         row_w = (it->type == IT_USER) ? it->row->w : col_w;
       }
       if (it->row_h <= 0) {
@@ -3222,9 +3529,6 @@ void chat_layout(chat_view_t* cv) {
   log_debug("piGui: chat_layout n=%d total=%d h=%d yoff=%d\n", cv->tr->n, cv->total_h,
             cv->scroll->h, (int32_t)SCROLL_VIEW(cv->scroll)->yoffset);
   if (changed) widget_invalidate_force(cv->scroll, NULL);
-  /* 行很多时仅靠上面的 invalidate 偶尔不重画，这里再强制刷一次 */
-  widget_invalidate_force(cv->scroll, NULL);
-  widget_invalidate(cv->scroll, NULL);
 }
 
 bool_t chat_at_bottom(chat_view_t* cv) {

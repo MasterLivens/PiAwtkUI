@@ -1222,8 +1222,10 @@ static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   idx = fb_find(fb, (uint32_t)(uint16_t)chr);
   if (idx < 0) return RET_NOT_FOUND;
   m = fb_member_font(fb, idx);
-  if (m == NULL) return RET_NOT_FOUND;
-  return font_get_glyph(m, chr, font_size, g);
+  if (m == NULL || m->get_glyph == NULL) return RET_NOT_FOUND;
+  /* font_get_glyph 入口已经把 font_size 乘过一次 device_pixel_ratio，
+   * 这里必须直接调成员的 m->get_glyph（与 fb_init_glyphs 一致），否则高分屏会乘两次 DPR！ */
+  return m->get_glyph(m, chr, font_size, g);
 }
 
 /* UTF-16 码点解码（Windows 上 wchar_t 只有 16 位，emoji 是代理对） */

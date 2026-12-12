@@ -2261,9 +2261,10 @@ static void open_session(session_info_t* s) {
     return;
   }
 
-  /* 没有活着的进程：起一个再切过去 */
-  if (s->cwd != NULL && (a.cwd == NULL || !path_same(a.cwd, s->cwd))) {
-    if (!start_process(s->cwd)) return;
+  /* 没有活着的进程：不管是不是同一个项目，都要先起进程再切过去 */
+  if (!pi_is_alive(a.pi) || (s->cwd != NULL && (a.cwd == NULL || !path_same(a.cwd, s->cwd)))) {
+    const char* dir = (s->cwd != NULL && s->cwd[0] != '\0') ? s->cwd : a.cwd;
+    if (dir == NULL || !start_process(dir)) return;
   }
   if (!pi_is_alive(a.pi)) return;
   {
@@ -3410,6 +3411,8 @@ static void do_delete(char** paths, int32_t n) {
       /* 正打开的就是被删的这个：界面回到“没有会话”的样子 */
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
+      TKMEM_FREE(a.session_name);
+      a.session_name = NULL;
       tr_clear(&(a.tr));
       a.cur_assistant = NULL;
       a.streaming = FALSE;
@@ -3972,6 +3975,8 @@ static ret_t on_chat_context(void* ctx, event_t* e) {
   if (pe != NULL) {
     s_chat_menu_x = (int32_t)pe->x;
     s_chat_menu_y = (int32_t)pe->y;
+    s_menu_x = s_chat_menu_x;
+    s_menu_y = s_chat_menu_y;
   }
   log_debug("piGui: 聊天区右键菜单 x=%d y=%d 有选区=%d\n", s_chat_menu_x, s_chat_menu_y,
             (int)chat_has_selection(&a.chat));

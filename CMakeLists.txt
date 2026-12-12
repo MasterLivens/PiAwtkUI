@@ -107,7 +107,7 @@ option(PIGUI_CONSOLE "Link as a console-subsystem app so stdout logs show in a t
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.5" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.6" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 set(PIGUI_SRC
   src/main.c
