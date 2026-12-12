@@ -2,9 +2,9 @@
  * \file style_scale.h
  * \brief 运行时行距缩放：不换主题，改控件自己的样式。
  *
- * 字号不在这里：AWTK 的字号单位是磅（point），磅→像素由 AWTK 自己按
- * font_set_dpi() 给的 DPI 换算（app.c 的 scale_compute 里设）。
- * 样式里只有 line_gap（行距）还是像素，需要在这里按比例覆盖。
+ * 字号不在这里：样式里的字号是 100% 基准像素，放大全走 AWTK 原生的
+ * system_info()->font_scale（app.c 的 scale_compute 里设）。
+ * 样式里只有 line_gap（行距）不吃 font_scale，需要在这里按比例覆盖。
  *
  * 换主题（assets_manager_set_theme）会 assets_manager_clear_all_cache()：
  * 样式数据被释放、font_manager 还会上门 unload_all 把注册的字体摘掉，

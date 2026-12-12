@@ -2,9 +2,9 @@
  * \file style_scale.c
  * \brief 运行时行距缩放实现（见 style_scale.h 的说明）。
  *
- * 字号那条链已经不在这里了：AWTK 的字号单位现在是磅（point），
- * 磅→像素在 AWTK 里按 font_set_dpi() 给的 DPI 一次换算（见 app.c 的 scale_compute）。
- * 这里只剩下样式里的行距（line_gap）—— 它还是像素，所以照旧按比例覆盖。
+ * 字号那条链已经不在这里了：样式里的字号是 100% 基准像素，放大全走 AWTK 原生的
+ * system_info()->font_scale（见 app.c 的 scale_compute），canvas_set_font 里一次换算。
+ * 这里只剩下样式里的行距（line_gap）—— 它不吃 font_scale，所以照旧按比例覆盖。
  *
  * 做法就一句话：遍历控件树，挨个把行距按比例写回控件自己身上。
  * 不碰主题、不碰资源缓存、不销毁控件 —— 换主题那条路会把活着控件手里的样式释放掉（必崩）。
@@ -103,17 +103,18 @@ void style_scale_apply_tree(widget_t* root) {
 }
 
 /* PIGUI_SCALE_DEBUG=1：把整棵树的字号/行距打出来，排查"改了没生效"。
- * 字号那两列：样式里的磅数 → 当前 DPI 下真正的像素。 */
+ * 字号那两列：样式里的基准像素 × font_scale → 真正生效的像素。 */
 static ret_t ss_dump_visit(void* ctx, const void* data) {
   widget_t* w = (widget_t*)data;
   if (w != NULL) {
-    int32_t pt = ss_cur_int(w, STYLE_ID_FONT_SIZE);
-    log_debug("piGui: 缩放dump %s style=%s 可变=%d 字号=%d磅→%d像素 行距=%d 原始行距=%d\n",
+    int32_t base = ss_cur_int(w, STYLE_ID_FONT_SIZE);
+    float_t fs = system_info()->font_scale;
+    int32_t px = (int32_t)(fs * (float_t)base + 0.5f);
+    log_debug("piGui: 缩放dump %s style=%s 可变=%d 字号=%d像素×%.2f→%d像素 行距=%d 原始行距=%d\n",
               w->name == NULL ? "?" : w->name,
               (w->style != NULL && w->style[0] != '\0') ? w->style : "default",
-              w->astyle != NULL && style_is_mutable(w->astyle), pt,
-              (int32_t)font_point_to_pixel((font_size_t)pt), ss_cur_int(w, SS_LINE_GAP),
-              widget_get_prop_int(w, SS_LG0, 0));
+              w->astyle != NULL && style_is_mutable(w->astyle), base, fs, px,
+              ss_cur_int(w, SS_LINE_GAP), widget_get_prop_int(w, SS_LG0, 0));
   }
   return RET_OK;
 }

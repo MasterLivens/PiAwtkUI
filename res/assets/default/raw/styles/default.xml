@@ -1,8 +1,11 @@
 <window>
-  <!-- 字号单位：磅（point）。AWTK 拿 font_set_dpi() 给的 DPI 换算：像素 = 磅 × DPI ÷ 72。
-       本机 96dpi 时磅比像素少四分之一（13磅=17像素、12磅=16像素），下面的值就是按这个换算来的。
-       换屏幕 / 按 Ctrl+= 不用改这里：src/app.c 的 scale_compute 只改 DPI 一个数。
-       行距 line_gap 仍是像素，由 src/style_scale.c 按比例覆盖。 -->
+  <!-- 字号单位：100%（96 DPI）基准下的真像素，就是字身 EM 的高度（14 = 14 像素高）。
+       字模加载器本来把字号当 ascent+descent 的高（stb 那套约定，雅黑会少 24%），
+       本项目开了 font_manager 的 standard_font_size 把那个口径折算掉（见 src/main.c），
+       所以这里的数对每个字体都是真像素，中英/等宽混排也不会互相错开。
+       放大不改这里：src/app.c 的 scale_compute 只设一个 system_info()->font_scale
+       （= 屏幕 DPI÷96 × 用户倍数 × 系统“文本大小”倍数），AWTK 在 canvas_set_font 里换算。
+       行距 line_gap 不走 font_scale，由 src/style_scale.c 按同一比例覆盖。 -->
   <style name="default">
     <normal bg_color="#181818"/>
   </style>
@@ -118,7 +121,7 @@
   </style>
 
   <!-- 行内样式：一段 markdown 里的 **粗体** / `代码` / 链接 / ~~删除~~ 各切一个 label，
-       所以每种样式都要有；引用块（t_dim）另配一套暗色版本。字号（磅）会按 DPI×用户倍数等比放大。 -->
+       所以每种样式都要有；引用块（t_dim）另配一套暗色版本。字号（基准像素）会按 DPI×用户倍数等比放大。 -->
   <style name="t_md_bold">
     <normal text_color="#F1F1F1" font_name="default_bold" font_size="14" text_align_h="left"
             text_align_v="top" line_gap="7"/>
@@ -327,9 +330,9 @@
   <!-- 右键菜单项（M01），按 Linear.app 的 DESIGN.md：项文字 = ink #F7F8F8 / 14px；
        悬停 = hairline #23252A 当底色 + rounded.xs 4px；禁用 = ink-tertiary #62666D。
        左对齐、满宽、项与项不留缝——缝一宽就像对话框里的按钮（之前用的 chip 就是这样）。
-       字号 13磅 = 本界面正文档（side_session / 按钮都是 13磅，96dpi 下就是原来的 17 像素）；
-       Linear 表里那 13-14px 是网页 CSS 像素，照搬过来会比界面小一圈，所以没照搬。
-       改字号要同时改 src/app.c 的 MENU_FS（那边算菜单宽），单位是磅。 -->
+       字号 13 = 本界面正文档（side_session / 按钮都是 13 像素，字身 EM）；
+       Linear 表里那 13-14px 是网页 CSS 像素，跟这里的口径一致，直接用。
+       改字号要同时改 src/app.c 的 MENU_FS（那边算菜单宽），两处都是基准像素。 -->
   <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="13" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>

@@ -211,6 +211,22 @@ int main(int argc, char* argv[]) {
   }
   app_logf("步骤：开始初始化 AWTK");
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
+  /* 字号按“真像素”解释。AWTK 字模加载器把 font_size 当 ascent+descent 的像素高（stb 那套约定），
+     雅黑这种字体 (asc-desc)/upem ≈ 1.32，拿 18 当字号的话中文只有 13-14 像素，
+     而且不同字体各自错开（consola 是 1.0，雅黑 0.76，同字号不同大）。
+     开 standard_font_size 后 canvas_set_font 会按字体自己的度量折算一次，
+     主题里的 18 就是 18 像素字身 EM，中英/等宽混排也对得上。
+     PIGUI_STD_FONT_SIZE=0 可以关掉（退回加载器那套口径，对照/排查用）。 */
+  {
+    char* e = env_get("PIGUI_STD_FONT_SIZE");
+    bool_t std = TRUE;
+    if (e != NULL) {
+      std = (atoi(e) != 0) ? TRUE : FALSE;
+      TKMEM_FREE(e);
+    }
+    font_manager_set_standard_font_size(font_manager(), std);
+    log_info("piGui: 字号按%s解释（standard_font_size=%d）\n", std ? "真像素（字身 EM）" : "加载器口径（ascent+descent）", (int32_t)std);
+  }
   app_logf("步骤：AWTK 初始化完成（显卡/字体后面几行是 AWTK 自己打的）");
   tk_ext_widgets_init();
   setup_res_root();

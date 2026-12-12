@@ -393,23 +393,21 @@ piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+271
   还能再省的几个口子：只为补 3 个字却读 18MB 的可变字体（按补字数/文件大小筛掉）、
   TTC 抽 face 时原件和抽出件同时在内存（约 40MB 峰值）、FreeType 每 face 的字形缓存上限。
 
-## 字号单位是磅（point）：DPI 从系统取，只换算一次（在 AWTK 里）
+## 字号单位：100% 基准像素；放大只走一个口子（`system_info()->font_scale`）
 
-- awtk fork 里 `font_size`（样式 XML、样式 API、公开字体 API）的单位现在是**磅（point）**，磅→设备像素只换算一次，在 AWTK 内部：`像素 = round(磅 × dpi ÷ 72)`。dpi 由应用递进来（`font_set_dpi()`），不写死：`96` 只允许出现在「查不到 DPI 时的兜底」和那个公式里。
-- API 命名规矩：**名字里不带 pixel 的一律接磅**。像素版是 `font_get_glyph_px / font_init_glyphs_px / font_create_glyphs_px / font_get_vmetrics_px / font_match_px`；`canvas->font_size`、`glyphs->font_size`、`lcd_set_font_size()` 是**设备像素**。
-  - 坑：手里已经是像素的地方（四个字体加载器、`canvas.c`、还有本项目 `src/fonts.c` 里自己实现 `font_t` vtable 的逐字回退链）必须走 `_px` 版。那里调公开（磅）版就是**双重放大** —— 动这块儿要盯的就是这个。
-- 带小数的字号不用把 `font_size_t`（仍是 `uint16_t`）改成 float 也能支持：`widget_set_font_sizef(w, 13.5f)`、`canvas_set_fontf(c, name, 13.5f)`、`style_get_float(...)`；可变样式不再把浮点截成整数，XML 里能写 `font_size="13.5"`。取整只在「磅→像素」那一步做。
-- `src/style_scale.c` 已经不管字号了 —— 现在只缩放 **`line_gap`（行距，仍是像素）**，那套「原始值记在控件身上（widget prop）、可变样式按状态写当前态 + `normal`、`EVT_WIDGET_UPDATE_STYLE` 时补一遍」的做法照旧。`PIGUI_SCALE_DEBUG=1` 现在会把「几磅 → 几像素」都打出来。
+- 样式 XML 里的 `font_size`、`widget_set_style_int`、代码里的 `MENU_FS` / `RAIL_ICON_FONT` 一律是 **100%（96 DPI）下的像素**：写 14 就是 100% 屏、倍数 1.0 时字身 EM = 14 设备像素。整个代码库不再有「磅」，也没有 `font_set_dpi()`。
+- AWTK 字体加载器有个口径要处理：它把 `font_size` 当 **ascent+descent 的像素高**（stb_truetype 的约定，fork 里 `font_ft_get_char_size()` 给 freetype 也按这个折算）。雅黑 `(asc-desc)/em ≈ 1.32`，直接拿 18 当字号只出 13.6 像素，而且不同字体各自错开（`consola` 比例 1.0、`msyh` 0.758，同字号下等宽比中文大）。所以 `tk_init` 后立刻 `font_manager_set_standard_font_size(font_manager(), TRUE)`（`src/main.c`）：`canvas_set_font()` 会按字体度量折算一次，**渲染出来的字身 EM == font_size × font_scale**，对每个字体都成立。`PIGUI_STD_FONT_SIZE=0` 可以关掉做对照/排查。
+- 放大只改**一个数**：`scale_compute()`（`src/app.c`）调 `system_info_set_font_scale(system_info(), s_scale)`，`s_scale = (DPI ÷ 96) × 用户倍数 × 系统“文本大小”倍数`。同一个 `s_scale` 同时驱动布局 `SC(v)` 和行距（`src/style_scale.c`），所以字、框、内边距、行距永远同比例。跳屏、按 `Ctrl+=`、在系统辅助功能里调大文本，都只改这个值，XML 一个字不用动。
+- Windows「让文本更大」滑杆（`HKCU\Software\Microsoft\Accessibility\TextScaleFactor`，`src/util.c` 的 `os_text_scale()`）跟显示 DPI 是两条独立的轴，要相乘。`PIGUI_TEXT_SCALE=1.25` 强制指定，`PIGUI_NO_TEXT_SCALE=1` 不跟。
+- AWTK 那边为了让这条路成立打的补丁（都在 submodule 里，不动 ABI）：`system_info_set_font_scale()` 上限 `2 → 6.0`（200% 系统缩放 × 200% 用户倍数 = 4.0，原来会被判 BAD_PARAMS）；`canvas_set_font()` 把 `基准 × font_scale` **四舍五入**并钳到 `1..0xFFFF`（原来是截断：`14 × 1.2 = 16.8` 变 16，倍数大了还会溢出 `font_size_t`）；`text_edit` 把 `font_scale` 也记进「字体变没变」的判断，按 `Ctrl+=` 时输入框才会重排行高。
+- `src/style_scale.c` 不管字号，只缩放 **`line_gap`（行距，`font_scale` 不管它）**，那套「原始值记在控件身上（widget prop）、可变样式按状态写当前态 + `normal`、`EVT_WIDGET_UPDATE_STYLE` 时补一遍」的做法照旧。`PIGUI_SCALE_DEBUG=1` 打的是「样式像素 × font_scale → 实际像素」。
 - 照旧的部分：`os_set_dpi_aware()` 必须在 `tk_init` 之前（否则窗口被 Windows 拉伸虚掉、拿不到真 DPI）；对话框**几何尺寸**（x/y/w/h）仍按比例放大（`w="-48"`、`h="-104"`、`x="m"` 这种写法对尺寸是线性的）；代码里的度量（侧栏行高、输入区高度、按钮尺寸、聊天 `PAD/GAP/INNER_PAD`）照旧走 `SC(v)`；动态建的行开窗后 150ms 仍补扫一次（`scale_fixup_timer`），现在只补行距。
-- `res/assets/default/raw/styles/default.xml` 里 54 处字号按本机 96dpi 换过（`磅 = 像素 × 0.75`）：`14→10  15→11  16→12  17→13  18→14  20→15`；96dpi 下每一处跟原来的像素值只差 ≤1 像素，视觉上没动过。代码里的常量同一口径：`RAIL_ICON_FONT 15`、`MENU_FS 13`、`MENU_FS_HINT 10`（单位磅）。代码里拿字号算几何要用 `font_px(pt)`（里面已含 DPI 和用户倍数），**不能再乘 `SC()`**，否则双重放大。
-- awtk fork 里 `TK_DEFAULT_FONT_SIZE` = **16 磅**（96dpi 下约 21 像素 = 原来 18 像素再放大 20%）。不调 `font_set_dpi()` 的程序行为跟以前一模一样（`TK_FONT_DEFAULT_DPI = 72` ⇒ 1 磅 == 1 像素）。
-- 接线（`src/app.c`）：
-  - `os_window_dpi()`（`src/util.c`）是唯一向系统要 DPI 的地方（`GetDpiForWindow`，降级 `GetDeviceCaps(LOGPIXELSX)`，再兜底 96）。Windows 那一段关在 `util.c` 里；AWTK 保持平台无关，只接一个数。
-  - `scale_compute()` 里 `font_set_dpi(os_window_dpi() × s_user_zoom)`；布局尺寸照旧走 `SC()`（`s_scale = 屏幕DPI比例 × 用户倍数`）。所以跳屏、按 `Ctrl+=` 只改**一个数**，XML 里的磅数不用动。
-  - `PIGUI_FONT_DPI=144` 直接指定 DPI（测试用）；`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` 照旧。
-- 测试：`bash tools/test_font_pt.sh` 断言 16 磅在 DPI 72 / 96 / 144 下分别是 16 / 21 / 32 像素，用户倍数确实打包进了 DPI（96 × 1.5 = 144 → 32 像素），以及 DPI 真是从系统取的（把同一个值喂回去，像素数一致）。
+- 代码里拿字号算几何用 `font_px(基准像素)`（就是 `SC(基准像素)`），**不能再乘一次 `SC()`**。`TK_DEFAULT_FONT_SIZE` 用 AWTK 原生的 `18`（像素，同一口径）。
+- DPI 只在 `os_window_dpi()` / `os_window_dpi_scale()`（`src/util.c`）里向系统要：`GetDpiForWindow`，降级 `GetDeviceCaps(LOGPIXELSX)`，再兜底 96。Windows 那段关在 `util.c` 里，AWTK 保持平台无关。
+- 测试旋钮：`PIGUI_FONT_DPI=144` 等于「假装这台屏 144 DPI」（直接把 `s_scale` 定成 1.5，回归才可复现）；`PIGUI_SCALE=1.4` → `%LOCALAPPDATA%\piGui\scale.txt` 照旧。
+- 测试：`bash tools/test_font_scale.sh` 断言 `font_scale` 跟 DPI 走（1.00 / 1.50 / 2.00）、用户倍数算进去（96 DPI × 1.5 = 1.50）、DPI 真从系统取（喂回同一个 DPI 像素数一致）；再从**实测排版**（`PIGUI_DEMO=1 PIGUI_LAYOUT_DEBUG=1`）量：行宽按 115 → 164 → 216 像素等比长，运行时 `PIGUI_ZOOM_AT=150` 后同一条也得重新量大。
 - 快捷键没变：`Ctrl+=` 放大、`Ctrl+-` 缩小、`Ctrl+0` 重置（用户倍数 0.6–2.0）；`dpi_timer`（800ms）负责跳屏/改缩放后重算。聊天行的重建重活仍延到「手停下来 150ms 后」由 `pump_timer` 做一次，重排后按比例恢复阅读位置。
-- 这些改动在 submodule 里，所以 `awtk.dll` 要重编（`cmake --build third_party/awtk/build_be -j8`）并 bump 父仓库的 submodule 指针；新函数在 `dllexports/awtk.def` 里（后端插件 dll 也用 `font_*_px`，改了 `.def` 要重跑 `cmake build_be` 才会重新生成导出表）。
+- 这些改动在 submodule 里，所以 `awtk.dll` 要重编（`cmake --build third_party/awtk/build_be`）并 bump 父仓库的 submodule 指针。
 
 ## 界面语言（i18n）：代码里的英文就是 key
 
@@ -715,10 +713,10 @@ AWTK 自己没有 markdown 解析器（`rich_text` 只是行内富文本标签�
 
 ## 踩过的坑（改代码前先看）
 
-- **字号：进的是磅、用的是像素，别换算两次。** XML 样式 / `style_get_int("font_size")` / `font_get_glyph()` 都是**磅**；
-  `canvas->font_size`、`glyphs->font_size`、`lcd_set_font_size()` 和所有 `font_*_px()` 都是**设备像素**。
-  `src/app.c` 里算几何要用 `font_px(pt)`（里面已经含 DPI × 用户倍数），再套一层 `SC()` 就是双重放大，
-  高分屏上字会跟着长大。手里已经是像素的地方（字体加载器、`src/fonts.c` 的回退链）必须走 `_px` 版。
+- **字号：单位是 100% 基准像素，坑在加载器口径。** XML 样式 / `style_get_int("font_size")` / `font_get_glyph()` 接的是同一个数，
+  它表示「倍数 1.0 时的设备像素」—— 但**前提是** `src/main.c` 开了 `font_manager_set_standard_font_size(font_manager(), TRUE)`。
+  不开的话加载器把这个数当 ascent+descent，雅黑小 24%、中文和等宽还互相错开。
+  放大只准走 `system_info()->font_scale`（`scale_compute()` 里设），自己改字号、或者把 `font_px(基准)` 再套一层 `SC()` 都是双重放大。
 - **侧栏时间全是“刚刚”：AWTK 的 `time_now_ms()` 不是墙钟**。它是 `stm_now()`（QPC，自开机的单调计数），
   拿去跟文件 mtime（自 1970 的毫秒）比永远是负的，`format_relative_time` 一夹零就全变“刚刚”。
   现在分开：`now_ms()` 只量“隔了多久”（工具耗时、重连退避），墙钟用 `now_epoch_ms()`

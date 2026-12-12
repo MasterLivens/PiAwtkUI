@@ -1185,8 +1185,8 @@ static font_vmetrics_t fb_get_vmetrics(font_t* f, font_size_t font_size) {
   /* 按链顺序取第一个能用的（链头就是正文/等宽主字体，通常第一个就中） */
   for (i = 0; i < fb->n; i++) {
     font_t* m = fb_member_font(fb, i);
-    /* 链里拿 vmetrics：进到 vtable 实现里 size 已经是像素了，走 _px 版，别让 AWTK 再换一次 */
-    if (m != NULL) return font_get_vmetrics_px(m, font_size);
+    /* 链里拿 vmetrics：字号到这里已经是“加载器口径的像素”了，直接往下传，不再换算 */
+    if (m != NULL) return font_get_vmetrics(m, font_size);
   }
   return v;
 }
@@ -1223,7 +1223,7 @@ static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   if (idx < 0) return RET_NOT_FOUND;
   m = fb_member_font(fb, idx);
   if (m == NULL) return RET_NOT_FOUND;
-  return font_get_glyph_px(m, chr, font_size, g);
+  return font_get_glyph(m, chr, font_size, g);
 }
 
 /* UTF-16 码点解码（Windows 上 wchar_t 只有 16 位，emoji 是代理对） */
@@ -1311,8 +1311,8 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   uint32_t k = 0;
 
   return_value_if_fail(f != NULL && glyphs != NULL && str != NULL && len > 0, RET_BAD_PARAMS);
-  /* 量度得在判空之后取：font_get_vmetrics_px 会进 fb_get_vmetrics 解引用 f */
-  vm = font_get_vmetrics_px(f, font_size);
+  /* 量度得在判空之后取：font_get_vmetrics 会进 fb_get_vmetrics 解引用 f */
+  vm = font_get_vmetrics(f, font_size);
   /* glyphs_init 内部用的是 wcslen(str)，字符串里要夹了个 0，它会比 len 短；
    * 我们后面按 len 写映射表就会写越界。这里先跟它对齐。 */
   {

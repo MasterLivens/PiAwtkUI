@@ -106,15 +106,14 @@ float os_window_dpi_scale(void);
  * 跟显示缩放（os_window_dpi_scale）是两回事，两者要相乘。 */
 float os_text_scale(void);
 
-/** 系统 DPI 缩放比例（>=1）。布局尺寸（SC()）按它乘。
- *  字号另走磅：磅→像素用 os_window_dpi()，见下。 */
+/** 系统 DPI 缩放比例（>=1）。布局尺寸（SC()）按它乘，
+ *  字号的比例（system_info()->font_scale）也从它算。 */
 float os_dpi_scale(void);
 
 /**
  * @method os_window_dpi
  * 当前窗口的真 DPI（本机 96dpi 就是 96，不是比例）。查不到给 96。
- * 字号单位是磅（point）：pixel = round(point * dpi / 72)，AWTK 那边靠 font_set_dpi() 接这个值。
- * 除了查 DPI，代码里不要自己写 96。
+ * 代码里不直接用 96：要比例走 os_window_dpi_scale()（= 这个 ÷ 96）。
  */
 float os_window_dpi(void);
 

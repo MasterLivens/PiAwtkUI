@@ -61,7 +61,8 @@ if grep -a "T 3h" "$LOG" | grep -qa "时间=3 h ago"; then ok "3 小时前那条
 if grep -a "T 3d" "$LOG" | grep -qa "时间=3 days ago"; then ok "3 天前那条打对了"; else bad "3 天前那条打错"; fi
 if grep -a "T 20d" "$LOG" | grep -qa "时间=$YEAR-"; then ok "20 天前那条打的是今年日期（不是 1657 年）"; else bad "20 天前那条日期不对"; fi
 if grep -a "T now" "$LOG" | grep -qa "时间=Just now"; then ok "刚写的那条是 Just now"; else bad "刚写的那条不是 Just now"; fi
-N=$(grep -ac "时间=Just now" "$LOG")
+# 数“有几条会话打成了刚刚”——得按会话名去重：侧栏 dump 会打好几遍（pi 启动、刷新都会）。
+N=$(grep -a "时间=Just now" "$LOG" | sed -n 's/.*侧栏行 [0-9]* = 会话 \(.*\) 状态=.*/\1/p' | sort -u | wc -l)
 if [ "$N" -le 1 ]; then ok "没有“全部刚刚”（只有 $N 条）"; else bad "有 $N 条都是刚刚（时间算错了）"; fi
 kill_app
 echo
