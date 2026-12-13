@@ -409,11 +409,14 @@ static char** build_argv(const char* extra_args, char** describe) {
   if (launcher != NULL) {
     node = find_in_path("node");
     if (node != NULL) {
-      argv = (char**)TKMEM_ALLOC(sizeof(char*) * 4);
+      /* POSIX 这份是 execvp 的参数数组：一个数组元素就是一个参数，
+         “--mode rpc” 必须拆成两个（Windows 那边拼的是命令行字符串，合在一起没事）。 */
+      argv = (char**)TKMEM_ALLOC(sizeof(char*) * 5);
       if (argv != NULL) {
         argv[n++] = node;
         argv[n++] = launcher;
-        argv[n++] = xstrdup("--mode rpc");
+        argv[n++] = xstrdup("--mode");
+        argv[n++] = xstrdup("rpc");
         argv[n] = NULL;
         argv = argv_append_args(argv, &n, extra_args);
         *describe = argv_describe(argv);
@@ -437,10 +440,11 @@ static char** build_argv(const char* extra_args, char** describe) {
       TKMEM_FREE(profile);
       return NULL;
     }
-    argv = (char**)TKMEM_ALLOC(sizeof(char*) * 4);
+    argv = (char**)TKMEM_ALLOC(sizeof(char*) * 5);
     if (argv != NULL) {
       argv[n++] = pi_cmd;
-      argv[n++] = xstrdup("--mode rpc");
+      argv[n++] = xstrdup("--mode");
+      argv[n++] = xstrdup("rpc");
       argv[n] = NULL;
       argv = argv_append_args(argv, &n, extra_args);
       *describe = argv_describe(argv);

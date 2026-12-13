@@ -160,6 +160,10 @@ void app_log_flush(void);
  * 只是写日志用：真正决定走不走 GPU 的是 AWTK 的 GL 后端（它自己也会探一次，
  * 探不过就换 awtk_be_soft.dll）。 */
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
+
+/* 进程是不是收到过终止信号（Linux：SIGTERM/SIGINT）。
+   收到后不当场死，让主循环里的定时器走正常关窗流程收尾。 */
+bool_t os_terminated(void);
 /* 弹个窗（PIGUI_NO_MSGBOX=1 不弹），给双击启动的人看错误用 */
 void os_message_box(const char* text_utf8, const char* title_utf8);
 

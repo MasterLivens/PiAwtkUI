@@ -947,6 +947,7 @@ void os_message_box(const char* text_utf8, const char* title_utf8) {
 #define GL_PROBE_VERSION 0x1F02
 #ifdef PIGUI_X11
 #include <X11/Xlib.h>
+#include <X11/Xutil.h> /* XVisualInfo / XSetWindowAttributes：GL 探验要按选中的可视化建窗口 */
 #include <X11/Xatom.h>
 
 typedef struct _x11_t {
@@ -961,21 +962,39 @@ typedef struct _x11_t {
   int (*x_DisplayWidthMM)(Display* display, int screen);
   int (*x_DisplayHeightMM)(Display* display, int screen);
   char* (*x_ResourceManagerString)(Display* display);
-  char* (*x_ScreenResourceString)(Display* display, int screen);
+  char* (*x_ScreenResourceString)(Screen* screen);
+  Screen* (*x_ScreenOfDisplay)(Display* display, int screen_number);
   char* (*x_GetDefault)(Display* display, const char* res_name, const char* res_class);
   Atom (*x_InternAtom)(Display* display, const char* atom_name, int only_if_exists);
   char* (*x_GetAtomName)(Display* display, Atom atom);
   Window (*x_GetSelectionOwner)(Display* display, Atom selection);
+  /* 参数顺序按 Xlib.h 原样（末尾三个：nitems_return、bytes_after_return、prop_return）：
+       int XGetWindowProperty(Display*, Window w, Atom property, long long_offset,
+            long long_length, Bool delete, Atom req_type,
+            Atom* actual_type_return, int* actual_format_return,
+            unsigned long* nitems_return, unsigned long* bytes_after_return,
+            unsigned char** prop_return);
+     这三个都是指针，写反了编译器不报错，但 Xlib 会把“条目数”写进存数据的变量里，
+     紧接着 XFree(1) 就是段错（实测在 libX11 里崩）。
+     顺序以 Xlib.h 为准：nitems_return, bytes_after_return, prop_return
+     （网上那份 man 页把后两个写成反的，别照抄）。 */
   int (*x_GetWindowProperty)(Display* display, Window w, Atom property, long prop_offset,
-                           long prop_length, int delete, Atom req_type, Atom* actual_type,
-                           int* actual_format, unsigned char** nitems_after,
-                           unsigned long* nitems, unsigned long* bytes_after);
+                             long prop_length, int delete, Atom req_type, Atom* actual_type,
+                             int* actual_format, unsigned long* nitems, unsigned long* bytes_after,
+                             unsigned char** prop);
+  int (*x_GetWindowAttributes)(Display* display, Window w, XWindowAttributes* attribs_return);
   int (*x_SetErrorHandler)(int (*handler)(Display*, XErrorEvent*));
   Window (*x_CreateSimpleWindow)(Display* display, Window parent, int x, int y, unsigned int w,
                                unsigned int h, unsigned int border, unsigned long bg,
                                unsigned long fg);
+  Colormap (*x_CreateColormap)(Display* display, Window w, Visual* visual, int alloc);
+  Window (*x_CreateWindow)(Display* display, Window parent, int x, int y, unsigned int w,
+                           unsigned int h, unsigned int border_width, int depth, unsigned int wc,
+                           Visual* visual, unsigned long valuemask,
+                           XSetWindowAttributes* attributes);
+  int (*x_FreeColormap)(Display* display, Colormap cmap);
   int (*x_DestroyWindow)(Display* display, Window w);
-  int (*x_SendEvent)(Display* display, Window dest, int propagate, unsigned long mask, XEvent* event);
+  int (*x_SendEvent)(Display* display, Window dest, int propagate, long mask, XEvent* event);
   int (*x_Sync)(Display* display, int flush);
   int (*x_MoveResizeWindow)(Display* display, Window w, int x, int y, unsigned int w_, unsigned int h_);
   int (*x_QueryTree)(Display* display, Window w, Window* root_return, Window* parent_return,
@@ -1025,8 +1044,13 @@ static const x11_t* x11_api(void) {
   X11_LOAD(GetAtomName, "XGetAtomName");
   X11_LOAD(GetSelectionOwner, "XGetSelectionOwner");
   X11_LOAD(GetWindowProperty, "XGetWindowProperty");
+  X11_LOAD(GetWindowAttributes, "XGetWindowAttributes");
+  X11_LOAD(GetWindowAttributes, "XGetWindowAttributes");
   X11_LOAD(SetErrorHandler, "XSetErrorHandler");
   X11_LOAD(CreateSimpleWindow, "XCreateSimpleWindow");
+  X11_LOAD(CreateColormap, "XCreateColormap");
+  X11_LOAD(CreateWindow, "XCreateWindow");
+  X11_LOAD(FreeColormap, "XFreeColormap");
   X11_LOAD(DestroyWindow, "XDestroyWindow");
   X11_LOAD(SendEvent, "XSendEvent");
   X11_LOAD(Sync, "XSync");
@@ -1085,6 +1109,39 @@ static bool_t xft_dpi_from_resources(const char* res, float* out) {
   return FALSE;
 }
 
+/* 把根窗上的一个文本属性整份拿下来（X11 的 RESOURCE_MANAGER / SCREEN_RESOURCES 就是根窗属性）。
+ * 返自己分配的 NUL 结尾串（调用方 TKMEM_FREE），拿不到返 NULL。
+ * 为什么不直接用 XResourceManagerString()：那份数据库是“懒加载 + 只加载一次”，
+ * 先叫 XScreenResourceString() 会把连接里的加载标记立起来，之后 XResourceManagerString()
+ * 永远返 NULL（实测：xrdb 设了 Xft.dpi 也读不到）。属性自已是去 X 服务器读的，没这个坑。 */
+static char* x11_root_prop_text(const x11_t* api, Display* dpy, const char* prop_name) {
+  Atom prop;
+  Atom actual = None;
+  unsigned char* data = NULL;
+  unsigned long nitems = 0, after = 0;
+  int fmt = 0;
+  Window root;
+  char* out = NULL;
+
+  if (api->x_InternAtom == NULL || api->x_GetWindowProperty == NULL) return NULL;
+  root = api->x_DefaultRootWindow != NULL ? api->x_DefaultRootWindow(dpy)
+                                          : api->x_RootWindow(dpy, api->x_DefaultScreen(dpy));
+  if (root == None) return NULL;
+  prop = api->x_InternAtom(dpy, prop_name, 0);
+  if (prop == None) return NULL;
+  /* long_length 的单位是 4 字节：65536 就是最多拿 256KB（ RESOURCE_MANAGER 一般不会过这个数） */
+  if (api->x_GetWindowProperty(dpy, root, prop, 0, 65536, 0, AnyPropertyType, &actual, &fmt, &nitems,
+                               &after, &data) != Success ||
+      fmt != 8 || data == NULL || nitems == 0) {
+    x11_free(api, data);
+    return NULL;
+  }
+  out = TKMEM_ZALLOCN(char, nitems + 1);
+  if (out != NULL) memcpy(out, data, nitems);
+  x11_free(api, data);
+  return out;
+}
+
 /* XSETTINGS（GNOME/XFCE 的 xsettings daemon 把 Xft/DPI 经这条通道发出来）。
  * 位置：选择子 _XSETTINGS_S<screen> 的拥有者窗口上的 _XSETTINGS_SETTINGS 属性。
  * 格式：头 4+4+4，然后 n 个条目；整数条目值占 4 字节；Xft/DPI 的单位是 1/1024 dpi。 */
@@ -1094,6 +1151,7 @@ static float xsettings_xft_dpi(const x11_t* api, Display* dpy, int screen) {
   Window owner;
   unsigned char* data = NULL;
   unsigned long nitems = 0, bytes_after = 0;
+  Atom actual_type = None; /* Xlib 无条件写这个输出参数：传 NULL 就是在 libX11 里写空指针 */
   int fmt = 0;
   float ret = 0.0f;
 
@@ -1108,8 +1166,8 @@ static float xsettings_xft_dpi(const x11_t* api, Display* dpy, int screen) {
   if (sel == None || prop == None) return 0.0f;
   owner = api->x_GetSelectionOwner(dpy, sel);
   if (owner == None) return 0.0f;
-  if (api->x_GetWindowProperty(dpy, owner, prop, 0, 4096, 0, type, NULL, &fmt, &data, &nitems,
-                             &bytes_after) != Success ||
+  if (api->x_GetWindowProperty(dpy, owner, prop, 0, 4096, 0, type, &actual_type, &fmt, &nitems,
+                               &bytes_after, &data) != Success ||
       data == NULL || fmt != 8 || nitems < 12) {
     x11_free(api, data);
     return 0.0f;
@@ -1176,16 +1234,21 @@ static float x11_dpi_value(const char** source_out) {
   if (api == NULL || dpy == NULL) return 0.0f;
   screen = api->x_DefaultScreen != NULL ? api->x_DefaultScreen(dpy) : 0;
 
-  if (api->x_ScreenResourceString != NULL) {
-    if (xft_dpi_from_resources(api->x_ScreenResourceString(dpy, screen), &dpi)) {
-      if (source_out != NULL) *source_out = "SCREEN_RESOURCES Xft.dpi";
-      return dpi;
-    }
-  }
-  if (api->x_ResourceManagerString != NULL) {
-    if (xft_dpi_from_resources(api->x_ResourceManagerString(dpy), &dpi)) {
-      if (source_out != NULL) *source_out = "RESOURCE_MANAGER Xft.dpi";
-      return dpi;
+  {
+    /* 资源库两条路，都是直读根窗属性：
+       SCREEN_RESOURCES（有些驱动/会话只写屏上那份）、RESOURCE_MANAGER（xrdb -merge、
+       GTK/Qt 用的就是这条）。Xft.dpi 是桌面环境“显示缩放”的事实标准入口。 */
+    static const char* props[] = { "SCREEN_RESOURCES", "RESOURCE_MANAGER" };
+    int pi = 0;
+    for (pi = 0; pi < 2; pi++) {
+      char* res = x11_root_prop_text(api, dpy, props[pi]);
+      if (res == NULL) continue;
+      if (xft_dpi_from_resources(res, &dpi)) {
+        if (source_out != NULL) *source_out = props[pi];
+        TKMEM_FREE(res);
+        return dpi;
+      }
+      TKMEM_FREE(res);
     }
   }
   if (api->x_GetDefault != NULL) {
@@ -1228,6 +1291,7 @@ static Window x11_my_window(const x11_t* api, Display* dpy) {
   Window* kids = NULL;
   unsigned int n = 0;
   Window found = None;
+  int best_area = 0;
   unsigned int i;
   Atom net_wm_pid;
   if (api->x_QueryTree == NULL || api->x_GetWindowProperty == NULL || api->x_InternAtom == NULL) {
@@ -1236,30 +1300,91 @@ static Window x11_my_window(const x11_t* api, Display* dpy) {
   root = api->x_DefaultRootWindow != NULL ? api->x_DefaultRootWindow(dpy)
                                         : api->x_RootWindow(dpy, api->x_DefaultScreen(dpy));
   if (root == None) return None;
-  if (api->x_QueryTree(dpy, root, NULL, NULL, &kids, &n) != Success || kids == NULL) return None;
+  {
+    /* Xlib 的 XQueryTree 无条件写 root_return/parent_return：传 NULL 就是在 libX11 里
+       写空指针（协议上那俩是可选的，Xlib 不是）。 */
+    Window q_root = None, q_parent = None;
+    /* XQueryTree 返的是 Status（1=成功），不是 XGetWindowProperty 那种 Success(0)：
+       拿 !=Success 判会把每次成功当成失败。 */
+    int st = api->x_QueryTree(dpy, root, &q_root, &q_parent, &kids, &n);
+    if (st == 0 || kids == NULL) {
+      return None;
+    }
+  }
   net_wm_pid = api->x_InternAtom(dpy, "_NET_WM_PID", 0);
-  for (i = 0; i < n && found == None; i++) {
+  if (net_wm_pid == None) {
+    x11_free(api, kids);
+    return None;
+  }
+  /* 本进程的窗口不止一个：SDL 还会建一个不上屏的“客户端领导窗”（WM_CLIENT_LEADER，
+     10x10，没 map）。要的是“自家的、已映射上屏、面积最大的那个”。 */
+  for (i = 0; i < n; i++) {
     unsigned char* data = NULL;
     unsigned long nitems = 0, bytes_after = 0;
     int fmt = 0;
     Atom actual = None;
-    if (net_wm_pid == None) break;
+    XWindowAttributes wa;
+    long pid;
     if (api->x_GetWindowProperty(dpy, kids[i], net_wm_pid, 0, 1, 0, AnyPropertyType, &actual, &fmt,
-                              &data, &nitems, &bytes_after) != Success ||
+                                 &nitems, &bytes_after, &data) != Success ||
         data == NULL || nitems == 0) {
       x11_free(api, data);
       continue;
     }
-    {
-      long pid = (fmt == 32) ? *(long*)data : (long)*(unsigned int*)data;
-      if (pid == (long)getpid()) found = kids[i];
-    }
+    pid = (fmt == 32) ? *(long*)data : (long)*(unsigned int*)data;
     x11_free(api, data);
+    if (pid != (long)getpid()) continue;
+    /* XGetWindowAttributes 也返 Status（1=成功，不是 Success=0）：
+       拿 !=Success 判会把“拿到了”当成失败，只会拿到 SDL 那个 10x10 的领导窗。 */
+    if (api->x_GetWindowAttributes == NULL ||
+        api->x_GetWindowAttributes(dpy, kids[i], &wa) == 0) {
+      if (found == None) found = kids[i];
+      continue;
+    }
+    if (wa.map_state == IsUnmapped) continue;
+    if (found == None || (wa.width * wa.height) > best_area) {
+      found = kids[i];
+      best_area = (int)wa.width * (int)wa.height;
+    }
   }
   x11_free(api, kids);
   return found;
 }
 #endif /*PIGUI_X11*/
+
+/* 按选中的可视化建一个探验用窗口（放在屏幕外）。
+ * 两个坑：① 窗口必须用 GL 可视化/色深建，用根窗默认可视化建再去建 GL 上下文，Mesa 会在
+ *    libGLX 里碰空指针；② Xlib 的 XCreateWindow 把 visual 这个参数当 Visual* 解引用
+ *    （不是 XID），传 visualid 也一样崩（SDL 传的就是 vi->visual）。 */
+static Window x11_gl_probe_window(const x11_t* api, Display* dpy, const XVisualInfo* vi,
+                                  Colormap* out_cmap) {
+  Window root;
+  Window win = None;
+  Colormap cmap = None;
+
+  if (out_cmap != NULL) *out_cmap = None;
+  if (api->x_CreateColormap == NULL || api->x_CreateWindow == NULL || vi == NULL) return None;
+  root = api->x_RootWindow(dpy, api->x_DefaultScreen(dpy));
+  cmap = api->x_CreateColormap(dpy, root, vi->visual, AllocNone);
+  {
+    XSetWindowAttributes swa;
+    memset(&swa, 0, sizeof(swa));
+    swa.colormap = cmap;
+    swa.event_mask = StructureNotifyMask | ExposureMask;
+    swa.border_pixel = 0;
+    swa.background_pixel = 0;
+    win = api->x_CreateWindow(dpy, root, -32000, -32000, 64, 64, 0, vi->depth, InputOutput,
+                              vi->visual,
+                              CWColormap | CWEventMask | CWBorderPixel | CWBackPixel, &swa);
+  }
+  if (win == None) {
+    if (cmap != None && api->x_FreeColormap != NULL) api->x_FreeColormap(dpy, cmap);
+    return None;
+  }
+  if (out_cmap != NULL) *out_cmap = cmap;
+  if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
+  return win;
+}
 
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
   /* 用 GLX 现场建一个上下文，读 GL_VERSION / GL_RENDERER / GL_VENDOR：
@@ -1282,16 +1407,16 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
   {
     const x11_t* api = NULL;
     Display* dpy = x11_dpy(&api);
-    typedef struct _glxvisinfo glxvisinfo_t;
     typedef const char* (*fn_glGetString)(unsigned int name);
     typedef int (*fn_glXQueryVersion)(Display*, int*, int*);
-    typedef glxvisinfo_t* (*fn_glXChooseVisual)(Display*, int, int*);
-    typedef void* (*fn_glXCreateContext)(Display*, glxvisinfo_t*, void*, int);
+    typedef XVisualInfo* (*fn_glXChooseVisual)(Display*, int, int*);
+    typedef void* (*fn_glXChooseFBConfig)(Display*, int, const int*, int*);
+    typedef XVisualInfo* (*fn_glXGetVisualFromFBConfig)(Display*, void* /*GLXFBConfig*/);
+    typedef void* (*fn_glXCreateContext)(Display*, XVisualInfo*, void*, int);
+    typedef void* (*fn_glXCreateContextAttribsARB)(Display*, void* /*GLXFBConfig*/, void*, int,
+                                                   const int*);
     typedef void (*fn_glXDestroyContext)(Display*, void*);
     typedef int (*fn_glXMakeCurrent)(Display*, unsigned long, void*);
-    typedef void* (*fn_glXGetProcAddress)(const unsigned char*);
-    typedef void* (*fn_glXCreateContextAttribs)(Display*, unsigned long, glxvisinfo_t*, void*, int,
-                                                const int*);
 
     gl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
     if (gl == NULL) gl = dlopen("libGL.so", RTLD_LAZY | RTLD_GLOBAL);
@@ -1307,7 +1432,6 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
     fn_glXCreateContext p_create = (fn_glXCreateContext)dlsym(gl, "glXCreateContext");
     fn_glXDestroyContext p_destroy = (fn_glXDestroyContext)dlsym(gl, "glXDestroyContext");
     fn_glXMakeCurrent p_make = (fn_glXMakeCurrent)dlsym(gl, "glXMakeCurrent");
-    fn_glXGetProcAddress p_getproc = (fn_glXGetProcAddress)dlsym(gl, "glXGetProcAddressARB");
     fn_glGetString p_gstr = (fn_glGetString)dlsym(gl, "glGetString");
 
     int gmaj = 0, gmin = 0;
@@ -1318,74 +1442,88 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
       return FALSE;
     }
     {
-      /* 要一个和 AWTK 实际建的窗口同口径的可视化：RGBA8 + 深度 + 双缓冲（32 位色）。
-         没这些就选不上 GL 可视化。 */
-      int attribs[] = { /* GLX_RGBA=4 GLX_DOUBLEBUFFER=5 GLX_RED_SIZE=8 GLX_GREEN_SIZE=9
-                           GLX_BLUE_SIZE=10 GLX_ALPHA_SIZE=11 GLX_DEPTH_SIZE=12
-                           GLX_STENCIL_SIZE=13；0 = 表尾
-                           AWTK/SDL 建窗时要的是 RGBA8 + 深度 + 模板 + 双缓冲，这里同口径，
-                           否则“探到了 GL”但真窗口建不起来。 */
-                        4, 5, 8, 8, 9, 8, 10, 8, 11, 8, 12, 16, 13, 8, 0 };
+      /* 两条路：
+         1) GLX 1.4：glXChooseFBConfig + glXCreateContextAttribsARB（要 3.2 Core）——
+            SDL/AWTK 建真窗口时走的就是这条，所以按它报版本号才是 AWTK 实际会拿到的上下文；
+         2) 只有老 GLX 的机器：glXChooseVisual + glXCreateContext（legacy 上下文），
+            读到的版本会低，下面 main.c 的 3.2 门槛自然把它判掉。
+         注意 glXCreateContextAttribsARB 的第 2 个参数是 GLXFBConfig（不是窗口！）。 */
+      int fbattrs[] = { /* DRAWABLE_TYPE, WINDOW_BIT | RENDER_TYPE, RGBA_BIT | DOUBLEBUFFER,
+                           True | RGBA8 | DEPTH>=16 | STENCIL>=8 */
+                        0x8010, 0x0001, 0x8011, 0x0001, 5, 1, 8, 8, 9, 8, 10, 8, 11, 8,
+                        12, 16, 13, 8, 0 };
+      int visattrs[] = { /* GLX_RGBA, DOUBLEBUFFER, RGBA8, DEPTH>=16, STENCIL>=8 */
+                         4, 5, 8, 8, 9, 8, 10, 8, 11, 8, 12, 16, 13, 8, 0 };
+      int coreattrs[] = { /* 要 3.2 Core（AWTK 的 gl3 后端就是这份）。
+                             CORE_PROFILE_BIT = 0x1：当成 0x8 发上去 Mesa 直接回
+                             GLXBadProfileARB（实测）。 */
+                          0x2091, 3, 0x2092, 2, 0x9126, 0x00000001, 0 };
       int screen = api->x_DefaultScreen(dpy);
-      glxvisinfo_t* vis = p_choose(dpy, screen, attribs);
-      if (vis == NULL) {
+      int ncfg = 0;
+      void** cfgs = NULL;
+      XVisualInfo* vi = NULL;
+      Window win = None;
+      Colormap cmap = None;
+      void* rc = NULL;
+      bool_t core_ctx = FALSE;
+      fn_glXChooseFBConfig p_choosefb = (fn_glXChooseFBConfig)dlsym(gl, "glXChooseFBConfig");
+      fn_glXGetVisualFromFBConfig p_vifb =
+          (fn_glXGetVisualFromFBConfig)dlsym(gl, "glXGetVisualFromFBConfig");
+      fn_glXCreateContextAttribsARB p_createarb =
+          (fn_glXCreateContextAttribsARB)dlsym(gl, "glXCreateContextAttribsARB");
+
+      (void)screen;
+      if (p_choosefb != NULL && p_vifb != NULL && p_createarb != NULL) {
+        cfgs = (void**)(void*)p_choosefb(dpy, screen, fbattrs, &ncfg);
+        if (cfgs != NULL && ncfg > 0) {
+          vi = p_vifb(dpy, cfgs[0]);
+          win = x11_gl_probe_window(api, dpy, vi, &cmap);
+          if (win != None) core_ctx = TRUE;
+        }
+      }
+      if (win == None) {
+        /* FBConfig 那条走不通：退回老 GLX（可视化 + legacy 上下文）。 */
+        if (vi != NULL) {
+          x11_free(api, vi);
+          vi = NULL;
+        }
+        vi = p_choose(dpy, screen, visattrs);
+        win = x11_gl_probe_window(api, dpy, vi, &cmap);
+      }
+      if (win == None) {
+        if (vi != NULL) x11_free(api, vi);
+        if (cfgs != NULL) x11_free(api, cfgs);
         if (gl != NULL) dlclose(gl);
-        log_debug("piGui: 屏上没有 GL 可视化（没装 GL 驱动？）\n");
+        log_debug("piGui: 屏上没有可用的 GL 可视化（没装 GL 驱动？）\n");
         return FALSE;
       }
-      {
-        Window win = api->x_CreateSimpleWindow != NULL
-                         ? api->x_CreateSimpleWindow(dpy, api->x_RootWindow(dpy, screen), -32000, -32000,
-                                                   64, 64, 0, 0, 0)
-                         : None;
-        void* rc = NULL;
-        if (win == None) {
-          if (gl != NULL) dlclose(gl);
-          return FALSE;
+      if (core_ctx) rc = p_createarb(dpy, cfgs[0], NULL, 1, coreattrs);
+      if (rc == NULL && vi != NULL) rc = p_create(dpy, vi, NULL, 1);
+      if (rc != NULL && p_make(dpy, win, rc)) {
+        ver = p_gstr(GL_PROBE_VERSION);
+        rend = p_gstr(GL_PROBE_RENDERER);
+        vend = p_gstr(GL_PROBE_VENDOR);
+        if (ver != NULL) {
+          tk_strncpy(ver_buf, ver, sizeof(ver_buf) - 1);
+          ver = ver_buf;
         }
-        if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
-        rc = p_create(dpy, vis, NULL, 1);
-        if (rc != NULL && p_make(dpy, win, rc)) {
-          /* AWTK 的 GL 后端请求的是 3.2 Core（SDL 会走 glXCreateContextAttribsARB）。
-             能拿到就试一下：否则“探到 GL 2.1”会把只能给 legacy 上下文的驱动误判为可用。 */
-          if (p_getproc != NULL) {
-            fn_glXCreateContextAttribs p_attribs =
-                (fn_glXCreateContextAttribs)p_getproc((const unsigned char*)
-                                                      "glXCreateContextAttribsARB");
-            if (p_attribs != NULL) {
-              int attrs[] = { /* GLX_CONTEXT_MAJOR_VERSION_ARB=0x2091 MINOR=0x2092
-                                 PROFILE_MASK_ARB=0x9126 PROFILE_CORE_BIT_ARB=0x0008 */
-                              0x2091, 3, 0x2092, 2, 0x9126, 0x0008, 0 };
-              void* core = p_attribs(dpy, win, vis, NULL, 1, attrs);
-              if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
-              if (core != NULL && p_make(dpy, win, core)) {
-                p_destroy(dpy, rc);
-                rc = core;
-              }
-            }
-          }
-          ver = p_gstr(GL_PROBE_VERSION);
-          rend = p_gstr(GL_PROBE_RENDERER);
-          vend = p_gstr(GL_PROBE_VENDOR);
-          if (ver != NULL) {
-            tk_strncpy(ver_buf, ver, sizeof(ver_buf) - 1);
-            ver = ver_buf;
-          }
-          if (rend != NULL) {
-            tk_strncpy(rend_buf, rend, sizeof(rend_buf) - 1);
-            rend = rend_buf;
-          }
-          if (vend != NULL) {
-            tk_strncpy(vend_buf, vend, sizeof(vend_buf) - 1);
-            vend = vend_buf;
-          }
-          p_make(dpy, None, NULL);
+        if (rend != NULL) {
+          tk_strncpy(rend_buf, rend, sizeof(rend_buf) - 1);
+          rend = rend_buf;
         }
-        if (rc != NULL && p_destroy != NULL) p_destroy(dpy, rc);
-        if (api->x_DestroyWindow != NULL) api->x_DestroyWindow(dpy, win);
-        if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
+        if (vend != NULL) {
+          tk_strncpy(vend_buf, vend, sizeof(vend_buf) - 1);
+          vend = vend_buf;
+        }
+        p_make(dpy, None, NULL);
       }
-      /* X 连接继续拿着（DPI / 最大化还要用）：这里只拆探验用的窗口和上下文。 */
+      if (rc != NULL && p_destroy != NULL) p_destroy(dpy, rc);
+      if (api->x_DestroyWindow != NULL) api->x_DestroyWindow(dpy, win);
+      if (cmap != None && api->x_FreeColormap != NULL) api->x_FreeColormap(dpy, cmap);
+      if (vi != NULL) x11_free(api, vi);
+      if (cfgs != NULL) x11_free(api, cfgs);
+      if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
+      /* X 连接继续拿着（DPI / 最大化还要用）：这里只拆掉探测用的窗口和上下文。 */
     }
     dlclose(gl);
     if (ver == NULL) return FALSE;
@@ -1455,7 +1593,7 @@ typedef struct _log_mod_t {
   char name[64];
 } log_mod_t;
 
-#define LOG_MOD_MAX 48
+#define LOG_MOD_MAX 512
 static log_mod_t s_mods[LOG_MOD_MAX];
 static int32_t s_nmods = 0;
 
@@ -1538,12 +1676,27 @@ static void log_mods_refresh(void) {
     uintptr_t end = 0;
     const char* path = NULL;
     const char* slash = NULL;
+    int32_t j;
+    bool_t dup = FALSE;
     if (base == 0 || *p != '-') continue;
     end = maps_hex(p + 1, &p);
     if (end <= base) continue;
     path = strchr(line, '/');
     if (path == NULL) continue; /* [heap]/[stack]/[vdso] 这些不算模块 */
     slash = strrchr(path, '/');
+    /* 同一个库在 maps 里会有好几段（r-x/r--/rw-）：只留第一段，
+       那个地址才是 addr2line 要的偏移基准。 */
+    for (j = 0; j < s_nmods; j++) {
+      if (strcmp(s_mods[j].name, slash == NULL ? path : slash + 1) == 0) {
+        /* 同一个库后面那几段（r--/rw-）也算进范围；maps 一般是按地址排的，
+           但顺序不稳就把区间两头都夹一下。 */
+        if (end > s_mods[j].end) s_mods[j].end = end;
+        if (base < s_mods[j].base) s_mods[j].base = base;
+        dup = TRUE;
+        break;
+      }
+    }
+    if (dup) continue;
     s_mods[s_nmods].base = base;
     s_mods[s_nmods].end = end;
     snprintf(s_mods[s_nmods].name, sizeof(s_mods[s_nmods].name), "%s",
@@ -1706,9 +1859,20 @@ static const char* sig_name(int sig) {
   }
 }
 
+/* 收到终止信号（SIGTERM = systemd/timeout/kill，SIGINT = Ctrl+C）：
+   光记账，不当场死 —— 主循环里的定时器看到这个标志就走正常关窗流程，
+   pi 子进程、日志、会话文件都按关窗那套路子收尾（见 app.c 的 pump_timer）。
+   以前这里只写日志然后返回，等于把信号吞了：kill/timeout 都停不掉进程。 */
+static volatile sig_atomic_t s_want_quit = 0;
+
 static void log_on_signal(int sig) {
   app_logf("!!! 收到信号 %d（%s）", sig, sig_name(sig));
   app_log_flush();
+  s_want_quit = 1;
+}
+
+bool_t os_terminated(void) {
+  return s_want_quit != 0;
 }
 
 /* 带地址的崩溃现场：出事指令 + 模块偏移（同 Windows 那边一样用 addr2line 能回到源码行）。
@@ -1725,7 +1889,17 @@ static void log_fault_handler(int sig, siginfo_t* info, void* ucontext) {
     ucontext_t* uc = (ucontext_t*)ucontext;
     if (uc != NULL) {
       uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
-      log_mod_of(rip, where, (int32_t)sizeof(where));
+      /* 先问 dladdr：它按动态链接器的模块表查，比 maps 表准（新 dlopen 的库
+         在 maps 里可能排在很后面，被 LOG_MOD_MAX 截掉）。 */
+      Dl_info di;
+      if (dladdr((void*)rip, &di) != 0 && di.dli_fname != NULL) {
+        const char* base_name = strrchr(di.dli_fname, '/');
+        base_name = (base_name == NULL) ? di.dli_fname : base_name + 1;
+        snprintf(where, sizeof(where), "%s + 0x%llX", base_name,
+                 (unsigned long long)(rip - (uintptr_t)di.dli_fbase));
+      } else {
+        log_mod_of(rip, where, (int32_t)sizeof(where));
+      }
       app_logf("!!! 出事的指令位置：%s", where);
       app_logf("!!! 回去查：addr2line -f -e <那个 so/exe> <偏移>");
     }
@@ -1765,6 +1939,15 @@ void app_log_install(void) {
   sigaction(SIGBUS, &sa, NULL);
 #endif
   signal(SIGTERM, log_on_signal);
+  signal(SIGINT, log_on_signal);
+}
+#endif /*_WIN32*/
+
+#ifdef _WIN32
+/* Windows 上退出走的是窗口关闭（点 X / Alt+F4），控制台 Ctrl+C 那边另有一套；
+   这个查询函数在 Windows 上永远是假，只为让 app.c 一份代码两边都能编。 */
+bool_t os_terminated(void) {
+  return FALSE;
 }
 #endif /*_WIN32*/
 
@@ -2191,7 +2374,10 @@ bool_t os_maximize_window(void) {
   if (api == NULL || dpy == NULL) return FALSE;
   if (api->x_InternAtom == NULL || api->x_MoveResizeWindow == NULL) return FALSE;
   win = x11_my_window(api, dpy);
-  if (win == None) return FALSE;
+  if (win == None) {
+    /* 窗口还没建好 / 没 _NET_WM_PID：下轮定时器再试（maximize_timer 会重试） */
+    return FALSE;
+  }
   screen = api->x_DefaultScreen != NULL ? api->x_DefaultScreen(dpy) : 0;
   if (api->x_GetWindowProperty != NULL) {
     Atom supporting = api->x_InternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", 0);
@@ -2202,8 +2388,8 @@ bool_t os_maximize_window(void) {
       Atom actual = None;
       bool_t has_wm = FALSE;
       if (api->x_GetWindowProperty(dpy, api->x_DefaultRootWindow(dpy), supporting, 0, 1, 0,
-                                AnyPropertyType, &actual, &fmt, &data, &nitems, &bytes_after) ==
-              Success &&
+                                   AnyPropertyType, &actual, &fmt, &nitems, &bytes_after,
+                                   &data) == Success &&
           data != NULL && nitems > 0) {
         has_wm = TRUE;
       }
@@ -2227,6 +2413,7 @@ bool_t os_maximize_window(void) {
           if (api->x_SendEvent(dpy, root, 0,
                              (SubstructureNotifyMask | SubstructureRedirectMask), &ev) != 0) {
             if (api->x_Sync != NULL) api->x_Sync(dpy, 0);
+            log_debug("piGui: 最大化：发 EWMH _NET_WM_STATE 给 WM\n");
             return TRUE;
           }
         }
@@ -2238,6 +2425,7 @@ bool_t os_maximize_window(void) {
     int w = api->x_DisplayWidth != NULL ? api->x_DisplayWidth(dpy, screen) : 0;
     int h = api->x_DisplayHeight != NULL ? api->x_DisplayHeight(dpy, screen) : 0;
     if (w <= 0 || h <= 0) return FALSE;
+    log_debug("piGui: 最大化：没 WM（或 EWMH 没接），直接摆满 %dx%d\n", w, h);
     api->x_MoveResizeWindow(dpy, win, 0, 0, (unsigned int)w, (unsigned int)h);
     if (api->x_Sync != NULL) api->x_Sync(dpy, 0);
     return TRUE;

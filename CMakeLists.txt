@@ -30,6 +30,11 @@ set(AWTK_TEXT_SHAPING "harfbuzz" CACHE STRING "AWTK text shaping used in that bu
 if(WIN32)
   set(AWTK_BACKEND_PLUGINS ON CACHE BOOL "AWTK 那边是不是把渲染后端拆成 dll 了（必须一致）")
 else()
+  # Linux/macOS 只能 OFF：AWTK 那个挑后端 dll 的东西（third_party/awtk/src/base/
+  # awtk_backend.c 的 awtk_backend_load）只有 WIN32 分支，非 Windows 直接返 NOT_FOUND。
+  # 这边就算把 awtk_be_gl3.so / awtk_be_soft.so 编出来，核心也认不到，程序起不来。
+  # 所以 Linux 上渲染器编在 libawtk.so 里（只有 GPU/OpenGL 那一份），
+  # “能不能用 OpenGL”由 piGui 自己探（src/util.c 的 os_gl_probe，走 GLX）。
   set(AWTK_BACKEND_PLUGINS OFF CACHE BOOL "AWTK 那边是不是把渲染后端拆成 dll 了（必须一致）")
 endif()
 

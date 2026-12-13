@@ -4601,6 +4601,22 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
         sb_appendf(&s, "%s\n\n", TR("Rendering: GPU backend (awtk_be_gl3.dll, OpenGL). Falls back to awtk_be_soft.dll (CPU) when OpenGL is not good enough. To force software: set PIGUI_SOFT=1."));
       }
     }
+#else
+    {
+      /* 这份 AWTK 把渲染器编在 libawtk 里（只有 GPU 这一条），所以这里报本机探到的 OpenGL。
+         能看到界面就说明启动时已经探过一次了，这里再探一次只为拿版本号写进这张表。 */
+      int32_t gmaj = 0;
+      int32_t gmin = 0;
+      char rend[256];
+      rend[0] = '\0';
+      if (os_gl_probe(&gmaj, &gmin, rend, sizeof(rend))) {
+        sb_appendf(&s, "%s OpenGL %d.%d (%s)\n\n",
+                   TR("Rendering: GPU (compiled into libawtk; this build has no software fallback)."),
+                   gmaj, gmin, rend);
+      } else {
+        sb_appendf(&s, "%s\n\n", TR("Rendering: GPU (compiled into libawtk), but this machine cannot create an OpenGL context."));
+      }
+    }
 #endif
     {
       const fonts_info_t* fi = fonts_info();
@@ -5491,6 +5507,14 @@ static ret_t maximize_timer(const timer_info_t* timer) {
 }
 
 static ret_t pump_timer(const timer_info_t* timer) {
+  if (os_terminated()) {
+    /* kill / timeout / Ctrl+C：退出，但走正常关窗（app_close 会 pi_stop 收掉 pi 子进程），
+       别把子进程和没写完的日志丢在那儿。 */
+    app_logf("步骤：收到终止信号，按正常关窗流程退出");
+    app_log_flush();
+    main_loop_quit(main_loop());
+    return RET_REMOVE;
+  }
   if (a.pi != NULL) pi_pump(a.pi, 400);
   pump_bg_processes();
   {
