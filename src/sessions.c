@@ -10,7 +10,13 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#endif
+#else /*_WIN32*/
+#include <dirent.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif /*_WIN32*/
 
 #define HEAD_BYTES (96 * 1024)
 #define MAX_TITLE 120
@@ -287,7 +293,9 @@ static int64_t filetime_to_ms(const FILETIME* ft) {
   ull.QuadPart = (((ULONGLONG)ft->dwHighDateTime) << 32) | ft->dwLowDateTime;
   return (int64_t)(ull.QuadPart / 10000ULL) - 11644473600000LL;
 }
+#endif /*_WIN32*/
 
+/* 会话排序用的比较器：不按平台分，只要 mtime_ms 口径一致（自 1970 的毫秒）。 */
 static int session_cmp_mtime(const void* a, const void* b) {
   const session_info_t* x = *(const session_info_t* const*)a;
   const session_info_t* y = *(const session_info_t* const*)b;
@@ -296,6 +304,7 @@ static int session_cmp_mtime(const void* a, const void* b) {
   return tk_str_cmp(x->path, y->path);
 }
 
+#ifdef _WIN32
 static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
   char* pattern = xstrdupf("%s/*.jsonl", dir_utf8);
   wchar_t* wp = win_utf8_to_utf16(pattern);
@@ -378,6 +387,90 @@ static void scan_root(catalog_t* c, const char* root) {
   } while (FindNextFileW(h, &fd));
   FindClose(h);
 }
+#else /*_WIN32*/
+
+/* stat 里的修改时间 -> 自 1970 的毫秒（跟 Windows 那边 filetime_to_ms 同一个口径）。 */
+static int64_t stat_mtime_ms(const struct stat* st) {
+#if defined(__APPLE__) || defined(__FreeBSD__)
+  return (int64_t)st->st_mtimespec.tv_sec * 1000LL +
+         (int64_t)st->st_mtimespec.tv_nsec / 1000000LL;
+#else
+  return (int64_t)st->st_mtim.tv_sec * 1000LL + (int64_t)st->st_mtim.tv_nsec / 1000000LL;
+#endif
+}
+
+/* 把一个会话文件收进目录表：和 Windows 版 scan_project_dir 里同一段逻辑（只是取名字/
+ * 时间的方式不一样）。会话属于哪个项目看 jsonl 里的 cwd，看丌到才用所在目录。 */
+static void scan_add_session(catalog_t* c, const char* dir_utf8, const char* full,
+                             int64_t mtime_ms) {
+  session_info_t* s = TKMEM_ZALLOC(session_info_t);
+  if (s == NULL) return;
+  s->path = xstrdup(full);
+  s->mtime_ms = mtime_ms;
+  parse_session_head(full, s);
+  {
+    project_t* p = catalog_find_project(c, s->cwd != NULL ? s->cwd : dir_utf8);
+    if (p == NULL) {
+      p = TKMEM_ZALLOC(project_t);
+      if (p != NULL) {
+        p->dir = xstrdup(s->cwd != NULL ? s->cwd : dir_utf8);
+        p->name = xstrdup(dir_basename(p->dir));
+        if (!catalog_push(c, p)) p = NULL; /* 收录失败：p 已释放，别拿它去 project_push */
+      }
+    }
+    if (p != NULL) {
+      if (s->mtime_ms > p->mtime_ms) p->mtime_ms = s->mtime_ms;
+      project_push(p, s);
+      c->total++;
+    } else {
+      session_info_free(s);
+    }
+  }
+}
+
+static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
+  DIR* d = opendir(dir_utf8);
+  struct dirent* de;
+  if (d == NULL) return;
+  while ((de = readdir(d)) != NULL) {
+    const char* name = de->d_name;
+    size_t len = strlen(name);
+    struct stat st;
+    char* full;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+    if (len < 6 || strcmp(name + len - 6, ".jsonl") != 0) continue;
+    full = path_join(dir_utf8, name);
+    if (full == NULL) continue;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+      TKMEM_FREE(full);
+      continue;
+    }
+    scan_add_session(c, dir_utf8, full, stat_mtime_ms(&st));
+    TKMEM_FREE(full);
+  }
+  closedir(d);
+}
+
+static void scan_root(catalog_t* c, const char* root) {
+  DIR* d = opendir(root);
+  struct dirent* de;
+  if (d == NULL) return; /* 还没有会话目录：空迥面，不是错 */
+  while ((de = readdir(d)) != NULL) {
+    const char* name = de->d_name;
+    struct stat st;
+    char* full;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+    full = path_join(root, name);
+    if (full == NULL) continue;
+    if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+      TKMEM_FREE(full);
+      continue;
+    }
+    scan_project_dir(c, full);
+    TKMEM_FREE(full);
+  }
+  closedir(d);
+}
 #endif /*_WIN32*/
 
 void catalog_scan(catalog_t* c) {
@@ -404,11 +497,7 @@ void catalog_scan(catalog_t* c) {
   catalog_init(c);
   c->root = xstrdup(root);
   c->total = 0;
-#ifdef _WIN32
-  scan_root(c, root);
-#else
-  log_warn("piGui: 此平台尚未实现会话扫描");
-#endif
+  scan_root(c, root); /* Windows 用 FindFirstFileW，其它平台用 opendir：两个实现同一口径 */
   /* 会话按修改时间倒序，每个项目只留最新的 MAX_SESSIONS_PER_PROJECT 个。
      以前是边扫边截：目录里是按文件名排序（文件名以时间开头 = 按时间正序），
      结果留下的是最旧的 40 个，刚建出来的会话反而看不到。 */
@@ -448,6 +537,14 @@ static int64_t file_mtime_ms_win(const char* path) {
   TKMEM_FREE(w);
   return ret;
 }
+#define file_mtime_ms_local(p) file_mtime_ms_win(p)
+#else /*_WIN32*/
+static int64_t file_mtime_ms_posix(const char* path) {
+  struct stat st;
+  if (path == NULL || stat(path, &st) != 0) return 0;
+  return stat_mtime_ms(&st);
+}
+#define file_mtime_ms_local(p) file_mtime_ms_posix(p)
 #endif /*_WIN32*/
 
 session_info_t* session_info_load(const char* path) {
@@ -465,7 +562,7 @@ session_info_t* session_info_load(const char* path) {
     TKMEM_FREE(base);
     TKMEM_FREE(dir);
   }
-  s->mtime_ms = file_mtime_ms_win(path);
+  s->mtime_ms = file_mtime_ms_local(path);
   if (s->title == NULL) s->title = xstrdup(TR("(untitled session)"));
   return s;
 }
@@ -576,7 +673,27 @@ static bool_t move_named(const char* src, const char* dstDir, const char* fname,
 #ifdef _WIN32
   done = win_move_file(src, dst);
 #else
+  /* 同盘：rename 一把抹平；跳盘（EXDEV）：复制一遂删原件（跟 Windows 那边
+     MoveFileExW 失败后走 CopyFileW+DeleteFileW 同一个意思）。 */
   done = (rename(src, dst) == 0) ? TRUE : FALSE;
+  if (!done && errno == EXDEV) {
+    FILE* in = fopen(src, "rb");
+    FILE* out = fopen(dst, "wb");
+    bool_t ok = (in != NULL && out != NULL);
+    char buf[65536];
+    size_t got;
+    while (ok && (got = fread(buf, 1, sizeof(buf), in)) > 0) {
+      if (fwrite(buf, 1, got, out) != got) ok = FALSE;
+    }
+    if (in != NULL) fclose(in);
+    if (out != NULL) fclose(out);
+    if (ok) {
+      done = (remove(src) == 0) ? TRUE : FALSE;
+    } else {
+      if (out != NULL) remove(dst);
+      log_warn("piGui: 跳盘复制失败 %s -> %s\n", src, dst);
+    }
+  }
   if (!done) log_warn("piGui: 挪文件失败 %s -> %s\n", src, dst);
 #endif
   if (done && out != NULL && out_size > 0) tk_snprintf(out, out_size, "%s", dst);
@@ -612,25 +729,30 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
   proj = parent == NULL ? (char*)"misc" : dir_basename(parent);
   fname = dir_basename(path);
   {
-    SYSTEMTIME st;
+    int y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
 #ifdef _WIN32
+    SYSTEMTIME st;
     GetLocalTime(&st);
+    y = (int)st.wYear;
+    mo = (int)st.wMonth;
+    d = (int)st.wDay;
+    hh = (int)st.wHour;
+    mi = (int)st.wMinute;
+    ss = (int)st.wSecond;
 #else
     time_t now = time(NULL);
-    struct tm* lt = localtime(&now);
-    memset(&st, 0, sizeof(st));
-    if (lt != NULL) {
-      st.wYear = (WORD)(1900 + lt->tm_year);
-      st.wMonth = (WORD)(lt->tm_mon + 1);
-      st.wDay = (WORD)(lt->tm_mday);
-      st.wHour = (WORD)(lt->tm_hour);
-      st.wMinute = (WORD)(lt->tm_min);
-      st.wSecond = (WORD)(lt->tm_sec);
+    struct tm lt;
+    if (localtime_r(&now, &lt) != NULL) {
+      y = 1900 + lt.tm_year;
+      mo = lt.tm_mon + 1;
+      d = lt.tm_mday;
+      hh = lt.tm_hour;
+      mi = lt.tm_min;
+      ss = lt.tm_sec;
     }
 #endif
     /* 一次删除一个时间戳目录：一批一堆不会互相盖，看时间就知道是哪次删的 */
-    stamp = xstrdupf("%04d%02d%02d-%02d%02d%02d", (int)st.wYear, (int)st.wMonth, (int)st.wDay,
-                     (int)st.wHour, (int)st.wMinute, (int)st.wSecond);
+    stamp = xstrdupf("%04d%02d%02d-%02d%02d%02d", y, mo, d, hh, mi, ss);
   }
   trash = sessions_trash_dir();
   day = path_join(trash, stamp); /* trash/<这一批的时间戳> */

@@ -2,6 +2,10 @@
  * \file util.c
  * \brief 小工具实现。
  */
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+/* dl_iterate_phdr / dladdr 这类在 glibc 里要 _GNU_SOURCE 才声明（崩溃现场查模块要用）。 */
+#define _GNU_SOURCE
+#endif
 #include "i18n.h"
 #include "util.h"
 
@@ -18,7 +22,25 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <shobjidl.h> /* IFileOpenDialog：选文件夹 */
+#else /*_WIN32*/
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <ucontext.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#if defined(__GLIBC__)
+#include <execinfo.h>
+#define PIGUI_HAVE_BACKTRACE 1
 #endif
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#define PIGUI_HAVE_UNISTD 1
+#endif
+#endif /*_WIN32*/
 
 
 #ifdef _WIN32
@@ -57,6 +79,15 @@ void mem_probe(const char* tag) {
     log_warn("piGui: 内存[%s] 工作集=%lluMB 私有页=%lluMB\n", tag == NULL ? "?" : tag,
              (unsigned long long)(pmc.WorkingSetSize >> 20),
              (unsigned long long)(pmc.PrivateUsage >> 20));
+  }
+#elif defined(PIGUI_HAVE_UNISTD)
+  struct rusage ru;
+  if (!env_get_bool("PIGUI_MEM")) return;
+  if (getrusage(RUSAGE_SELF, &ru) == 0) {
+    /* maxrss 单位是 KB（Linux）；这是峰值常驻，跟 Windows 的工作集不是同一个口径，
+       但用来定位“启动/渲染哪个阶段吃内存”够了。 */
+    log_warn("piGui: 内存[%s] 峰值常驻=%ldMB\n", tag == NULL ? "?" : tag,
+             (long)(ru.ru_maxrss >> 10));
   }
 #else
   (void)tag;
@@ -351,6 +382,56 @@ char* win_find_in_path(const char* name_utf8) {
 }
 #endif /*_WIN32*/
 
+/* 文件存在与否：界面到处在用（会话还在不在、附件还在不在）。
+ * Windows 走宽字符接口，其它平台路径本来就是 UTF-8 字节串，直接 stat。 */
+bool_t os_file_exists(const char* path_utf8) {
+#ifdef _WIN32
+  return win_file_exists(path_utf8);
+#else
+  struct stat st;
+  if (path_utf8 == NULL) return FALSE;
+  return stat(path_utf8, &st) == 0 ? TRUE : FALSE;
+#endif
+}
+
+char* os_find_in_path(const char* name_utf8) {
+#ifdef _WIN32
+  return win_find_in_path(name_utf8);
+#else
+  const char* path;
+  const char* p;
+  if (name_utf8 == NULL) return NULL;
+  /* 已经给了路径（含 '/'）：能执行就用它，不需要查 PATH。 */
+  if (strchr(name_utf8, '/') != NULL) {
+    return access(name_utf8, X_OK) == 0 ? xstrdup(name_utf8) : NULL;
+  }
+  path = getenv("PATH");
+  if (path == NULL || path[0] == '\0') return NULL;
+  p = path;
+  while (*p != '\0') {
+    const char* e = strchr(p, ':');
+    size_t len = (e == NULL) ? strlen(p) : (size_t)(e - p);
+    char* cand;
+    if (len == 0) len = 1; /* 空段 = 当前目录（PATH 的老约定） */
+    if (len > 1024) len = 1024;
+    {
+      char dir[1025];
+      memcpy(dir, p, len);
+      dir[len] = '\0';
+      if (dir[0] == '\0') dir[0] = '.';
+      cand = path_join(dir, name_utf8);
+    }
+    if (cand != NULL) {
+      if (access(cand, X_OK) == 0) return cand;
+      TKMEM_FREE(cand);
+    }
+    if (e == NULL) break;
+    p = e + 1;
+  }
+  return NULL;
+#endif
+}
+
 char* env_get(const char* name) {
 #ifdef _WIN32
   wchar_t buf[1024];
@@ -405,28 +486,50 @@ char* app_state_dir(void) {
 #define LOG_LINE_MAX 4096
 
 static char s_log_path[LOG_PATH_MAX];
+#ifdef _WIN32
 static HANDLE s_logf = INVALID_HANDLE_VALUE;
 static CRITICAL_SECTION s_log_lock;
+#define LOGF_INVALID INVALID_HANDLE_VALUE
+#else /*_WIN32*/
+static FILE* s_logf = NULL;
+static pthread_mutex_t s_log_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOGF_INVALID NULL
+#endif /*_WIN32*/
 static bool_t s_log_lock_ok = FALSE;
 
 static bool_t log_lock(void) {
   if (!s_log_lock_ok) return FALSE;
+#ifdef _WIN32
   /* 崩溃现场里可能正拿着这把锁的就是出事线程：用 Try，拿不到就直接裸写，
    * 绝不能在这里等死（等锁 = 崩的时候日志一条都留不下）。 */
   if (!TryEnterCriticalSection(&s_log_lock)) return FALSE;
+#else
+  if (pthread_mutex_trylock(&s_log_lock) != 0) return FALSE;
+#endif
   return TRUE;
 }
 
 static void log_unlock(bool_t locked) {
-  if (locked) LeaveCriticalSection(&s_log_lock);
+  if (!locked) return;
+#ifdef _WIN32
+  LeaveCriticalSection(&s_log_lock);
+#else
+  pthread_mutex_unlock(&s_log_lock);
+#endif
 }
 
 static void log_write_raw(const char* s, int32_t n) {
+#ifdef _WIN32
   DWORD wr = 0;
-  if (s_logf == INVALID_HANDLE_VALUE || s == NULL || n <= 0) return;
+  if (s_logf == LOGF_INVALID || s == NULL || n <= 0) return;
   /* 同步句柄不能传 NULL 的 lpNumberOfBytesWritten（Win32 约定） */
   WriteFile(s_logf, s, (DWORD)n, &wr, NULL);
   FlushFileBuffers(s_logf);
+#else
+  if (s_logf == LOGF_INVALID || s == NULL || n <= 0) return;
+  fwrite(s, 1, (size_t)n, s_logf);
+  fflush(s_logf);
+#endif
 }
 
 static void log_stamp(char* out, int32_t cap) {
@@ -492,6 +595,7 @@ const char* app_log_path(void) {
 }
 
 static bool_t log_try_open(const char* path) {
+#ifdef _WIN32
   wchar_t* w;
   HANDLE h;
   if (path == NULL || path[0] == '\0') return FALSE;
@@ -510,6 +614,62 @@ static bool_t log_try_open(const char* path) {
   s_logf = h;
   snprintf(s_log_path, sizeof(s_log_path), "%s", path);
   return TRUE;
+#else
+  FILE* f;
+  if (path == NULL || path[0] == '\0') return FALSE;
+  /* "ab"：追加写（跟 Windows 那边用 FILE_APPEND_DATA 同一个意思）。
+     打开后不用 Seek：追加模式由系统保证写到尾部。 */
+  f = fopen(path, "ab");
+  if (f == NULL) {
+    fprintf(stderr, "piGui: 日志写不了 %s（%s）\n", path, strerror(errno));
+    return FALSE;
+  }
+  s_logf = f;
+  snprintf(s_log_path, sizeof(s_log_path), "%s", path);
+  return TRUE;
+#endif
+}
+
+/* 本 exe 的完整路径（UTF-8）。Windows 必须走 GetModuleFileNameW（中文目录里 A 接口会乱码）。 */
+static bool_t log_exe_path(char* exe, int32_t cap) {
+  if (exe == NULL || cap <= 0) return FALSE;
+  exe[0] = '\0';
+#ifdef _WIN32
+  {
+    wchar_t wexe[MAX_PATH * 2];
+    DWORD wn = GetModuleFileNameW(NULL, wexe, (DWORD)(cap - 1));
+    if (wn > 0 && wn < (DWORD)(cap - 1)) {
+      char* u8 = win_utf16_to_utf8(wexe);
+      if (u8 != NULL) {
+        tk_strncpy(exe, u8, (size_t)cap - 1);
+        TKMEM_FREE(u8);
+      }
+    }
+  }
+#else
+  /* Linux：AWTK 的 path_exe 走 /proc/self/exe（软链接已解析）。 */
+  if (path_exe(exe) != RET_OK) return FALSE;
+#endif
+  return exe[0] != '\0' ? TRUE : FALSE;
+}
+
+/* 日志目录的最后一档退路：Windows 是 %TEMP%\piGui，其仙平台是 $TMPDIR（没有就 /tmp）。 */
+static char* log_tmp_base(void) {
+#ifdef _WIN32
+  char* tmp = env_get("TEMP"); /* ANSI getenv 对非 ASCII 路径会坏 */
+  if (tmp == NULL || tmp[0] == '\0') {
+    if (tmp != NULL) TKMEM_FREE(tmp);
+    tmp = env_get("TMP");
+  }
+  return tmp;
+#else
+  char* tmp = env_get("TMPDIR");
+  if (tmp == NULL || tmp[0] == '\0') {
+    if (tmp != NULL) TKMEM_FREE(tmp);
+    tmp = xstrdup("/tmp");
+  }
+  return tmp;
+#endif
 }
 
 static void log_puts_raw(const char* s) {
@@ -520,10 +680,12 @@ static void log_puts_raw(const char* s) {
 
 void app_log_open(const char* argv0) {
   char exe[MAX_PATH * 2];
-  DWORD n;
+  size_t n;
   (void)argv0;
-  if (s_logf != INVALID_HANDLE_VALUE) return;
+  if (s_logf != LOGF_INVALID) return;
+#ifdef _WIN32
   InitializeCriticalSection(&s_log_lock);
+#endif
   s_log_lock_ok = TRUE;
   if (env_get_bool("PIGUI_NOLOG")) return;
 
@@ -534,21 +696,10 @@ void app_log_open(const char* argv0) {
     if (env != NULL) TKMEM_FREE(env);
     if (opened) goto ok;
   }
-  exe[0] = '\0';
   /* 模块路径要走宽字接口：exe 放在中文目录里时 GetModuleFileNameA 会乱码，
    * 日志就写错了地方。 */
-  {
-    wchar_t wexe[MAX_PATH * 2];
-    DWORD wn = GetModuleFileNameW(NULL, wexe, (DWORD)(sizeof(wexe) / sizeof(wexe[0]) - 1));
-    if (wn > 0 && wn < (DWORD)(sizeof(wexe) / sizeof(wexe[0]) - 1)) {
-      char* u8 = win_utf16_to_utf8(wexe);
-      if (u8 != NULL) {
-        tk_strncpy(exe, u8, sizeof(exe) - 1);
-        TKMEM_FREE(u8);
-      }
-    }
-    n = (DWORD)strlen(exe);
-  }
+  log_exe_path(exe, (int32_t)sizeof(exe));
+  n = strlen(exe);
   if (n > 0 && n < sizeof(exe) - 1) {
     char* slash = strrchr(exe, '\\');
     if (slash == NULL) slash = strrchr(exe, '/');
@@ -578,11 +729,7 @@ void app_log_open(const char* argv0) {
     }
   }
   {
-    char* tmp = env_get("TEMP"); /* ANSI getenv 对非 ASCII 路径会坏 */
-    if (tmp == NULL || tmp[0] == '\0') {
-      if (tmp != NULL) TKMEM_FREE(tmp);
-      tmp = env_get("TMP");
-    }
+    char* tmp = log_tmp_base();
     if (tmp != NULL) {
       char* p = path_join(tmp, "piGui");
       char* q = path_join(p, "pigui.log");
@@ -635,7 +782,12 @@ void app_logf(const char* fmt, ...) {
 }
 
 void app_log_flush(void) {
-  if (s_logf != INVALID_HANDLE_VALUE) FlushFileBuffers(s_logf);
+  if (s_logf == LOGF_INVALID) return;
+#ifdef _WIN32
+  FlushFileBuffers(s_logf);
+#else
+  fflush(s_logf);
+#endif
 }
 
 /* ---------- 这台机器到底有没有 OpenGL（没显卡驱动时 Windows 只给 GDI Generic 1.1） ---------- */
@@ -783,26 +935,517 @@ void os_message_box(const char* text_utf8, const char* title_utf8) {
   TKMEM_FREE(wtext);
   TKMEM_FREE(wtitle);
 }
-#else
-bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
-  (void)major;
-  (void)minor;
-  (void)renderer;
-  (void)cap;
+#else /*_WIN32*/
+
+/* ---------- 非 Windows：把 OpenGL / DPI 真正探出来 ----------
+ * Windows 那边靠 WGL + GetDpiForWindow；这里同思路：自己探，不靠 SDL/AWTK，
+ * 并且所有函数都是运行时 dlopen 取地址（跟 Windows 用 LoadLibrary/GetProcAddress 一致）。
+ * Xlib 头只在 PIGUI_X11（CMake 探测到 X11/Xlib.h 时定义）下引；没探到时下面退回 96dpi/无 GL，
+ * 并在日志里说清楚是“没 X11 支持”，不是“这台机器没 OpenGL”。 */
+#define GL_PROBE_VENDOR 0x1F00
+#define GL_PROBE_RENDERER 0x1F01
+#define GL_PROBE_VERSION 0x1F02
+#ifdef PIGUI_X11
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+
+typedef struct _x11_t {
+  void* lib;
+  Display* (*x_OpenDisplay)(const char* name);
+  int (*x_CloseDisplay)(Display* display);
+  int (*x_DefaultScreen)(Display* display);
+  Window (*x_RootWindow)(Display* display, int screen);
+  Window (*x_DefaultRootWindow)(Display* display);
+  int (*x_DisplayWidth)(Display* display, int screen);
+  int (*x_DisplayHeight)(Display* display, int screen);
+  int (*x_DisplayWidthMM)(Display* display, int screen);
+  int (*x_DisplayHeightMM)(Display* display, int screen);
+  char* (*x_ResourceManagerString)(Display* display);
+  char* (*x_ScreenResourceString)(Display* display, int screen);
+  char* (*x_GetDefault)(Display* display, const char* res_name, const char* res_class);
+  Atom (*x_InternAtom)(Display* display, const char* atom_name, int only_if_exists);
+  char* (*x_GetAtomName)(Display* display, Atom atom);
+  Window (*x_GetSelectionOwner)(Display* display, Atom selection);
+  int (*x_GetWindowProperty)(Display* display, Window w, Atom property, long prop_offset,
+                           long prop_length, int delete, Atom req_type, Atom* actual_type,
+                           int* actual_format, unsigned char** nitems_after,
+                           unsigned long* nitems, unsigned long* bytes_after);
+  int (*x_SetErrorHandler)(int (*handler)(Display*, XErrorEvent*));
+  Window (*x_CreateSimpleWindow)(Display* display, Window parent, int x, int y, unsigned int w,
+                               unsigned int h, unsigned int border, unsigned long bg,
+                               unsigned long fg);
+  int (*x_DestroyWindow)(Display* display, Window w);
+  int (*x_SendEvent)(Display* display, Window dest, int propagate, unsigned long mask, XEvent* event);
+  int (*x_Sync)(Display* display, int flush);
+  int (*x_MoveResizeWindow)(Display* display, Window w, int x, int y, unsigned int w_, unsigned int h_);
+  int (*x_QueryTree)(Display* display, Window w, Window* root_return, Window* parent_return,
+                   Window** children_return, unsigned int* nchildren_return);
+  int (*x_XGetErrorText)(Display* display, int code, char* buffer, int nbytes);
+  void (*x_Free)(void* data); /* XFree：上面那些查询返的内存都由 Xlib 分配 */
+} x11_t;
+
+static x11_t s_x11;
+static bool_t s_x11_tried = FALSE;
+/* 连接开着不关：DPI 是定时查的（跳屏要重算），每次重新连一太贵。进程退出时系统回收。 */
+static Display* s_x11_dpy = NULL;
+
+static int x11_quiet_error(Display* display, XErrorEvent* ev) {
+  /* 属性/窗口查询遇到并发销毁（WM 正在改窗口）不能把进程带下去：吐下就继续。 */
+  (void)display;
+  (void)ev;
+  return 0;
+}
+
+static const x11_t* x11_api(void) {
+  if (s_x11_tried) return s_x11.lib != NULL ? &s_x11 : NULL;
+  s_x11_tried = TRUE;
+  /* libSDL2 已经把 libX11 带进进程了：dlopen 拿到的是同一份，不会开第二套 Xlib。 */
+  s_x11.lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_GLOBAL);
+  if (s_x11.lib == NULL) s_x11.lib = dlopen("libX11.so", RTLD_LAZY | RTLD_GLOBAL);
+  if (s_x11.lib == NULL) {
+    log_warn("piGui: 找不到 libX11（%s）：拿不到屏幕 DPI，也无法最大化窗口\n",
+             dlerror() == NULL ? "?" : dlerror());
+    return NULL;
+  }
+#define X11_LOAD(field, sym) \
+  s_x11.x_##field = (__typeof__(s_x11.x_##field))dlsym(s_x11.lib, sym)
+  X11_LOAD(OpenDisplay, "XOpenDisplay");
+  X11_LOAD(CloseDisplay, "XCloseDisplay");
+  X11_LOAD(DefaultScreen, "XDefaultScreen");
+  X11_LOAD(RootWindow, "XRootWindow");
+  X11_LOAD(DefaultRootWindow, "XDefaultRootWindow");
+  X11_LOAD(DisplayWidth, "XDisplayWidth");
+  X11_LOAD(DisplayHeight, "XDisplayHeight");
+  X11_LOAD(DisplayWidthMM, "XDisplayWidthMM");
+  X11_LOAD(DisplayHeightMM, "XDisplayHeightMM");
+  X11_LOAD(ResourceManagerString, "XResourceManagerString");
+  X11_LOAD(ScreenResourceString, "XScreenResourceString");
+  X11_LOAD(GetDefault, "XGetDefault");
+  X11_LOAD(InternAtom, "XInternAtom");
+  X11_LOAD(GetAtomName, "XGetAtomName");
+  X11_LOAD(GetSelectionOwner, "XGetSelectionOwner");
+  X11_LOAD(GetWindowProperty, "XGetWindowProperty");
+  X11_LOAD(SetErrorHandler, "XSetErrorHandler");
+  X11_LOAD(CreateSimpleWindow, "XCreateSimpleWindow");
+  X11_LOAD(DestroyWindow, "XDestroyWindow");
+  X11_LOAD(SendEvent, "XSendEvent");
+  X11_LOAD(Sync, "XSync");
+  X11_LOAD(MoveResizeWindow, "XMoveResizeWindow");
+  X11_LOAD(QueryTree, "XQueryTree");
+  X11_LOAD(Free, "XFree");
+#undef X11_LOAD
+  if (s_x11.x_OpenDisplay == NULL || s_x11.x_DefaultScreen == NULL || s_x11.x_DisplayWidth == NULL ||
+      s_x11.x_DisplayWidthMM == NULL) {
+    log_warn("piGui: libX11 里少了必要的函数：拿不到屏幕 DPI\n");
+    return NULL;
+  }
+  return &s_x11;
+}
+
+/* 释放 Xlib 给的缓冲（不链 libX11，所以不能用 XFree 宏，只能走取到的函数指针）。 */
+static void x11_free(const x11_t* api, void* p) {
+  if (p == NULL) return;
+  if (api != NULL && api->x_Free != NULL) api->x_Free(p);
+}
+
+/* 自己的 X 连接（探 DPI / 探 GL / 最大化都用它）。失败返回 NULL（没 DISPLAY / X 挂了）。 */
+static Display* x11_dpy(const x11_t** api_out) {
+  const x11_t* api = x11_api();
+  if (api_out != NULL) *api_out = api;
+  if (api == NULL) return NULL;
+  if (s_x11_dpy == NULL) {
+    s_x11_dpy = api->x_OpenDisplay(NULL);
+    if (s_x11_dpy == NULL) {
+      log_debug("piGui: 连不上 X 服务器（DISPLAY=%s）\n",
+                getenv("DISPLAY") == NULL ? "(未设)" : getenv("DISPLAY"));
+      return NULL;
+    }
+    if (api->x_SetErrorHandler != NULL) api->x_SetErrorHandler(x11_quiet_error);
+  }
+  return s_x11_dpy;
+}
+
+/* 在一份 X 资源串里找 “Xft.dpi: <数>”（RESOURCE_MANAGER / SCREEN_RESOURCES 就这个格式）。 */
+static bool_t xft_dpi_from_resources(const char* res, float* out) {
+  const char* p = res;
+  if (res == NULL || out == NULL) return FALSE;
+  while ((p = strstr(p, "Xft.dpi")) != NULL) {
+    const char* q = p + 7;
+    while (*q == ' ' || *q == '\t' || *q == ':') q++;
+    if (*q != '\0') {
+      char* end = NULL;
+      double v = strtod(q, &end);
+      if (end != q && v >= 20.0 && v <= 1000.0) {
+        *out = (float)v;
+        return TRUE;
+      }
+    }
+    p = (q > p) ? q : p + 7;
+  }
   return FALSE;
 }
 
-bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
-  (void)name_utf8;
-  if (out != NULL && cap > 0) out[0] = '\0';
+/* XSETTINGS（GNOME/XFCE 的 xsettings daemon 把 Xft/DPI 经这条通道发出来）。
+ * 位置：选择子 _XSETTINGS_S<screen> 的拥有者窗口上的 _XSETTINGS_SETTINGS 属性。
+ * 格式：头 4+4+4，然后 n 个条目；整数条目值占 4 字节；Xft/DPI 的单位是 1/1024 dpi。 */
+static float xsettings_xft_dpi(const x11_t* api, Display* dpy, int screen) {
+  char sel_name[64];
+  Atom sel, prop, type;
+  Window owner;
+  unsigned char* data = NULL;
+  unsigned long nitems = 0, bytes_after = 0;
+  int fmt = 0;
+  float ret = 0.0f;
+
+  if (api->x_InternAtom == NULL || api->x_GetSelectionOwner == NULL ||
+      api->x_GetWindowProperty == NULL) {
+    return 0.0f;
+  }
+  tk_snprintf(sel_name, sizeof(sel_name), "_XSETTINGS_S%d", screen);
+  sel = api->x_InternAtom(dpy, sel_name, 0);
+  prop = api->x_InternAtom(dpy, "_XSETTINGS_SETTINGS", 0);
+  type = api->x_InternAtom(dpy, "_XSETTINGS_SETTINGS", 0);
+  if (sel == None || prop == None) return 0.0f;
+  owner = api->x_GetSelectionOwner(dpy, sel);
+  if (owner == None) return 0.0f;
+  if (api->x_GetWindowProperty(dpy, owner, prop, 0, 4096, 0, type, NULL, &fmt, &data, &nitems,
+                             &bytes_after) != Success ||
+      data == NULL || fmt != 8 || nitems < 12) {
+    x11_free(api, data);
+    return 0.0f;
+  }
+  {
+    /* XSETTINGS 自带字节序标志；本机是小端，不是小端就放弃（不猜）。 */
+    const unsigned char* b = (const unsigned char*)data;
+    size_t n = (size_t)nitems;
+    size_t o = 0;
+    size_t count = 0;
+    int big = (b[0] == 'B') ? 1 : 0;
+    if (b[0] != 'B' && b[0] != 'l') goto done;
+    if (big) goto done;
+    count = (size_t)((uint32_t)b[8] | ((uint32_t)b[9] << 8) | ((uint32_t)b[10] << 16) |
+                     ((uint32_t)b[11] << 24));
+    o = 12;
+    while (count-- > 0 && o + 4 <= n) {
+      unsigned char vtype = b[o];
+      size_t name_len;
+      size_t start = o;
+      char namebuf[64];
+      o += 2;
+      name_len = (size_t)((uint32_t)b[o] | ((uint32_t)b[o + 1] << 8));
+      o += 2;
+      if (o + name_len > n) break;
+      if (name_len >= sizeof(namebuf)) name_len = sizeof(namebuf) - 1;
+      memcpy(namebuf, b + o, name_len);
+      namebuf[name_len] = '\0';
+      o += ((name_len + 3u) / 4u) * 4u; /* 名字补到 4 字节 */
+      o += 4;                          /* last_change_serial */
+      if (o + 4 > n) break;
+      {
+        int32_t ival = (int32_t)((uint32_t)b[o] | ((uint32_t)b[o + 1] << 8) |
+                                ((uint32_t)b[o + 2] << 16) | ((uint32_t)b[o + 3] << 24));
+        if (vtype == 0 && strcmp(namebuf, "Xft/DPI") == 0 && ival > 20 * 1024 &&
+            ival < 1000 * 1024) {
+          ret = (float)ival / 1024.0f;
+          break;
+        }
+      }
+      o += 4;
+      (void)start;
+    }
+  }
+done:
+  x11_free(api, data);
+  return ret;
+}
+/* 屏幕 DPI：优先级
+ *   1) SCREEN_RESOURCES 里的 Xft.dpi（xrdb -screen / 部分发行版写这份）
+ *   2) RESOURCE_MANAGER 里的 Xft.dpi（xrdb / 多数桌面环境设的就是这个）
+ *   3) XSETTINGS 的 Xft/DPI（GNOME/XFCE 的 xsettings daemon）
+ *   4) X 报的物理尺寸（XDisplayWidth / XDisplayWidthMM）——没有 Xft 设置时的标准退路
+ *   5) 96（真查不到，写日志说明）
+ * X11 本身没有“每窗口 DPI”这个东西（那是 Windows 的 GetDpiForWindow），
+ * 上面这几条就是 X11 上工具链实际在用的口径。 */
+static float x11_dpi_value(const char** source_out) {
+  const x11_t* api = NULL;
+  Display* dpy = x11_dpy(&api);
+  int screen = 0;
+  float dpi = 0.0f;
+
+  if (source_out != NULL) *source_out = NULL;
+  if (api == NULL || dpy == NULL) return 0.0f;
+  screen = api->x_DefaultScreen != NULL ? api->x_DefaultScreen(dpy) : 0;
+
+  if (api->x_ScreenResourceString != NULL) {
+    if (xft_dpi_from_resources(api->x_ScreenResourceString(dpy, screen), &dpi)) {
+      if (source_out != NULL) *source_out = "SCREEN_RESOURCES Xft.dpi";
+      return dpi;
+    }
+  }
+  if (api->x_ResourceManagerString != NULL) {
+    if (xft_dpi_from_resources(api->x_ResourceManagerString(dpy), &dpi)) {
+      if (source_out != NULL) *source_out = "RESOURCE_MANAGER Xft.dpi";
+      return dpi;
+    }
+  }
+  if (api->x_GetDefault != NULL) {
+    char* v = api->x_GetDefault(dpy, "Xft", "dpi");
+    if (v != NULL) {
+      char* end = NULL;
+      double d = strtod(v, &end);
+      if (end != v && d >= 20.0 && d <= 1000.0) {
+        if (source_out != NULL) *source_out = "XGetDefault Xft.dpi";
+        return (float)d;
+      }
+    }
+  }
+  {
+    float xs = xsettings_xft_dpi(api, dpy, screen);
+    if (xs > 0.0f) {
+      if (source_out != NULL) *source_out = "XSETTINGS Xft/DPI";
+      return xs;
+    }
+  }
+  if (api->x_DisplayWidthMM != NULL) {
+    int px = api->x_DisplayWidth(dpy, screen);
+    int mm = api->x_DisplayWidthMM(dpy, screen);
+    int pxy = api->x_DisplayHeight != NULL ? api->x_DisplayHeight(dpy, screen) : 0;
+    int mmy = api->x_DisplayHeightMM != NULL ? api->x_DisplayHeightMM(dpy, screen) : 0;
+    double dx = (px > 0 && mm > 0) ? ((double)px * 25.4) / (double)mm : 0.0;
+    double dy = (pxy > 0 && mmy > 0) ? ((double)pxy * 25.4) / (double)mmy : 0.0;
+    double d = dx > 0 ? dx : dy;
+    if (d >= 20.0 && d <= 1000.0) {
+      if (source_out != NULL) *source_out = "X 报的屏幕物理尺寸";
+      return (float)d;
+    }
+  }
+  return 0.0f;
+}
+
+/* 本进程的 X11 窗口（按 _NET_WM_PID 认）：最大化要用。 */
+static Window x11_my_window(const x11_t* api, Display* dpy) {
+  Window root;
+  Window* kids = NULL;
+  unsigned int n = 0;
+  Window found = None;
+  unsigned int i;
+  Atom net_wm_pid;
+  if (api->x_QueryTree == NULL || api->x_GetWindowProperty == NULL || api->x_InternAtom == NULL) {
+    return None;
+  }
+  root = api->x_DefaultRootWindow != NULL ? api->x_DefaultRootWindow(dpy)
+                                        : api->x_RootWindow(dpy, api->x_DefaultScreen(dpy));
+  if (root == None) return None;
+  if (api->x_QueryTree(dpy, root, NULL, NULL, &kids, &n) != Success || kids == NULL) return None;
+  net_wm_pid = api->x_InternAtom(dpy, "_NET_WM_PID", 0);
+  for (i = 0; i < n && found == None; i++) {
+    unsigned char* data = NULL;
+    unsigned long nitems = 0, bytes_after = 0;
+    int fmt = 0;
+    Atom actual = None;
+    if (net_wm_pid == None) break;
+    if (api->x_GetWindowProperty(dpy, kids[i], net_wm_pid, 0, 1, 0, AnyPropertyType, &actual, &fmt,
+                              &data, &nitems, &bytes_after) != Success ||
+        data == NULL || nitems == 0) {
+      x11_free(api, data);
+      continue;
+    }
+    {
+      long pid = (fmt == 32) ? *(long*)data : (long)*(unsigned int*)data;
+      if (pid == (long)getpid()) found = kids[i];
+    }
+    x11_free(api, data);
+  }
+  x11_free(api, kids);
+  return found;
+}
+#endif /*PIGUI_X11*/
+
+bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
+  /* 用 GLX 现场建一个上下文，读 GL_VERSION / GL_RENDERER / GL_VENDOR：
+     和 Windows 那边用 WGL 探是同一路子。没显卡驱动时 Mesa 会回 llvmpipe（软实现，
+     版本仍然很高）；没 libGL / 没 GLX 扩展 / 连不上 X 时这里返回 FALSE。
+     全程 dlopen：链接期不依赖 libGL，没驱动的机器上程序还能起来。 */
+  void* gl = NULL;
+  const char* ver = NULL;
+  const char* rend = NULL;
+  const char* vend = NULL;
+  char ver_buf[96] = {0};
+  char rend_buf[128] = {0};
+  char vend_buf[128] = {0};
+
+  if (major != NULL) *major = 0;
+  if (minor != NULL) *minor = 0;
+  if (renderer != NULL && cap > 0) renderer[0] = '\0';
+
+#ifdef PIGUI_X11
+  {
+    const x11_t* api = NULL;
+    Display* dpy = x11_dpy(&api);
+    typedef struct _glxvisinfo glxvisinfo_t;
+    typedef const char* (*fn_glGetString)(unsigned int name);
+    typedef int (*fn_glXQueryVersion)(Display*, int*, int*);
+    typedef glxvisinfo_t* (*fn_glXChooseVisual)(Display*, int, int*);
+    typedef void* (*fn_glXCreateContext)(Display*, glxvisinfo_t*, void*, int);
+    typedef void (*fn_glXDestroyContext)(Display*, void*);
+    typedef int (*fn_glXMakeCurrent)(Display*, unsigned long, void*);
+    typedef void* (*fn_glXGetProcAddress)(const unsigned char*);
+    typedef void* (*fn_glXCreateContextAttribs)(Display*, unsigned long, glxvisinfo_t*, void*, int,
+                                                const int*);
+
+    gl = dlopen("libGL.so.1", RTLD_LAZY | RTLD_GLOBAL);
+    if (gl == NULL) gl = dlopen("libGL.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (gl == NULL || api == NULL || dpy == NULL) {
+      if (gl != NULL) dlclose(gl);
+      log_debug("piGui: GL 探不了：libGL=%s X=%s\n", gl == NULL ? "没有" : "ok",
+                dpy == NULL ? "没有" : "ok");
+      return FALSE;
+    }
+
+    fn_glXQueryVersion p_query = (fn_glXQueryVersion)dlsym(gl, "glXQueryVersion");
+    fn_glXChooseVisual p_choose = (fn_glXChooseVisual)dlsym(gl, "glXChooseVisual");
+    fn_glXCreateContext p_create = (fn_glXCreateContext)dlsym(gl, "glXCreateContext");
+    fn_glXDestroyContext p_destroy = (fn_glXDestroyContext)dlsym(gl, "glXDestroyContext");
+    fn_glXMakeCurrent p_make = (fn_glXMakeCurrent)dlsym(gl, "glXMakeCurrent");
+    fn_glXGetProcAddress p_getproc = (fn_glXGetProcAddress)dlsym(gl, "glXGetProcAddressARB");
+    fn_glGetString p_gstr = (fn_glGetString)dlsym(gl, "glGetString");
+
+    int gmaj = 0, gmin = 0;
+    if (p_query == NULL || p_choose == NULL || p_create == NULL || p_make == NULL ||
+        p_gstr == NULL || !p_query(dpy, &gmaj, &gmin)) {
+      if (gl != NULL) dlclose(gl);
+      log_debug("piGui: 这台机器没有可用的 GLX（没 libGL 或屏上没 GLX 扩展）\n");
+      return FALSE;
+    }
+    {
+      /* 要一个和 AWTK 实际建的窗口同口径的可视化：RGBA8 + 深度 + 双缓冲（32 位色）。
+         没这些就选不上 GL 可视化。 */
+      int attribs[] = { /* GLX_RGBA=4 GLX_DOUBLEBUFFER=5 GLX_RED_SIZE=8 GLX_GREEN_SIZE=9
+                           GLX_BLUE_SIZE=10 GLX_ALPHA_SIZE=11 GLX_DEPTH_SIZE=12
+                           GLX_STENCIL_SIZE=13；0 = 表尾
+                           AWTK/SDL 建窗时要的是 RGBA8 + 深度 + 模板 + 双缓冲，这里同口径，
+                           否则“探到了 GL”但真窗口建不起来。 */
+                        4, 5, 8, 8, 9, 8, 10, 8, 11, 8, 12, 16, 13, 8, 0 };
+      int screen = api->x_DefaultScreen(dpy);
+      glxvisinfo_t* vis = p_choose(dpy, screen, attribs);
+      if (vis == NULL) {
+        if (gl != NULL) dlclose(gl);
+        log_debug("piGui: 屏上没有 GL 可视化（没装 GL 驱动？）\n");
+        return FALSE;
+      }
+      {
+        Window win = api->x_CreateSimpleWindow != NULL
+                         ? api->x_CreateSimpleWindow(dpy, api->x_RootWindow(dpy, screen), -32000, -32000,
+                                                   64, 64, 0, 0, 0)
+                         : None;
+        void* rc = NULL;
+        if (win == None) {
+          if (gl != NULL) dlclose(gl);
+          return FALSE;
+        }
+        if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
+        rc = p_create(dpy, vis, NULL, 1);
+        if (rc != NULL && p_make(dpy, win, rc)) {
+          /* AWTK 的 GL 后端请求的是 3.2 Core（SDL 会走 glXCreateContextAttribsARB）。
+             能拿到就试一下：否则“探到 GL 2.1”会把只能给 legacy 上下文的驱动误判为可用。 */
+          if (p_getproc != NULL) {
+            fn_glXCreateContextAttribs p_attribs =
+                (fn_glXCreateContextAttribs)p_getproc((const unsigned char*)
+                                                      "glXCreateContextAttribsARB");
+            if (p_attribs != NULL) {
+              int attrs[] = { /* GLX_CONTEXT_MAJOR_VERSION_ARB=0x2091 MINOR=0x2092
+                                 PROFILE_MASK_ARB=0x9126 PROFILE_CORE_BIT_ARB=0x0008 */
+                              0x2091, 3, 0x2092, 2, 0x9126, 0x0008, 0 };
+              void* core = p_attribs(dpy, win, vis, NULL, 1, attrs);
+              if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
+              if (core != NULL && p_make(dpy, win, core)) {
+                p_destroy(dpy, rc);
+                rc = core;
+              }
+            }
+          }
+          ver = p_gstr(GL_PROBE_VERSION);
+          rend = p_gstr(GL_PROBE_RENDERER);
+          vend = p_gstr(GL_PROBE_VENDOR);
+          if (ver != NULL) {
+            tk_strncpy(ver_buf, ver, sizeof(ver_buf) - 1);
+            ver = ver_buf;
+          }
+          if (rend != NULL) {
+            tk_strncpy(rend_buf, rend, sizeof(rend_buf) - 1);
+            rend = rend_buf;
+          }
+          if (vend != NULL) {
+            tk_strncpy(vend_buf, vend, sizeof(vend_buf) - 1);
+            vend = vend_buf;
+          }
+          p_make(dpy, None, NULL);
+        }
+        if (rc != NULL && p_destroy != NULL) p_destroy(dpy, rc);
+        if (api->x_DestroyWindow != NULL) api->x_DestroyWindow(dpy, win);
+        if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
+      }
+      /* X 连接继续拿着（DPI / 最大化还要用）：这里只拆探验用的窗口和上下文。 */
+    }
+    dlclose(gl);
+    if (ver == NULL) return FALSE;
+    if (major != NULL && minor != NULL) sscanf(ver, "%d.%d", (int*)major, (int*)minor);
+    if (renderer != NULL && cap > 0) {
+      snprintf(renderer, (size_t)cap, "%s / %s（版本串 %s）", rend == NULL ? "?" : rend,
+               vend == NULL ? "?" : vend, ver);
+    }
+    return TRUE;
+  }
+#else  /*PIGUI_X11*/
+  (void)gl;
+  log_warn("piGui: 这份二进制没编进 X11 支持（PIGUI_X11 未定义）：探不了 OpenGL\n");
   return FALSE;
+#endif /*PIGUI_X11*/
+}
+
+typedef struct _mod_find_ctx {
+  const char* want;
+  char* out;
+  int32_t cap;
+  bool_t found;
+} mod_find_ctx_t;
+
+static int mod_find_cb(struct dl_phdr_info* info, size_t size, void* data) {
+  mod_find_ctx_t* c = (mod_find_ctx_t*)data;
+  const char* name = info->dlpi_name;
+  (void)size;
+  if (name == NULL || name[0] == '\0') return 0;
+  {
+    const char* base = strrchr(name, '/');
+    base = (base == NULL) ? name : base + 1;
+    if (strstr(base, c->want) != NULL) {
+      snprintf(c->out, (size_t)c->cap, "%s", name);
+      c->found = TRUE;
+      return 1; /* 非 0 = 停 */
+    }
+  }
+  return 0;
+}
+
+bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
+  /* 跟 Windows 那边一样：回答“实际加载的是哪份库”（打包缺文件 / 加载错了版本靠这个看）。
+     dl_iterate_phdr 遍历本进程已加载的模块，按文件名子串匹配（libawtk.so / awtk_be_gl3.so）。 */
+  mod_find_ctx_t ctx;
+  if (name_utf8 == NULL || out == NULL || cap < 1) return FALSE;
+  out[0] = '\0';
+  ctx.want = name_utf8;
+  ctx.out = out;
+  ctx.cap = cap;
+  ctx.found = FALSE;
+  dl_iterate_phdr(mod_find_cb, &ctx);
+  return ctx.found ? TRUE : FALSE;
 }
 
 void os_message_box(const char* text_utf8, const char* title_utf8) {
   fprintf(stderr, "\n%s\n%s\n", title_utf8 == NULL ? "piGui" : title_utf8,
           text_utf8 == NULL ? "" : text_utf8);
 }
-#endif
+#endif /*_WIN32*/
 
 /* ---------------- 崩溃现场 ---------------- */
 
@@ -816,6 +1459,7 @@ typedef struct _log_mod_t {
 static log_mod_t s_mods[LOG_MOD_MAX];
 static int32_t s_nmods = 0;
 
+#ifdef _WIN32
 typedef BOOL(WINAPI* fn_enum_mods)(HANDLE, HMODULE*, DWORD, DWORD*);
 typedef DWORD(WINAPI* fn_mod_name)(HANDLE, HMODULE, char*, DWORD);
 typedef struct {
@@ -838,7 +1482,7 @@ static void log_mods_refresh(void) {
   DWORD need = 0, cnt;
   int32_t i;
   s_nmods = 0;
-  if (s_psapi == NULL && s_logf != INVALID_HANDLE_VALUE) s_psapi = LoadLibraryA("psapi.dll");
+  if (s_psapi == NULL && s_logf != LOGF_INVALID) s_psapi = LoadLibraryA("psapi.dll");
   ps = s_psapi;
   if (ps == NULL) return;
   p_enum = (fn_enum_mods)GetProcAddress(ps, "EnumProcessModules");
@@ -867,6 +1511,48 @@ static void log_mods_refresh(void) {
     s_nmods++;
   }
 }
+#else /*_WIN32*/
+/* Linux：模块表直接读 /proc/self/maps（一行一个映射：起-止 权限 ... 路径）。
+   不需要 psapi 那种东西，崩之前刷一次就行。 */
+static uintptr_t maps_hex(const char* s, const char** end_out) {
+  uintptr_t v = 0;
+  const char* p = s;
+  while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') || (*p >= 'A' && *p <= 'F')) {
+    int d = (*p <= '9') ? (*p - '0') : ((*p & 0xF) + 9);
+    v = (v << 4) | (uintptr_t)d;
+    p++;
+  }
+  if (end_out != NULL) *end_out = p;
+  return v;
+}
+
+static void log_mods_refresh(void) {
+  FILE* f = NULL;
+  char line[1024];
+  s_nmods = 0;
+  f = fopen("/proc/self/maps", "r");
+  if (f == NULL) return;
+  while (fgets(line, sizeof(line), f) != NULL && s_nmods < LOG_MOD_MAX) {
+    const char* p = line;
+    uintptr_t base = maps_hex(p, &p);
+    uintptr_t end = 0;
+    const char* path = NULL;
+    const char* slash = NULL;
+    if (base == 0 || *p != '-') continue;
+    end = maps_hex(p + 1, &p);
+    if (end <= base) continue;
+    path = strchr(line, '/');
+    if (path == NULL) continue; /* [heap]/[stack]/[vdso] 这些不算模块 */
+    slash = strrchr(path, '/');
+    s_mods[s_nmods].base = base;
+    s_mods[s_nmods].end = end;
+    snprintf(s_mods[s_nmods].name, sizeof(s_mods[s_nmods].name), "%s",
+             slash == NULL ? path : slash + 1);
+    s_nmods++;
+  }
+  fclose(f);
+}
+#endif /*_WIN32*/
 
 /* 地址 -> "awtk.dll + 0x1a2b3"，回来 addr2line -f -e awtk.dll 0x1a2b3 */
 static void log_mod_of(uintptr_t addr, char* out, int32_t cap) {
@@ -881,6 +1567,7 @@ static void log_mod_of(uintptr_t addr, char* out, int32_t cap) {
   snprintf(out, cap, "未知模块（绝对地址 0x%llX）", (unsigned long long)addr);
 }
 
+#ifdef _WIN32
 static const char* log_exc_name(DWORD code) {
   switch (code) {
     case 0xC0000005:
@@ -987,7 +1674,7 @@ static void log_on_signal(int sig) {
 }
 
 void app_log_install(void) {
-  if (s_logf == INVALID_HANDLE_VALUE) return;
+  if (s_logf == LOGF_INVALID) return;
   log_set_hook(log_hook, NULL);
   log_mods_refresh();
   SetUnhandledExceptionFilter(log_exc_filter);
@@ -997,6 +1684,89 @@ void app_log_install(void) {
   signal(SIGILL, log_on_signal);
   signal(SIGTERM, log_on_signal);
 }
+#else /*_WIN32*/
+static const char* sig_name(int sig) {
+  switch (sig) {
+    case SIGSEGV:
+      return "段错（访问了不该碰的内存，最常见是野指针）";
+    case SIGABRT:
+      return "abort（断言失败 / 自己调的）";
+    case SIGFPE:
+      return "算术错（除以 0 之类）";
+    case SIGILL:
+      return "非法指令（CPU 不支持 / 跳到数据上执行）";
+#ifdef SIGBUS
+    case SIGBUS:
+      return "总线错（对齐不对 / 文件映射坏了）";
+#endif
+    case SIGTERM:
+      return "终止信号";
+    default:
+      return "未知信号";
+  }
+}
+
+static void log_on_signal(int sig) {
+  app_logf("!!! 收到信号 %d（%s）", sig, sig_name(sig));
+  app_log_flush();
+}
+
+/* 带地址的崩溃现场：出事指令 + 模块偏移（同 Windows 那边一样用 addr2line 能回到源码行）。
+ * 写完后把默认处置装回去再 raise 一次，退出码 / core 文件跟没接一样。 */
+static void log_fault_handler(int sig, siginfo_t* info, void* ucontext) {
+  char where[160];
+  app_logf("!!! 崩了：%s（信号 %d）", sig_name(sig), sig);
+  if (info != NULL && (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE)) {
+    app_logf("!!! 出事地址=0x%llX", (unsigned long long)(uintptr_t)info->si_addr);
+  }
+  log_mods_refresh();
+#if defined(__x86_64__) && defined(REG_RIP)
+  {
+    ucontext_t* uc = (ucontext_t*)ucontext;
+    if (uc != NULL) {
+      uintptr_t rip = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+      log_mod_of(rip, where, (int32_t)sizeof(where));
+      app_logf("!!! 出事的指令位置：%s", where);
+      app_logf("!!! 回去查：addr2line -f -e <那个 so/exe> <偏移>");
+    }
+  }
+#endif
+#ifdef PIGUI_HAVE_BACKTRACE
+  {
+    void* frames[32];
+    int n = backtrace(frames, (int)sizeof(frames) / sizeof(frames[0]));
+    int i;
+    for (i = 0; i < n; i++) {
+      log_mod_of((uintptr_t)frames[i], where, (int32_t)sizeof(where));
+      app_logf("!!! 栈 %d: %s", i + 1, where);
+    }
+  }
+#endif
+  app_logf("!!! 把这整个日志文件发给开发者（日志：%s）", app_log_path());
+  app_log_flush();
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+
+void app_log_install(void) {
+  struct sigaction sa;
+  if (s_logf == LOGF_INVALID) return;
+  log_set_hook(log_hook, NULL);
+  log_mods_refresh();
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = log_fault_handler;
+  sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGSEGV, &sa, NULL);
+  sigaction(SIGABRT, &sa, NULL);
+  sigaction(SIGFPE, &sa, NULL);
+  sigaction(SIGILL, &sa, NULL);
+#ifdef SIGBUS
+  sigaction(SIGBUS, &sa, NULL);
+#endif
+  signal(SIGTERM, log_on_signal);
+}
+#endif /*_WIN32*/
 
 int64_t now_ms(void) {
   /* 单调时钟（AWTK 这个是“自开机多少毫秒”），只能量“隔了多久”。
@@ -1032,8 +1802,8 @@ void format_relative_time(int64_t epoch_ms, char* out, size_t size) {
     long long n = (long long)(diff / 86400000);
     tk_snprintf(out, size, TR(n == 1 ? "%lld day ago" : "%lld days ago"), n);
   } else {
-    SYSTEMTIME st;
 #ifdef _WIN32
+    SYSTEMTIME st;
     FILETIME ft;
     ULARGE_INTEGER ull;
     /* epoch 毫秒 → FILETIME：FILETIME 从 1601 年起算，得加上 1601→1970 那段，
@@ -1045,7 +1815,14 @@ void format_relative_time(int64_t epoch_ms, char* out, size_t size) {
     FileTimeToSystemTime(&ft, &st);
     tk_snprintf(out, size, "%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
 #else
-    tk_snprintf(out, size, "%lld d", (long long)(diff / 86400000));
+    /* 跟 Windows 同口径：localtime 后的日历日（不是“N 天前”）。 */
+    time_t t = (time_t)(epoch_ms / 1000);
+    struct tm lt;
+    if (localtime_r(&t, &lt) == NULL) {
+      tk_snprintf(out, size, "%lld d", (long long)(diff / 86400000));
+    } else {
+      tk_snprintf(out, size, "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+    }
 #endif
   }
 }
@@ -1386,15 +2163,91 @@ float os_text_scale(void) {
   return (float)pct / 100.0f;
 }
 #else
+/* “让文本更大”这种系统滑杆在 X11 上没有统一的地方：
+ * GNOME 的 text-scaling-factor 在 dconf 里，KDE 把它直接合进 Xft.dpi。
+ * 为了不跟 DPI 重算两遍，这里只认 GDK_DPI_SCALE（用户显式设了就算他要文本再大一圈）；
+ * 其余情况就是 1.0，屏幕缩放已经走 os_window_dpi() 了。 */
 float os_text_scale(void) {
-  return 1.0f; /* 其它平台还没接（以 Windows 为主） */
+  char* e = env_get("GDK_DPI_SCALE");
+  float v = 0.0f;
+  if (e != NULL) {
+    v = (float)atof(e);
+    TKMEM_FREE(e);
+  }
+  if (v < 1.0f) v = 1.0f;
+  if (v > 4.0f) v = 4.0f;
+  return v;
 }
 
+/* 最大化：有 WM 时发 EWMH 的 _NET_WM_STATE（跟点“最大化”按钮同一条路），
+ * 没 WM（Xvfb / 一些平铺 WM）就直接把窗口摆满整个屏。
+ * 注：SDL/AWTK 会在 ConfigureNotify 里看到新尺寸，后面的布局重算跟着走。 */
 bool_t os_maximize_window(void) {
+#ifdef PIGUI_X11
+  const x11_t* api = NULL;
+  Display* dpy = x11_dpy(&api);
+  Window win;
+  int screen;
+  if (api == NULL || dpy == NULL) return FALSE;
+  if (api->x_InternAtom == NULL || api->x_MoveResizeWindow == NULL) return FALSE;
+  win = x11_my_window(api, dpy);
+  if (win == None) return FALSE;
+  screen = api->x_DefaultScreen != NULL ? api->x_DefaultScreen(dpy) : 0;
+  if (api->x_GetWindowProperty != NULL) {
+    Atom supporting = api->x_InternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", 0);
+    if (supporting != None) {
+      unsigned char* data = NULL;
+      unsigned long nitems = 0, bytes_after = 0;
+      int fmt = 0;
+      Atom actual = None;
+      bool_t has_wm = FALSE;
+      if (api->x_GetWindowProperty(dpy, api->x_DefaultRootWindow(dpy), supporting, 0, 1, 0,
+                                AnyPropertyType, &actual, &fmt, &data, &nitems, &bytes_after) ==
+              Success &&
+          data != NULL && nitems > 0) {
+        has_wm = TRUE;
+      }
+      x11_free(api, data);
+      if (has_wm && api->x_SendEvent != NULL) {
+        Atom wm_state = api->x_InternAtom(dpy, "_NET_WM_STATE", 0);
+        Atom max_v = api->x_InternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_VERT", 0);
+        Atom max_h = api->x_InternAtom(dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", 0);
+        if (wm_state != None && max_v != None && max_h != None) {
+          XEvent ev;
+          Window root = api->x_DefaultRootWindow(dpy);
+          memset(&ev, 0, sizeof(ev));
+          ev.type = ClientMessage;
+          ev.xclient.window = win;
+          ev.xclient.message_type = wm_state;
+          ev.xclient.format = 32;
+          ev.xclient.data.l[0] = 1; /* _NET_WM_STATE_ADD */
+          ev.xclient.data.l[1] = (long)max_v;
+          ev.xclient.data.l[2] = (long)max_h;
+          ev.xclient.data.l[3] = 1; /* 来自程序，不是用户点按钮 */
+          if (api->x_SendEvent(dpy, root, 0,
+                             (SubstructureNotifyMask | SubstructureRedirectMask), &ev) != 0) {
+            if (api->x_Sync != NULL) api->x_Sync(dpy, 0);
+            return TRUE;
+          }
+        }
+      }
+    }
+  }
+  /* 没 WM（或 EWMH 发没生效）：直接把窗口摆满屏。 */
+  {
+    int w = api->x_DisplayWidth != NULL ? api->x_DisplayWidth(dpy, screen) : 0;
+    int h = api->x_DisplayHeight != NULL ? api->x_DisplayHeight(dpy, screen) : 0;
+    if (w <= 0 || h <= 0) return FALSE;
+    api->x_MoveResizeWindow(dpy, win, 0, 0, (unsigned int)w, (unsigned int)h);
+    if (api->x_Sync != NULL) api->x_Sync(dpy, 0);
+    return TRUE;
+  }
+#else  /*PIGUI_X11*/
   return FALSE;
+#endif /*PIGUI_X11*/
 }
 
-/* 这个平台还没接原生选框（本项目以 Windows 为主）。 */
+/* 这个平台还没接原生选框（AWTK 编了 gtk 的 nfd，但本项目的选框逻辑是 Windows 一套）。 */
 char* os_pick_folder(const char* init_dir_utf8) {
   (void)init_dir_utf8;
   log_warn("piGui: 这个平台还不支持选文件夹对话框\n");
@@ -1402,20 +2255,52 @@ char* os_pick_folder(const char* init_dir_utf8) {
 }
 
 bool_t os_set_dpi_aware(void) {
-  return FALSE;
+  /* X11 服务端不会把窗口位图拉伸（“高分屏缩放”在 X11 上是工具链自己按 DPI 换算的），
+   * 本程序自己按 os_window_dpi() 换算字号，所以没什么要申报的，但结果算“成功”。 */
+  return TRUE;
 }
 
 void os_hide_console(void) {
 }
 
-float os_window_dpi_scale(void) {
-  return 1.0f;
+float os_window_dpi(void) {
+  /* 真 DPI：查 X11（优先级见 x11_dpi_value）。查不到才退回 96（= 系统 100%），
+     并且把“为什么退”写日志 —— 以前这里是直接写死 96，高分屏上字就特别小。 */
+#ifdef PIGUI_X11
+  {
+    static char s_src[48] = {0};
+    static bool_t s_logged = FALSE;
+    const char* src = NULL;
+    float dpi = x11_dpi_value(&src);
+    if (dpi > 0.0f) {
+      if (!s_logged || src == NULL || strcmp(s_src, src) != 0) {
+        snprintf(s_src, sizeof(s_src), "%s", src == NULL ? "?" : src);
+        if (!s_logged) {
+          log_info("piGui: 屏幕 DPI=%.1f（来路：%s）\n", (double)dpi, src == NULL ? "?" : src);
+          s_logged = TRUE;
+        }
+      }
+      return dpi;
+    }
+    if (!s_logged) {
+      log_warn("piGui: 屏幕上查不到 DPI（没设 Xft.dpi、没 XSETTINGS、X 也没报物理尺寸），"
+               "当 96 用\n");
+      s_logged = TRUE;
+    }
+  }
+#else  /*PIGUI_X11*/
+  static bool_t s_warned = FALSE;
+  if (!s_warned) {
+    log_warn("piGui: 这份二进制没编进 X11 支持（PIGUI_X11 未定义）：DPI 当 96 用\n");
+    s_warned = TRUE;
+  }
+#endif /*PIGUI_X11*/
+  return 96.0f;
 }
 
-/* 这个平台还查不到 DPI（本项目先走 Windows）。要接别的平台就在渲染层那个口子上取，
-   上层只要 os_window_dpi() 给得出数。 */
-float os_window_dpi(void) {
-  return 96.0f;
+float os_window_dpi_scale(void) {
+  float dpi = os_window_dpi();
+  return dpi > 0.0f ? (dpi / 96.0f) : 1.0f;
 }
 #endif
 
@@ -1433,7 +2318,11 @@ float os_dpi_scale(void) {
 }
 #else
 float os_dpi_scale(void) {
-  return 1.0f;
+  /* 布局缩放比例：跟 Windows 同口径（= 屏幕 DPI / 96，不足 1 当 1）。 */
+  float dpi = os_window_dpi();
+  float s = (dpi > 0.0f) ? (dpi / 96.0f) : 1.0f;
+  if (s < 1.0f) s = 1.0f;
+  return s;
 }
 #endif
 
@@ -1579,7 +2468,26 @@ bool_t path_ensure_dir(const char* path) {
 }
 #else
 bool_t path_ensure_dir(const char* path) {
-  return (path_mkdir(path) == RET_OK) ? TRUE : FALSE;
+  /* 一层一层建（Windows 那边用 SHCreateDirectoryExW）：AWTK 这个版本的 path_mkdir
+     在 Linux 上没导出，自己写一层够用的。 */
+  char buf[1024];
+  size_t i, n;
+  if (path == NULL || path[0] == '\0') return FALSE;
+  n = strlen(path);
+  if (n >= sizeof(buf)) return FALSE;
+  memcpy(buf, path, n + 1);
+  while (n > 1 && buf[n - 1] == '/') buf[--n] = '\0';
+  for (i = 1; i < n; i++) {
+    if (buf[i] != '/') continue;
+    buf[i] = '\0';
+    if (mkdir(buf, 0777) != 0 && errno != EEXIST) {
+      buf[i] = '/';
+      return FALSE;
+    }
+    buf[i] = '/';
+  }
+  if (mkdir(buf, 0777) != 0 && errno != EEXIST) return FALSE;
+  return TRUE;
 }
 #endif
 

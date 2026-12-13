@@ -431,7 +431,35 @@ const char* i18n_system_lang(void) {
     default:
       break;
   }
-#endif
+#else /*_WIN32*/
+  /* Linux/macOS：看 locale（LC_ALL > LC_MESSAGES > LANG）的主语言号。
+     不读的话默认就是英文，中文系统上界面跟系统不一致。 */
+  {
+    const char* v = getenv("LC_ALL");
+    if (v == NULL || v[0] == '\0') v = getenv("LC_MESSAGES");
+    if (v == NULL || v[0] == '\0') v = getenv("LANG");
+    if (v != NULL && v[0] != '\0') {
+      char code[8];
+      int32_t i = 0;
+      while (v[i] != '\0' && i < (int32_t)sizeof(code) - 1 && v[i] != '.' && v[i] != '_' &&
+             v[i] != '@' && v[i] != '-') {
+        code[i] = v[i];
+        i++;
+      }
+      code[i] = '\0';
+      if (i == 2) {
+        if (tk_str_eq(code, "zh")) return "zh";
+        if (tk_str_eq(code, "ja")) return "ja";
+        if (tk_str_eq(code, "ko")) return "ko";
+        if (tk_str_eq(code, "de")) return "de";
+        if (tk_str_eq(code, "fr")) return "fr";
+        if (tk_str_eq(code, "es")) return "es";
+        if (tk_str_eq(code, "ru")) return "ru";
+        if (tk_str_eq(code, "vi")) return "vi";
+      }
+    }
+  }
+#endif /*_WIN32*/
   return "en";
 }
 

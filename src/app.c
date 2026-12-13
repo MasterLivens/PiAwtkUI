@@ -2656,7 +2656,7 @@ static void sel_range_to(const char* path) {
 static void sel_prune(void) {
   int32_t i;
   for (i = s_sel_n - 1; i >= 0; i--) {
-    if (s_sel[i] == NULL || !win_file_exists(s_sel[i])) sel_remove_at(i);
+    if (s_sel[i] == NULL || !os_file_exists(s_sel[i])) sel_remove_at(i);
   }
 }
 
@@ -3399,7 +3399,7 @@ static void do_delete(char** paths, int32_t n) {
     worker_t* w = NULL;
     char dst[1024];
     if (p == NULL || *p == '\0') continue;
-    if (!win_file_exists(p)) {
+    if (!os_file_exists(p)) {
       failed++;
       continue;
     }
@@ -3804,7 +3804,7 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
 
   if (on_session && s != NULL) {
     session_state_t st = session_state(s->path);
-    if (s->path != NULL && !win_file_exists(s->path)) {
+    if (s->path != NULL && !os_file_exists(s->path)) {
       /* 文件没了：项留着但灰掉，点一下说为什么（全隐藏的话用户只当菜单坏了） */
       const char* why = TR("The session file is gone.");
       menu_add_dis("op", TR("Open"), why, NULL, "Enter", why);

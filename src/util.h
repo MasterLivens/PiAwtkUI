@@ -48,6 +48,8 @@ void* win_utf8_to_utf16(const char* s);
 char* win_utf16_to_utf8(const void* w);
 bool_t win_file_exists(const char* path_utf8);
 char* win_find_in_path(const char* name_utf8);
+#endif
+
 /** 不区分大小写的子串匹配（ASCII 大小写折叠，其余按字节）。 */
 /** 字符串占几个“格”（CJK/全角/emoji 记 2，组合符号 0），用来对齐表格。 */
 int32_t utf8_disp_width(const char* s);
@@ -59,7 +61,19 @@ bool_t str_contains_ci(const char* haystack, const char* needle);
 /** 大小写不敏感的后缀匹配。 */
 bool_t str_ends_with(const char* text, const char* suffix);
 
-#endif
+/**
+ * @method os_file_exists
+ * 文件在不在（各平台走各自的宽字符/字节接口）。界面到处在用它判断会话/附件还存不存在，
+ * 所以不能只在 Windows 上有实现。
+ */
+bool_t os_file_exists(const char* path_utf8);
+
+/**
+ * @method os_find_in_path
+ * 在 PATH 里找一个可执行程序，找到返回 TKMEM_ALLOC 的全路径，找不到返回 NULL。
+ * Windows 走 SearchPathW，其它平台自己按 PATH 分隔符逐段试（可执行位要置上）。
+ */
+char* os_find_in_path(const char* name_utf8);
 
 /* 环境/路径 */
 char* env_get(const char* name);

@@ -664,9 +664,14 @@ int32_t clip_pick(const char* init_dir, char*** out) {
 }
 
 bool_t clip_set_text_utf8(const char* utf8) {
+  /* 非 Windows：走 AWTK 自己的剪切板（SDL 后端 -> X11 CLIPBOARD 选区）。
+     这个版本的 AWTK 没有 clip_board_set_text，只有 set_data(type, data, size)。 */
   clip_board_t* cb = clip_board();
   if (cb == NULL || utf8 == NULL) return FALSE;
-  return clip_board_set_text(cb, utf8) == RET_OK ? TRUE : FALSE;
+  if (clip_board_set_data(cb, CLIP_BOARD_DATA_TYPE_TEXT, utf8, (uint32_t)strlen(utf8)) != RET_OK) {
+    return FALSE;
+  }
+  return TRUE;
 }
 
 #endif /*_WIN32*/
