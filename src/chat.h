@@ -14,6 +14,11 @@ typedef struct _chat_view {
   int32_t width;
   int32_t total_h;
   bool_t follow;
+  bool_t waiting;
+  int64_t wait_start_ms;
+  int32_t anim_frame;
+  widget_t* wait_row;
+  widget_t* wait_lb;
 } chat_view_t;
 
 void chat_init(chat_view_t* cv, widget_t* scroll, transcript_t* tr);
@@ -36,6 +41,12 @@ float chat_scale(void);
 /** 行被点击（展开/收起）后需要重排时回调应用主循环。 */
 typedef void (*chat_dirty_hook_t)(void);
 void chat_set_dirty_hook(chat_dirty_hook_t hook);
+
+/**
+ * 定时推进运行中条目的动态提示（等待首字、思考计时、工具耗时、过程栏脉冲）。
+ * 仅在运行期间按 ~250ms 调用，空闲时不调用（零开销）。
+ */
+void chat_tick_live(chat_view_t* cv, bool_t streaming, int64_t turn_start_ms, int32_t frame);
 
 /* ---------- 文字选择（拖选 + Ctrl+C，详见 chat.c “文字选择”那一节） ---------- */
 

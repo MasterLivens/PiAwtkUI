@@ -1647,6 +1647,10 @@ static void on_record(void* ctx, cJSON* rec) {
         a.session_name = xstrdup(name);
       }
       a.streaming = streaming;
+      if (!streaming) {
+        a.run_started_ms = 0;
+        chat_tick_live(&(a.chat), FALSE, 0, 0);
+      }
       worker_fg_sync();
       a.state_ready = TRUE;
       set_state(streaming ? TR("· working") : TR("· ready"));
@@ -1729,6 +1733,8 @@ static void on_record(void* ctx, cJSON* rec) {
       /* 事件流负责显示 */
     } else if (tk_str_eq(command, "abort")) {
       a.streaming = FALSE;
+      a.run_started_ms = 0;
+      chat_tick_live(&(a.chat), FALSE, 0, 0);
       worker_fg_sync();
       set_state(TR("· ready"));
     } else if (tk_str_eq(command, "follow_up")) {
@@ -1749,6 +1755,8 @@ static void on_record(void* ctx, cJSON* rec) {
     tk_snprintf(buf, sizeof(buf), TR("pi exited (code %d)"), (int)jnum(rec, "exitCode", 0));
     add_system_item(buf);
     a.streaming = FALSE;
+    a.run_started_ms = 0;
+    chat_tick_live(&(a.chat), FALSE, 0, 0);
     worker_fg_sync();
     set_state(TR("· disconnected"));
     return;
@@ -1758,11 +1766,13 @@ static void on_record(void* ctx, cJSON* rec) {
   if (tk_str_eq(type, "agent_start")) {
     a.streaming = TRUE;
     worker_fg_sync();
-    a.run_started_ms = now_ms();
+    if (a.run_started_ms <= 0) a.run_started_ms = now_ms();
     set_state(TR("· working"));
+    chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
   } else if (tk_str_eq(type, "agent_settled")) {
     item_t* th = tr_last(&(a.tr), IT_THINKING);
     a.streaming = FALSE;
+    a.run_started_ms = 0;
     worker_fg_sync();
     if (a.cur_assistant != NULL) {
       a.cur_assistant->settled = TRUE;
@@ -1776,6 +1786,7 @@ static void on_record(void* ctx, cJSON* rec) {
       th->end_ms = now_ms();
       th->dirty = TRUE;
     }
+    chat_tick_live(&(a.chat), FALSE, 0, 0);
     set_state(jbool(rec, "aborted") ? TR("· stopped") : TR("· ready"));
     cmd_get_stats();
   } else if (tk_str_eq(type, "message_start")) {
@@ -5194,8 +5205,14 @@ static void send_current_text(const char* text) {
   cJSON_AddStringToObject(cmd, "type", a.streaming ? "follow_up" : "prompt");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
   {
-    char* id = pi_send(a.pi, cmd, a.streaming ? "followup" : "prompt");
-    if (id == NULL) add_system_item(TR("Send failed"));
+    bool_t was_streaming = a.streaming;
+    char* id = pi_send(a.pi, cmd, was_streaming ? "followup" : "prompt");
+    if (id == NULL) {
+      add_system_item(TR("Send failed"));
+    } else if (!was_streaming) {
+      a.run_started_ms = now_ms();
+      chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
+    }
     TKMEM_FREE(id);
   }
   sb_free(&msg);
@@ -6295,6 +6312,53 @@ static ret_t pump_timer(const timer_info_t* timer) {
       last_win_w = a.win->w;
       last_win_h = a.win->h;
       relayout_window();
+    }
+  }
+  /* 运行中/等待首字时的轻量动态提示（约 250ms 刷新一次，空闲时 0 开销） */
+  {
+    static int64_t s_anim_ms = 0;
+    static int32_t s_anim_f = 0;
+    bool_t active = (a.streaming || a.chat.waiting || s_pi_inst != NULL || a.tr.pending > 0);
+    if (active) {
+      int64_t t = now_ms();
+      if (t - s_anim_ms >= 250) {
+        s_anim_ms = t;
+        s_anim_f = (s_anim_f + 1) & 3;
+        if ((a.streaming || a.chat.waiting) && s_pi_inst == NULL) {
+          static const char* kDots[4] = {"● · ·", "· ● ·", "· · ●", "· ● ·"};
+          const char* phase = TR("waiting");
+          int64_t ref_ms = a.run_started_ms > 0 ? a.run_started_ms : t;
+          int32_t ti;
+          for (ti = a.tr.n - 1; ti >= 0; ti--) {
+            item_t* it = a.tr.v[ti];
+            if (it == NULL) continue;
+            if (it->type == IT_USER) break;
+            if (it->type == IT_TOOL && it->status == ST_RUNNING) {
+              phase = TR("running tool");
+              if (it->start_ms > 0) ref_ms = it->start_ms;
+              break;
+            }
+            if (it->type == IT_THINKING && !it->settled && it->status == ST_RUNNING) {
+              phase = TR("thinking");
+              if (it->start_ms > 0) ref_ms = it->start_ms;
+              break;
+            }
+            if (it->type == IT_ASSISTANT && it->streaming && it->text.len > 0) {
+              phase = TR("writing");
+              break;
+            }
+          }
+          {
+            int64_t el = t - ref_ms;
+            char sbuf[128];
+            if (el < 0) el = 0;
+            tk_snprintf(sbuf, sizeof(sbuf), "%s %s %llds", kDots[s_anim_f], phase,
+                        (long long)(el / 1000));
+            set_text_safe(a.lb_state, sbuf);
+          }
+        }
+        chat_tick_live(&(a.chat), a.streaming || a.chat.waiting, a.run_started_ms, s_anim_f);
+      }
     }
   }
   if (a.chat_dirty) {

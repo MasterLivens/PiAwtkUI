@@ -3222,6 +3222,31 @@ static int32_t chat_render_markdown(widget_t* row, const char* text, int32_t y, 
 }
 #endif /* WITH_MD4C */
 
+static const char* anim_dots(int32_t frame) {
+  static const char* kFrames[4] = {"● · ·", "· ● ·", "· · ●", "· ● ·"};
+  return kFrames[frame & 3];
+}
+
+static int32_t s_anim_frame = 0;
+
+static void format_thinking_header(const item_t* it, int32_t frame, sb_t* out) {
+  if (it->status == ST_RUNNING && !it->settled) {
+    int64_t el = (it->start_ms > 0) ? (now_ms() - it->start_ms) : 0;
+    if (el < 0) el = 0;
+    sb_appendf(out, "%s %s %llds", anim_dots(frame), TR("Thinking…"), (long long)(el / 1000));
+  } else {
+    char dur[64];
+    format_duration(it->end_ms > it->start_ms ? (it->end_ms - it->start_ms) : 0, dur,
+                    sizeof(dur));
+    if (it->end_ms > it->start_ms) {
+      sb_appendf(out, TR("Thought for %s"), dur);
+    } else {
+      sb_append(out, TR("Thinking process"));
+    }
+  }
+  if (it->text.len > 0) sb_appendf(out, "  [%s]", it->expanded ? "-" : "+");
+}
+
 static bool_t is_blank_sb(const sb_t* s) {
   size_t i;
   if (s == NULL || s->len == 0 || s->p == NULL) return TRUE;
@@ -3283,19 +3308,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
       it->row_h = 0;
       return 0;
     }
-    if (it->status == ST_RUNNING) {
-      sb_append(&line, TR("Thinking…"));
-    } else {
-      char dur[64];
-      format_duration(it->end_ms > it->start_ms ? (it->end_ms - it->start_ms) : 0, dur,
-                      sizeof(dur));
-      if (it->end_ms > it->start_ms) {
-        sb_appendf(&line, TR("Thought for %s"), dur);
-      } else {
-        sb_append(&line, TR("Thinking process"));
-      }
-    }
-    if (it->text.len > 0) sb_appendf(&line, "  [%s]", it->expanded ? "-" : "+");
+    format_thinking_header(it, s_anim_frame, &line);
     lb = add_label(row, "t_dim", sb_str(&line));
     it->lb_meta = lb;
     y += label_layout(lb, PAD, y, inner_w);
@@ -3334,7 +3347,11 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     widget_t* cv = NULL;
     int32_t th = 0;
 
-    if (it->status == ST_DONE && it->end_ms > it->start_ms) {
+    if (it->status == ST_RUNNING && it->start_ms > 0) {
+      int64_t el = now_ms() - it->start_ms;
+      if (el < 0) el = 0;
+      tk_snprintf(dur, sizeof(dur), "%llds", (long long)(el / 1000));
+    } else if (it->status == ST_DONE && it->end_ms > it->start_ms) {
       format_duration(it->end_ms - it->start_ms, dur, sizeof(dur));
     }
     tdoc = hl_parse_tool_line(status_mark(it), st_kind,
@@ -3454,6 +3471,29 @@ static widget_t* ensure_group_row(item_t* first, widget_t* sv) {
   return row;
 }
 
+static void format_group_header(int32_t frame, int32_t n_think, int32_t n_tool, int64_t total_ms,
+                                bool_t open, bool_t live, sb_t* line) {
+  if (live) {
+    sb_appendf(line, "%s %s", anim_dots(frame), TR("Working"));
+  } else {
+    sb_append(line, TR("Process"));
+  }
+  sb_append(line, " · ");
+  if (n_think > 0 && n_tool > 0) {
+    sb_appendf(line, TR("%d thinking · %d tool calls"), (int)n_think, (int)n_tool);
+  } else if (n_think > 0) {
+    sb_appendf(line, TR("%d thinking"), (int)n_think);
+  } else {
+    sb_appendf(line, TR("%d tool calls"), (int)n_tool);
+  }
+  if (total_ms > 0) {
+    char dur[64];
+    format_duration(total_ms, dur, sizeof(dur));
+    sb_appendf(line, " (%s)", dur);
+  }
+  sb_appendf(line, "  [%s]", open ? "-" : "+");
+}
+
 static void render_group_row(item_t* first, widget_t* row, int32_t col_w, int32_t n_think,
                              int32_t n_tool, int64_t total_ms, bool_t open, bool_t live) {
   sb_t line;
@@ -3462,25 +3502,7 @@ static void render_group_row(item_t* first, widget_t* row, int32_t col_w, int32_
   int32_t h;
   widget_destroy_children(row);
   sb_init(&line);
-  if (live) {
-    sb_append(&line, TR("Working"));
-  } else {
-    sb_append(&line, TR("Process"));
-  }
-  sb_append(&line, " · ");
-  if (n_think > 0 && n_tool > 0) {
-    sb_appendf(&line, TR("%d thinking · %d tool calls"), (int)n_think, (int)n_tool);
-  } else if (n_think > 0) {
-    sb_appendf(&line, TR("%d thinking"), (int)n_think);
-  } else {
-    sb_appendf(&line, TR("%d tool calls"), (int)n_tool);
-  }
-  if (total_ms > 0) {
-    char dur[64];
-    format_duration(total_ms, dur, sizeof(dur));
-    sb_appendf(&line, " (%s)", dur);
-  }
-  sb_appendf(&line, "  [%s]", open ? "-" : "+");
+  format_group_header(s_anim_frame, n_think, n_tool, total_ms, open, live, &line);
   lb = add_label(row, "t_dim", sb_str(&line));
   sb_free(&line);
   if (lb != NULL) {
@@ -3490,6 +3512,20 @@ static void render_group_row(item_t* first, widget_t* row, int32_t col_w, int32_
   } else {
     first->group_row_h = 32;
   }
+}
+
+static bool_t chat_has_visible_running(const transcript_t* tr) {
+  int32_t i;
+  if (tr == NULL) return FALSE;
+  for (i = tr->n - 1; i >= 0; i--) {
+    const item_t* it = tr->v[i];
+    if (it == NULL) continue;
+    if (it->type == IT_USER) break;
+    if (it->type == IT_TOOL && it->status == ST_RUNNING) return TRUE;
+    if (it->type == IT_THINKING && !it->settled && it->status == ST_RUNNING) return TRUE;
+    if (it->type == IT_ASSISTANT && it->streaming && !is_blank_sb(&it->text)) return TRUE;
+  }
+  return FALSE;
 }
 
 void chat_rebuild(chat_view_t* cv) {
@@ -3502,6 +3538,8 @@ void chat_rebuild(chat_view_t* cv) {
     cv->tr->v[i]->group_row = NULL;
     cv->tr->v[i]->group_sig = 0;
   }
+  cv->wait_row = NULL;
+  cv->wait_lb = NULL;
   chat_destroy_rows(cv->scroll);
   chat_layout(cv);
   /* 重新载入（切会话）且处于追底状态时滚到最新一条；加载更早历史（follow=FALSE）时绝不能跳回底部 */
@@ -3675,6 +3713,35 @@ void chat_layout(chat_view_t* cv) {
     }
   }
 
+  /* 发出消息后、模型尚未返回首字/思考/工具前：底部显示动态等待提示行 */
+  if (cv->waiting && !chat_has_visible_running(cv->tr)) {
+    int64_t el = (cv->wait_start_ms > 0) ? (now_ms() - cv->wait_start_ms) : 0;
+    char wbuf[256];
+    int32_t wh = 32;
+    if (el < 0) el = 0;
+    tk_snprintf(wbuf, sizeof(wbuf), "%s %s %llds", anim_dots(cv->anim_frame),
+                TR("Waiting for model response…"), (long long)(el / 1000));
+    if (cv->wait_row == NULL) {
+      cv->wait_row = list_item_create(cv->scroll, 0, 0, col_w, 32);
+      if (cv->wait_row != NULL) {
+        widget_use_style(cv->wait_row, "row_plain");
+        widget_set_name(cv->wait_row, "row_waiting");
+        cv->wait_lb = add_label(cv->wait_row, "t_dim", wbuf);
+        if (cv->wait_lb != NULL) widget_set_sensitive(cv->wait_lb, FALSE);
+      }
+    } else if (cv->wait_lb != NULL) {
+      widget_set_text_utf8(cv->wait_lb, wbuf);
+    }
+    if (cv->wait_row != NULL && cv->wait_lb != NULL) {
+      wh = label_layout(cv->wait_lb, PAD, PAD, col_w - 2 * PAD) + 2 * PAD;
+      widget_move_resize(cv->wait_row, col_x, y, col_w, wh);
+      y += wh + GAP;
+    }
+  } else {
+    cv->wait_row = NULL;
+    cv->wait_lb = NULL;
+  }
+
   /* 选区锚的那条记录没了（删了、回退了、换会话了）：选区跟着作废，
      不然拿旧键去套新内容，高亮会跑到不该去的地方。 */
   if (s_sel.has) {
@@ -3699,7 +3766,8 @@ void chat_layout(chat_view_t* cv) {
     for (k = nchild - 1; k >= 0; k--) {
       widget_t* child = WIDGET(sv->children->elms[k]);
       bool_t found = FALSE;
-      for (i = 0; i < cv->tr->n; i++) {
+      if (child == cv->wait_row) found = TRUE;
+      for (i = 0; !found && i < cv->tr->n; i++) {
         if (cv->tr->v[i]->row == child || cv->tr->v[i]->group_row == child) {
           found = TRUE;
           break;
@@ -3720,6 +3788,92 @@ void chat_layout(chat_view_t* cv) {
   log_debug("piGui: chat_layout n=%d total=%d h=%d yoff=%d\n", cv->tr->n, cv->total_h,
             cv->scroll->h, (int32_t)SCROLL_VIEW(cv->scroll)->yoffset);
   if (changed) widget_invalidate_force(cv->scroll, NULL);
+}
+
+void chat_tick_live(chat_view_t* cv, bool_t streaming, int64_t turn_start_ms, int32_t frame) {
+  int32_t i;
+  bool_t need_wait;
+  bool_t have_wait;
+  if (cv == NULL || cv->tr == NULL) return;
+  cv->waiting = streaming;
+  cv->wait_start_ms = turn_start_ms;
+  cv->anim_frame = frame;
+  s_anim_frame = frame;
+
+  need_wait = streaming && !chat_has_visible_running(cv->tr);
+  have_wait = (cv->wait_row != NULL);
+  if (need_wait != have_wait) {
+    chat_notify_dirty();
+    return;
+  }
+  if (need_wait && cv->wait_lb != NULL) {
+    int64_t el = (turn_start_ms > 0) ? (now_ms() - turn_start_ms) : 0;
+    char wbuf[256];
+    if (el < 0) el = 0;
+    tk_snprintf(wbuf, sizeof(wbuf), "%s %s %llds", anim_dots(frame),
+                TR("Waiting for model response…"), (long long)(el / 1000));
+    widget_set_text_utf8(cv->wait_lb, wbuf);
+    widget_invalidate(cv->wait_lb, NULL);
+  }
+
+  /* 原地刷新正在运行的思考行、工具行和过程摘要栏（不触发整页重排） */
+  for (i = cv->tr->n - 1; i >= 0; i--) {
+    item_t* it = cv->tr->v[i];
+    if (it == NULL) continue;
+    if (it->type == IT_USER) break;
+    if (it->type == IT_THINKING && !it->settled && it->status == ST_RUNNING &&
+        it->row != NULL && it->lb_meta != NULL) {
+      sb_t line;
+      sb_init(&line);
+      format_thinking_header(it, frame, &line);
+      widget_set_text_utf8(it->lb_meta, sb_str(&line));
+      sb_free(&line);
+      widget_invalidate(it->lb_meta, NULL);
+    } else if (it->type == IT_TOOL && it->status == ST_RUNNING && it->row != NULL) {
+      if ((frame & 3) == 0) {
+        it->dirty = TRUE;
+        chat_notify_dirty();
+      }
+    }
+    if (it->group_row != NULL && it->group_row->children != NULL &&
+        it->group_row->children->size > 0) {
+      int32_t j = i;
+      int32_t n_think = 0, n_tool = 0;
+      int64_t total_ms = 0;
+      bool_t proc_live = FALSE;
+      while (j < cv->tr->n && is_process_or_blank(cv->tr->v[j])) {
+        item_t* mj = cv->tr->v[j];
+        if (mj->type == IT_THINKING) {
+          if (mj->streaming || (!mj->settled && mj->status == ST_RUNNING) ||
+              mj->end_ms > mj->start_ms || mj->text.len > 0) {
+            n_think++;
+          }
+        } else if (mj->type == IT_TOOL) {
+          n_tool++;
+        }
+        if (mj->end_ms > mj->start_ms) {
+          total_ms += (mj->end_ms - mj->start_ms);
+        } else if ((mj->streaming || (!mj->settled && mj->status == ST_RUNNING)) &&
+                   mj->start_ms > 0) {
+          int64_t el = now_ms() - mj->start_ms;
+          if (el > 0) total_ms += el;
+        }
+        if (mj->streaming || (!mj->settled && mj->status == ST_RUNNING)) proc_live = TRUE;
+        j++;
+      }
+      if (proc_live) {
+        widget_t* glb = WIDGET(it->group_row->children->elms[0]);
+        if (glb != NULL) {
+          sb_t line;
+          sb_init(&line);
+          format_group_header(frame, n_think, n_tool, total_ms, it->group_open, TRUE, &line);
+          widget_set_text_utf8(glb, sb_str(&line));
+          sb_free(&line);
+          widget_invalidate(glb, NULL);
+        }
+      }
+    }
+  }
 }
 
 bool_t chat_at_bottom(chat_view_t* cv) {
