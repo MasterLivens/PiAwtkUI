@@ -1,4 +1,5 @@
-<dialog name="dlg_input" x="c" y="m" w="560" h="250" title="Input" style="default" resize="false">
+<dialog name="dlg_input" x="c" y="m" w="560" h="250" title="Input" style="default" resize="false"
+        highlight="default(alpha=90)">
   <!-- 固定文案写英文（= i18n 的 key），打开时由 src/app.c 换成当前语言。 -->
   <label name="lb_title" x="24" y="24" w="-48" h="30" style="t_head" text=""/>
   <edit name="ed_value" x="24" y="64" w="-48" h="42" style="default" focus="true"

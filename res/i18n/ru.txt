@@ -184,3 +184,6 @@ Open=Открыть
 Open project folder…=Открыть папку проекта…
 Refresh list=Обновить список
 The session file is gone.=Файл сессии больше не существует.
+Rename…=Переименовать…
+Rename session=Переименовать сессию
+Session renamed=Сессия переименована

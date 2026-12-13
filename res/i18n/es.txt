@@ -184,3 +184,6 @@ Open=Abrir
 Open project folder…=Abrir carpeta de proyecto…
 Refresh list=Actualizar lista
 The session file is gone.=El archivo de sesión ya no existe.
+Rename…=Renombrar…
+Rename session=Renombrar sesión
+Session renamed=Sesión renombrada

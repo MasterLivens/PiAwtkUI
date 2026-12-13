@@ -184,3 +184,6 @@ Open=Mở
 Open project folder…=Mở thư mục dự án…
 Refresh list=Làm mới danh sách
 The session file is gone.=Tệp phiên không còn nữa.
+Rename…=Đổi tên…
+Rename session=Đổi tên phiên
+Session renamed=Đã đổi tên phiên

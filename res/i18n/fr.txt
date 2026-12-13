@@ -184,3 +184,6 @@ Open=Ouvrir
 Open project folder…=Ouvrir un dossier de projet…
 Refresh list=Actualiser la liste
 The session file is gone.=Le fichier de session a disparu.
+Rename…=Renommer…
+Rename session=Renommer la conversation
+Session renamed=Conversation renommée

@@ -184,3 +184,6 @@ Open=열기
 Open project folder…=프로젝트 폴더 다는…
 Refresh list=목록 새로고침
 The session file is gone.=대화 파일이 없습니다.
+Rename…=이름 바꾸기…
+Rename session=세션 이름 바꾸기
+Session renamed=세션 이름이 변경됨

@@ -544,6 +544,9 @@ KEYS = [
     ("Open project folder…", "选项目文件夹…", "プロジェクトフォルダを開く…", "프로젝트 폴더 다는…", "Projektordner öffnen…", "Ouvrir un dossier de projet…", "Abrir carpeta de proyecto…", "Открыть папку проекта…", "Mở thư mục dự án…"),
     ("Refresh list", "刷新列表", "一覧を更新", "목록 새로고침", "Liste aktualisieren", "Actualiser la liste", "Actualizar lista", "Обновить список", "Làm mới danh sách"),
     ("The session file is gone.", "会话文件已经不在了。", "会話ファイルがありません。", "대화 파일이 없습니다.", "Die Sitzungsdatei existiert nicht mehr.", "Le fichier de session a disparu.", "El archivo de sesión ya no existe.", "Файл сессии больше не существует.", "Tệp phiên không còn nữa."),
+    ("Rename…", "重命名…", "名前を変更…", "이름 바꾸기…", "Umbenennen…", "Renommer…", "Renombrar…", "Переименовать…", "Đổi tên…"),
+    ("Rename session", "重命名会话", "会話の名前を変更", "세션 이름 바꾸기", "Sitzung umbenennen", "Renommer la conversation", "Renombrar sesión", "Переименовать сессию", "Đổi tên phiên"),
+    ("Session renamed", "会话已重命名", "会話名を変更しました", "세션 이름이 변경됨", "Sitzung umbenannt", "Conversation renommée", "Sesión renombrada", "Сессия переименована", "Đã đổi tên phiên"),
 ]
 
 def esc(v):

@@ -87,4 +87,14 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size);
 bool_t sessions_undelete(const char* trash_path, const char* orig_path, char* dst,
                          size_t dst_size);
 
+/**
+ * @method sessions_rename_file
+ * 给会话改名：往会话 .jsonl 文件末尾追加一条标准 pi `session_info` 记录
+ * (`{"type":"session_info","name":"..."}`)，piGui 和 pi CLI 都能识别。
+ * @param path 会话文件路径
+ * @param new_title 新名字（UTF-8，非空）
+ * @return 成功返回 TRUE
+ */
+bool_t sessions_rename_file(const char* path, const char* new_title);
+
 #endif /*PIGUI_SESSIONS_H*/

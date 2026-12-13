@@ -184,3 +184,6 @@ Open=開く
 Open project folder…=プロジェクトフォルダを開く…
 Refresh list=一覧を更新
 The session file is gone.=会話ファイルがありません。
+Rename…=名前を変更…
+Rename session=会話の名前を変更
+Session renamed=会話名を変更しました

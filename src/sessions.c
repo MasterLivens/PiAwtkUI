@@ -13,6 +13,7 @@
 #endif
 
 #define HEAD_BYTES (96 * 1024)
+#define TAIL_BYTES (64 * 1024)
 #define MAX_TITLE 120
 #define MAX_SESSIONS_PER_PROJECT 40
 
@@ -180,13 +181,74 @@ static bool_t project_push(project_t* p, session_info_t* s) {
   return TRUE;
 }
 
-/* 只读取文件开头，解析会话头与首条用户消息作为标题。 */
+/* 清理标题中的换行并按 UTF-8 边界截断到 MAX_TITLE 个码点 */
+static char* sanitize_title_utf8(const char* raw) {
+  sb_t tmp;
+  char* t;
+  char* q;
+  size_t i = 0;
+  size_t chars = 0;
+  char* res = NULL;
+  if (raw == NULL) return NULL;
+  sb_init(&tmp);
+  sb_append(&tmp, raw);
+  t = tmp.p;
+  if (t != NULL) {
+    for (q = t; *q != '\0'; q++) {
+      if (*q == '\n' || *q == '\r') *q = ' ';
+    }
+    while (*t == ' ' || *t == '\t') t++;
+    while (t[i] != '\0' && chars < MAX_TITLE) {
+      const unsigned char* b = (const unsigned char*)(t + i);
+      int32_t want = (b[0] >= 0xF0) ? 4 : ((b[0] >= 0xE0) ? 3 : ((b[0] >= 0xC0) ? 2 : 1));
+      int32_t k = 1;
+      while (k < want && (b[k] & 0xC0) == 0x80) k++;
+      i += (size_t)k;
+      chars++;
+    }
+    while (i > 0 && (t[i - 1] == ' ' || t[i - 1] == '\t')) i--;
+    if (i > 0) res = xstrndup(t, i);
+  }
+  sb_free(&tmp);
+  return res;
+}
+
+/* 在缓冲区里扫描所有 {"type":"session_info",...} 行，取最后一条非空 name */
+static void scan_session_info_buf(char* buf, char** out_custom) {
+  char* p = buf;
+  while (p != NULL && *p != '\0') {
+    char* line_end = strchr(p, '\n');
+    if (line_end != NULL) *line_end = '\0';
+    if (*p == '{' && strstr(p, "\"session_info\"") != NULL) {
+      cJSON* rec = cJSON_Parse(p);
+      if (rec != NULL) {
+        cJSON* type = cJSON_GetObjectItemCaseSensitive(rec, "type");
+        if (cJSON_IsString(type) && tk_str_eq(type->valuestring, "session_info")) {
+          cJSON* name = cJSON_GetObjectItemCaseSensitive(rec, "name");
+          if (cJSON_IsString(name) && name->valuestring[0] != '\0') {
+            char* clean = sanitize_title_utf8(name->valuestring);
+            if (clean != NULL) {
+              TKMEM_FREE(*out_custom);
+              *out_custom = clean;
+            }
+          }
+        }
+        cJSON_Delete(rec);
+      }
+    }
+    p = line_end == NULL ? NULL : line_end + 1;
+  }
+}
+
+/* 读取文件开头（+ 大文件末尾的 session_info 改名记录），解析会话头与标题。 */
 static void parse_session_head(const char* path, session_info_t* out) {
   FILE* f = NULL;
   char* buf;
   size_t got;
+  long fsize = 0;
   char* p;
   char* line_end;
+  char* custom_name = NULL;
   int state = 0; /* 0=找 header，1=找首条用户消息 */
 
 #ifdef _WIN32
@@ -202,83 +264,91 @@ static void parse_session_head(const char* path, session_info_t* out) {
 #endif
 
   if (f == NULL) return;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+  }
   buf = (char*)TKMEM_ALLOC(HEAD_BYTES + 1);
   if (buf == NULL) {
     fclose(f);
     return;
   }
   got = fread(buf, 1, HEAD_BYTES, f);
-  fclose(f);
   buf[got] = '\0';
 
   p = buf;
-  while (p != NULL && *p != '\0' && state < 2) {
+  while (p != NULL && *p != '\0') {
     line_end = strchr(p, '\n');
     if (line_end != NULL) *line_end = '\0';
     if (*p == '{') {
-      cJSON* rec = cJSON_Parse(p);
-      if (rec != NULL) {
-        cJSON* type = cJSON_GetObjectItemCaseSensitive(rec, "type");
-        if (state == 0 && cJSON_IsString(type) && tk_str_eq(type->valuestring, "session")) {
-          cJSON* id = cJSON_GetObjectItemCaseSensitive(rec, "id");
-          cJSON* cwd = cJSON_GetObjectItemCaseSensitive(rec, "cwd");
-          if (cJSON_IsString(id)) out->id = xstrdup(id->valuestring);
-          if (cJSON_IsString(cwd)) out->cwd = xstrdup(cwd->valuestring);
-          state = 1;
-        } else if (state == 1 && cJSON_IsString(type) && tk_str_eq(type->valuestring, "message")) {
-          cJSON* msg = cJSON_GetObjectItemCaseSensitive(rec, "message");
-          cJSON* role = msg == NULL ? NULL : cJSON_GetObjectItemCaseSensitive(msg, "role");
-          if (cJSON_IsString(role) && tk_str_eq(role->valuestring, "user")) {
-            sb_t title;
-            cJSON* content = cJSON_GetObjectItemCaseSensitive(msg, "content");
-            sb_init(&title);
-            if (cJSON_IsString(content)) {
-              sb_append(&title, content->valuestring);
-            } else if (cJSON_IsArray(content)) {
-              cJSON* item = NULL;
-              cJSON_ArrayForEach(item, content) {
-                cJSON* t = cJSON_GetObjectItemCaseSensitive(item, "type");
-                if (cJSON_IsString(t) && tk_str_eq(t->valuestring, "text")) {
-                  cJSON* txt = cJSON_GetObjectItemCaseSensitive(item, "text");
-                  if (cJSON_IsString(txt)) sb_append(&title, txt->valuestring);
-                  break;
+      bool_t need_parse = (state < 2) || (strstr(p, "\"session_info\"") != NULL);
+      if (need_parse) {
+        cJSON* rec = cJSON_Parse(p);
+        if (rec != NULL) {
+          cJSON* type = cJSON_GetObjectItemCaseSensitive(rec, "type");
+          if (state == 0 && cJSON_IsString(type) && tk_str_eq(type->valuestring, "session")) {
+            cJSON* id = cJSON_GetObjectItemCaseSensitive(rec, "id");
+            cJSON* cwd = cJSON_GetObjectItemCaseSensitive(rec, "cwd");
+            if (cJSON_IsString(id)) out->id = xstrdup(id->valuestring);
+            if (cJSON_IsString(cwd)) out->cwd = xstrdup(cwd->valuestring);
+            state = 1;
+          } else if (state == 1 && cJSON_IsString(type) && tk_str_eq(type->valuestring, "message")) {
+            cJSON* msg = cJSON_GetObjectItemCaseSensitive(rec, "message");
+            cJSON* role = msg == NULL ? NULL : cJSON_GetObjectItemCaseSensitive(msg, "role");
+            if (cJSON_IsString(role) && tk_str_eq(role->valuestring, "user")) {
+              sb_t title;
+              cJSON* content = cJSON_GetObjectItemCaseSensitive(msg, "content");
+              sb_init(&title);
+              if (cJSON_IsString(content)) {
+                sb_append(&title, content->valuestring);
+              } else if (cJSON_IsArray(content)) {
+                cJSON* item = NULL;
+                cJSON_ArrayForEach(item, content) {
+                  cJSON* t = cJSON_GetObjectItemCaseSensitive(item, "type");
+                  if (cJSON_IsString(t) && tk_str_eq(t->valuestring, "text")) {
+                    cJSON* txt = cJSON_GetObjectItemCaseSensitive(item, "text");
+                    if (cJSON_IsString(txt)) sb_append(&title, txt->valuestring);
+                    break;
+                  }
                 }
               }
+              out->title = sanitize_title_utf8(title.p);
+              sb_free(&title);
+              state = 2;
             }
-            {
-              /* 去掉换行并按 UTF-8 边界限制长度 */
-              char* t = title.p;
-              char* q;
-              for (q = t; q != NULL && *q != '\0'; q++) {
-                if (*q == '\n' || *q == '\r') *q = ' ';
-              }
-              if (t != NULL) {
-                size_t i = 0;
-                size_t chars = 0;
-                while (t[i] != '\0' && chars < MAX_TITLE) {
-                  /* 只凭首字节判长会在末尾截断的多字节序列上跳过 \0，
-                   * xstrndup 就拷到堆外了：逐字节验续字节 (b & 0xC0)==0x80。 */
-                  const unsigned char* b = (const unsigned char*)(t + i);
-                  int32_t want = (b[0] >= 0xF0) ? 4 : ((b[0] >= 0xE0) ? 3 : ((b[0] >= 0xC0) ? 2 : 1));
-                  int32_t k = 1;
-                  while (k < want && (b[k] & 0xC0) == 0x80) k++; /* \0 不是续字节，自然停 */
-                  i += (size_t)k;
-                  chars++;
-                }
-                out->title = xstrndup(t, i);
+          } else if (cJSON_IsString(type) && tk_str_eq(type->valuestring, "session_info")) {
+            cJSON* name = cJSON_GetObjectItemCaseSensitive(rec, "name");
+            if (cJSON_IsString(name) && name->valuestring[0] != '\0') {
+              char* clean = sanitize_title_utf8(name->valuestring);
+              if (clean != NULL) {
+                TKMEM_FREE(custom_name);
+                custom_name = clean;
               }
             }
-            sb_free(&title);
-            state = 2;
           }
+          cJSON_Delete(rec);
         }
-        cJSON_Delete(rec);
       }
     }
     p = line_end == NULL ? NULL : line_end + 1;
   }
 
+  /* 文件超过 HEAD_BYTES 时，再读末尾 64KB 找追加在文件尾的 session_info 改名记录 */
+  if (fsize > (long)HEAD_BYTES) {
+    long off = fsize > (long)TAIL_BYTES ? (fsize - (long)TAIL_BYTES) : 0;
+    if (fseek(f, off, SEEK_SET) == 0) {
+      size_t tgot = fread(buf, 1, TAIL_BYTES, f);
+      buf[tgot] = '\0';
+      scan_session_info_buf(buf, &custom_name);
+    }
+  }
+  fclose(f);
   TKMEM_FREE(buf);
+
+  if (custom_name != NULL) {
+    TKMEM_FREE(out->title);
+    out->title = custom_name;
+  }
 }
 
 #ifdef _WIN32
@@ -664,5 +734,150 @@ bool_t sessions_undelete(const char* trash_path, const char* orig_path, char* ds
   if (done) log_debug("piGui: 会话放回原处 %s -> %s\n", trash_path, dst == NULL ? orig_path : dst);
   TKMEM_FREE(dir);
   return done;
+}
+
+/* 从会话文件末尾扫描最后一条有效条目的 id（用于追加 session_info 时正确挂上 parentId，
+ * 避免破坏 pi 的树状 parentId 链导致重开会话变空）。同时跳过之前缺少 parentId 的旧 rename-* 条目。 */
+static bool_t find_last_entry_id(const char* path, char* out_id, size_t out_cap) {
+  FILE* f = NULL;
+  char* buf = NULL;
+  long fsize = 0;
+  long off = 0;
+  size_t got = 0;
+  char* p;
+  bool_t found = FALSE;
+  if (path == NULL || out_id == NULL || out_cap == 0) return FALSE;
+  out_id[0] = '\0';
+#ifdef _WIN32
+  {
+    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
+    if (wp != NULL) {
+      f = _wfopen(wp, L"rb");
+      TKMEM_FREE(wp);
+    }
+  }
+#else
+  f = fopen(path, "rb");
+#endif
+  if (f == NULL) return FALSE;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    fsize = ftell(f);
+    off = fsize > (long)TAIL_BYTES ? (fsize - (long)TAIL_BYTES) : 0;
+    fseek(f, off, SEEK_SET);
+  }
+  buf = (char*)TKMEM_ALLOC(TAIL_BYTES + 1);
+  if (buf == NULL) {
+    fclose(f);
+    return FALSE;
+  }
+  got = fread(buf, 1, TAIL_BYTES, f);
+  fclose(f);
+  buf[got] = '\0';
+
+  p = buf;
+  if (off > 0) {
+    /* 若从文件中间截断，跳过第一条可能不完整的残行 */
+    char* nl = strchr(p, '\n');
+    p = (nl != NULL) ? (nl + 1) : NULL;
+  }
+  while (p != NULL && *p != '\0') {
+    char* nl = strchr(p, '\n');
+    if (nl != NULL) *nl = '\0';
+    if (*p == '{') {
+      cJSON* rec = cJSON_Parse(p);
+      if (rec != NULL) {
+        cJSON* type = cJSON_GetObjectItemCaseSensitive(rec, "type");
+        cJSON* id = cJSON_GetObjectItemCaseSensitive(rec, "id");
+        if (cJSON_IsString(type) && !tk_str_eq(type->valuestring, "session") &&
+            cJSON_IsString(id) && id->valuestring[0] != '\0') {
+          cJSON* pid = cJSON_GetObjectItemCaseSensitive(rec, "parentId");
+          bool_t broken_rename = tk_str_eq(type->valuestring, "session_info") &&
+                                 strncmp(id->valuestring, "rename-", 7) == 0 && pid == NULL;
+          if (!broken_rename) {
+            tk_snprintf(out_id, out_cap, "%s", id->valuestring);
+            found = TRUE;
+          }
+        }
+        cJSON_Delete(rec);
+      }
+    }
+    p = (nl == NULL) ? NULL : (nl + 1);
+  }
+  TKMEM_FREE(buf);
+  return found;
+}
+
+bool_t sessions_rename_file(const char* path, const char* new_title) {
+  FILE* f = NULL;
+  char* clean = NULL;
+  cJSON* obj = NULL;
+  char* json = NULL;
+  char id_buf[64];
+  char parent_id[128];
+  char ts_buf[64];
+  bool_t has_parent = FALSE;
+  bool_t ok = FALSE;
+  if (path == NULL || path[0] == '\0' || new_title == NULL) return FALSE;
+  clean = sanitize_title_utf8(new_title);
+  if (clean == NULL || clean[0] == '\0') {
+    TKMEM_FREE(clean);
+    return FALSE;
+  }
+  has_parent = find_last_entry_id(path, parent_id, sizeof(parent_id));
+  {
+    int64_t ms = now_ms();
+    tk_snprintf(id_buf, sizeof(id_buf), "rename-%lld", (long long)ms);
+    {
+      time_t now = time(NULL);
+      struct tm tm_utc;
+#ifdef _WIN32
+      gmtime_s(&tm_utc, &now);
+#else
+      gmtime_r(&now, &tm_utc);
+#endif
+      strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    }
+  }
+  obj = cJSON_CreateObject();
+  if (obj == NULL) {
+    TKMEM_FREE(clean);
+    return FALSE;
+  }
+  cJSON_AddStringToObject(obj, "type", "session_info");
+  cJSON_AddStringToObject(obj, "id", id_buf);
+  if (has_parent) {
+    cJSON_AddStringToObject(obj, "parentId", parent_id);
+  } else {
+    cJSON_AddNullToObject(obj, "parentId");
+  }
+  cJSON_AddStringToObject(obj, "timestamp", ts_buf);
+  cJSON_AddStringToObject(obj, "name", clean);
+  json = cJSON_PrintUnformatted(obj);
+  cJSON_Delete(obj);
+  TKMEM_FREE(clean);
+  if (json == NULL) return FALSE;
+
+#ifdef _WIN32
+  {
+    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
+    if (wp != NULL) {
+      f = _wfopen(wp, L"ab");
+      TKMEM_FREE(wp);
+    }
+  }
+#else
+  f = fopen(path, "ab");
+#endif
+  if (f != NULL) {
+    size_t len = strlen(json);
+    if (fwrite(json, 1, len, f) == len && fputc('\n', f) != EOF) {
+      fflush(f);
+      ok = TRUE;
+    }
+    fclose(f);
+  }
+  cJSON_free(json);
+  if (ok) log_debug("piGui: 会话改名 %s -> %s\n", path, new_title);
+  return ok;
 }
 

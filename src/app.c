@@ -2684,8 +2684,114 @@ static const char* sel_mark(bool_t on) {
   return on ? "\xe2\x98\x91" : "\xe2\x98\x90"; /* ☑ / ☐ */
 }
 
-/* 鼠标进到会话行：时间那一列换成状态词（已打开/未打开），行首那个槽画出空框。
-   不再另开一列放状态词——侧栏只 300px，多一列标题就剩几个字了。 */
+/* ==================== 侧栏会话标题悬停跑马灯滚动 ====================
+ * 标题超出可视宽时，鼠标移入会话行后文字从右往左平滑滚动，方便看全长标题；
+ * 鼠标移出或侧栏重建时立即复位并恢复省略号。 */
+static widget_t* s_mq_lb = NULL;
+static uint32_t s_mq_timer = TK_INVALID_ID;
+static int32_t s_mq_off = 0;
+static int32_t s_mq_max = 0;
+static int32_t s_mq_wait = 0;
+static int32_t s_mq_base_w = 0;
+
+static void marquee_stop(void) {
+  if (s_mq_timer != TK_INVALID_ID) {
+    timer_remove(s_mq_timer);
+    s_mq_timer = TK_INVALID_ID;
+  }
+  if (s_mq_lb != NULL) {
+    widget_t* lb = s_mq_lb;
+    s_mq_lb = NULL;
+    widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_move_resize(lb, 0, 0, s_mq_base_w > 0 ? s_mq_base_w : lb->w, lb->h);
+    if (lb->parent != NULL) widget_invalidate_force(lb->parent, NULL);
+  }
+  s_mq_off = 0;
+  s_mq_max = 0;
+  s_mq_wait = 0;
+  s_mq_base_w = 0;
+}
+
+static ret_t on_marquee_lb_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  if (e != NULL && WIDGET(e->target) == s_mq_lb) {
+    if (s_mq_timer != TK_INVALID_ID) {
+      timer_remove(s_mq_timer);
+      s_mq_timer = TK_INVALID_ID;
+    }
+    s_mq_lb = NULL;
+    s_mq_off = 0;
+    s_mq_max = 0;
+    s_mq_wait = 0;
+    s_mq_base_w = 0;
+  }
+  return RET_OK;
+}
+
+static ret_t marquee_tick(const timer_info_t* timer) {
+  int32_t step;
+  (void)timer;
+  if (s_mq_lb == NULL || s_mq_max <= 0) {
+    s_mq_timer = TK_INVALID_ID;
+    return RET_REMOVE;
+  }
+  if (s_mq_wait > 0) {
+    s_mq_wait--;
+    if (s_mq_wait == 0 && s_mq_off >= s_mq_max) {
+      /* 滚到末尾停顿完毕：回到开头，停一会儿再滚下一轮 */
+      s_mq_off = 0;
+      s_mq_wait = 16;
+      widget_move(s_mq_lb, 0, 0);
+      if (s_mq_lb->parent != NULL) widget_invalidate_force(s_mq_lb->parent, NULL);
+    }
+    return RET_REPEAT;
+  }
+  step = tk_max(1, SC(2));
+  s_mq_off += step;
+  if (s_mq_off >= s_mq_max) {
+    s_mq_off = s_mq_max;
+    s_mq_wait = 32; /* 末尾停顿 ~960ms，方便看清结尾 */
+  }
+  widget_move(s_mq_lb, -s_mq_off, 0);
+  if (s_mq_lb->parent != NULL) widget_invalidate_force(s_mq_lb->parent, NULL);
+  return RET_REPEAT;
+}
+
+static void marquee_start(widget_t* row) {
+  widget_t* clip;
+  widget_t* lb;
+  int32_t vis_w;
+  int32_t full_w;
+  marquee_stop();
+  if (row == NULL) return;
+  clip = widget_lookup(row, "tclip", TRUE);
+  lb = widget_lookup(row, "title", TRUE);
+  if (clip == NULL || lb == NULL || clip->w <= 0) return;
+  vis_w = clip->w;
+  widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, FALSE);
+  if (label_resize_to_content(lb, 0, 0xffff, 0, SIDEBAR_ROW_H) != RET_OK) {
+    widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_move_resize(lb, 0, 0, vis_w, SIDEBAR_ROW_H);
+    return;
+  }
+  full_w = lb->w;
+  if (full_w <= vis_w + 2) {
+    /* 本身就显示全了，不滚 */
+    widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_move_resize(lb, 0, 0, vis_w, SIDEBAR_ROW_H);
+    return;
+  }
+  widget_move_resize(lb, 0, 0, full_w + SC(6), SIDEBAR_ROW_H);
+  s_mq_lb = lb;
+  s_mq_base_w = vis_w;
+  s_mq_max = (full_w + SC(6)) - vis_w;
+  s_mq_off = 0;
+  s_mq_wait = 12; /* 移入后先停 ~360ms 再开始左滚 */
+  s_mq_timer = timer_add(marquee_tick, NULL, 30);
+}
+
+/* 鼠标进到会话行：时间那一列换成状态词（已打开/未打开），行首那个槽画出空框，
+   长标题启动从右向左跑马灯滚动。 */
 static ret_t on_row_enter(void* ctx, event_t* e) {
   session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
   widget_t* row = e == NULL ? NULL : WIDGET(e->target);
@@ -2699,6 +2805,7 @@ static ret_t on_row_enter(void* ctx, event_t* e) {
     set_text_safe(cbx, sel_mark(FALSE));
     widget_invalidate_force(cbx, NULL);
   }
+  marquee_start(row);
   return RET_OK;
 }
 
@@ -2709,6 +2816,7 @@ static ret_t on_row_leave(void* ctx, event_t* e) {
   widget_t* lb2 = row == NULL ? NULL : widget_lookup(row, "time", TRUE);
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   char when[64];
+  marquee_stop();
   if (s == NULL || lb2 == NULL) return RET_OK;
   if (session_state(s->path) == SS_BUSY) tk_snprintf(when, sizeof(when), "%s", TR("running"));
   else format_relative_time(s->mtime_ms, when, sizeof(when));
@@ -3667,6 +3775,7 @@ static void menu_show(const char* title, int32_t n) {
   widget_t* head = NULL;
   int32_t i = 0;
   int32_t w = 0;
+  marquee_stop();
   int32_t text_w = 0;  /* 只算文案时需要的宽 */
   int32_t all_w = 0;   /* 文案 + 快捷键提示需要的宽 */
   int32_t h = 0;
@@ -3817,6 +3926,7 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
     /* 顺序和原型一致：打开 → 停止 → 删除 → 多选（状态不对的项直接不出现在菜单里）。
        项右边那小列是快捷键（Enter / Del / Ctrl+Z），和键盘 ↑↓+Enter 是同一条路。 */
     menu_add_kbd("op", TR("Open"), s->path, NULL, "Enter");
+    menu_add_kbd("rn", TR("Rename…"), s->path, NULL, "F2");
     menu_sep();
     if (st != SS_IDLE) {
       menu_add("st", st == SS_BUSY ? TR("Stop pi (will interrupt this run)") : TR("Stop pi"), s->path,
@@ -3885,6 +3995,111 @@ static void row_menu_show(const char* title, bool_t on_session, session_info_t* 
 static int32_t s_chat_menu_x = 0;
 static int32_t s_chat_menu_y = 0;
 
+/* ==================== 会话改名 ==================== */
+static char s_rename_path[1024] = "";
+
+static void rename_commit(void) {
+  widget_t* dlg = top_dialog("dlg_input");
+  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, "ed_value", TRUE);
+  char text[512] = {0};
+  char* p = text;
+  size_t len;
+  if (ed != NULL) widget_get_text_utf8(ed, text, sizeof(text));
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  len = strlen(p);
+  while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r' || p[len - 1] == '\n')) {
+    p[--len] = '\0';
+  }
+  if (len > 0 && s_rename_path[0] != '\0') {
+    if (sessions_rename_file(s_rename_path, p)) {
+      session_info_t* s = NULL;
+      worker_t* w = worker_find(s_rename_path);
+      if (w != NULL && pi_is_alive(w->pi)) {
+        cJSON* cmd = cJSON_CreateObject();
+        if (cmd != NULL) {
+          cJSON_AddStringToObject(cmd, "type", "set_session_name");
+          cJSON_AddStringToObject(cmd, "name", p);
+          pi_send(w->pi, cmd, "rename");
+        }
+      }
+      if (catalog_find_session(s_rename_path, &s) && s != NULL) {
+        TKMEM_FREE(s->title);
+        s->title = xstrdup(p);
+      }
+      if (a.session_path != NULL && path_same(a.session_path, s_rename_path)) {
+        TKMEM_FREE(a.session_name);
+        a.session_name = xstrdup(p);
+        update_header();
+      }
+      refresh_sidebar_now();
+      state_flash(TR("Session renamed"));
+    }
+  }
+  s_rename_path[0] = '\0';
+  if (dlg != NULL) window_close(dlg);
+}
+
+static ret_t on_rename_ok(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  rename_commit();
+  return RET_OK;
+}
+
+static ret_t on_rename_cancel(void* ctx, event_t* e) {
+  (void)ctx;
+  s_rename_path[0] = '\0';
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_rename_key(void* ctx, event_t* e) {
+  key_event_t* ke = key_event_cast(e);
+  (void)ctx;
+  if (ke == NULL) return RET_OK;
+  if (ke->key == TK_KEY_RETURN || ke->key == TK_KEY_KP_ENTER) {
+    rename_commit();
+    return RET_STOP;
+  }
+  if (ke->key == TK_KEY_ESCAPE) {
+    widget_t* dlg = top_dialog("dlg_input");
+    s_rename_path[0] = '\0';
+    if (dlg != NULL) window_close(dlg);
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+static void rename_session_open(const char* path) {
+  session_info_t* s = NULL;
+  widget_t* dlg;
+  widget_t* ed;
+  widget_t* ok_btn;
+  widget_t* cancel_btn;
+  if (path == NULL || path[0] == '\0') return;
+  if (!catalog_find_session(path, &s) || s == NULL) return;
+  tk_snprintf(s_rename_path, sizeof(s_rename_path), "%s", path);
+  dlg = open_dialog("dlg_input");
+  if (dlg == NULL) {
+    s_rename_path[0] = '\0';
+    return;
+  }
+  disable_im_recursive(dlg);
+  set_dialog_text(dlg, "lb_title", TR("Rename session"));
+  ed = widget_lookup(dlg, "ed_value", TRUE);
+  if (ed != NULL) {
+    if (s->title != NULL && s->title[0] != '\0') widget_set_text_utf8(ed, s->title);
+    widget_set_focused(ed, TRUE);
+    /* dlg_input 配了 open_im_when_focused="false"，仅设 focused 只接功能键（退格/回车），
+     * 必须主动把输入法目标指到 ed，弹窗一开就能直接打字，不用先点一下输入框。 */
+    input_method_request(input_method(), ed);
+    widget_on(ed, EVT_KEY_DOWN, on_rename_key, NULL);
+  }
+  ok_btn = widget_lookup(dlg, "btn_ok", TRUE);
+  cancel_btn = widget_lookup(dlg, "btn_cancel", TRUE);
+  if (ok_btn != NULL) widget_on(ok_btn, EVT_CLICK, on_rename_ok, NULL);
+  if (cancel_btn != NULL) widget_on(cancel_btn, EVT_CLICK, on_rename_cancel, NULL);
+}
+
 static void row_menu_act(const char* id) {
   row_act_t* act = row_act_find(id);
   if (act == NULL) return;
@@ -3893,6 +4108,8 @@ static void row_menu_act(const char* id) {
     /* 右键菜单里也能打开会话（键盘/没准头的时候用） */
     session_info_t* s = NULL;
     if (act->path != NULL && catalog_find_session(act->path, &s) && s != NULL) open_session(s);
+  } else if (tk_str_eq(act->id, "rn")) {
+    rename_session_open(act->path);
   } else if (tk_str_eq(act->id, "d1")) {
     char* one[1];
     one[0] = act->path;
@@ -4042,6 +4259,7 @@ static void refresh_sidebar_now(void) {
   widget_t* cur_row = NULL;
   widget_t* fl = widget_lookup(a.win, "filter", TRUE);
   if (sv == NULL) return;
+  marquee_stop(); /* 销毁行控件前先停跑马灯，避免 s_mq_lb 悬空 */
   if (fl != NULL) {
     char buf[256] = {0};
     widget_get_text_utf8(fl, buf, sizeof(buf));
@@ -4093,11 +4311,21 @@ static void refresh_sidebar_now(void) {
         int32_t cboxw = SC(22);
         int32_t dotw = SC(16);
         int32_t xt = 2 + cboxw + dotw;
+        int32_t title_w = tk_max(20, sv->w - 20 - xt - tw - bar);
         widget_t* lbcb = label_create(row, 2, 0, cboxw, SIDEBAR_ROW_H);
         widget_t* lbdot = label_create(row, 2 + cboxw, 0, dotw, SIDEBAR_ROW_H);
-        widget_t* lb = label_create(row, xt, 0, sv->w - 20 - xt - tw - bar, SIDEBAR_ROW_H);
+        widget_t* tclip = clip_view_create(row, xt, 0, title_w, SIDEBAR_ROW_H);
+        widget_t* lb = label_create(tclip != NULL ? tclip : row, tclip != NULL ? 0 : xt, 0, title_w, SIDEBAR_ROW_H);
         widget_t* lb2 = label_create(row, sv->w - 20 - tw - bar, 0, tw, SIDEBAR_ROW_H);
         widget_set_name(row, "srow");
+        if (tclip != NULL) {
+          widget_set_name(tclip, "tclip");
+          widget_set_sensitive(tclip, FALSE);
+        }
+        if (lb != NULL) {
+          widget_set_name(lb, "title");
+          widget_on(lb, EVT_DESTROY, on_marquee_lb_destroy, NULL);
+        }
         /* 行属于哪条会话记在控件身上：勾/去勾只要按行重画那个槽就行，不必重建整列 */
         if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
         widget_use_style(row, "default");
@@ -4760,6 +4988,12 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
         one[0] = s_focus_path;
         log_debug("piGui: Del：删焦点行\n");
         delete_or_ask(one, 1);
+        return RET_STOP;
+      }
+      return RET_OK;
+    case TK_KEY_F2:
+      if (s_focus_path[0] != '\0') {
+        rename_session_open(s_focus_path);
         return RET_STOP;
       }
       return RET_OK;
@@ -5824,7 +6058,9 @@ static void dlg_fit(widget_t* dlg) {
 }
 
 static widget_t* open_dialog(const char* name) {
-  widget_t* dlg = window_open(name);
+  widget_t* dlg;
+  marquee_stop();
+  dlg = window_open(name);
   if (dlg != NULL) {
     i18n_apply_tree(dlg); /* XML 里的英文 key -> 当前语言 */
     {

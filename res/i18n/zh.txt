@@ -184,3 +184,6 @@ Open=打开
 Open project folder…=选项目文件夹…
 Refresh list=刷新列表
 The session file is gone.=会话文件已经不在了。
+Rename…=重命名…
+Rename session=重命名会话
+Session renamed=会话已重命名
