@@ -126,7 +126,7 @@ option(PIGUI_CONSOLE "Link as a console-subsystem app so stdout logs show in a t
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.6" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.7" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 set(PIGUI_SRC
   src/main.c
@@ -146,9 +146,10 @@ set(PIGUI_SRC
   "${JSON_SRC}")
 
 if(WIN32)
-  # exe 属性里的版本号（version.rc → windres）
+  # exe 属性里的版本号与图标（version.rc → windres）
   enable_language(RC)
   string(REPLACE "." "," PIGUI_VERSION_CSV "${PIGUI_VERSION}")
+  set(PIGUI_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/res/pigui.ico")
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.rc.in"
     "${CMAKE_CURRENT_BINARY_DIR}/version.rc" @ONLY)
   set(PIGUI_RC "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
@@ -173,12 +174,19 @@ function(pigui_target name awtk_lib out_name)
     "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
   # Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
   target_compile_definitions(${name} PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
-  # 崩溃日志里只有"模块 + 偏移"（见 src/util.c 的崩溃现场）：发布版也带上符号和行号，
-  # 出问题时拿日志里的偏移 addr2line 就能落到源码行。代价只是 exe 大一点。
+  # Debug / RelWithDebInfo 保留调试符号便于排查崩溃；Release / MinSizeRel 去掉符号减小体积。
   if (MSVC)
-    target_compile_options(${name} PRIVATE /Zi)
+    if (NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
+      target_compile_options(${name} PRIVATE /Zi)
+    endif()
   else()
-    target_compile_options(${name} PRIVATE -g)
+    if (CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
+      if (NOT APPLE)
+        target_link_options(${name} PRIVATE -s)
+      endif()
+    else()
+      target_compile_options(${name} PRIVATE -g)
+    endif()
   endif()
   if(WIN32)
     target_sources(${name} PRIVATE "${PIGUI_RC}")

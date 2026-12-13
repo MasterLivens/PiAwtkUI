@@ -482,6 +482,27 @@
     <checked bg_color="#3C3C3C" round_radius="6"/>
     <checked_with bg_color="#3C3C3C" round_radius="6"/>
   </style>
+  <!-- 聊天区消息行（list_item）：悬停/按下时不要画灰底，保持纯黑底以免干扰选字 -->
+  <style name="row_plain">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#00000000"/>
+    <pressed bg_color="#00000000"/>
+  </style>
+  <style name="row_system">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#00000000"/>
+    <pressed bg_color="#00000000"/>
+  </style>
+  <style name="row_user">
+    <normal bg_color="#2F2F2F" round_radius="10"/>
+    <over bg_color="#2F2F2F" round_radius="10"/>
+    <pressed bg_color="#2F2F2F" round_radius="10"/>
+  </style>
+  <style name="row_tool">
+    <normal bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+    <over bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+    <pressed bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+  </style>
 </list_item>
 
 <scroll_view>

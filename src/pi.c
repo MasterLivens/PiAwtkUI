@@ -9,6 +9,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 #include <stdio.h>
@@ -80,6 +81,29 @@ static char* find_in_path(const char* name) {
 
 static bool_t file_exists_utf8(const char* path) {
   return win_file_exists(path);
+}
+
+static char* find_cmd_exe(void);
+static char* find_node_bin(const char* name);
+
+/* 在 Windows 上找可执行的 pi（优先 pi.cmd / pi.exe，再兜底 %APPDATA%\npm\pi.cmd；
+ * 不能直接找无扩展名的 "pi"，因为 npm 会在同目录生成 POSIX shell 脚本 "pi"，cmd.exe 无法执行它）。 */
+static char* find_pi_win_bin(void) {
+  char* p = find_in_path("pi.cmd");
+  if (p == NULL) p = find_in_path("pi.exe");
+  if (p == NULL) {
+    char* appdata = env_get("APPDATA");
+    if (appdata != NULL && appdata[0] != '\0') {
+      char* cand = path_join(appdata, "npm\\pi.cmd");
+      if (cand != NULL && file_exists_utf8(cand)) {
+        p = cand;
+      } else {
+        TKMEM_FREE(cand);
+      }
+    }
+    TKMEM_FREE(appdata);
+  }
+  return p;
 }
 
 /* 把拼进 cmd.exe 命令行的参数里的元字符替掉，封死命令注入。
@@ -157,8 +181,8 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
   }
 
   if (launcher != NULL) {
-    node = find_in_path("node");
-    if (node == NULL) node = find_in_path("node.exe");
+    node = find_node_bin("node.exe");
+    if (node == NULL) node = find_in_path("node");
     if (node != NULL) {
       *exe_path = node;
       *describe = xstrdupf("node %s", launcher);
@@ -180,37 +204,40 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
     TKMEM_FREE(launcher);
   }
 
-  /* 3. 通过 cmd.exe 调用 pi */
+  /* 3. 通过 cmd.exe 调用 pi.cmd（或 pi.exe）：优先 PATH 里的 pi.cmd / pi.exe，
+   *    再兜底查 %APPDATA%\npm\pi.cmd（刚装完 pi 但当前进程 PATH 还没刷新时也能立刻找到）。 */
   {
-    char* pi_cmd = find_in_path("pi");
+    char* pi_cmd = find_pi_win_bin();
     if (pi_cmd == NULL) {
-      log_warn("piGui: 没找到 pi：~\\.pi\\agent\\bin\\pi-launcher.js 不在，PATH 里也没有 pi。"
+      log_warn("piGui: 没找到 pi：~\\.pi\\agent\\bin\\pi-launcher.js 不在，PATH 里也没有 pi.cmd / pi.exe。"
                "先装 pi（或设置 PIGUI_PI_CMD 指定启动命令）\n");
-      app_logf("步骤：找 pi：PATH 里没有 pi，~\\.pi\\agent\\bin 里也没有启动脚本 —— 这台机器没装 pi");
+      app_logf("步骤：找 pi：PATH 里没有 pi.cmd/pi.exe，~\\.pi\\agent\\bin 里也没有启动脚本 —— 这台机器没装 pi");
       TKMEM_FREE(profile);
       return NULL;
     }
     {
-      char* sys = env_get("SystemRoot");
-      char* cmd_exe = path_join(sys == NULL ? "C:\\Windows\\System32" : sys, "cmd.exe");
+      char* cmd_exe = find_cmd_exe();
       char* cmdline;
       char* inner;
       char* safe_extra = sanitize_for_cmd(extra_args); /* 只有这条路径过 cmd.exe，只在这洗 */
-      if (!file_exists_utf8(cmd_exe)) {
-        TKMEM_FREE(cmd_exe);
-        cmd_exe = xstrdup("cmd.exe");
-      }
+      char* node_exe = find_node_bin("node.exe");
+      char* node_dir = node_exe != NULL ? path_parent(node_exe) : NULL;
       *describe = xstrdupf("cmd /c %s", pi_cmd);
       /* /s /c "…"：外层只套一对引号，/s 保证 cmd 恰好剥掉这一对；
-       * inner 自带首尾引号，剥完正好剩下 "pi.cmd" --mode rpc …。
-       * 以前套两层（""%s""）剩个多余引号，带空格路径直接启动失败。 */
-      inner = xstrdupf("\"%s\" --mode rpc%s%s", pi_cmd, safe_extra == NULL ? "" : " ",
-                       safe_extra == NULL ? "" : safe_extra);
+       * 若 Node.js 刚安装到自定义目录，顺手把 node 目录拼到 PATH 前面，确保 pi.cmd 找得到 node。 */
+      if (node_dir != NULL && node_dir[0] != '\0') {
+        inner = xstrdupf("set \"PATH=%s;%%PATH%%\" && \"%s\" --mode rpc%s%s", node_dir, pi_cmd,
+                         safe_extra == NULL ? "" : " ", safe_extra == NULL ? "" : safe_extra);
+      } else {
+        inner = xstrdupf("\"%s\" --mode rpc%s%s", pi_cmd, safe_extra == NULL ? "" : " ",
+                         safe_extra == NULL ? "" : safe_extra);
+      }
       cmdline = xstrdupf("\"%s\" /s /c \"%s\"", cmd_exe, inner);
       TKMEM_FREE(inner);
+      TKMEM_FREE(node_dir);
+      TKMEM_FREE(node_exe);
       *exe_path = cmd_exe;
       TKMEM_FREE(pi_cmd);
-      TKMEM_FREE(sys);
       TKMEM_FREE(safe_extra);
       TKMEM_FREE(profile);
       return cmdline;
@@ -852,3 +879,835 @@ const char* pi_last_error(pi_t* pi) {
 int32_t pi_record_count(pi_t* pi) {
   return pi == NULL ? 0 : pi->record_count;
 }
+
+/* ==================== Node.js / pi 安装检测与一键安装 ==================== */
+
+#ifdef _WIN32
+static void save_custom_node_dir(const char* dir) {
+  char* base = app_state_dir();
+  char* f = NULL;
+  if (base == NULL || dir == NULL || dir[0] == '\0') {
+    TKMEM_FREE(base);
+    return;
+  }
+  path_ensure_dir(base);
+  f = path_join(base, "node_dir.txt");
+  if (f != NULL) {
+    wchar_t* wf = (wchar_t*)win_utf8_to_utf16(f);
+    if (wf != NULL) {
+      FILE* fp = _wfopen(wf, L"wb");
+      if (fp != NULL) {
+        fprintf(fp, "%s\n", dir);
+        fclose(fp);
+      }
+      TKMEM_FREE(wf);
+    }
+    TKMEM_FREE(f);
+  }
+  TKMEM_FREE(base);
+}
+
+static bool_t load_custom_node_dir(char* out, size_t cap) {
+  char* base = app_state_dir();
+  char* f = NULL;
+  bool_t ok = FALSE;
+  if (out == NULL || cap == 0) {
+    TKMEM_FREE(base);
+    return FALSE;
+  }
+  out[0] = '\0';
+  if (base == NULL) return FALSE;
+  f = path_join(base, "node_dir.txt");
+  if (f != NULL) {
+    wchar_t* wf = (wchar_t*)win_utf8_to_utf16(f);
+    if (wf != NULL) {
+      FILE* fp = _wfopen(wf, L"rb");
+      if (fp != NULL) {
+        if (fgets(out, (int)cap, fp) != NULL) {
+          size_t n = strlen(out);
+          while (n > 0 && (out[n - 1] == '\r' || out[n - 1] == '\n' || out[n - 1] == ' ')) {
+            out[--n] = '\0';
+          }
+          if (n > 0) ok = TRUE;
+        }
+        fclose(fp);
+      }
+      TKMEM_FREE(wf);
+    }
+    TKMEM_FREE(f);
+  }
+  TKMEM_FREE(base);
+  return ok;
+}
+
+/* 当 C 盘剩余空间 < 4 GB 时，自动在 D..Z 固定本地磁盘里挑剩余空间最大的盘安装 Node.js */
+static bool_t pick_alt_node_dir(char* out, size_t cap, double* out_c_gb) {
+  ULARGE_INTEGER c_free;
+  DWORD mask;
+  wchar_t best_letter = 0;
+  ULONGLONG best_free = 0;
+  const ULONGLONG kMinC = (ULONGLONG)4096 * 1024 * 1024; /* 4 GB */
+  const ULONGLONG kMinAlt = (ULONGLONG)512 * 1024 * 1024; /* 512 MB */
+  c_free.QuadPart = 0;
+  if (GetDiskFreeSpaceExW(L"C:\\", &c_free, NULL, NULL)) {
+    if (out_c_gb != NULL) *out_c_gb = (double)c_free.QuadPart / (1024.0 * 1024.0 * 1024.0);
+    if (c_free.QuadPart >= kMinC) {
+      return FALSE; /* C 盘空间充足，走默认安装路径即可 */
+    }
+  } else {
+    if (out_c_gb != NULL) *out_c_gb = 0.0;
+  }
+  mask = GetLogicalDrives();
+  {
+    int i;
+    for (i = 3; i < 26; i++) { /* D(3) .. Z(25) */
+      wchar_t root[4];
+      ULARGE_INTEGER fb;
+      if ((mask & (1u << i)) == 0) continue;
+      root[0] = (wchar_t)(L'A' + i);
+      root[1] = L':';
+      root[2] = L'\\';
+      root[3] = L'\0';
+      if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
+      fb.QuadPart = 0;
+      if (GetDiskFreeSpaceExW(root, &fb, NULL, NULL) && fb.QuadPart >= kMinAlt &&
+          fb.QuadPart > best_free) {
+        best_free = fb.QuadPart;
+        best_letter = root[0];
+      }
+    }
+  }
+  if (best_letter != 0) {
+    tk_snprintf(out, cap, "%c:\\nodejs", (char)best_letter);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+bool_t pi_node_install_plan(char* out_dir, size_t cap, bool_t* out_c_low, double* out_c_gb) {
+  char* custom = env_get("PIGUI_NODE_INSTALL_CMD");
+  char alt_dir[128];
+  double c_gb = 0.0;
+  if (out_dir != NULL && cap > 0) out_dir[0] = '\0';
+  if (out_c_low != NULL) *out_c_low = FALSE;
+  if (out_c_gb != NULL) *out_c_gb = 0.0;
+  if (custom != NULL && custom[0] != '\0') {
+    TKMEM_FREE(custom);
+    return FALSE;
+  }
+  TKMEM_FREE(custom);
+  if (pick_alt_node_dir(alt_dir, sizeof(alt_dir), &c_gb)) {
+    if (out_dir != NULL && cap > 0) tk_snprintf(out_dir, cap, "%s", alt_dir);
+    if (out_c_low != NULL) *out_c_low = TRUE;
+    if (out_c_gb != NULL) *out_c_gb = c_gb;
+    return TRUE;
+  }
+  {
+    char* pf = env_get("ProgramFiles");
+    if (out_dir != NULL && cap > 0) {
+      tk_snprintf(out_dir, cap, "%s\\nodejs",
+                  (pf != NULL && pf[0] != '\0') ? pf : "C:\\Program Files");
+    }
+    TKMEM_FREE(pf);
+  }
+  if (out_c_low != NULL) *out_c_low = FALSE;
+  if (out_c_gb != NULL) *out_c_gb = c_gb;
+  return TRUE;
+}
+
+/* 查 node.exe / npm.cmd：先查 PATH，再查保存的自定义盘，再兜底查默认安装目录 */
+static char* find_node_bin(const char* name) {
+  char* p = find_in_path(name);
+  if (p != NULL) return p;
+  {
+    char saved[512];
+    if (load_custom_node_dir(saved, sizeof(saved))) {
+      char* cand = xstrdupf("%s\\%s", saved, name);
+      if (cand != NULL && file_exists_utf8(cand)) return cand;
+      TKMEM_FREE(cand);
+    }
+  }
+  {
+    char* pf = env_get("ProgramFiles");
+    if (pf != NULL && pf[0] != '\0') {
+      char* cand = xstrdupf("%s\\nodejs\\%s", pf, name);
+      if (cand != NULL && file_exists_utf8(cand)) {
+        TKMEM_FREE(pf);
+        return cand;
+      }
+      TKMEM_FREE(cand);
+    }
+    TKMEM_FREE(pf);
+  }
+  {
+    char* local = env_get("LOCALAPPDATA");
+    if (local != NULL && local[0] != '\0') {
+      char* cand = xstrdupf("%s\\Programs\\nodejs\\%s", local, name);
+      if (cand != NULL && file_exists_utf8(cand)) {
+        TKMEM_FREE(local);
+        return cand;
+      }
+      TKMEM_FREE(cand);
+    }
+    TKMEM_FREE(local);
+  }
+  return NULL;
+}
+#endif
+
+bool_t pi_has_node(void) {
+  if (env_get_bool("PIGUI_SIMULATE_NO_NODE")) return FALSE;
+#ifdef _WIN32
+  {
+    char* n = find_node_bin("node.exe");
+    char* m = find_node_bin("npm.cmd");
+    bool_t ok = (n != NULL && m != NULL);
+    TKMEM_FREE(n);
+    TKMEM_FREE(m);
+    return ok;
+  }
+#else
+  return (system("command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1") == 0) ? TRUE
+                                                                                           : FALSE;
+#endif
+}
+
+bool_t pi_is_installed(void) {
+  if (env_get_bool("PIGUI_SIMULATE_NO_PI")) return FALSE;
+#ifdef _WIN32
+  {
+    char* exe = NULL;
+    char* desc = NULL;
+    char* cmd = build_command_line(NULL, &exe, &desc);
+    bool_t ok = (cmd != NULL);
+    TKMEM_FREE(cmd);
+    TKMEM_FREE(exe);
+    TKMEM_FREE(desc);
+    return ok;
+  }
+#else
+  {
+    char* ov = env_get("PIGUI_PI_CMD");
+    if (ov != NULL && ov[0] != '\0') {
+      TKMEM_FREE(ov);
+      return TRUE;
+    }
+    TKMEM_FREE(ov);
+    return system("command -v pi >/dev/null 2>&1") == 0 ? TRUE : FALSE;
+  }
+#endif
+}
+
+/* 过滤 npm 输出里的 ANSI 颜色/光标转义序列，让界面里的安装日志干净可读 */
+static void install_append_clean(sb_t* dst, const char* src, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == 0x1B && i + 1 < n && src[i + 1] == '[') {
+      i += 2;
+      while (i < n && !((src[i] >= 'A' && src[i] <= 'Z') || (src[i] >= 'a' && src[i] <= 'z'))) i++;
+      if (i < n) i++;
+      continue;
+    }
+    if (c == '\r') {
+      /* npm 进度条常用 \r 覆盖行：转成换行或忽略连续 \r */
+      if (i + 1 < n && src[i + 1] == '\n') {
+        i++;
+        continue;
+      }
+      sb_append_n(dst, "\n", 1);
+      i++;
+      continue;
+    }
+    if (c == '\n' || c == '\t' || c >= 0x20) {
+      sb_append_n(dst, (const char*)&src[i], 1);
+    }
+    i++;
+  }
+}
+
+struct _pi_install_t {
+  sb_t buf;
+  bool_t done;
+  int32_t exit_code;
+#ifdef _WIN32
+  CRITICAL_SECTION cs;
+  HANDLE h_proc;
+  HANDLE h_read;
+  HANDLE h_thread;
+#else
+  pthread_mutex_t mu;
+  pthread_t th;
+  bool_t th_started;
+  char* cmd;
+#endif
+};
+
+#ifdef _WIN32
+static DWORD WINAPI install_reader_thread(LPVOID arg) {
+  pi_install_t* inst = (pi_install_t*)arg;
+  char chunk[2048];
+  DWORD got = 0;
+  DWORD ec = 1;
+  while (inst->h_read != NULL && ReadFile(inst->h_read, chunk, sizeof(chunk), &got, NULL) && got > 0) {
+    EnterCriticalSection(&inst->cs);
+    install_append_clean(&inst->buf, chunk, (size_t)got);
+    LeaveCriticalSection(&inst->cs);
+  }
+  if (inst->h_proc != NULL) {
+    WaitForSingleObject(inst->h_proc, 10000);
+    if (!GetExitCodeProcess(inst->h_proc, &ec)) ec = 1;
+  }
+  EnterCriticalSection(&inst->cs);
+  inst->exit_code = (int32_t)ec;
+  inst->done = TRUE;
+  LeaveCriticalSection(&inst->cs);
+  return 0;
+}
+
+/* 找到真正的 cmd.exe（优先 %ComSpec%，其次 %SystemRoot%\System32\cmd.exe） */
+static char* find_cmd_exe(void) {
+  char* comspec = env_get("ComSpec");
+  if (comspec != NULL && comspec[0] != '\0' && file_exists_utf8(comspec)) {
+    return comspec;
+  }
+  TKMEM_FREE(comspec);
+  {
+    char* sys = env_get("SystemRoot");
+    char* p = xstrdupf("%s\\System32\\cmd.exe", (sys != NULL && sys[0] != '\0') ? sys : "C:\\Windows");
+    TKMEM_FREE(sys);
+    if (p != NULL && file_exists_utf8(p)) return p;
+    TKMEM_FREE(p);
+  }
+  {
+    char* p = find_in_path("cmd.exe");
+    if (p != NULL) return p;
+  }
+  return xstrdup("C:\\Windows\\System32\\cmd.exe");
+}
+
+static pi_install_t* install_spawn_cmd(const char* cmdline, char** err_msg) {
+  pi_install_t* inst = NULL;
+  char* cmd_exe = find_cmd_exe();
+  wchar_t* w_exe = NULL;
+  wchar_t* w_cmd = NULL;
+  SECURITY_ATTRIBUTES sa;
+  HANDLE h_read = NULL;
+  HANDLE h_write = NULL;
+  STARTUPINFOW si;
+  PROCESS_INFORMATION pi_info;
+
+  memset(&sa, 0, sizeof(sa));
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+    if (err_msg != NULL) *err_msg = xstrdup(TR("Failed to create the pipe."));
+    TKMEM_FREE(cmd_exe);
+    return NULL;
+  }
+  SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = h_write;
+  si.hStdError = h_write;
+  si.hStdInput = INVALID_HANDLE_VALUE;
+  memset(&pi_info, 0, sizeof(pi_info));
+
+  w_exe = (wchar_t*)win_utf8_to_utf16(cmd_exe);
+  w_cmd = (wchar_t*)win_utf8_to_utf16(cmdline);
+  if (w_exe == NULL || w_cmd == NULL ||
+      !CreateProcessW(w_exe, w_cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi_info)) {
+    unsigned long le = (unsigned long)GetLastError();
+    log_warn("piGui: 启动安装进程失败 err=%lu exe=%s cmd=%s\n", le, cmd_exe == NULL ? "?" : cmd_exe,
+             cmdline == NULL ? "?" : cmdline);
+    if (err_msg != NULL) *err_msg = xstrdup(TR("Failed to start the installer process."));
+    CloseHandle(h_read);
+    CloseHandle(h_write);
+    TKMEM_FREE(w_exe);
+    TKMEM_FREE(w_cmd);
+    TKMEM_FREE(cmd_exe);
+    return NULL;
+  }
+  CloseHandle(h_write);
+  CloseHandle(pi_info.hThread);
+  TKMEM_FREE(w_exe);
+  TKMEM_FREE(w_cmd);
+  TKMEM_FREE(cmd_exe);
+
+  inst = TKMEM_ZALLOC(pi_install_t);
+  if (inst == NULL) {
+    TerminateProcess(pi_info.hProcess, 1);
+    CloseHandle(pi_info.hProcess);
+    CloseHandle(h_read);
+    return NULL;
+  }
+  InitializeCriticalSection(&inst->cs);
+  sb_init(&inst->buf);
+  inst->h_proc = pi_info.hProcess;
+  inst->h_read = h_read;
+  inst->h_thread = CreateThread(NULL, 0, install_reader_thread, inst, 0, NULL);
+  if (inst->h_thread == NULL) {
+    TerminateProcess(inst->h_proc, 1);
+    CloseHandle(inst->h_proc);
+    CloseHandle(inst->h_read);
+    sb_free(&inst->buf);
+    DeleteCriticalSection(&inst->cs);
+    TKMEM_FREE(inst);
+    return NULL;
+  }
+  return inst;
+}
+
+pi_install_t* pi_install_node_start(char** err_msg) {
+  char* custom = env_get("PIGUI_NODE_INSTALL_CMD");
+  char* cmd_exe = find_cmd_exe();
+  char* cmdline = NULL;
+  pi_install_t* inst = NULL;
+
+  if (custom != NULL && custom[0] != '\0') {
+    cmdline = xstrdupf("\"%s\" /s /c \"%s\"", cmd_exe, custom);
+  } else {
+    char* winget = find_in_path("winget.exe");
+    if (winget == NULL) winget = find_in_path("winget");
+    if (winget == NULL) {
+      ShellExecuteW(NULL, L"open", L"https://nodejs.org/", NULL, NULL, SW_SHOWNORMAL);
+      if (err_msg != NULL) {
+        *err_msg = xstrdup(TR("winget not found. Opened https://nodejs.org/ in your browser — install Node.js LTS, then restart piGui."));
+      }
+      TKMEM_FREE(custom);
+      TKMEM_FREE(cmd_exe);
+      return NULL;
+    }
+    {
+      char alt_dir[128];
+      double c_gb = 0.0;
+      if (pick_alt_node_dir(alt_dir, sizeof(alt_dir), &c_gb)) {
+        save_custom_node_dir(alt_dir);
+        app_logf("步骤：C 盘剩余空间 %.1f GB (< 4 GB)，自动将 Node.js 安装到 %s", c_gb, alt_dir);
+        cmdline = xstrdupf("\"%s\" /s /c \"\"%s\" install -e --id OpenJS.NodeJS.LTS --location \"%s\" --accept-source-agreements --accept-package-agreements\"",
+                           cmd_exe, winget, alt_dir);
+      } else {
+        app_logf("步骤：C 盘剩余空间 %.1f GB，将 Node.js 安装到默认目录", c_gb);
+        cmdline = xstrdupf("\"%s\" /s /c \"\"%s\" install -e --id OpenJS.NodeJS.LTS --accept-source-agreements --accept-package-agreements\"",
+                           cmd_exe, winget);
+      }
+    }
+    TKMEM_FREE(winget);
+  }
+  TKMEM_FREE(custom);
+  TKMEM_FREE(cmd_exe);
+  inst = install_spawn_cmd(cmdline, err_msg);
+  TKMEM_FREE(cmdline);
+  return inst;
+}
+
+pi_install_t* pi_install_start(char** err_msg) {
+  char* custom = env_get("PIGUI_PI_INSTALL_CMD");
+  char* npm_path = NULL;
+  char* cmd_exe = find_cmd_exe();
+  char* cmdline = NULL;
+  pi_install_t* inst = NULL;
+
+  if (custom != NULL && custom[0] != '\0') {
+    cmdline = xstrdupf("\"%s\" /s /c \"%s\"", cmd_exe, custom);
+  } else {
+    npm_path = find_node_bin("npm.cmd");
+    if (npm_path == NULL) npm_path = find_node_bin("npm");
+    if (npm_path == NULL) {
+      if (err_msg != NULL) {
+        *err_msg = xstrdup(TR("Node.js / npm not found. Install Node.js (https://nodejs.org) first, then try again."));
+      }
+      TKMEM_FREE(custom);
+      TKMEM_FREE(cmd_exe);
+      return NULL;
+    }
+    {
+      char* npm_dir = path_parent(npm_path);
+      cmdline = xstrdupf("\"%s\" /s /c \"set \"PATH=%s;%%PATH%%\" && \"%s\" install -g @earendil-works/pi-coding-agent\"",
+                         cmd_exe, npm_dir == NULL ? "" : npm_dir, npm_path);
+      TKMEM_FREE(npm_dir);
+    }
+  }
+  TKMEM_FREE(custom);
+  TKMEM_FREE(npm_path);
+  TKMEM_FREE(cmd_exe);
+  inst = install_spawn_cmd(cmdline, err_msg);
+  TKMEM_FREE(cmdline);
+  return inst;
+}
+
+pi_install_t* pi_install_script_start(char** err_msg) {
+  char* cmd_exe = find_cmd_exe();
+  char* ps_exe = find_in_path("powershell.exe");
+  char* cmdline = NULL;
+  pi_install_t* inst = NULL;
+  if (ps_exe == NULL) {
+    char* sys = env_get("SystemRoot");
+    char* cand = xstrdupf("%s\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                          (sys != NULL && sys[0] != '\0') ? sys : "C:\\Windows");
+    TKMEM_FREE(sys);
+    if (cand != NULL && file_exists_utf8(cand)) {
+      ps_exe = cand;
+    } else {
+      TKMEM_FREE(cand);
+      ps_exe = xstrdup("powershell");
+    }
+  }
+  cmdline = xstrdupf("\"%s\" /s /c \"\"%s\" -NoProfile -ExecutionPolicy Bypass -Command \"irm https://pi.dev/install.ps1 | iex\"\"",
+                     cmd_exe, ps_exe);
+  TKMEM_FREE(ps_exe);
+  TKMEM_FREE(cmd_exe);
+  inst = install_spawn_cmd(cmdline, err_msg);
+  TKMEM_FREE(cmdline);
+  return inst;
+}
+
+static char* find_powershell_exe(void) {
+  char* p = find_in_path("pwsh.exe");
+  if (p != NULL) return p;
+  p = find_in_path("powershell.exe");
+  if (p != NULL) return p;
+  {
+    char* sys = env_get("SystemRoot");
+    char* cand = xstrdupf("%s\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                          (sys != NULL && sys[0] != '\0') ? sys : "C:\\Windows");
+    TKMEM_FREE(sys);
+    if (cand != NULL && file_exists_utf8(cand)) return cand;
+    TKMEM_FREE(cand);
+  }
+  return NULL;
+}
+
+bool_t pi_open_config_console(const char* cwd, char** err_msg) {
+  char* ps_exe = find_powershell_exe();
+  char* wt_exe = ps_exe != NULL ? find_in_path("wt.exe") : NULL;
+  char* cmd_exe = NULL;
+  char* target_exe = NULL;
+  char* pi_cmd = NULL;
+  char* launcher = NULL;
+  char* node_exe = NULL;
+  char* node_dir = NULL;
+  char* custom = NULL;
+  char* cmdline = NULL;
+  wchar_t* w_exe = NULL;
+  wchar_t* w_cmd = NULL;
+  wchar_t* w_cwd = NULL;
+  wchar_t* env_block = NULL;
+  DWORD flags = 0;
+  STARTUPINFOW si;
+  PROCESS_INFORMATION pi_info;
+  bool_t ok = FALSE;
+
+  {
+    char* ov = env_get("PIGUI_PI_CMD");
+    if (ov != NULL && ov[0] != '\0') {
+      custom = ov;
+    } else {
+      TKMEM_FREE(ov);
+    }
+  }
+
+  node_exe = find_node_bin("node.exe");
+  if (node_exe != NULL) node_dir = path_parent(node_exe);
+
+  if (custom == NULL) {
+    char* profile = user_profile_dir();
+    if (profile != NULL) {
+      char* cand = path_join(profile, ".pi\\agent\\bin\\pi-launcher.js");
+      if (cand != NULL && file_exists_utf8(cand)) launcher = cand;
+      else TKMEM_FREE(cand);
+      TKMEM_FREE(profile);
+    }
+    if (launcher == NULL || node_exe == NULL) {
+      pi_cmd = find_pi_win_bin();
+    }
+  }
+
+  if (ps_exe != NULL) {
+    /* 优先使用 PowerShell（若装有 Windows Terminal wt.exe 则用 wt 承载 PowerShell，
+     * 避免旧版 cmd conhost 渲染 TUI 错位）。 */
+    const char* sep = (wt_exe != NULL) ? "\\;" : ";";
+    char* ps_run = NULL;
+    char* ps_body = NULL;
+    if (custom != NULL) {
+      ps_run = xstrdup(custom);
+    } else if (launcher != NULL && node_exe != NULL) {
+      ps_run = xstrdupf("& '%s' '%s'", node_exe, launcher);
+    } else if (pi_cmd != NULL) {
+      ps_run = xstrdupf("& '%s'", pi_cmd);
+    } else {
+      ps_run = xstrdup("pi");
+    }
+    if (node_dir != NULL && node_dir[0] != '\0') {
+      ps_body = xstrdupf("$env:PATH='%s'+[IO.Path]::PathSeparator+$env:PATH%s %s", node_dir, sep, ps_run);
+    } else {
+      ps_body = xstrdup(ps_run);
+    }
+    if (wt_exe != NULL) {
+      target_exe = wt_exe;
+      flags = 0;
+      if (cwd != NULL && cwd[0] != '\0') {
+        cmdline = xstrdupf("\"%s\" -d \"%s\" \"%s\" -NoExit -Command \"%s\"", wt_exe, cwd, ps_exe, ps_body);
+      } else {
+        cmdline = xstrdupf("\"%s\" \"%s\" -NoExit -Command \"%s\"", wt_exe, ps_exe, ps_body);
+      }
+    } else {
+      target_exe = ps_exe;
+      flags = CREATE_NEW_CONSOLE;
+      cmdline = xstrdupf("\"%s\" -NoExit -Command \"%s\"", ps_exe, ps_body);
+    }
+    TKMEM_FREE(ps_run);
+    TKMEM_FREE(ps_body);
+  } else {
+    /* 未找到 PowerShell 时兜底使用 cmd.exe */
+    char* inner = NULL;
+    cmd_exe = find_cmd_exe();
+    target_exe = cmd_exe;
+    flags = CREATE_NEW_CONSOLE;
+    if (custom != NULL) {
+      inner = xstrdup(custom);
+    } else if (launcher != NULL && node_exe != NULL) {
+      inner = xstrdupf("\"%s\" \"%s\"", node_exe, launcher);
+    } else if (pi_cmd != NULL) {
+      inner = xstrdupf("\"%s\"", pi_cmd);
+    } else {
+      inner = xstrdup("pi");
+    }
+    if (node_dir != NULL && node_dir[0] != '\0') {
+      cmdline = xstrdupf("\"%s\" /s /k \"set \"PATH=%s;%%PATH%%\" && %s\"", cmd_exe, node_dir, inner);
+    } else {
+      cmdline = xstrdupf("\"%s\" /s /k \"%s\"", cmd_exe, inner);
+    }
+    TKMEM_FREE(inner);
+  }
+
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  memset(&pi_info, 0, sizeof(pi_info));
+  w_exe = (wchar_t*)win_utf8_to_utf16(target_exe);
+  w_cmd = (wchar_t*)win_utf8_to_utf16(cmdline);
+  if (cwd != NULL && cwd[0] != '\0') w_cwd = (wchar_t*)win_utf8_to_utf16(cwd);
+  env_block = build_child_env_block();
+  if (env_block != NULL) flags |= CREATE_UNICODE_ENVIRONMENT;
+
+  if (w_exe != NULL && w_cmd != NULL &&
+      CreateProcessW(w_exe, w_cmd, NULL, NULL, FALSE, flags, env_block, w_cwd, &si, &pi_info)) {
+    CloseHandle(pi_info.hThread);
+    CloseHandle(pi_info.hProcess);
+    ok = TRUE;
+  } else {
+    log_warn("piGui: 打开 pi 配置控制台失败 err=%lu cmd=%s\n", (unsigned long)GetLastError(),
+             cmdline == NULL ? "?" : cmdline);
+    if (err_msg != NULL) *err_msg = xstrdup(TR("Failed to open the pi configuration console."));
+  }
+
+  TKMEM_FREE(env_block);
+  TKMEM_FREE(w_cwd);
+  TKMEM_FREE(w_cmd);
+  TKMEM_FREE(w_exe);
+  TKMEM_FREE(cmdline);
+  TKMEM_FREE(custom);
+  TKMEM_FREE(launcher);
+  TKMEM_FREE(node_dir);
+  TKMEM_FREE(node_exe);
+  TKMEM_FREE(pi_cmd);
+  TKMEM_FREE(cmd_exe);
+  TKMEM_FREE(wt_exe);
+  TKMEM_FREE(ps_exe);
+  return ok;
+}
+
+bool_t pi_install_poll(pi_install_t* inst, sb_t* out_text, bool_t* out_done, int32_t* out_code) {
+  bool_t got = FALSE;
+  if (inst == NULL) return FALSE;
+  EnterCriticalSection(&inst->cs);
+  if (inst->buf.len > 0) {
+    if (out_text != NULL) sb_append_n(out_text, sb_str(&inst->buf), inst->buf.len);
+    sb_clear(&inst->buf);
+    got = TRUE;
+  }
+  if (out_done != NULL) *out_done = inst->done;
+  if (out_code != NULL) *out_code = inst->exit_code;
+  if (inst->done) got = TRUE;
+  LeaveCriticalSection(&inst->cs);
+  return got;
+}
+
+void pi_install_close(pi_install_t* inst) {
+  if (inst == NULL) return;
+  if (inst->h_proc != NULL && !inst->done) {
+    TerminateProcess(inst->h_proc, 1);
+  }
+  if (inst->h_read != NULL) {
+    CloseHandle(inst->h_read);
+    inst->h_read = NULL;
+  }
+  if (inst->h_thread != NULL) {
+    WaitForSingleObject(inst->h_thread, 3000);
+    CloseHandle(inst->h_thread);
+    inst->h_thread = NULL;
+  }
+  if (inst->h_proc != NULL) {
+    CloseHandle(inst->h_proc);
+    inst->h_proc = NULL;
+  }
+  sb_free(&inst->buf);
+  DeleteCriticalSection(&inst->cs);
+  TKMEM_FREE(inst);
+}
+#else
+bool_t pi_node_install_plan(char* out_dir, size_t cap, bool_t* out_c_low, double* out_c_gb) {
+  if (out_dir != NULL && cap > 0) out_dir[0] = '\0';
+  if (out_c_low != NULL) *out_c_low = FALSE;
+  if (out_c_gb != NULL) *out_c_gb = 0.0;
+  return FALSE;
+}
+
+static void* install_reader_posix(void* arg) {
+  pi_install_t* inst = (pi_install_t*)arg;
+  FILE* fp = popen(inst->cmd, "r");
+  char chunk[2048];
+  int st = -1;
+  if (fp != NULL) {
+    size_t n;
+    while ((n = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+      pthread_mutex_lock(&inst->mu);
+      install_append_clean(&inst->buf, chunk, n);
+      pthread_mutex_unlock(&inst->mu);
+    }
+    st = pclose(fp);
+  }
+  pthread_mutex_lock(&inst->mu);
+  inst->exit_code = (st == 0) ? 0 : 1;
+  inst->done = TRUE;
+  pthread_mutex_unlock(&inst->mu);
+  return NULL;
+}
+
+pi_install_t* pi_install_node_start(char** err_msg) {
+  pi_install_t* inst;
+  char* custom = env_get("PIGUI_NODE_INSTALL_CMD");
+  if (custom == NULL || custom[0] == '\0') {
+#ifdef __APPLE__
+    if (system("command -v brew >/dev/null 2>&1") == 0) {
+      custom = xstrdup("brew install node");
+    } else {
+      (void)system("open https://nodejs.org/ >/dev/null 2>&1 &");
+      if (err_msg != NULL) {
+        *err_msg = xstrdup(TR("Homebrew not found. Opened https://nodejs.org/ — install Node.js LTS, then restart piGui."));
+      }
+      return NULL;
+    }
+#else
+    if (err_msg != NULL) {
+      *err_msg = xstrdup(TR("Node.js / npm not found. Install Node.js (https://nodejs.org) first, then try again."));
+    }
+    return NULL;
+#endif
+  }
+  inst = TKMEM_ZALLOC(pi_install_t);
+  if (inst == NULL) {
+    TKMEM_FREE(custom);
+    return NULL;
+  }
+  pthread_mutex_init(&inst->mu, NULL);
+  sb_init(&inst->buf);
+  inst->cmd = xstrdupf("%s 2>&1", custom);
+  TKMEM_FREE(custom);
+  if (pthread_create(&inst->th, NULL, install_reader_posix, inst) == 0) {
+    inst->th_started = TRUE;
+  } else {
+    inst->done = TRUE;
+    inst->exit_code = 1;
+  }
+  return inst;
+}
+
+pi_install_t* pi_install_start(char** err_msg) {
+  pi_install_t* inst;
+  char* custom = env_get("PIGUI_PI_INSTALL_CMD");
+  if ((custom == NULL || custom[0] == '\0') && system("command -v npm >/dev/null 2>&1") != 0) {
+    if (err_msg != NULL) {
+      *err_msg = xstrdup(TR("Node.js / npm not found. Install Node.js (https://nodejs.org) first, then try again."));
+    }
+    TKMEM_FREE(custom);
+    return NULL;
+  }
+  inst = TKMEM_ZALLOC(pi_install_t);
+  if (inst == NULL) {
+    TKMEM_FREE(custom);
+    return NULL;
+  }
+  pthread_mutex_init(&inst->mu, NULL);
+  sb_init(&inst->buf);
+  inst->cmd = (custom != NULL && custom[0] != '\0')
+                  ? xstrdupf("%s 2>&1", custom)
+                  : xstrdup("npm install -g @earendil-works/pi-coding-agent 2>&1");
+  TKMEM_FREE(custom);
+  if (pthread_create(&inst->th, NULL, install_reader_posix, inst) == 0) {
+    inst->th_started = TRUE;
+  } else {
+    inst->done = TRUE;
+    inst->exit_code = 1;
+  }
+  return inst;
+}
+
+pi_install_t* pi_install_script_start(char** err_msg) {
+  pi_install_t* inst = TKMEM_ZALLOC(pi_install_t);
+  (void)err_msg;
+  if (inst == NULL) return NULL;
+  pthread_mutex_init(&inst->mu, NULL);
+  sb_init(&inst->buf);
+  inst->cmd = xstrdup("curl -fsSL https://pi.dev/install.sh | sh 2>&1");
+  if (pthread_create(&inst->th, NULL, install_reader_posix, inst) == 0) {
+    inst->th_started = TRUE;
+  } else {
+    inst->done = TRUE;
+    inst->exit_code = 1;
+  }
+  return inst;
+}
+
+bool_t pi_open_config_console(const char* cwd, char** err_msg) {
+  (void)cwd;
+#ifdef __APPLE__
+  if (system("osascript -e 'tell application \"Terminal\" to do script \"pi\"' -e 'tell application \"Terminal\" to activate' >/dev/null 2>&1 &") == 0) {
+    return TRUE;
+  }
+#else
+  if (system("(x-terminal-emulator -e pi || gnome-terminal -- pi || konsole -e pi || xterm -e pi) >/dev/null 2>&1 &") == 0) {
+    return TRUE;
+  }
+#endif
+  if (err_msg != NULL) *err_msg = xstrdup(TR("Failed to open the pi configuration console."));
+  return FALSE;
+}
+
+bool_t pi_install_poll(pi_install_t* inst, sb_t* out_text, bool_t* out_done, int32_t* out_code) {
+  bool_t got = FALSE;
+  if (inst == NULL) return FALSE;
+  pthread_mutex_lock(&inst->mu);
+  if (inst->buf.len > 0) {
+    if (out_text != NULL) sb_append_n(out_text, sb_str(&inst->buf), inst->buf.len);
+    sb_clear(&inst->buf);
+    got = TRUE;
+  }
+  if (out_done != NULL) *out_done = inst->done;
+  if (out_code != NULL) *out_code = inst->exit_code;
+  if (inst->done) got = TRUE;
+  pthread_mutex_unlock(&inst->mu);
+  return got;
+}
+
+void pi_install_close(pi_install_t* inst) {
+  if (inst == NULL) return;
+  if (inst->th_started) pthread_join(inst->th, NULL);
+  sb_free(&inst->buf);
+  TKMEM_FREE(inst->cmd);
+  pthread_mutex_destroy(&inst->mu);
+  TKMEM_FREE(inst);
+}
+#endif

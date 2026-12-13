@@ -91,6 +91,7 @@ jobs:
           cp build_linux/pigui "${STAGE}/"
           cp -P build_linux/libawtk.so* "${STAGE}/"
           cp -P build_linux/libSDL2*.so* "${STAGE}/" 2>/dev/null || true
+          strip --strip-unneeded "${STAGE}/pigui" "${STAGE}"/*.so* 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
           cp -r res/i18n/* "${STAGE}/res/i18n/"
           cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
@@ -177,6 +178,8 @@ jobs:
           for ref in $(otool -L "${STAGE}/pigui" | awk '/libawtk/{print $1}'); do
             install_name_tool -change "$ref" "@executable_path/libawtk.dylib" "${STAGE}/pigui" || true
           done
+          strip -x "${STAGE}/pigui" "${STAGE}"/*.dylib 2>/dev/null || true
+          codesign --force --sign - "${STAGE}/pigui" "${STAGE}"/*.dylib 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
           cp -r res/i18n/* "${STAGE}/res/i18n/"
           cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"

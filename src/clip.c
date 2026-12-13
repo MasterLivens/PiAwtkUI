@@ -383,23 +383,96 @@ static bitmap_t* bitmap_from_hbitmap(HBITMAP hbmp) {
   return out;
 }
 
-/* 存成临时 PNG，返回路径（调用方 TKMEM_FREE） */
-static char* save_paste_png(bitmap_t* b) {
+/* 存成 PNG 到指定目录（dst_dir 为空则落到 clip_temp_dir），返回路径（调用方 TKMEM_FREE） */
+static char* save_paste_png_to(bitmap_t* b, const char* dst_dir) {
   SYSTEMTIME st;
   char name[64];
   char path[MAX_PATH * 2];
+  const char* dir = (dst_dir != NULL && dst_dir[0] != '\0') ? dst_dir : clip_temp_dir();
   static int32_t seq = 0;
   if (b == NULL) return NULL;
+  mkdirs_u8(dir);
   GetLocalTime(&st);
   tk_snprintf(name, sizeof(name), "paste-%04d%02d%02d-%02d%02d%02d-%02d.png", st.wYear, st.wMonth,
               st.wDay, st.wHour, st.wMinute, st.wSecond, (int)(++seq % 100));
-  tk_snprintf(path, sizeof(path), "%s\\%s", clip_temp_dir(), name);
+  tk_snprintf(path, sizeof(path), "%s\\%s", dir, name);
   if (!bitmap_save_png(b, path)) {
     log_debug("piGui: 存 PNG 失败：%s\n", path);
     return NULL;
   }
   log_debug("piGui: 剪贴板里的图片存成 %s（%dx%d）\n", path, b->w, b->h);
   return xstrdup(path);
+}
+
+/* 把剪贴板粘贴的文件复制到会话附件目录（已在该目录或是文件夹则直接沿用原路径） */
+static char* copy_paste_file_to(const char* src_path, const char* dst_dir) {
+  wchar_t* w_src = NULL;
+  wchar_t* w_dst = NULL;
+  DWORD attr;
+  const char* base;
+  char* cand = NULL;
+  char* src_parent = NULL;
+  static int32_t fseq = 0;
+
+  if (src_path == NULL || src_path[0] == '\0') return NULL;
+  if (dst_dir == NULL || dst_dir[0] == '\0') return xstrdup(src_path);
+
+  w_src = u8_to_w(src_path);
+  if (w_src == NULL) return xstrdup(src_path);
+  attr = GetFileAttributesW(w_src);
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    TKMEM_FREE(w_src);
+    return xstrdup(src_path);
+  }
+
+  src_parent = path_parent(src_path);
+  if (src_parent != NULL && ascii_ieq(src_parent, dst_dir)) {
+    TKMEM_FREE(src_parent);
+    TKMEM_FREE(w_src);
+    return xstrdup(src_path);
+  }
+  TKMEM_FREE(src_parent);
+
+  mkdirs_u8(dst_dir);
+  base = dir_basename(src_path);
+  if (base == NULL || base[0] == '\0') {
+    TKMEM_FREE(w_src);
+    return xstrdup(src_path);
+  }
+
+  cand = path_join(dst_dir, base);
+  if (cand != NULL && win_file_exists(cand)) {
+    SYSTEMTIME st;
+    const char* dot = strrchr(base, '.');
+    char ts[32];
+    GetLocalTime(&st);
+    tk_snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d%02d%02d-%02d", st.wYear, st.wMonth, st.wDay,
+                st.wHour, st.wMinute, st.wSecond, (int)(++fseq % 100));
+    TKMEM_FREE(cand);
+    if (dot != NULL && dot > base) {
+      char* stem = xstrndup(base, (size_t)(dot - base));
+      cand = xstrdupf("%s\\%s-%s%s", dst_dir, stem == NULL ? "file" : stem, ts, dot);
+      TKMEM_FREE(stem);
+    } else {
+      cand = xstrdupf("%s\\%s-%s", dst_dir, base, ts);
+    }
+  }
+  if (cand == NULL) {
+    TKMEM_FREE(w_src);
+    return xstrdup(src_path);
+  }
+
+  w_dst = u8_to_w(cand);
+  if (w_dst != NULL && CopyFileW(w_src, w_dst, FALSE)) {
+    log_debug("piGui: 粘贴文件已归档到会话目录 %s\n", cand);
+    TKMEM_FREE(w_dst);
+    TKMEM_FREE(w_src);
+    return cand;
+  }
+  TKMEM_FREE(w_dst);
+  TKMEM_FREE(w_src);
+  TKMEM_FREE(cand);
+  return xstrdup(src_path);
 }
 
 /* ------------------------------------------------------------ 剪贴板 */
@@ -433,7 +506,7 @@ static char** push(char** list, int32_t* n, int32_t* cap, char* item) {
   return list;
 }
 
-static int32_t grab_hdrop(char*** out, int32_t n, int32_t* cap) {
+static int32_t grab_hdrop(char*** out, int32_t n, int32_t* cap, const char* dst_dir) {
   HDROP hd = (HDROP)GetClipboardData(CF_HDROP);
   UINT i, total;
   if (hd == NULL) return n;
@@ -445,14 +518,17 @@ static int32_t grab_hdrop(char*** out, int32_t n, int32_t* cap) {
     buf = (wchar_t*)TKMEM_ALLOC(sizeof(wchar_t) * (size_t)(len + 1));
     if (buf == NULL) continue;
     if (DragQueryFileW(hd, i, buf, len + 1) != 0) {
-      *out = push(*out, &n, cap, w_to_u8(buf));
+      char* orig = w_to_u8(buf);
+      char* final_p = (dst_dir != NULL && dst_dir[0] != '\0') ? copy_paste_file_to(orig, dst_dir) : orig;
+      if (final_p != orig) TKMEM_FREE(orig);
+      *out = push(*out, &n, cap, final_p);
     }
     TKMEM_FREE(buf);
   }
   return n;
 }
 
-static int32_t grab_image(char*** out, int32_t n, int32_t* cap) {
+static int32_t grab_image(char*** out, int32_t n, int32_t* cap, const char* dst_dir) {
   HANDLE h;
   bitmap_t* b = NULL;
   char* path;
@@ -478,14 +554,14 @@ static int32_t grab_image(char*** out, int32_t n, int32_t* cap) {
     b = bitmap_from_hbitmap((HBITMAP)GetClipboardData(CF_BITMAP));
   }
   if (b == NULL) return n;
-  path = save_paste_png(b);
+  path = save_paste_png_to(b, dst_dir);
   bitmap_destroy(b);
   if (path == NULL) return n;
   *out = push(*out, &n, cap, path);
   return n;
 }
 
-int32_t clip_paste(char*** out) {
+int32_t clip_paste_to(const char* dst_dir, char*** out) {
   char** list = NULL;
   int32_t n = 0;
   int32_t cap = 0;
@@ -494,8 +570,8 @@ int32_t clip_paste(char*** out) {
     log_debug("piGui: 打不开剪贴板\n");
     return 0;
   }
-  if (fmt_available(CF_HDROP)) n = grab_hdrop(&list, n, &cap);
-  if (n == 0) n = grab_image(&list, n, &cap);
+  if (fmt_available(CF_HDROP)) n = grab_hdrop(&list, n, &cap, dst_dir);
+  if (n == 0) n = grab_image(&list, n, &cap, dst_dir);
   CloseClipboard();
   if (out == NULL) {
     int32_t i;
@@ -505,6 +581,10 @@ int32_t clip_paste(char*** out) {
   }
   *out = list;
   return n;
+}
+
+int32_t clip_paste(char*** out) {
+  return clip_paste_to(NULL, out);
 }
 
 /* ------------------------------------------------------------ 文件选择框 */
@@ -655,6 +735,11 @@ bool_t clip_has_attachment(void) {
 int32_t clip_paste(char*** out) {
   if (out != NULL) *out = NULL;
   return 0;
+}
+
+int32_t clip_paste_to(const char* dst_dir, char*** out) {
+  (void)dst_dir;
+  return clip_paste(out);
 }
 
 int32_t clip_pick(const char* init_dir, char*** out) {

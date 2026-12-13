@@ -81,6 +81,10 @@ static void ask_stop(char** paths, int32_t n);
 static void delete_or_ask(char** paths, int32_t n);
 static void undo_bar_show(const char* msg);
 static void undo_bar_hide(void);
+static void install_bar_show(const char* dir);
+static void install_bar_hide(void);
+static void install_poll_step(void);
+static void prompt_no_models_dialog(void);
 static int32_t undo_last_delete(void);
 static ret_t undo_tick(const timer_info_t* timer);
 static void dlg_pin(widget_t* w, int32_t x, int32_t y, int32_t cw, int32_t ch);
@@ -672,11 +676,16 @@ static ret_t on_pick_item(void* ctx, event_t* e) {
         if (tk_str_eq(a.models[i].label, c->text)) {
           cJSON* cmd = cJSON_CreateObject();
           if (cmd != NULL) {
+            char* req_id;
             cJSON_AddStringToObject(cmd, "type", "set_model");
             cJSON_AddStringToObject(cmd, "provider", a.models[i].provider);
             cJSON_AddStringToObject(cmd, "modelId", a.models[i].id);
-            pi_send(a.pi, cmd, "setmodel");
+            req_id = pi_send(a.pi, cmd, "setmodel");
+            TKMEM_FREE(req_id);
           }
+          TKMEM_FREE(a.model_label);
+          a.model_label = xstrdup(a.models[i].label);
+          update_model_button();
           break;
         }
       }
@@ -684,9 +693,11 @@ static ret_t on_pick_item(void* ctx, event_t* e) {
     case PICK_THINKING: {
       cJSON* cmd = cJSON_CreateObject();
       if (cmd != NULL) {
+        char* req_id;
         cJSON_AddStringToObject(cmd, "type", "set_thinking_level");
         cJSON_AddStringToObject(cmd, "level", c->text);
-        pi_send(a.pi, cmd, "setthinking");
+        req_id = pi_send(a.pi, cmd, "setthinking");
+        TKMEM_FREE(req_id);
       }
       TKMEM_FREE(a.thinking_level);
       a.thinking_level = xstrdup(c->text);
@@ -1588,6 +1599,7 @@ static void on_record(void* ctx, cJSON* rec) {
     if (!ok) {
       const char* err = jstr(rec, "error");
       if (err != NULL) add_system_item(err);
+      if (command != NULL && tk_str_eq(command, "set_model")) cmd_get_state();
       return;
     }
     if (command == NULL) return;
@@ -1638,6 +1650,7 @@ static void on_record(void* ctx, cJSON* rec) {
         }
       }
       update_model_button();
+      if (a.n_models == 0) prompt_no_models_dialog();
       cmd_get_state();
     } else if (tk_str_eq(command, "get_available_thinking_levels")) {
       cJSON* levels = JGET(data, "levels");
@@ -1683,6 +1696,15 @@ static void on_record(void* ctx, cJSON* rec) {
       cmd_get_models();
       cmd_get_stats();
       cmd_get_commands();
+    } else if (tk_str_eq(command, "set_model")) {
+      cJSON* m = data == NULL ? NULL : JGET(data, "model");
+      if (m != NULL) {
+        apply_model(m);
+      } else if (data != NULL && (jstr(data, "id") != NULL || jstr(data, "provider") != NULL)) {
+        apply_model(data);
+      }
+      cmd_get_state();
+      cmd_get_thinking_levels();
     } else if (tk_str_eq(command, "prompt")) {
       /* 事件流负责显示 */
     } else if (tk_str_eq(command, "abort")) {
@@ -2147,6 +2169,7 @@ static bool_t start_process(const char* dir) {
     return FALSE;
   }
   if (worker_launch(w, &err)) {
+    install_bar_hide();
     w->fg = TRUE;
     a.pi = w->pi;
     TKMEM_FREE(a.last_dir);
@@ -2171,6 +2194,9 @@ static bool_t start_process(const char* dir) {
   set_state(TR("· start failed"));
   app_logf("步骤：在 %s 启动 pi 失败：%s", dir, err == NULL ? "未知原因" : err);
   add_system_item(err == NULL ? TR("Failed to start pi") : err);
+  if (!pi_is_installed()) {
+    install_bar_show(dir);
+  }
   TKMEM_FREE(err);
   return FALSE;
 }
@@ -3099,6 +3125,15 @@ static ret_t on_sel_bar_stop(void* ctx, event_t* e) {
 static widget_t* s_wUndo = NULL;
 static widget_t* s_lbUndo = NULL;
 static widget_t* s_btnUndo = NULL;
+static widget_t* s_wInstallBar = NULL;
+static widget_t* s_lbInstall = NULL;
+static widget_t* s_btnInstall = NULL;
+static pi_install_t* s_pi_inst = NULL;
+static int32_t s_install_mode = 0; /* 1=正在装 Node.js, 2=正在装 pi(npm), 3=正在装 pi(官方脚本兜底) */
+static int64_t s_install_uid = 0;
+static char s_install_dir[1024] = "";
+static char s_node_install_dir[256] = "";
+static bool_t s_no_model_prompted = FALSE;
 static int32_t s_undo_left = 0;
 static bool_t s_undo_paused = FALSE;
 
@@ -3148,6 +3183,322 @@ static void undo_bar_show(const char* msg) {
 
 static void undo_bar_hide(void) {
   if (s_wUndo != NULL) widget_set_visible(s_wUndo, FALSE);
+}
+
+/* ==================== 未安装 pi：一键安装横条与实时进度日志 ==================== */
+
+static item_t* find_item_by_uid(int64_t uid) {
+  int32_t i;
+  if (uid <= 0) return NULL;
+  for (i = a.tr.n - 1; i >= 0; i--) {
+    if (a.tr.v[i] != NULL && a.tr.v[i]->uid == uid) return a.tr.v[i];
+  }
+  return NULL;
+}
+
+static ret_t on_install_pi_click(void* ctx, event_t* e) {
+  char* err = NULL;
+  bool_t need_node = !pi_has_node();
+  bool_t plan_ok = FALSE;
+  bool_t plan_c_low = FALSE;
+  double plan_c_gb = 0.0;
+  char plan_dir[256] = "";
+  (void)ctx;
+  (void)e;
+  if (s_pi_inst != NULL) return RET_OK;
+  if (need_node) {
+    plan_ok = pi_node_install_plan(plan_dir, sizeof(plan_dir), &plan_c_low, &plan_c_gb);
+    tk_snprintf(s_node_install_dir, sizeof(s_node_install_dir), "%s", plan_ok ? plan_dir : "");
+    s_pi_inst = pi_install_node_start(&err);
+    s_install_mode = 1;
+  } else {
+    s_pi_inst = pi_install_start(&err);
+    s_install_mode = 2;
+  }
+  if (s_pi_inst == NULL) {
+    const char* msg = (err != NULL && err[0] != '\0') ? err : TR("Failed to start the installer process.");
+    s_install_mode = 0;
+    add_system_item(msg);
+    state_flash(msg);
+    TKMEM_FREE(err);
+    return RET_OK;
+  }
+  if (need_node && plan_ok) {
+    char note[512];
+    if (plan_c_low) {
+      tk_snprintf(note, sizeof(note),
+                  TR("C: drive has less than 4 GB free (%.1f GB available). Because Node.js and npm cache require substantial space, installing to %s instead."),
+                  plan_c_gb, plan_dir);
+    } else {
+      tk_snprintf(note, sizeof(note),
+                  TR("Installing Node.js to %s (C: drive has %.1f GB free)."),
+                  plan_dir, plan_c_gb);
+    }
+    add_system_item(note);
+  }
+  {
+    /* 在聊天区建一条默认展开的工具行，实时流式输出安装过程（支持滚屏与选字复制） */
+    item_t* it = tr_append(&(a.tr), IT_TOOL, need_node ? "node-install" : "pi-install");
+    if (it != NULL) {
+      if (need_node) {
+        char* custom = env_get("PIGUI_NODE_INSTALL_CMD");
+        it->tool = xstrdup("winget");
+        if (custom != NULL && custom[0] != '\0') {
+          sb_append(&(it->meta), custom);
+        } else if (plan_ok && plan_c_low) {
+          sb_appendf(&(it->meta), "install -e --id OpenJS.NodeJS.LTS --location \"%s\"", plan_dir);
+        } else {
+          sb_append(&(it->meta), "install -e --id OpenJS.NodeJS.LTS");
+        }
+        if (plan_ok) {
+          if (plan_c_low) {
+            sb_appendf(&(it->result),
+                       TR("C: drive has less than 4 GB free (%.1f GB available). Because Node.js and npm cache require substantial space, installing to %s instead."),
+                       plan_c_gb, plan_dir);
+          } else {
+            sb_appendf(&(it->result),
+                       TR("Installing Node.js to %s (C: drive has %.1f GB free)."),
+                       plan_dir, plan_c_gb);
+          }
+          sb_append(&(it->result), "\n\n");
+        }
+        TKMEM_FREE(custom);
+      } else {
+        char* custom = env_get("PIGUI_PI_INSTALL_CMD");
+        it->tool = xstrdup("npm");
+        sb_append(&(it->meta), (custom != NULL && custom[0] != '\0')
+                                   ? custom
+                                   : "install -g @earendil-works/pi-coding-agent");
+        TKMEM_FREE(custom);
+      }
+      it->status = ST_RUNNING;
+      it->expanded = TRUE;
+      it->start_ms = now_ms();
+      it->dirty = TRUE;
+      s_install_uid = it->uid;
+      a.chat.follow = TRUE;
+      a.chat_dirty = TRUE;
+    }
+  }
+  if (s_lbInstall != NULL) {
+    set_text_safe(s_lbInstall, need_node ? TR("Installing Node.js… (see progress log above)")
+                                         : TR("Installing pi… (see progress log above)"));
+  }
+  if (s_btnInstall != NULL) {
+    set_text_safe(s_btnInstall, TR("Installing…"));
+    widget_set_enable(s_btnInstall, FALSE);
+  }
+  relayout_window();
+  set_state(need_node ? TR("· installing Node.js…") : TR("· installing pi…"));
+  return RET_OK;
+}
+
+static void install_bar_ensure(void) {
+  widget_t* content = a.win == NULL ? NULL : widget_lookup(a.win, "content", TRUE);
+  if (s_wInstallBar != NULL || content == NULL) return;
+  s_wInstallBar = view_create(content, SC(12), SC(12), SC(420), SC(44));
+  if (s_wInstallBar == NULL) return;
+  widget_set_name(s_wInstallBar, "install_bar");
+  widget_use_style(s_wInstallBar, "undo");
+  s_lbInstall = label_create(s_wInstallBar, SC(12), 0, SC(240), SC(44));
+  if (s_lbInstall != NULL) {
+    widget_use_style(s_lbInstall, "side_action");
+    widget_set_prop_bool(s_lbInstall, WIDGET_PROP_ELLIPSES, TRUE);
+  }
+  s_btnInstall = button_create(s_wInstallBar, 0, SC(5), SC(104), SC(34));
+  if (s_btnInstall != NULL) {
+    widget_set_name(s_btnInstall, "btn_install_pi");
+    widget_use_style(s_btnInstall, "send");
+    set_text_safe(s_btnInstall, TR("Install pi"));
+    widget_on(s_btnInstall, EVT_CLICK, on_install_pi_click, NULL);
+  }
+  style_scale_apply_tree(s_wInstallBar);
+  widget_set_visible(s_wInstallBar, FALSE);
+}
+
+static void install_bar_show(const char* dir) {
+  install_bar_ensure();
+  if (s_wInstallBar == NULL) return;
+  if (dir != NULL && dir[0] != '\0') tk_snprintf(s_install_dir, sizeof(s_install_dir), "%s", dir);
+  if (s_pi_inst == NULL) {
+    bool_t need_node = !pi_has_node();
+    if (s_lbInstall != NULL) {
+      set_text_safe(s_lbInstall,
+                    need_node
+                        ? TR("Node.js is not installed (required by pi). Click Install Node.js first.")
+                        : TR("pi is not installed. Click Install to install it via npm."));
+    }
+    if (s_btnInstall != NULL) {
+      set_text_safe(s_btnInstall, need_node ? TR("Install Node.js") : TR("Install pi"));
+      widget_set_enable(s_btnInstall, TRUE);
+    }
+  }
+  widget_set_visible(s_wInstallBar, TRUE);
+  relayout_window();
+  widget_invalidate_force(s_wInstallBar, NULL);
+}
+
+static void install_bar_hide(void) {
+  if (s_wInstallBar != NULL) widget_set_visible(s_wInstallBar, FALSE);
+}
+
+static void install_poll_step(void) {
+  sb_t chunk;
+  bool_t done = FALSE;
+  int32_t code = 0;
+  if (s_pi_inst == NULL) return;
+  sb_init(&chunk);
+  if (pi_install_poll(s_pi_inst, &chunk, &done, &code)) {
+    item_t* it = find_item_by_uid(s_install_uid);
+    if (chunk.len > 0 && it != NULL) {
+      sb_append_n(&(it->result), sb_str(&chunk), chunk.len);
+      it->dirty = TRUE;
+      a.chat_dirty = TRUE;
+    }
+    if (done) {
+      int32_t finished_mode = s_install_mode;
+      pi_install_close(s_pi_inst);
+      s_pi_inst = NULL;
+      s_install_mode = 0;
+      if (code != 0 && finished_mode == 2) {
+        /* npm 安装 pi 失败时，自动切换为 pi 官方安装脚本兜底 */
+        char* fb_err = NULL;
+        pi_install_t* fb = pi_install_script_start(&fb_err);
+        if (fb != NULL) {
+          s_pi_inst = fb;
+          s_install_mode = 3;
+          if (it != NULL) {
+            sb_appendf(&(it->result), "\n[exit code %d]\n%s\n\n", (int)code,
+                       TR("npm install failed. Falling back to the official pi installer (https://pi.dev/install.ps1)…"));
+            it->status = ST_RUNNING;
+            it->dirty = TRUE;
+            a.chat_dirty = TRUE;
+          }
+          add_system_item(TR("npm install failed. Falling back to the official pi installer (https://pi.dev/install.ps1)…"));
+          if (s_lbInstall != NULL) {
+            set_text_safe(s_lbInstall, TR("npm failed — trying official pi installer…"));
+          }
+          set_state(TR("· installing pi…"));
+          relayout_window();
+          sb_free(&chunk);
+          return;
+        }
+        if (fb_err != NULL) {
+          if (it != NULL) sb_appendf(&(it->result), "\n%s\n", fb_err);
+          TKMEM_FREE(fb_err);
+        }
+      }
+      if (it != NULL) {
+        it->end_ms = now_ms();
+        it->status = (code == 0) ? ST_DONE : ST_ERROR;
+        if (code != 0) sb_appendf(&(it->result), "\n[exit code %d]\n", (int)code);
+        it->dirty = TRUE;
+        a.chat_dirty = TRUE;
+      }
+      if (code == 0) {
+        char done_msg[512];
+        if (finished_mode == 1) {
+          if (s_node_install_dir[0] != '\0') {
+            tk_snprintf(done_msg, sizeof(done_msg),
+                        TR("Node.js installed to %s! Now click Install pi."), s_node_install_dir);
+          } else {
+            tk_snprintf(done_msg, sizeof(done_msg), "%s",
+                        TR("Node.js installed! Now click Install pi."));
+          }
+        } else {
+          tk_snprintf(done_msg, sizeof(done_msg), "%s", TR("pi installed successfully!"));
+        }
+        if (it != NULL) {
+          sb_appendf(&(it->result), "\n✓ %s\n", done_msg);
+          it->dirty = TRUE;
+          a.chat_dirty = TRUE;
+        }
+        if (finished_mode == 1) {
+          /* Node.js 刚装完：立刻切到「安装 pi」步骤 */
+          set_state(TR("· ready"));
+          state_flash(done_msg);
+          add_system_item(done_msg);
+          install_bar_show(s_install_dir);
+        } else {
+          install_bar_hide();
+          if (s_install_dir[0] != '\0') {
+            add_system_item(TR("pi installed successfully! Starting pi…"));
+            state_flash(TR("pi installed! Starting…"));
+            start_process(s_install_dir);
+          } else if (a.cwd != NULL) {
+            add_system_item(TR("pi installed successfully! Starting pi…"));
+            state_flash(TR("pi installed! Starting…"));
+            start_process(a.cwd);
+          } else {
+            set_state(TR("· ready"));
+            state_flash(TR("pi installed successfully!"));
+            add_system_item(TR("pi installed successfully! Click the folder button (top-left) to open a project and start chatting."));
+          }
+        }
+      } else {
+        set_state(TR("· install failed"));
+        if (s_lbInstall != NULL) {
+          set_text_safe(s_lbInstall, TR("Installation failed. Check the log above and retry."));
+        }
+        if (s_btnInstall != NULL) {
+          set_text_safe(s_btnInstall, TR("Retry install"));
+          widget_set_enable(s_btnInstall, TRUE);
+        }
+        relayout_window();
+      }
+    }
+  }
+  sb_free(&chunk);
+}
+
+/* ==================== 未检测到模型配置：引导使用 Strata 或打开 pi 配置控制台 ==================== */
+
+static ret_t on_no_model_strata_yes(void* ctx, event_t* e) {
+  (void)ctx;
+  os_open_url("https://stratallm.org");
+  add_system_item(TR("Opened Strata official website: https://stratallm.org (GitHub: https://github.com/Niko1221/Strata)"));
+  state_flash(TR("Opened https://stratallm.org"));
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_no_model_strata_no(void* ctx, event_t* e) {
+  char* err = NULL;
+  (void)ctx;
+  if (pi_open_config_console(a.cwd, &err)) {
+    add_system_item(TR("Opened pi configuration console. After configuring your model / API key (e.g. /login), click Refresh or reopen your project."));
+    state_flash(TR("Opened pi configuration console"));
+  } else {
+    const char* msg = (err != NULL && err[0] != '\0') ? err : TR("Failed to open the pi configuration console.");
+    add_system_item(msg);
+    state_flash(msg);
+  }
+  TKMEM_FREE(err);
+  return on_close_dialog(NULL, e);
+}
+
+static void prompt_no_models_dialog(void) {
+  widget_t* dlg;
+  widget_t* b_ok;
+  widget_t* b_cancel;
+  if (s_no_model_prompted) return;
+  s_no_model_prompted = TRUE;
+  add_system_item(TR("No AI models configured in pi. Local inference engine Strata: https://stratallm.org"));
+  dlg = open_dialog("dlg_confirm");
+  if (dlg == NULL) return;
+  set_dialog_text(dlg, "lb_title", TR("No AI models configured"));
+  set_dialog_text(dlg, "lb_msg",
+                  TR("No model configuration was found in pi.\nWould you like to use the local inference engine Strata?\nOfficial website: https://stratallm.org\n\nChoose \"Use Strata\" to open Strata's website, or \"Configure pi\" to launch the pi console for model setup."));
+  widget_set_text_utf8(dlg, TR("No AI models configured"));
+  b_ok = widget_lookup(dlg, "btn_ok", TRUE);
+  b_cancel = widget_lookup(dlg, "btn_cancel", TRUE);
+  if (b_ok != NULL) {
+    widget_set_text_utf8(b_ok, TR("Use Strata"));
+    widget_on(b_ok, EVT_CLICK, on_no_model_strata_yes, NULL);
+  }
+  if (b_cancel != NULL) {
+    widget_set_text_utf8(b_cancel, TR("Configure pi"));
+    widget_on(b_cancel, EVT_CLICK, on_no_model_strata_no, NULL);
+  }
 }
 
 static ret_t undo_tick(const timer_info_t* timer) {
@@ -3871,6 +4222,130 @@ static void menu_show(const char* title, int32_t n) {
   hover_reapply();
 }
 
+/* ComboBox 风格下拉列表：贴着触发按钮（如底部模型/思考按钮）向上或向下弹出，
+ * 点外部或按 Esc 立即关闭，支持滚轮与键盘上下选择，不再弹居中大对话框。 */
+static void dropdown_show(widget_t* anchor, char** items, int32_t n, pick_kind_t kind,
+                          const char* current) {
+  widget_t* dlg = NULL;
+  widget_t* head = NULL;
+  int32_t i = 0;
+  int32_t w = 0, h = 0, y = 0;
+  int32_t per_col = 0;
+  int32_t pw = 0, ph = 0, px = 0, py = 0;
+  int32_t max_h = 0;
+  int32_t item_y = 0;
+  int32_t cur_idx = -1;
+  point_t pt = {0, 0};
+
+  if (anchor == NULL || items == NULL || n <= 0) return;
+  marquee_stop();
+  dlg = open_dialog("dlg_menu");
+  if (dlg == NULL) return;
+  pick_ctxs_free();
+  disable_im_recursive(dlg);
+  s_pick_dlg = dlg;
+  s_pick_kind = kind;
+  s_pick_item_ids = NULL;
+  s_pick_sv = widget_lookup(dlg, "options", TRUE);
+  if (s_pick_sv != NULL)
+    widget_on(s_pick_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_pick_sv);
+  s_pick_filter = NULL;
+  s_pick_ext_id[0] = '\0';
+  s_pick_items = NULL;
+  s_pick_items_n = 0;
+
+  per_col = (int32_t)((float)font_px(MENU_FS) * 0.62f);
+  w = anchor->w;
+  for (i = 0; i < n; i++) {
+    int32_t tw = MENU_PAD * 2 + SC(28) +
+                 utf8_disp_width(items[i] == NULL ? "" : items[i]) * per_col;
+    if (tw > w) w = tw;
+  }
+  pw = dlg->parent == NULL ? SC(1200) : dlg->parent->w;
+  ph = dlg->parent == NULL ? SC(800) : dlg->parent->h;
+  if (w < SC(160)) w = SC(160);
+  if (w > pw - SC(24)) w = pw - SC(24);
+
+  max_h = tk_min(SC(340), ph - SC(80));
+  if (max_h < SC(120)) max_h = SC(120);
+  h = MENU_PAD * 2 + n * MENU_ITEM_H;
+  if (h > max_h) h = max_h;
+
+  dlg->w = w;
+  dlg->h = h;
+  {
+    char wb[24], hb[24];
+    tk_snprintf(wb, sizeof(wb), "%d", (int)w);
+    tk_snprintf(hb, sizeof(hb), "%d", (int)h);
+    if (dlg->self_layout != NULL) widget_set_self_layout_params(dlg, NULL, NULL, wb, hb);
+  }
+
+  widget_to_screen(anchor, &pt);
+  px = pt.x;
+  /* 优先贴着按钮上方弹出（ComboBox 在底部输入栏），上方不够高再翻到下方 */
+  py = pt.y - h - SC(4);
+  if (py < SC(8)) py = pt.y + anchor->h + SC(4);
+  if (px + w > pw - SC(8)) px = pw - w - SC(8);
+  if (px < SC(8)) px = SC(8);
+  if (py + h > ph - SC(8)) py = ph - h - SC(8);
+  if (py < SC(8)) py = SC(8);
+  widget_move(dlg, px, py);
+
+  head = widget_lookup(dlg, "lb_title", TRUE);
+  if (head != NULL) {
+    head->visible = FALSE;
+    widget_set_sensitive(head, FALSE);
+  }
+  if (s_pick_sv != NULL) {
+    dlg_pin(s_pick_sv, 0, MENU_PAD, w, h - MENU_PAD * 2);
+    chat_destroy_rows(s_pick_sv);
+  }
+
+  s_menu_n = 0;
+  s_menu_focus = -1;
+  for (i = 0; i < n && s_pick_sv != NULL; i++) {
+    const char* raw = items[i] == NULL ? "" : items[i];
+    bool_t is_cur = (current != NULL && tk_str_eq(raw, current));
+    widget_t* btn = button_create(s_pick_sv, 0, item_y, s_pick_sv->w, MENU_ITEM_H);
+    pick_ctx_t* c;
+    if (btn == NULL) continue;
+    widget_set_name(btn, "pitem");
+    widget_use_style(btn, is_cur ? "menuitem_hi" : "menuitem");
+    widget_set_prop_bool(btn, WIDGET_PROP_ELLIPSES, TRUE);
+    {
+      char disp[512];
+      tk_snprintf(disp, sizeof(disp), "%s%s", is_cur ? "✓ " : "   ", raw);
+      widget_set_text_utf8(btn, disp);
+    }
+    c = pick_ctx_new(kind, "", raw);
+    widget_on(btn, EVT_CLICK, on_pick_item, c);
+    if (s_menu_n < MAX_ROW_ACT) {
+      s_menu_w[s_menu_n] = btn;
+      s_menu_danger[s_menu_n] = FALSE;
+      s_menu_dis[s_menu_n] = FALSE;
+      s_menu_ctx[s_menu_n] = c;
+      if (is_cur) cur_idx = s_menu_n;
+      s_menu_n++;
+    }
+    item_y += MENU_ITEM_H;
+  }
+  if (s_pick_sv != NULL) {
+    widget_t* sb = widget_lookup(s_pick_sv, "scroll_bar", FALSE);
+    scroll_view_set_virtual_h(s_pick_sv, item_y + MENU_PAD);
+    if (sb != NULL) widget_set_visible(sb, item_y > s_pick_sv->h);
+    if (cur_idx >= 0) {
+      int32_t target_y = cur_idx * MENU_ITEM_H - s_pick_sv->h / 2 + MENU_ITEM_H / 2;
+      if (target_y < 0) target_y = 0;
+      if (target_y > item_y - s_pick_sv->h) target_y = tk_max(0, item_y - s_pick_sv->h);
+      scroll_view_set_offset(s_pick_sv, 0, target_y);
+      s_menu_focus = cur_idx;
+    }
+  }
+  widget_on(dlg, EVT_KEY_DOWN, on_menu_key, NULL);
+  widget_on(dlg, EVT_DESTROY, on_menu_destroy, NULL);
+  widget_invalidate_force(dlg, NULL);
+}
+
 static void collect_project_sessions(const char* dir, char*** out_paths, int32_t* out_n) {
   project_t* p = NULL;
   int32_t i = 0;
@@ -4505,11 +4980,47 @@ static void add_attachments(char** paths, int32_t n) {
   TKMEM_FREE(paths);
 }
 
+/* 计算当前会话对应的粘贴附件目录（优先放在当前 pi 会话目录的 attachments/ 子目录，
+ * 避免落进系统 %TEMP% 导致历史文件丢失；可用 PIGUI_PASTE_DIR 覆盖）。 */
+static char* session_attachments_dir(void) {
+  char* ov = env_get("PIGUI_PASTE_DIR");
+  if (ov != NULL && ov[0] != '\0') return ov;
+  TKMEM_FREE(ov);
+  if (a.session_path != NULL && a.session_path[0] != '\0') {
+    char* parent = path_parent(a.session_path);
+    if (parent != NULL && parent[0] != '\0') {
+      char* dst = path_join(parent, "attachments");
+      TKMEM_FREE(parent);
+      if (dst != NULL) return dst;
+    }
+    TKMEM_FREE(parent);
+  }
+  if (a.cwd != NULL && a.cwd[0] != '\0') {
+    project_t* p = catalog_find_project(&(a.catalog), a.cwd);
+    if (p != NULL && p->n > 0 && p->items[0] != NULL && p->items[0]->path != NULL) {
+      char* parent = path_parent(p->items[0]->path);
+      if (parent != NULL && parent[0] != '\0') {
+        char* dst = path_join(parent, "attachments");
+        TKMEM_FREE(parent);
+        if (dst != NULL) return dst;
+      }
+      TKMEM_FREE(parent);
+    }
+  }
+  {
+    const char* root = sessions_root_dir();
+    if (root != NULL && root[0] != '\0') return path_join(root, "attachments");
+  }
+  return NULL;
+}
+
 /* Ctrl+V：剪贴板里是文件（资源管理器复制）或图片（截图，只在内存里）
-   就当附件；后者会被存成临时 PNG 再传路径 */
+   就归档到当前 pi 对话目录的 attachments/ 下，再挂为附件 */
 static void paste_as_attachment(void) {
   char** paths = NULL;
-  int32_t n = clip_paste(&paths);
+  char* dst_dir = session_attachments_dir();
+  int32_t n = clip_paste_to(dst_dir, &paths);
+  TKMEM_FREE(dst_dir);
   if (n <= 0) return;
   add_attachments(paths, n);
   log_debug("piGui: 粘贴了 %d 个附件\n", n);
@@ -4746,8 +5257,7 @@ static ret_t on_btn_model(void* ctx, event_t* e) {
     char** items = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)a.n_models);
     if (items == NULL) return RET_OK;
     for (i = 0; i < a.n_models; i++) items[i] = a.models[i].label;
-    picker_show(xstrdupf(TR("Model (%d)"), (int)a.n_models), items, NULL, a.n_models, PICK_MODEL,
-                NULL);
+    dropdown_show(a.cb_model, items, a.n_models, PICK_MODEL, a.model_label);
     TKMEM_FREE(items);
   }
   return RET_OK;
@@ -4761,7 +5271,7 @@ static ret_t on_btn_thinking(void* ctx, event_t* e) {
     add_system_item(TR("This model has no thinking levels"));
     return RET_OK;
   }
-  picker_show(TR("Thinking level"), a.levels, NULL, a.n_levels, PICK_THINKING, NULL);
+  dropdown_show(a.cb_thinking, a.levels, a.n_levels, PICK_THINKING, a.thinking_level);
   return RET_OK;
 }
 
@@ -4805,6 +5315,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     sb_t s;
     sb_init(&s);
     sb_appendf(&s, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
+    sb_appendf(&s, "\n%s", TR("Contact: WeChat masterlivens  ·  Email masterlivens@gmail.com"));
     sb_appendf(&s, "\n\n%s: %s\n", TR("Sessions folder"), sessions_root_dir());
     sb_appendf(&s, "%s: %s\n", TR("Current project"), a.cwd == NULL ? TR("(none)") : a.cwd);
     sb_appendf(&s, "%s: %s\n", TR("How pi starts"),
@@ -5547,6 +6058,21 @@ static void relayout_window(void) {
     if (s_wUndo->visible) widget_invalidate_force(s_wUndo, NULL);
   }
 
+  /* 未检测到 pi 时浮在输入框上方的「一键安装 pi」横条 */
+  if (s_wInstallBar != NULL) {
+    int32_t ih = SC(44);
+    int32_t bw = btn_pref_w(s_btnInstall, SC(104));
+    int32_t max_bw = comp_w - SC(24) - SC(12) - SC(100);
+    if (max_bw > 0 && bw > max_bw) bw = max_bw;
+    widget_move_resize(s_wInstallBar, PAD_X, comp_y - ih - SC(8), comp_w, ih);
+    if (s_btnInstall != NULL)
+      widget_move_resize(s_btnInstall, comp_w - SC(12) - bw, SC(5), bw, ih - SC(10));
+    if (s_lbInstall != NULL)
+      widget_move_resize(s_lbInstall, SC(12), 0,
+                         tk_max(SC(80), comp_w - SC(24) - bw - SC(12)), ih);
+    if (s_wInstallBar->visible) widget_invalidate_force(s_wInstallBar, NULL);
+  }
+
   {
     /* a_*：模型/思考那一排；b_*：和停止/发送同排的附件那一排 */
     int32_t b_limit = stop_x - SC(22);
@@ -5725,6 +6251,7 @@ static ret_t maximize_timer(const timer_info_t* timer) {
 }
 
 static ret_t pump_timer(const timer_info_t* timer) {
+  install_poll_step();
   if (a.pi != NULL) pi_pump(a.pi, 400);
   pump_bg_processes();
   {
@@ -6065,9 +6592,13 @@ static widget_t* open_dialog(const char* name) {
     i18n_apply_tree(dlg); /* XML 里的英文 key -> 当前语言 */
     {
       /* dlg_confirm 现在有三个按钮位（取消 / 只停止 / 挪到回收），
-         「只停止」只有 M02（批量删）用得上，别的确认框默认藏起来。 */
+         「只停止」只有 M02（批量删）用得上，别的确认框默认藏起来且设为不敏感
+         （AWTK 命中测试不会跳过仅 visible=FALSE 的控件，会挡住底下的 btn_cancel）。 */
       widget_t* bs = widget_lookup(dlg, "btn_stop", TRUE);
-      if (bs != NULL) widget_set_visible(bs, FALSE);
+      if (bs != NULL) {
+        widget_set_visible(bs, FALSE);
+        widget_set_sensitive(bs, FALSE);
+      }
     }
     style_scale_apply_tree(dlg);
     if (s_scale > 0.01f && s_scale != 1.0f) {
@@ -7040,6 +7571,21 @@ ret_t app_open(int argc, char* argv[]) {
       app_logf("步骤：没给项目目录：点左边的「打开」选一个文件夹才会启动 pi");
   }
 
+  /* 无论是否传了项目目录，启动时都主动检测一次本机是否安装了 Node.js 与 pi */
+  if (!pi_has_node()) {
+    app_logf("步骤：启动检测未发现 Node.js，弹出安装提示条");
+    if (s_wInstallBar == NULL || !s_wInstallBar->visible) {
+      add_system_item(TR("Node.js is not installed (required by pi). Click Install Node.js first."));
+      install_bar_show(a.cwd);
+    }
+  } else if (!pi_is_installed()) {
+    app_logf("步骤：启动检测未发现 pi，弹出安装提示条");
+    if (s_wInstallBar == NULL || !s_wInstallBar->visible) {
+      add_system_item(TR("pi is not installed. Click Install to install it via npm."));
+      install_bar_show(a.cwd);
+    }
+  }
+
 #ifdef PIGUI_DEMO_BUILT
   {
     bool_t demo = env_get_bool("PIGUI_DEMO");
@@ -7061,6 +7607,10 @@ ret_t app_open(int argc, char* argv[]) {
 }
 
 void app_close(void) {
+  if (s_pi_inst != NULL) {
+    pi_install_close(s_pi_inst);
+    s_pi_inst = NULL;
+  }
   {
     int32_t i;
     for (i = 0; i < s_wk_n; i++) worker_close(s_wk + i);

@@ -149,6 +149,9 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
 /* 弹个窗（PIGUI_NO_MSGBOX=1 不弹），给双击启动的人看错误用 */
 void os_message_box(const char* text_utf8, const char* title_utf8);
 
+/** 用系统默认浏览器打开网址（仅允许 http:// 或 https://）。 */
+bool_t os_open_url(const char* url);
+
 /**
  * 某个 dll 是不是真的加载了；加载了就把它的路径写进 out。
  * 启动时查一下写进日志：打包缺文件、或者机器上别处有一份同名 awtk.dll 被先加载了，

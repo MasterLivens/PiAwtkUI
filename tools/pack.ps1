@@ -11,6 +11,7 @@ param(
   [string]$Out = "dist"
 )
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -44,6 +45,22 @@ foreach ($f in @("awtk_be_gl3.dll", "awtk_be_soft.dll")) {
     Write-Warning ("没有 " + $f + "：这一条渲染路没了。软渲染那份在「没 OpenGL 的机器」上是唯一的出路。")
     Write-Warning "  AWTK 要用 -DAWTK_BACKEND_PLUGINS=ON 配，详见 README 里「自己编」那一节。"
   }
+}
+
+# 打包目录内的 exe/dll 自动 strip 调试符号（不动 build 目录，保留本地调试符号）
+$stripExe = $null
+$stripCmd = Get-Command strip.exe -ErrorAction SilentlyContinue
+if ($null -ne $stripCmd) { $stripExe = $stripCmd.Source }
+elseif (Test-Path "D:\w64devkit\bin\strip.exe") { $stripExe = "D:\w64devkit\bin\strip.exe" }
+elseif (Test-Path "C:\msys64\mingw64\bin\strip.exe") { $stripExe = "C:\msys64\mingw64\bin\strip.exe" }
+if ($null -ne $stripExe) {
+  $bins = Get-ChildItem -Path (Join-Path $stage "*") -Include "*.exe","*.dll" -File
+  if ($bins.Count -gt 0) {
+    Write-Output ("使用 " + $stripExe + " 剥离调试符号...")
+    & $stripExe --strip-unneeded ($bins | ForEach-Object { $_.FullName })
+  }
+} else {
+  Write-Warning "未找到 strip.exe，跳过符号剥离"
 }
 # 资源：只要 default 主题（pis* 是老的缩放主题产物，现在不用了）+ 语言表（res\i18n）
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "res\assets") | Out-Null

@@ -18,6 +18,8 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <shobjidl.h> /* IFileOpenDialog：选文件夹 */
+#else
+#include <unistd.h>
 #endif
 
 
@@ -783,6 +785,19 @@ void os_message_box(const char* text_utf8, const char* title_utf8) {
   TKMEM_FREE(wtext);
   TKMEM_FREE(wtitle);
 }
+
+bool_t os_open_url(const char* url) {
+  wchar_t* wurl;
+  HINSTANCE r;
+  if (url == NULL || (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0)) {
+    return FALSE;
+  }
+  wurl = (wchar_t*)win_utf8_to_utf16(url);
+  if (wurl == NULL) return FALSE;
+  r = ShellExecuteW(NULL, L"open", wurl, NULL, NULL, SW_SHOWNORMAL);
+  TKMEM_FREE(wurl);
+  return ((INT_PTR)r > 32) ? TRUE : FALSE;
+}
 #else
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
   (void)major;
@@ -801,6 +816,23 @@ bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
 void os_message_box(const char* text_utf8, const char* title_utf8) {
   fprintf(stderr, "\n%s\n%s\n", title_utf8 == NULL ? "piGui" : title_utf8,
           text_utf8 == NULL ? "" : text_utf8);
+}
+
+bool_t os_open_url(const char* url) {
+  pid_t pid;
+  if (url == NULL || (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0)) {
+    return FALSE;
+  }
+  pid = fork();
+  if (pid == 0) {
+#ifdef __APPLE__
+    execlp("open", "open", url, (char*)NULL);
+#else
+    execlp("xdg-open", "xdg-open", url, (char*)NULL);
+#endif
+    _exit(127);
+  }
+  return (pid > 0) ? TRUE : FALSE;
 }
 #endif
 
@@ -1228,6 +1260,15 @@ bool_t os_maximize_window(void) {
   ctx.maximize = TRUE;
   ctx.found = NULL;
   EnumWindows(pigui_enum_window, (LPARAM)&ctx);
+  if (ctx.found != NULL) {
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    HICON hbig = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    HICON hsmall = (HICON)LoadImageW(hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    if (hbig != NULL) SendMessageW(ctx.found, WM_SETICON, ICON_BIG, (LPARAM)hbig);
+    if (hsmall != NULL) SendMessageW(ctx.found, WM_SETICON, ICON_SMALL, (LPARAM)hsmall);
+  }
   return ctx.found != NULL ? TRUE : FALSE;
 }
 

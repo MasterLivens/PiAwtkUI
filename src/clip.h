@@ -40,6 +40,13 @@ bool_t clip_has_attachment(void);
 int32_t clip_paste(char*** out);
 
 /**
+ * @method clip_paste_to
+ * 同 clip_paste，但把剪贴板里的图片与文件保存到 dst_dir（例如 pi 会话目录下的 attachments/），
+ * 避免放进系统临时目录后历史文件丢失。dst_dir 为 NULL 时退回 clip_temp_dir()。
+ */
+int32_t clip_paste_to(const char* dst_dir, char*** out);
+
+/**
  * @method clip_pick
  * 弹系统文件选择框（支持多选），返回选中的路径。
  * @param init_dir 初始目录（可为 NULL）
