@@ -1,0 +1,295 @@
+name: Cross-Platform Build
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FREETYPE_VERSION: "2.13.3"
+
+jobs:
+  build-linux:
+    name: Linux (x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake ninja-build pkg-config \
+            libgl1-mesa-dev libgles2-mesa-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxss-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev libdbus-1-dev libudev-dev
+
+      - name: Fetch and build FreeType ${{ env.FREETYPE_VERSION }}
+        run: |
+          mkdir -p third_party/freetype
+          curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            -o /tmp/freetype.tar.gz \
+            || curl -fSL "https://downloads.sourceforge.net/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            -o /tmp/freetype.tar.gz
+          tar -xzf /tmp/freetype.tar.gz --strip-components=1 -C third_party/freetype
+          cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=ON \
+            -DFT_DISABLE_BZIP2=ON \
+            -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON \
+            -DFT_DISABLE_BROTLI=ON
+          cmake --build third_party/freetype/build
+
+      - name: Build AWTK (Linux)
+        run: |
+          cmake -S third_party/awtk -B third_party/awtk/build_linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_VGCANVAS=NANOVG_PLUS \
+            -DAWTK_BACKEND_PLUGINS=OFF \
+            -DAWTK_OPENGL_ANTIALIAS=SW \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DAWTK_FREETYPE_SHIM="$PWD/third_party/ft-shim" \
+            -DAWTK_FREETYPE_INC="$PWD/third_party/freetype/include" \
+            -DAWTK_FREETYPE_LIB="$PWD/third_party/freetype/build/libfreetype.a" \
+            -DAWTK_BUILD_DEMOS=OFF \
+            -DAWTK_BUILD_TESTS=OFF \
+            -DAWTK_BUILD_TOOLS=OFF
+          cmake --build third_party/awtk/build_linux --target awtk
+
+      - name: Build piGui (Linux)
+        run: |
+          cmake -S . -B build_linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_DIR="$PWD/third_party/awtk" \
+            -DAWTK_BUILD="$PWD/third_party/awtk/build_linux" \
+            -DAWTK_BACKEND_PLUGINS=OFF \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DPIGUI_TEST_HOOKS=OFF
+          cmake --build build_linux
+
+      - name: Package Linux artifact
+        run: |
+          VER=$(sed -n 's/.*set(PIGUI_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt | head -n 1)
+          NAME="piGui-${VER}-linux-x64"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}/res/assets" "${STAGE}/res/i18n"
+          cp build_linux/pigui "${STAGE}/"
+          cp -P build_linux/libawtk.so* "${STAGE}/"
+          cp -P build_linux/libSDL2*.so* "${STAGE}/" 2>/dev/null || true
+          cp -r res/assets/default "${STAGE}/res/assets/"
+          cp -r res/i18n/* "${STAGE}/res/i18n/"
+          cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
+          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: piGui-linux-x64
+          path: dist/piGui-*-linux-x64.tar.gz
+
+  build-macos:
+    name: macOS (arm64)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Fetch and build FreeType ${{ env.FREETYPE_VERSION }}
+        run: |
+          mkdir -p third_party/freetype
+          curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            -o /tmp/freetype.tar.gz \
+            || curl -fSL "https://downloads.sourceforge.net/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            -o /tmp/freetype.tar.gz
+          tar -xzf /tmp/freetype.tar.gz --strip-components=1 -C third_party/freetype
+          cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=ON \
+            -DFT_DISABLE_BZIP2=ON \
+            -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON \
+            -DFT_DISABLE_BROTLI=ON
+          cmake --build third_party/freetype/build
+
+      - name: Build AWTK (macOS)
+        run: |
+          cmake -S third_party/awtk -B third_party/awtk/build_macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_VGCANVAS=NANOVG_PLUS \
+            -DAWTK_BACKEND_PLUGINS=OFF \
+            -DAWTK_OPENGL_ANTIALIAS=SW \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DAWTK_FREETYPE_SHIM="$PWD/third_party/ft-shim" \
+            -DAWTK_FREETYPE_INC="$PWD/third_party/freetype/include" \
+            -DAWTK_FREETYPE_LIB="$PWD/third_party/freetype/build/libfreetype.a" \
+            -DAWTK_BUILD_DEMOS=OFF \
+            -DAWTK_BUILD_TESTS=OFF \
+            -DAWTK_BUILD_TOOLS=OFF
+          cmake --build third_party/awtk/build_macos --target awtk
+
+      - name: Build piGui (macOS)
+        run: |
+          cmake -S . -B build_macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_DIR="$PWD/third_party/awtk" \
+            -DAWTK_BUILD="$PWD/third_party/awtk/build_macos" \
+            -DAWTK_BACKEND_PLUGINS=OFF \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DPIGUI_TEST_HOOKS=OFF
+          cmake --build build_macos
+
+      - name: Package macOS artifact
+        run: |
+          VER=$(sed -n 's/.*set(PIGUI_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt | head -n 1)
+          NAME="piGui-${VER}-macos-arm64"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}/res/assets" "${STAGE}/res/i18n"
+          cp build_macos/pigui "${STAGE}/"
+          cp -P build_macos/libawtk*.dylib "${STAGE}/"
+          cp -P build_macos/libSDL2*.dylib "${STAGE}/" 2>/dev/null || true
+          install_name_tool -id "@executable_path/libawtk.dylib" "${STAGE}/libawtk.dylib" || true
+          for ref in $(otool -L "${STAGE}/pigui" | awk '/libawtk/{print $1}'); do
+            install_name_tool -change "$ref" "@executable_path/libawtk.dylib" "${STAGE}/pigui" || true
+          done
+          cp -r res/assets/default "${STAGE}/res/assets/"
+          cp -r res/i18n/* "${STAGE}/res/i18n/"
+          cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
+          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
+          ls -lh "dist/${NAME}.tar.gz"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: piGui-macos-arm64
+          path: dist/piGui-*-macos-arm64.tar.gz
+
+  build-windows:
+    name: Windows (x64 MinGW)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            curl
+            tar
+
+      - name: Fetch and build FreeType ${{ env.FREETYPE_VERSION }}
+        run: |
+          mkdir -p third_party/freetype
+          curl -fSL "https://download.savannah.gnu.org/releases/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            -o /tmp/freetype.tar.gz \
+            || curl -fSL "https://downloads.sourceforge.net/freetype/freetype-${FREETYPE_VERSION}.tar.gz" \
+            -o /tmp/freetype.tar.gz
+          tar -xzf /tmp/freetype.tar.gz --strip-components=1 -C third_party/freetype
+          cmake -S third_party/freetype -B third_party/freetype/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=ON \
+            -DFT_DISABLE_BZIP2=ON \
+            -DFT_DISABLE_PNG=ON \
+            -DFT_DISABLE_HARFBUZZ=ON \
+            -DFT_DISABLE_BROTLI=ON
+          cmake --build third_party/freetype/build
+
+      - name: Build AWTK (Windows)
+        run: |
+          ROOTW=$(cygpath -m "$PWD")
+          cmake -S third_party/awtk -B third_party/awtk/build_be -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_VGCANVAS=NANOVG_PLUS \
+            -DAWTK_BACKEND_PLUGINS=ON \
+            -DAWTK_OPENGL_ANTIALIAS=SW \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DAWTK_FREETYPE_SHIM="${ROOTW}/third_party/ft-shim" \
+            -DAWTK_FREETYPE_INC="${ROOTW}/third_party/freetype/include" \
+            -DAWTK_FREETYPE_LIB="${ROOTW}/third_party/freetype/build/libfreetype.a" \
+            -DAWTK_BUILD_DEMOS=OFF \
+            -DAWTK_BUILD_TESTS=OFF \
+            -DAWTK_BUILD_TOOLS=OFF \
+            -DDIRECTX=OFF
+          cmake --build third_party/awtk/build_be --target awtk awtk_be_gl3 awtk_be_soft
+
+      - name: Build piGui (Windows)
+        run: |
+          ROOTW=$(cygpath -m "$PWD")
+          cmake -S . -B build_ft -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_DIR="${ROOTW}/third_party/awtk" \
+            -DAWTK_BUILD="${ROOTW}/third_party/awtk/build_be" \
+            -DAWTK_BACKEND_PLUGINS=ON \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DPIGUI_TEST_HOOKS=OFF
+          cmake --build build_ft
+
+      - name: Package Windows artifact
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          & ./tools/pack.ps1
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: piGui-win-x64
+          path: dist/piGui-*-win-x64.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

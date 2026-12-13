@@ -769,15 +769,34 @@ static bool_t file_exists(const char* path) {
   return TRUE;
 }
 
-/* 字体搜索目录：C:/Windows/Fonts + 用户字体目录 */
-static int32_t font_dirs(const char* dirs[3], char* local, int32_t local_size) {
-  const char* env = getenv("LOCALAPPDATA");
+/* 字体搜索目录：按平台搜索系统字体目录 + 用户字体目录 */
+static int32_t font_dirs(const char* dirs[4], char* local, int32_t local_size) {
   int32_t n = 0;
+#ifdef _WIN32
+  const char* env = getenv("LOCALAPPDATA");
   dirs[n++] = "C:/Windows/Fonts";
   if (env != NULL && *env != '\0') {
     tk_snprintf(local, local_size, "%s/Microsoft/Windows/Fonts", env);
     dirs[n++] = local;
   }
+#elif defined(__APPLE__)
+  const char* home = getenv("HOME");
+  dirs[n++] = "/System/Library/Fonts";
+  dirs[n++] = "/System/Library/Fonts/Supplemental";
+  dirs[n++] = "/Library/Fonts";
+  if (home != NULL && *home != '\0') {
+    tk_snprintf(local, local_size, "%s/Library/Fonts", home);
+    dirs[n++] = local;
+  }
+#else
+  const char* home = getenv("HOME");
+  dirs[n++] = "/usr/share/fonts";
+  dirs[n++] = "/usr/local/share/fonts";
+  if (home != NULL && *home != '\0') {
+    tk_snprintf(local, local_size, "%s/.local/share/fonts", home);
+    dirs[n++] = local;
+  }
+#endif
   return n;
 }
 
@@ -789,7 +808,7 @@ static const char* dir_for(const char* base, const char* file, char* out, int32_
 
 /* 按候选顺序找第一个存在的文件 */
 static const char* find_first(const char* const* list, uint32_t n, char* out, int32_t out_size) {
-  const char* dirs[3];
+  const char* dirs[4];
   char local[MAX_PATH + 1] = {0};
   int32_t ndirs = font_dirs(dirs, local, sizeof(local));
   uint32_t d = 0;
@@ -879,7 +898,7 @@ static int32_t cov_gain(font_cov_t* fc, font_cov_t* base, const char* probe) {
 /* 候选里挑覆盖 probe 最好的（可选要求等宽）；返回覆盖数，路径写 out_path */
 static int32_t pick_best(const char* const* list, uint32_t n, const char* probe,
                          bool_t need_mono, char* out_path, int32_t path_size, int32_t max_bytes) {
-  const char* dirs[3];
+  const char* dirs[4];
   char local[MAX_PATH + 1] = {0};
   int32_t ndirs = font_dirs(dirs, local, sizeof(local));
   int32_t best = -1;
@@ -1769,7 +1788,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
 
     /* 在候选里按“能补多少个”选 */
     {
-      const char* dirs[3];
+      const char* dirs[4];
       char local[MAX_PATH + 1] = {0};
       int32_t ndirs = font_dirs(dirs, local, sizeof(local));
       uint32_t d = 0;
@@ -1833,7 +1852,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
     if (sym_path[0] != '\0' && n_used < 8) tk_strncpy(used[n_used++], sym_path, MAX_PATH);
 
     for (k = 0; k < 3; k++) {
-      const char* dirs[3];
+      const char* dirs[4];
       char local[MAX_PATH + 1] = {0};
       int32_t ndirs = font_dirs(dirs, local, sizeof(local));
       int32_t best_gain = 0;
@@ -1882,7 +1901,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
   /* 6）emoji：整条链都画不出的非 BMP 字符，靠专门的 emoji 字体
    *    （先求“能黑白画出”，颜色靠 COLR/CPAL 那套后面再说） */
   if (!no_chain) {
-    const char* dirs[3];
+    const char* dirs[4];
     char local[MAX_PATH + 1] = {0};
     int32_t ndirs = font_dirs(dirs, local, sizeof(local));
     int32_t best_gain = 0;

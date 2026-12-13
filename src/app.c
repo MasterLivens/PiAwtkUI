@@ -19,7 +19,9 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef AWTK_WITH_BACKEND_PLUGINS
 #include "base/awtk_backend.h"
+#endif
 
 /* 版本号由 CMake 定过来（CMakeLists 里的 PIGUI_VERSION），万一手工编也要能编过 */
 #ifndef PIGUI_VERSION
@@ -4589,6 +4591,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
                TR("  Left column, top to bottom: folder, rescan sessions, language, about"),
                TR("  Ctrl+N starts a new chat in the current project"),
                TR("  Sidebar: + on a project row = new chat in that folder; click a project name to collapse"));
+#ifdef AWTK_WITH_BACKEND_PLUGINS
     {
       /* 渲染后端是运行时挑的，这里读已经加载的那一个（启动日志里同一行） */
       const awtk_backend_t* be = awtk_backend_current();
@@ -4598,6 +4601,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
         sb_appendf(&s, "%s\n\n", TR("Rendering: GPU backend (awtk_be_gl3.dll, OpenGL). Falls back to awtk_be_soft.dll (CPU) when OpenGL is not good enough. To force software: set PIGUI_SOFT=1."));
       }
     }
+#endif
     {
       const fonts_info_t* fi = fonts_info();
       if (fi != NULL) {

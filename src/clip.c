@@ -624,6 +624,45 @@ bool_t clip_set_text_utf8(const char* utf8) {
 
 #else /*_WIN32*/
 
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+const char* clip_temp_dir(void) {
+  static char s_dir[512];
+  if (s_dir[0] == '\0') {
+    const char* env = getenv("PIGUI_PASTE_DIR");
+    if (env != NULL && env[0] != '\0') {
+      tk_snprintf(s_dir, sizeof(s_dir), "%s", env);
+    } else {
+      const char* tmp = getenv("TMPDIR");
+      if (tmp == NULL || tmp[0] == '\0') tmp = "/tmp";
+      tk_snprintf(s_dir, sizeof(s_dir), "%s/piGui", tmp);
+    }
+    mkdir(s_dir, 0700);
+  }
+  return s_dir;
+}
+
+void clip_clean_temp(int32_t n) {
+  (void)n;
+}
+
+bool_t clip_has_attachment(void) {
+  return FALSE;
+}
+
+int32_t clip_paste(char*** out) {
+  if (out != NULL) *out = NULL;
+  return 0;
+}
+
+int32_t clip_pick(const char* init_dir, char*** out) {
+  (void)init_dir;
+  if (out != NULL) *out = NULL;
+  return 0;
+}
+
 bool_t clip_set_text_utf8(const char* utf8) {
   clip_board_t* cb = clip_board();
   if (cb == NULL || utf8 == NULL) return FALSE;

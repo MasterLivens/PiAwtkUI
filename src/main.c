@@ -3,7 +3,9 @@
  * \brief piGui 入口：初始化 AWTK、定位资源目录、打开主窗口。
  */
 #include "awtk.h"
+#ifdef AWTK_WITH_BACKEND_PLUGINS
 #include "base/awtk_backend.h"
+#endif
 #include "app.h"
 #include "i18n.h"
 #include "util.h"
@@ -153,6 +155,7 @@ int main(int argc, char* argv[]) {
    * 而且跨不同 DPI 显示器时能拿到真实 DPI（GetDpiForWindow）。 */
   os_set_dpi_aware();
   app_logf("步骤：piGui 启动，已声明 DPI 感知");
+#ifdef AWTK_WITH_BACKEND_PLUGINS
   {
     /* 渲染后端是 dll：awtk_be_gl3.dll（GPU/OpenGL）和 awtk_be_soft.dll（CPU 光栅化）。
        在建 AWTK 之前先挑一次：GL 后端自己探 OpenGL，探不过就换 CPU 那份 ——
@@ -209,6 +212,7 @@ int main(int argc, char* argv[]) {
              tk_str_eq(be->name, "soft") ? "CPU 光栅化，不用 OpenGL" : "GPU/OpenGL",
              be->awtk_version == NULL ? "" : be->awtk_version);
   }
+#endif /* AWTK_WITH_BACKEND_PLUGINS */
   app_logf("步骤：开始初始化 AWTK");
   tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
   /* 字号按“真像素”解释。AWTK 字模加载器把 font_size 当 ascent+descent 的像素高（stb 那套约定），
