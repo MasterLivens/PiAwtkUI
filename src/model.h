@@ -47,6 +47,13 @@ typedef struct _item {
   widget_t* lb_meta;
   widget_t* lb_detail;
   int32_t row_h;
+
+  /* 连续思考/工具过程分组折叠（仅挂在每组首条 item 上） */
+  bool_t group_open;
+  bool_t group_toggled;
+  widget_t* group_row;
+  int32_t group_row_h;
+  int32_t group_sig;
 } item_t;
 
 typedef struct _transcript {

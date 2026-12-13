@@ -959,6 +959,7 @@ static void apply_assistant_message(item_t* it, cJSON* msg) {
           }
           if (find != NULL) {
             sb_set(&(find->text), sb_str(&th));
+            find->status = ST_DONE;
             find->settled = TRUE;
             find->dirty = TRUE;
           }
@@ -1155,14 +1156,22 @@ static void render_from(cJSON* messages, int32_t start) {
   mem_probe("历史渲染后");
 }
 
-/* 留住本次 get_messages 的全部消息，先只渲染最近 MAX_LOAD_ITEMS 条 */
+/* 留住本次 get_messages 的全部消息，先只渲染最近 MAX_LOAD_ITEMS 条；
+ * 整轮折叠后若内容还不够撑满一屏且前面还有历史消息，自动多拉几批，避免“无法往上滚加载”。 */
 static void load_messages(cJSON* messages) {
   if (!cJSON_IsArray(messages)) return;
   a.msgs_total = cJSON_GetArraySize(messages);
   TKMEM_FREE(a.msgs_json);
   a.msgs_json = cJSON_PrintUnformatted(messages);
   a.msg_start = a.msgs_total > MAX_LOAD_ITEMS ? (a.msgs_total - MAX_LOAD_ITEMS) : 0;
+  a.chat.follow = TRUE;
   render_from(messages, a.msg_start);
+  while (a.msg_start > 0 && a.sv_chat != NULL && a.sv_chat->h > 0 &&
+         a.chat.total_h <= a.sv_chat->h + 40) {
+    a.msg_start = a.msg_start > MAX_LOAD_ITEMS ? (a.msg_start - MAX_LOAD_ITEMS) : 0;
+    render_from(messages, a.msg_start);
+  }
+  if (a.sv_chat != NULL) sv_sync_bar(a.sv_chat, a.chat.total_h);
 }
 
 /* 向上滚到头：再加载更早的 MAX_LOAD_ITEMS 条，并保住当前阅读位置 */
@@ -1181,9 +1190,20 @@ static void load_earlier(void) {
   a.chat.follow = FALSE; /* 在读历史，别再自动跳到底 */
   log_debug("piGui: 加载更早消息 -> 从第 %d 条开始\n", new_start);
   render_from(arr, new_start);
+  /* 若新加载的一批消息恰好全部并入已有折叠组导致高度未变，且前面还有更早消息，继续往前拉一批 */
+  while (a.msg_start > 0 && a.chat.total_h <= old_total) {
+    a.msg_start = a.msg_start > MAX_LOAD_ITEMS ? (a.msg_start - MAX_LOAD_ITEMS) : 0;
+    render_from(arr, a.msg_start);
+  }
   cJSON_Delete(arr);
-  if (sv != NULL && a.chat.total_h > old_total) {
-    scroll_view_set_offset(sv, 0, old_off + (a.chat.total_h - old_total) + 8);
+  if (sv != NULL) {
+    int32_t delta = a.chat.total_h - old_total;
+    int32_t target = old_off + (delta > 0 ? delta + 8 : 0);
+    int32_t max_off = tk_max(0, a.chat.total_h - sv->h);
+    if (target > max_off) target = max_off;
+    if (target < 0) target = 0;
+    scroll_view_set_offset(sv, 0, target);
+    sv_sync_bar(sv, a.chat.total_h);
   }
 }
 

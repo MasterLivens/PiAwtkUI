@@ -95,6 +95,17 @@ static ret_t on_row_click(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+static ret_t on_group_click(void* ctx, event_t* e) {
+  item_t* it = (item_t*)ctx;
+  (void)e;
+  if (it == NULL) return RET_OK;
+  it->group_open = it->group_open ? FALSE : TRUE;
+  it->group_toggled = TRUE;
+  it->group_sig = 0;
+  chat_notify_dirty();
+  return RET_STOP;
+}
+
 static widget_t* add_label(widget_t* parent, const char* style, const char* text) {
   widget_t* lb = label_create(parent, 0, 0, 10, 10);
   if (lb == NULL) return NULL;
@@ -3211,6 +3222,16 @@ static int32_t chat_render_markdown(widget_t* row, const char* text, int32_t y, 
 }
 #endif /* WITH_MD4C */
 
+static bool_t is_blank_sb(const sb_t* s) {
+  size_t i;
+  if (s == NULL || s->len == 0 || s->p == NULL) return TRUE;
+  for (i = 0; i < s->len; i++) {
+    char c = s->p[i];
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return FALSE;
+  }
+  return TRUE;
+}
+
 static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
   int32_t inner_w = content_w - 2 * PAD;
   int32_t y = PAD;
@@ -3233,6 +3254,10 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     row_w = tk_min(content_w, lb->w + 2 * PAD);
     y += h + PAD;
   } else if (it->type == IT_ASSISTANT) {
+    if (is_blank_sb(&it->text)) {
+      it->row_h = 0;
+      return 0;
+    }
 #ifdef WITH_MD4C
     if (it->settled) {
       widget_t* body = NULL;
@@ -3407,6 +3432,66 @@ void chat_init(chat_view_t* cv, widget_t* scroll, transcript_t* tr) {
   chat_wire_selection(scroll);
 }
 
+/* 属于「可折叠过程段」的条目：思考、工具调用，以及夹在中间的空文本 IT_ASSISTANT 占位项。
+ * 凡是带实际文字的 IT_ASSISTANT（哪怕是中间阶段说明）都留在外面直接显示，避免吞掉有用信息。 */
+static bool_t is_process_or_blank(const item_t* it) {
+  if (it == NULL) return FALSE;
+  if (it->type == IT_THINKING || it->type == IT_TOOL) return TRUE;
+  if (it->type == IT_ASSISTANT && is_blank_sb(&it->text)) return TRUE;
+  return FALSE;
+}
+
+static widget_t* ensure_group_row(item_t* first, widget_t* sv) {
+  widget_t* row;
+  if (first->group_row != NULL) return first->group_row;
+  row = list_item_create(sv, 0, 0, 100, 32);
+  if (row == NULL) return NULL;
+  widget_use_style(row, "row_tool");
+  widget_set_name(row, "row_group");
+  widget_on(row, EVT_CLICK, on_group_click, first);
+  first->group_row = row;
+  first->group_sig = 0;
+  return row;
+}
+
+static void render_group_row(item_t* first, widget_t* row, int32_t col_w, int32_t n_think,
+                             int32_t n_tool, int64_t total_ms, bool_t open, bool_t live) {
+  sb_t line;
+  widget_t* lb;
+  int32_t inner_w = col_w - 2 * PAD;
+  int32_t h;
+  widget_destroy_children(row);
+  sb_init(&line);
+  if (live) {
+    sb_append(&line, TR("Working"));
+  } else {
+    sb_append(&line, TR("Process"));
+  }
+  sb_append(&line, " · ");
+  if (n_think > 0 && n_tool > 0) {
+    sb_appendf(&line, TR("%d thinking · %d tool calls"), (int)n_think, (int)n_tool);
+  } else if (n_think > 0) {
+    sb_appendf(&line, TR("%d thinking"), (int)n_think);
+  } else {
+    sb_appendf(&line, TR("%d tool calls"), (int)n_tool);
+  }
+  if (total_ms > 0) {
+    char dur[64];
+    format_duration(total_ms, dur, sizeof(dur));
+    sb_appendf(&line, " (%s)", dur);
+  }
+  sb_appendf(&line, "  [%s]", open ? "-" : "+");
+  lb = add_label(row, "t_dim", sb_str(&line));
+  sb_free(&line);
+  if (lb != NULL) {
+    widget_set_sensitive(lb, FALSE);
+    h = label_layout(lb, PAD, PAD, inner_w);
+    first->group_row_h = h + 2 * PAD;
+  } else {
+    first->group_row_h = 32;
+  }
+}
+
 void chat_rebuild(chat_view_t* cv) {
   int32_t i;
   if (cv == NULL || cv->scroll == NULL || cv->tr == NULL) return;
@@ -3414,11 +3499,13 @@ void chat_rebuild(chat_view_t* cv) {
   for (i = 0; i < cv->tr->n; i++) {
     cv->tr->v[i]->row = NULL;
     cv->tr->v[i]->dirty = TRUE;
+    cv->tr->v[i]->group_row = NULL;
+    cv->tr->v[i]->group_sig = 0;
   }
   chat_destroy_rows(cv->scroll);
   chat_layout(cv);
-  /* 重新载入（切会话）后滚到最新一条；否则旧的 yoffset 会把列表顶到空白区域 */
-  chat_scroll_to_bottom(cv);
+  /* 重新载入（切会话）且处于追底状态时滚到最新一条；加载更早历史（follow=FALSE）时绝不能跳回底部 */
+  if (cv->follow) chat_scroll_to_bottom(cv);
 }
 
 void chat_set_width(chat_view_t* cv, int32_t width) {
@@ -3426,7 +3513,10 @@ void chat_set_width(chat_view_t* cv, int32_t width) {
   if (cv == NULL || width <= 0) return;
   if (cv->width == width) return;
   cv->width = width;
-  for (i = 0; i < cv->tr->n; i++) cv->tr->v[i]->dirty = TRUE;
+  for (i = 0; i < cv->tr->n; i++) {
+    cv->tr->v[i]->dirty = TRUE;
+    cv->tr->v[i]->group_sig = 0;
+  }
 }
 
 void chat_layout(chat_view_t* cv) {
@@ -3451,37 +3541,138 @@ void chat_layout(chat_view_t* cv) {
   col_w = tk_min(w - 2 * GAP, MAX_COL_W);
   col_x = GAP + (w - 2 * GAP - col_w) / 2;
 
-  for (i = 0; i < cv->tr->n; i++) {
-    item_t* it = cv->tr->v[i];
-    widget_t* row = ensure_row(it, cv->scroll);
-    if (row == NULL) continue;
+  for (i = 0; i < cv->tr->n; ) {
+    /* 把两段可见对话文字之间连续的「思考 / 工具 / 空助手占位」合并成 1 条可折叠摘要栏；
+     * 所有非空 IT_ASSISTANT（包括阶段汇报与最终回答）一律留在外面直接显示。 */
+    if (is_process_or_blank(cv->tr->v[i])) {
+      int32_t start = i;
+      int32_t end = i;
+      int32_t n_think = 0, n_tool = 0;
+      int64_t total_ms = 0;
+      bool_t proc_live = FALSE;
+      int32_t j;
+      while (end + 1 < cv->tr->n && is_process_or_blank(cv->tr->v[end + 1])) end++;
 
-    /* 选区要用“谁在前谁在后”：每行发一段号（行号×100000 + 行内序号）。
-       没重排的行也得重新发号——上头删过行时行号会整体错位。 */
-    s_seq_row = i;
-    s_seq_n = 0;
-    s_seq_key = (int64_t)it->uid * SEQ_ROW_STRIDE;
-    {
-      int32_t row_w;
-      if (it->dirty) {
-        row_w = row_render(it, row, col_w);
-        it->dirty = FALSE;
-        changed = TRUE;
-      } else {
-        /* 选区键按不变的 it->uid 编址，未脏行的 pi_seq 不会变，无需递归重标整棵控件树 */
-        row_w = (it->type == IT_USER) ? it->row->w : col_w;
+      for (j = start; j <= end; j++) {
+        item_t* mj = cv->tr->v[j];
+        if (mj->type == IT_THINKING) {
+          if (mj->streaming || (!mj->settled && mj->status == ST_RUNNING) ||
+              mj->end_ms > mj->start_ms || mj->text.len > 0) {
+            n_think++;
+          }
+        } else if (mj->type == IT_TOOL) {
+          n_tool++;
+        }
+        if (mj->end_ms > mj->start_ms) total_ms += (mj->end_ms - mj->start_ms);
+        if (mj->streaming || (!mj->settled && mj->status == ST_RUNNING)) proc_live = TRUE;
       }
-      if (it->row_h <= 0) {
-        /* 空行（例如没有内容的思考项）不显示 */
-        widget_move_resize(row, col_x, y, 0, 0);
+
+      /* 连续 >= 2 步思考/工具时折叠为 1 条摘要栏；单条工具（如一键安装日志）或单条思考直接展示 */
+      if (n_think + n_tool >= 2) {
+        item_t* first = cv->tr->v[start];
+        bool_t open = first->group_toggled ? first->group_open : proc_live;
+        int32_t sig;
+        widget_t* grow;
+
+        for (j = start + 1; j <= end; j++) cv->tr->v[j]->group_row = NULL;
+        first->group_open = open;
+        grow = ensure_group_row(first, cv->scroll);
+        if (grow != NULL) {
+          sig = ((n_think & 0x3ff) << 20) ^ ((n_tool & 0x3ff) << 10) ^
+                ((int32_t)(total_ms / 100) << 2) ^ (proc_live ? 2 : 0) ^ (open ? 1 : 0);
+          if (sig == 0) sig = 1;
+          if (first->group_sig != sig) {
+            s_seq_row = start;
+            s_seq_n = 0;
+            s_seq_key = (int64_t)first->uid * SEQ_ROW_STRIDE;
+            render_group_row(first, grow, col_w, n_think, n_tool, total_ms, open, proc_live);
+            first->group_sig = sig;
+            changed = TRUE;
+          }
+          widget_move_resize(grow, col_x, y, col_w, first->group_row_h);
+          y += first->group_row_h + GAP;
+        }
+
+        if (!open) {
+          for (j = start; j <= end; j++) {
+            if (cv->tr->v[j]->row != NULL) {
+              cv->tr->v[j]->row = NULL;
+              cv->tr->v[j]->dirty = TRUE;
+              changed = TRUE;
+            }
+          }
+        } else {
+          for (j = start; j <= end; j++) {
+            item_t* it = cv->tr->v[j];
+            widget_t* row;
+            if (it->type == IT_ASSISTANT && is_blank_sb(&it->text)) {
+              if (it->row != NULL) {
+                it->row = NULL;
+                changed = TRUE;
+              }
+              continue;
+            }
+            row = ensure_row(it, cv->scroll);
+            if (row == NULL) continue;
+            s_seq_row = j;
+            s_seq_n = 0;
+            s_seq_key = (int64_t)it->uid * SEQ_ROW_STRIDE;
+            if (it->dirty) {
+              row_render(it, row, col_w);
+              it->dirty = FALSE;
+              changed = TRUE;
+            }
+            if (it->row_h <= 0) {
+              widget_move_resize(row, col_x, y, 0, 0);
+              continue;
+            }
+            widget_move_resize(row, col_x, y, col_w, it->row_h);
+            y += it->row_h + GAP;
+          }
+        }
+
+        i = end + 1;
         continue;
       }
-      {
-        int32_t x = (it->type == IT_USER) ? (col_x + col_w - row_w) : col_x;
-        widget_move_resize(row, x, y, row_w, it->row_h);
-      }
+      /* 不足 2 步：清除可能残留的 group_row，逐条按普通行渲染 */
+      cv->tr->v[i]->group_row = NULL;
+    } else {
+      cv->tr->v[i]->group_row = NULL;
     }
-    y += it->row_h + GAP;
+
+    {
+      item_t* it = cv->tr->v[i];
+      widget_t* row = ensure_row(it, cv->scroll);
+      i++;
+      if (row == NULL) continue;
+
+      /* 选区要用“谁在前谁在后”：每行发一段号（行号×100000 + 行内序号）。
+         没重排的行也得重新发号——上头删过行时行号会整体错位。 */
+      s_seq_row = i - 1;
+      s_seq_n = 0;
+      s_seq_key = (int64_t)it->uid * SEQ_ROW_STRIDE;
+      {
+        int32_t row_w;
+        if (it->dirty) {
+          row_w = row_render(it, row, col_w);
+          it->dirty = FALSE;
+          changed = TRUE;
+        } else {
+          /* 选区键按不变的 it->uid 编址，未脏行的 pi_seq 不会变，无需递归重标整棵控件树 */
+          row_w = (it->type == IT_USER) ? it->row->w : col_w;
+        }
+        if (it->row_h <= 0) {
+          /* 空行（例如没有内容的思考项）不显示 */
+          widget_move_resize(row, col_x, y, 0, 0);
+          continue;
+        }
+        {
+          int32_t x = (it->type == IT_USER) ? (col_x + col_w - row_w) : col_x;
+          widget_move_resize(row, x, y, row_w, it->row_h);
+        }
+      }
+      y += it->row_h + GAP;
+    }
   }
 
   /* 选区锚的那条记录没了（删了、回退了、换会话了）：选区跟着作废，
@@ -3509,7 +3700,7 @@ void chat_layout(chat_view_t* cv) {
       widget_t* child = WIDGET(sv->children->elms[k]);
       bool_t found = FALSE;
       for (i = 0; i < cv->tr->n; i++) {
-        if (cv->tr->v[i]->row == child) {
+        if (cv->tr->v[i]->row == child || cv->tr->v[i]->group_row == child) {
           found = TRUE;
           break;
         }
