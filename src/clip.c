@@ -658,8 +658,11 @@ int32_t clip_paste(char*** out) {
 }
 
 int32_t clip_pick(const char* init_dir, char*** out) {
+  /* 和 os_pick_folder 同一个原因：Linux 上 nfd_gtk 会和 AWTK 导出的 hb_* 撞库（必崩），
+     暂时不弹原生选文件框。日志里说清楚，别让“按了没反应”变成谜。 */
   (void)init_dir;
   if (out != NULL) *out = NULL;
+  log_warn("piGui: 这个平台暂时弹不了原生选文件框（GTK/Pango 与 AWTK 的 HarfBuzz 撞库）\n");
   return 0;
 }
 

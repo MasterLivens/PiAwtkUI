@@ -2437,8 +2437,19 @@ bool_t os_maximize_window(void) {
 
 /* 这个平台还没接原生选框（AWTK 编了 gtk 的 nfd，但本项目的选框逻辑是 Windows 一套）。 */
 char* os_pick_folder(const char* init_dir_utf8) {
+  /* Linux 上暂时给不了原生“选文件夹”框，原因不是没代码，是撞库：
+     这份 AWTK 把自带的 HarfBuzz 符号（299 个 hb_*）导出在全局作用域，
+     一旦 dlopen/链接 GTK（nfd_gtk、或任何 GTK 控件），Pango 的 hb_* 调用就会
+     一半绑到 AWTK 那份旧 HarfBuzz、一半绑到系统 libharfbuzz —— 传过去的是
+     另一份的字体对象，实测在 hb_ot_color_has_paint 里段错（点「打开」必崩，
+     而纯 GTK 程序在同一个显示上弹同一个框没事，所以就是混库导致的）。
+     要让这条路能用，得在 AWTK 那边把 HarfBuzz 收进内部（-fvisibility=hidden
+     / 版本脚本），或者改用系统 HarfBuzz。
+     AWTK 自己的 in-app file_chooser 也不行：res/ 里没有 folder_chooser 那套界面，
+     window_open 失败却仍返 RET_OK + 空串（按下去没反应）。 */
   (void)init_dir_utf8;
-  log_warn("piGui: 这个平台还不支持选文件夹对话框\n");
+  log_warn("piGui: 这个平台暂时弹不了原生选文件夹框（AWTK 导出的 hb_* 和 GTK/Pango 的 HarfBuzz 撞库，"
+           "实测崩在 hb_ot_color_has_paint）；命令行直接给项目目录可以用\n");
   return NULL;
 }
 
