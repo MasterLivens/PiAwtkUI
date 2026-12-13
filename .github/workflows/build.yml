@@ -88,6 +88,28 @@ jobs:
             -DPIGUI_TEST_HOOKS=OFF
           cmake --build build_linux
 
+      # 不阻断构建：只是启一下看看能不能真的起界面，并把“这台机器看到的 DPI / OpenGL”
+      # 写到 CI 日志里（Linux 上这两项是 piGui 自己问 X11/GLX 得到的，看到日志就知道对不对）。
+      # 软失败：跑不起界面时不让 CI 断（GitHub runner 上的 mesa/llvmpipe 不保证）。
+      - name: Smoke test headless (informational)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+          # timeout 要直接包 pigui（xvfb-run 在外层），否则 SIGTERM 只会送给 xvfb-run，
+          # 里面那个进程收不到信号。timeout 只要发过信号就叫 124，所以不拿返回码当判据，
+          # 真正要看到的是日志里那两行（GL 探到了 + 主循环正常结束）。
+          xvfb-run -a -s "-screen 0 1280x800x24" \
+            env PIGUI_LOG=/tmp/pigui_smoke.log PIGUI_NO_MSGBOX=1 timeout -s TERM --kill-after=10 30 \
+            ./build_linux/pigui --demo > /tmp/pigui_smoke.out 2>&1
+          echo "exit=$?（timeout 发过 SIGTERM 就是 124，不是失败）"
+          cat /tmp/pigui_smoke.out || true
+          echo '--- pigui.log ---'
+          cat /tmp/pigui_smoke.log || true
+          echo '--- 判一下 ---'
+          grep -E "这台机器的 OpenGL|屏幕 DPI" /tmp/pigui_smoke.log
+          grep -q "主循环结束" /tmp/pigui_smoke.log && echo "OK：界面起来了，SIGTERM 也按正常关窗收尾" \
+            || echo "注意：没走到主循环（界面没起来？看上面的日志）"
+
       - name: Package Linux artifact
         run: |
           VER=$(sed -n 's/.*set(PIGUI_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt | head -n 1)
