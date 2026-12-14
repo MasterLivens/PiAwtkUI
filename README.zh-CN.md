@@ -1,9 +1,16 @@
-# piGui
+<p align="center">
+  <img src="docs/logo.png" alt="piGui Logo" width="96" />
+</p>
 
-**简体中文** · [English](README.md)
+<h1 align="center">piGui</h1>
 
-用 [AWTK](https://github.com/MasterLivens/awtk)（zlgopen/awtk 的 fork，就是 `third_party/awtk` 子模块锁的那份）写的 [pi](https://pi.dev) 编码代理桌面客户端。当前以 Windows + MinGW 为主，
-通过 pi 的 JSONL RPC 模式（`--mode rpc`）与 pi 进程通信。
+<p align="center">
+  <strong>简体中文</strong> · <a href="README.md">English</a>
+</p>
+
+用 [AWTK](https://github.com/MasterLivens/awtk)（zlgopen/awtk 的 fork，就是 `third_party/awtk` 子模块锁的那份）写的 [pi](https://pi.dev) 编码代理桌面客户端。支持 Windows（MinGW）、Linux 与 macOS，通过 pi 的 JSONL RPC 模式（`--mode rpc`）与 pi 进程通信。
+
+![piGui 界面截图](docs/screenshot.jpg)
 
 > **说明**：本项目从头到尾全部由 `qwen3.8-flash-next-iq3_s` 完成
 > （交互与视觉设计、代码实现、崩溃排查、多语言、测试脚本、文档都是它做的）。

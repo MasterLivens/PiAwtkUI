@@ -1,9 +1,17 @@
-# piGui
+<p align="center">
+  <img src="docs/logo.png" alt="piGui Logo" width="96" />
+</p>
 
-**English** · [简体中文](README.zh-CN.md)
+<h1 align="center">piGui</h1>
+
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
 A desktop client for the [pi](https://pi.dev) coding agent, built with [AWTK](https://github.com/MasterLivens/awtk) (our fork of <https://github.com/zlgopen/awtk>, pinned as the `third_party/awtk` submodule).
-Windows + MinGW is the primary target; pi is driven through its JSONL RPC mode (`--mode rpc`).
+Windows + MinGW is the primary target (with Linux and macOS builds as well); pi is driven through its JSONL RPC mode (`--mode rpc`).
+
+![piGui Screenshot](docs/screenshot.jpg)
 
 > **Credit**: this entire project — interaction and visual design, implementation, crash hunting,
 > internationalisation, test scripts and documentation — was completed by `qwen3.8-flash-next-iq3_s`.
