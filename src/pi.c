@@ -302,7 +302,7 @@ static char* find_posix_bin(const char* name) {
       }
       TKMEM_FREE(cand);
     }
-    /* 扫描 ~/.nvm/versions/node/v*/bin/<name>，按目录名挑最新版本号 */
+    /* 扫描 ~/.nvm/versions/node/<ver>/bin/<name>，按目录名挑最新版本号 */
     {
       char* nvm_root = xstrdupf("%s/.nvm/versions/node", home);
       DIR* d = nvm_root != NULL ? opendir(nvm_root) : NULL;
