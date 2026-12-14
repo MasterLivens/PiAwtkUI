@@ -1162,6 +1162,8 @@ fail:
     close(out_pipe[1]);
     if (log_fd >= 0) close(log_fd);
     if (chdir(cwd) != 0) _exit(127);
+    /* 把清理过 PI_* 且补好 node 目录到 PATH 的环境真正交给子进程 */
+    if (env_block != NULL) environ = env_block;
     execvp(argv[0], argv);
     _exit(127); /* exec 失败：告诉父进程 127，下面当启动失败报 */
   }

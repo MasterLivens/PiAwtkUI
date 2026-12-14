@@ -24,6 +24,7 @@
 #include <shobjidl.h> /* IFileOpenDialog：选文件夹 */
 #else /*_WIN32*/
 #include <errno.h>
+#include <poll.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -2505,13 +2506,17 @@ bool_t os_maximize_window(void) {
 }
 
 /* 在独立子进程里运行外部选框工具（zenity / kdialog / osascript），读取 stdout。
- * 独立进程完全隔离地址空间，不会与 AWTK 导出的 HarfBuzz 符号撞库。 */
+ * 独立进程完全隔离地址空间，不会与 AWTK 导出的 HarfBuzz 符号撞库。
+ * 等待期间按 30ms 非阻塞轮询并调用 SDL_PumpEvents 响应窗口管理器 _NET_WM_PING，
+ * 避免 GNOME/Mutter 弹出「程序无响应」提示。 */
 static bool_t posix_run_capture(const char* exe, char* const argv[], sb_t* out) {
   int fd[2];
   pid_t pid;
   int st = 0;
+  bool_t exited = FALSE;
+  bool_t eof = FALSE;
   char buf[1024];
-  ssize_t n;
+  void (*p_sdl_pump)(void) = NULL;
   if (exe == NULL || argv == NULL || out == NULL) return FALSE;
   if (pipe(fd) != 0) return FALSE;
   pid = fork();
@@ -2533,11 +2538,43 @@ static bool_t posix_run_capture(const char* exe, char* const argv[], sb_t* out) 
     _exit(127);
   }
   close(fd[1]);
-  while ((n = read(fd[0], buf, sizeof(buf))) > 0) {
-    sb_append_n(out, buf, (size_t)n);
+  fcntl(fd[0], F_SETFL, fcntl(fd[0], F_GETFL, 0) | O_NONBLOCK);
+  p_sdl_pump = (void (*)(void))dlsym(RTLD_DEFAULT, "SDL_PumpEvents");
+  while (!eof || !exited) {
+    if (p_sdl_pump != NULL) p_sdl_pump();
+    if (!eof) {
+      struct pollfd pfd;
+      pfd.fd = fd[0];
+      pfd.events = POLLIN | POLLHUP;
+      pfd.revents = 0;
+      if (poll(&pfd, 1, 30) > 0) {
+        for (;;) {
+          ssize_t n = read(fd[0], buf, sizeof(buf));
+          if (n > 0) {
+            sb_append_n(out, buf, (size_t)n);
+          } else if (n == 0) {
+            eof = TRUE;
+            break;
+          } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EINTR) continue;
+            eof = TRUE;
+            break;
+          }
+        }
+      }
+    } else {
+      struct pollfd dummy;
+      dummy.fd = -1;
+      dummy.events = 0;
+      poll(&dummy, 0, 30);
+    }
+    if (!exited) {
+      pid_t r = waitpid(pid, &st, WNOHANG);
+      if (r == pid || (r < 0 && errno != EINTR)) exited = TRUE;
+    }
   }
   close(fd[0]);
-  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
   return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? TRUE : FALSE;
 }
 
