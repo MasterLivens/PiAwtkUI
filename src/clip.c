@@ -706,7 +706,11 @@ bool_t clip_set_text_utf8(const char* utf8) {
 
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 const char* clip_temp_dir(void) {
   static char s_dir[512];
@@ -742,13 +746,132 @@ int32_t clip_paste_to(const char* dst_dir, char*** out) {
   return clip_paste(out);
 }
 
+static bool_t clip_run_capture(const char* exe, char* const argv[], sb_t* out) {
+  int fd[2];
+  pid_t pid;
+  int st = 0;
+  char buf[1024];
+  ssize_t n;
+  if (exe == NULL || argv == NULL || out == NULL) return FALSE;
+  if (pipe(fd) != 0) return FALSE;
+  pid = fork();
+  if (pid < 0) {
+    close(fd[0]);
+    close(fd[1]);
+    return FALSE;
+  }
+  if (pid == 0) {
+    int devnull = open("/dev/null", O_WRONLY);
+    close(fd[0]);
+    dup2(fd[1], STDOUT_FILENO);
+    close(fd[1]);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    execv(exe, argv);
+    _exit(127);
+  }
+  close(fd[1]);
+  while ((n = read(fd[0], buf, sizeof(buf))) > 0) {
+    sb_append_n(out, buf, (size_t)n);
+  }
+  close(fd[0]);
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? TRUE : FALSE;
+}
+
 int32_t clip_pick(const char* init_dir, char*** out) {
-  /* 和 os_pick_folder 同一个原因：Linux 上 nfd_gtk 会和 AWTK 导出的 hb_* 撞库（必崩），
-     暂时不弹原生选文件框。日志里说清楚，别让“按了没反应”变成谜。 */
-  (void)init_dir;
+  /* 通过独立子进程调 zenity / kdialog（macOS 用 osascript），完全隔离进程地址空间，
+     彻底避免与 AWTK 内置 HarfBuzz 撞库。 */
+  sb_t buf;
+  bool_t ok = FALSE;
+  char** list = NULL;
+  int32_t n = 0, cap = 0;
   if (out != NULL) *out = NULL;
-  log_warn("piGui: 这个平台暂时弹不了原生选文件框（GTK/Pango 与 AWTK 的 HarfBuzz 撞库）\n");
-  return 0;
+  sb_init(&buf);
+#ifdef __APPLE__
+  {
+    char* osa = os_find_in_path("osascript");
+    if (osa != NULL) {
+      char* argv[] = {osa, (char*)"-e", (char*)"POSIX path of (choose file)", NULL};
+      ok = clip_run_capture(osa, argv, &buf);
+      TKMEM_FREE(osa);
+    }
+  }
+#else
+  {
+    char* zen = os_find_in_path("zenity");
+    if (zen != NULL) {
+      char* fn_arg = NULL;
+      char* argv[9];
+      int k = 0;
+      argv[k++] = zen;
+      argv[k++] = (char*)"--file-selection";
+      argv[k++] = (char*)"--multiple";
+      argv[k++] = (char*)"--separator=\n";
+      if (init_dir != NULL && init_dir[0] != '\0') {
+        size_t len = strlen(init_dir);
+        fn_arg = xstrdupf("--filename=%s%s", init_dir,
+                          (len > 0 && init_dir[len - 1] == '/') ? "" : "/");
+        if (fn_arg != NULL) argv[k++] = fn_arg;
+      }
+      argv[k] = NULL;
+      ok = clip_run_capture(zen, argv, &buf);
+      TKMEM_FREE(fn_arg);
+      TKMEM_FREE(zen);
+    } else {
+      char* kd = os_find_in_path("kdialog");
+      if (kd != NULL) {
+        char* start = (init_dir != NULL && init_dir[0] != '\0') ? xstrdup(init_dir)
+                                                                 : user_profile_dir();
+        char* argv[] = {kd, (char*)"--getopenfilename", start != NULL ? start : (char*)".",
+                        (char*)"--multiple", (char*)"--separate-output", NULL};
+        ok = clip_run_capture(kd, argv, &buf);
+        TKMEM_FREE(start);
+        TKMEM_FREE(kd);
+      } else {
+        log_warn("piGui: 未找到 zenity 或 kdialog，无法弹出选文件框（可安装 zenity）\n");
+      }
+    }
+  }
+#endif
+  if (ok && buf.len > 0) {
+    const char* p = sb_str(&buf);
+    while (*p != '\0') {
+      const char* nl = strchr(p, '\n');
+      size_t len = nl != NULL ? (size_t)(nl - p) : strlen(p);
+      while (len > 0 && (p[len - 1] == '\r' || p[len - 1] == '\n')) len--;
+      if (len > 0) {
+        char* item = xstrndup(p, len);
+        if (item != NULL) {
+          if (n >= cap) {
+            int32_t ncap = cap == 0 ? 8 : cap * 2;
+            char** nl_arr = (char**)TKMEM_REALLOC(list, sizeof(char*) * (size_t)ncap);
+            if (nl_arr != NULL) {
+              list = nl_arr;
+              cap = ncap;
+            } else {
+              TKMEM_FREE(item);
+              item = NULL;
+            }
+          }
+          if (item != NULL) list[n++] = item;
+        }
+      }
+      if (nl == NULL) break;
+      p = nl + 1;
+    }
+  }
+  sb_free(&buf);
+  if (out != NULL) {
+    *out = list;
+  } else {
+    int32_t i;
+    for (i = 0; i < n; i++) TKMEM_FREE(list[i]);
+    TKMEM_FREE(list);
+  }
+  return n;
 }
 
 bool_t clip_set_text_utf8(const char* utf8) {

@@ -276,11 +276,48 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
 }
 #else /*_WIN32*/
 
-/* Linux/macOS 查找可执行文件：先查 PATH，再兜底常见非交互安装目录
- *（桌面双击启动 GUI 时不会 source ~/.bashrc，nvm / volta / fnm / ~/.local/bin 等不在 PATH 里）。 */
+/* 用登录 shell 跑 which <name>（支持用户 ~/.profile / ~/.bash_profile / ~/.zprofile
+ * 里的自定义 PATH / nvm / volta / homebrew 等；仅接受简单命令名防注入）。 */
+static char* find_via_which(const char* name) {
+  const char* p;
+  const char* sh;
+  char cmd[256];
+  char line[1024];
+  FILE* fp;
+  if (name == NULL || name[0] == '\0') return NULL;
+  for (p = name; *p != '\0'; p++) {
+    char c = *p;
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+          c == '-' || c == '_' || c == '.')) {
+      return NULL;
+    }
+  }
+  sh = getenv("SHELL");
+  if (sh == NULL || sh[0] == '\0' || access(sh, X_OK) != 0) sh = "/bin/sh";
+  tk_snprintf(cmd, sizeof(cmd), "\"%s\" -lc \"which %s\" 2>/dev/null", sh, name);
+  fp = popen(cmd, "r");
+  if (fp == NULL) return NULL;
+  line[0] = '\0';
+  if (fgets(line, (int)sizeof(line), fp) != NULL) {
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ')) {
+      line[--len] = '\0';
+    }
+  }
+  pclose(fp);
+  if (line[0] == '/' && access(line, X_OK) == 0) return xstrdup(line);
+  return NULL;
+}
+
+/* Linux/macOS 查找可执行文件：
+ * 1) 先查当前进程 PATH（最快）；
+ * 2) 再用登录 shell 执行 which <name>（兼容自定义 PATH / profile）；
+ * 3) 最后兜底扫描 nvm/volta/fnm/local/bin（Ubuntu 默认 ~/.bashrc 非交互会提前 return）。 */
 static char* find_posix_bin(const char* name) {
   char* p = os_find_in_path(name);
   char* home = NULL;
+  if (p != NULL) return p;
+  p = find_via_which(name);
   if (p != NULL) return p;
   home = user_profile_dir();
   if (home != NULL && home[0] != '\0') {

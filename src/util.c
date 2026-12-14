@@ -34,6 +34,7 @@
 #include <ucontext.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #if defined(__GLIBC__)
 #include <execinfo.h>
 #define PIGUI_HAVE_BACKTRACE 1
@@ -2495,22 +2496,104 @@ bool_t os_maximize_window(void) {
 #endif /*PIGUI_X11*/
 }
 
-/* 这个平台还没接原生选框（AWTK 编了 gtk 的 nfd，但本项目的选框逻辑是 Windows 一套）。 */
+/* 在独立子进程里运行外部选框工具（zenity / kdialog / osascript），读取 stdout。
+ * 独立进程完全隔离地址空间，不会与 AWTK 导出的 HarfBuzz 符号撞库。 */
+static bool_t posix_run_capture(const char* exe, char* const argv[], sb_t* out) {
+  int fd[2];
+  pid_t pid;
+  int st = 0;
+  char buf[1024];
+  ssize_t n;
+  if (exe == NULL || argv == NULL || out == NULL) return FALSE;
+  if (pipe(fd) != 0) return FALSE;
+  pid = fork();
+  if (pid < 0) {
+    close(fd[0]);
+    close(fd[1]);
+    return FALSE;
+  }
+  if (pid == 0) {
+    int devnull = open("/dev/null", O_WRONLY);
+    close(fd[0]);
+    dup2(fd[1], STDOUT_FILENO);
+    close(fd[1]);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    execv(exe, argv);
+    _exit(127);
+  }
+  close(fd[1]);
+  while ((n = read(fd[0], buf, sizeof(buf))) > 0) {
+    sb_append_n(out, buf, (size_t)n);
+  }
+  close(fd[0]);
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? TRUE : FALSE;
+}
+
 char* os_pick_folder(const char* init_dir_utf8) {
-  /* Linux 上暂时给不了原生“选文件夹”框，原因不是没代码，是撞库：
-     这份 AWTK 把自带的 HarfBuzz 符号（299 个 hb_*）导出在全局作用域，
-     一旦 dlopen/链接 GTK（nfd_gtk、或任何 GTK 控件），Pango 的 hb_* 调用就会
-     一半绑到 AWTK 那份旧 HarfBuzz、一半绑到系统 libharfbuzz —— 传过去的是
-     另一份的字体对象，实测在 hb_ot_color_has_paint 里段错（点「打开」必崩，
-     而纯 GTK 程序在同一个显示上弹同一个框没事，所以就是混库导致的）。
-     要让这条路能用，得在 AWTK 那边把 HarfBuzz 收进内部（-fvisibility=hidden
-     / 版本脚本），或者改用系统 HarfBuzz。
-     AWTK 自己的 in-app file_chooser 也不行：res/ 里没有 folder_chooser 那套界面，
-     window_open 失败却仍返 RET_OK + 空串（按下去没反应）。 */
-  (void)init_dir_utf8;
-  log_warn("piGui: 这个平台暂时弹不了原生选文件夹框（AWTK 导出的 hb_* 和 GTK/Pango 的 HarfBuzz 撞库，"
-           "实测崩在 hb_ot_color_has_paint）；命令行直接给项目目录可以用\n");
-  return NULL;
+  sb_t out;
+  char* res = NULL;
+  bool_t ok = FALSE;
+  sb_init(&out);
+#ifdef __APPLE__
+  {
+    char* osa = os_find_in_path("osascript");
+    if (osa != NULL) {
+      char* argv[] = {osa, (char*)"-e", (char*)"POSIX path of (choose folder)", NULL};
+      ok = posix_run_capture(osa, argv, &out);
+      TKMEM_FREE(osa);
+    }
+  }
+#else
+  {
+    char* zen = os_find_in_path("zenity");
+    if (zen != NULL) {
+      char* fn_arg = NULL;
+      char* argv[8];
+      int k = 0;
+      argv[k++] = zen;
+      argv[k++] = (char*)"--file-selection";
+      argv[k++] = (char*)"--directory";
+      argv[k++] = (char*)"--title";
+      argv[k++] = (char*)TR("Choose a folder");
+      if (init_dir_utf8 != NULL && init_dir_utf8[0] != '\0') {
+        size_t len = strlen(init_dir_utf8);
+        fn_arg = xstrdupf("--filename=%s%s", init_dir_utf8,
+                          (len > 0 && init_dir_utf8[len - 1] == '/') ? "" : "/");
+        if (fn_arg != NULL) argv[k++] = fn_arg;
+      }
+      argv[k] = NULL;
+      ok = posix_run_capture(zen, argv, &out);
+      TKMEM_FREE(fn_arg);
+      TKMEM_FREE(zen);
+    } else {
+      char* kd = os_find_in_path("kdialog");
+      if (kd != NULL) {
+        char* start = (init_dir_utf8 != NULL && init_dir_utf8[0] != '\0') ? xstrdup(init_dir_utf8)
+                                                                          : user_profile_dir();
+        char* argv[] = {kd, (char*)"--getexistingdirectory",
+                        start != NULL ? start : (char*)".", NULL};
+        ok = posix_run_capture(kd, argv, &out);
+        TKMEM_FREE(start);
+        TKMEM_FREE(kd);
+      } else {
+        log_warn("piGui: 未找到 zenity 或 kdialog，无法弹出选文件夹框（可安装 zenity，或在命令行直接传入项目路径）\n");
+      }
+    }
+  }
+#endif
+  if (ok && out.len > 0) {
+    size_t len = out.len;
+    const char* s = sb_str(&out);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
+    while (len > 1 && s[len - 1] == '/') len--;
+    if (len > 0) res = xstrndup(s, len);
+  }
+  sb_free(&out);
+  return res;
 }
 
 bool_t os_set_dpi_aware(void) {
