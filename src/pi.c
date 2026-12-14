@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #else /*_WIN32*/
+#include <dirent.h>
 #include <errno.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -275,8 +276,80 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
 }
 #else /*_WIN32*/
 
+/* Linux/macOS 查找可执行文件：先查 PATH，再兜底常见非交互安装目录
+ *（桌面双击启动 GUI 时不会 source ~/.bashrc，nvm / volta / fnm / ~/.local/bin 等不在 PATH 里）。 */
+static char* find_posix_bin(const char* name) {
+  char* p = os_find_in_path(name);
+  char* home = NULL;
+  if (p != NULL) return p;
+  home = user_profile_dir();
+  if (home != NULL && home[0] != '\0') {
+    static const char* const kRelDirs[] = {
+        ".local/bin",
+        ".npm-global/bin",
+        ".volta/bin",
+        ".fnm/current/bin",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        ".pi/agent/bin",
+    };
+    size_t i;
+    for (i = 0; i < sizeof(kRelDirs) / sizeof(kRelDirs[0]); i++) {
+      char* cand = xstrdupf("%s/%s/%s", home, kRelDirs[i], name);
+      if (cand != NULL && access(cand, X_OK) == 0) {
+        TKMEM_FREE(home);
+        return cand;
+      }
+      TKMEM_FREE(cand);
+    }
+    /* 扫描 ~/.nvm/versions/node/v*/bin/<name>，按目录名挑最新版本号 */
+    {
+      char* nvm_root = xstrdupf("%s/.nvm/versions/node", home);
+      DIR* d = nvm_root != NULL ? opendir(nvm_root) : NULL;
+      if (d != NULL) {
+        struct dirent* ent;
+        char best_ver[128] = "";
+        char* best_path = NULL;
+        while ((ent = readdir(d)) != NULL) {
+          char* cand;
+          if (ent->d_name[0] != 'v') continue;
+          cand = xstrdupf("%s/%s/bin/%s", nvm_root, ent->d_name, name);
+          if (cand != NULL && access(cand, X_OK) == 0) {
+            if (best_ver[0] == '\0' || strcmp(ent->d_name, best_ver) > 0) {
+              tk_strncpy(best_ver, ent->d_name, sizeof(best_ver) - 1);
+              TKMEM_FREE(best_path);
+              best_path = cand;
+              cand = NULL;
+            }
+          }
+          TKMEM_FREE(cand);
+        }
+        closedir(d);
+        TKMEM_FREE(nvm_root);
+        if (best_path != NULL) {
+          TKMEM_FREE(home);
+          return best_path;
+        }
+      } else {
+        TKMEM_FREE(nvm_root);
+      }
+    }
+  }
+  TKMEM_FREE(home);
+  {
+    static const char* const kSysDirs[] = {"/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"};
+    size_t i;
+    for (i = 0; i < sizeof(kSysDirs) / sizeof(kSysDirs[0]); i++) {
+      char* cand = xstrdupf("%s/%s", kSysDirs[i], name);
+      if (cand != NULL && access(cand, X_OK) == 0) return cand;
+      TKMEM_FREE(cand);
+    }
+  }
+  return NULL;
+}
+
 static char* find_in_path(const char* name) {
-  return os_find_in_path(name);
+  return find_posix_bin(name);
 }
 
 static bool_t file_exists_utf8(const char* path) {
@@ -491,19 +564,32 @@ static char** build_child_env_posix(void) {
   char** out = NULL;
   int32_t n = 0, cap = 0;
   char** p;
+  char* node_bin = find_posix_bin("node");
+  char* node_dir = node_bin != NULL ? path_parent(node_bin) : NULL;
+  bool_t path_patched = FALSE;
   for (p = environ; p != NULL && *p != NULL; p++) {
     const char* e = *p;
     if (e[0] == '\0') continue;
     if (e[0] == 'P' && e[1] == 'I' && e[2] == '_') continue;
-    if (n == cap) {
+    if (n + 2 >= cap) {
       char** bigger;
       cap = cap == 0 ? 32 : cap * 2;
       bigger = (char**)TKMEM_REALLOC(out, sizeof(char*) * (size_t)cap);
       if (bigger == NULL) break;
       out = bigger;
     }
-    out[n++] = xstrdup(e);
+    if (node_dir != NULL && strncmp(e, "PATH=", 5) == 0 && strstr(e + 5, node_dir) == NULL) {
+      out[n++] = xstrdupf("PATH=%s:%s", node_dir, e + 5);
+      path_patched = TRUE;
+    } else {
+      out[n++] = xstrdup(e);
+    }
   }
+  if (!path_patched && node_dir != NULL && n + 2 < cap) {
+    out[n++] = xstrdupf("PATH=%s:/usr/local/bin:/usr/bin:/bin", node_dir);
+  }
+  TKMEM_FREE(node_dir);
+  TKMEM_FREE(node_bin);
   if (out != NULL) out[n] = NULL;
   return out;
 }
@@ -1632,8 +1718,14 @@ bool_t pi_has_node(void) {
     return ok;
   }
 #else
-  return (system("command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1") == 0) ? TRUE
-                                                                                           : FALSE;
+  {
+    char* n = find_posix_bin("node");
+    char* m = find_posix_bin("npm");
+    bool_t ok = (n != NULL && m != NULL);
+    TKMEM_FREE(n);
+    TKMEM_FREE(m);
+    return ok;
+  }
 #endif
 }
 
@@ -1652,13 +1744,12 @@ bool_t pi_is_installed(void) {
   }
 #else
   {
-    char* ov = env_get("PIGUI_PI_CMD");
-    if (ov != NULL && ov[0] != '\0') {
-      TKMEM_FREE(ov);
-      return TRUE;
-    }
-    TKMEM_FREE(ov);
-    return system("command -v pi >/dev/null 2>&1") == 0 ? TRUE : FALSE;
+    char* desc = NULL;
+    char** argv = build_argv(NULL, &desc);
+    bool_t ok = (argv != NULL);
+    free_argv(argv);
+    TKMEM_FREE(desc);
+    return ok;
   }
 #endif
 }
@@ -2193,24 +2284,35 @@ pi_install_t* pi_install_node_start(char** err_msg) {
 pi_install_t* pi_install_start(char** err_msg) {
   pi_install_t* inst;
   char* custom = env_get("PIGUI_PI_INSTALL_CMD");
-  if ((custom == NULL || custom[0] == '\0') && system("command -v npm >/dev/null 2>&1") != 0) {
-    if (err_msg != NULL) {
-      *err_msg = xstrdup(TR("Node.js / npm not found. Install Node.js (https://nodejs.org) first, then try again."));
+  char* npm_bin = NULL;
+  if (custom == NULL || custom[0] == '\0') {
+    npm_bin = find_posix_bin("npm");
+    if (npm_bin == NULL) {
+      if (err_msg != NULL) {
+        *err_msg = xstrdup(TR("Node.js / npm not found. Install Node.js (https://nodejs.org) first, then try again."));
+      }
+      TKMEM_FREE(custom);
+      return NULL;
     }
-    TKMEM_FREE(custom);
-    return NULL;
   }
   inst = TKMEM_ZALLOC(pi_install_t);
   if (inst == NULL) {
     TKMEM_FREE(custom);
+    TKMEM_FREE(npm_bin);
     return NULL;
   }
   pthread_mutex_init(&inst->mu, NULL);
   sb_init(&inst->buf);
-  inst->cmd = (custom != NULL && custom[0] != '\0')
-                  ? xstrdupf("%s 2>&1", custom)
-                  : xstrdup("npm install -g @earendil-works/pi-coding-agent 2>&1");
+  if (custom != NULL && custom[0] != '\0') {
+    inst->cmd = xstrdupf("%s 2>&1", custom);
+  } else {
+    char* npm_dir = path_parent(npm_bin);
+    inst->cmd = xstrdupf("PATH=\"%s:$PATH\" \"%s\" install -g @earendil-works/pi-coding-agent 2>&1",
+                         npm_dir == NULL ? "" : npm_dir, npm_bin);
+    TKMEM_FREE(npm_dir);
+  }
   TKMEM_FREE(custom);
+  TKMEM_FREE(npm_bin);
   if (pthread_create(&inst->th, NULL, install_reader_posix, inst) == 0) {
     inst->th_started = TRUE;
   } else {
