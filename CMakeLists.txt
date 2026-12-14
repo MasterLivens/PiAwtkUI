@@ -30,6 +30,11 @@ set(AWTK_TEXT_SHAPING "harfbuzz" CACHE STRING "AWTK text shaping used in that bu
 if(WIN32)
   set(AWTK_BACKEND_PLUGINS ON CACHE BOOL "AWTK 那边是不是把渲染后端拆成 dll 了（必须一致）")
 else()
+  # Linux/macOS 只能 OFF：AWTK 那个挑后端 dll 的东西（third_party/awtk/src/base/
+  # awtk_backend.c 的 awtk_backend_load）只有 WIN32 分支，非 Windows 直接返 NOT_FOUND。
+  # 这边就算把 awtk_be_gl3.so / awtk_be_soft.so 编出来，核心也认不到，程序起不来。
+  # 所以 Linux 上渲染器编在 libawtk.so 里（只有 GPU/OpenGL 那一份），
+  # “能不能用 OpenGL”由 piGui 自己探（src/util.c 的 os_gl_probe，走 GLX）。
   set(AWTK_BACKEND_PLUGINS OFF CACHE BOOL "AWTK 那边是不是把渲染后端拆成 dll 了（必须一致）")
 endif()
 
@@ -113,6 +118,22 @@ if(NOT EXISTS "${FREETYPE_BUILD}/libfreetype.a")
 endif()
 
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
+
+# Linux/macOS：DPI、窗口最大化、OpenGL 探测都靠 Xlib（运行时 dlopen libX11，不创链接期依赖）。
+# 探不到头文件就编一份“DPI 退回 96 / GL 探不了”的二进制，并在配置时说清楚。
+set(PIGUI_X11_DEF "")
+if(NOT WIN32)
+  include(CheckIncludeFile)
+  check_include_file("X11/Xlib.h" PIGUI_HAVE_X11_HEADER)
+  if(PIGUI_HAVE_X11_HEADER)
+    set(PIGUI_X11_DEF "PIGUI_X11=1")
+    message(STATUS "piGui: X11 探测已启用（DPI / OpenGL / 最大化）")
+  else()
+    message(WARNING "piGui: 找不到 X11/Xlib.h：这份 Linux 版拿不到屏幕 DPI、也探不了 OpenGL。"
+                    "装 libx11-dev（Debian/Ubuntu）后重新配置。")
+  endif()
+endif()
+
 # 自动点击/自动删除类测试钩子（PIGUI_DELTEST / PIGUI_SELTEST / PIGUI_CLICK* …）：
 # DELTEST 会跳过确认框直接删会话，绝不能随发布二进制分发。
 # Release 配置默认关；其他配置默认开（开发者自己 -DPIGUI_TEST_HOOKS=OFF 可关）。
@@ -174,6 +195,9 @@ function(pigui_target name awtk_lib out_name)
     "${FREETYPE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/md4c/src")
   # Markdown 解析：md4c（MIT，子模块 third_party/md4c 钉 v0.6.0）
   target_compile_definitions(${name} PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
+  if(PIGUI_X11_DEF)
+    target_compile_definitions(${name} PRIVATE ${PIGUI_X11_DEF})
+  endif()
   # Debug / RelWithDebInfo 保留调试符号便于排查崩溃；Release / MinSizeRel 去掉符号减小体积。
   if (MSVC)
     if (NOT CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
@@ -215,6 +239,21 @@ endfunction()
 
 pigui_target(pigui awtk pigui)
 awtk_apply_common_compile_definitions(pigui)
+
+# Linux/X11：DPI 和 OpenGL 都靠 Xlib + GLX 现场探（函数地址是运行时 dlopen 取的，
+# 不在链接期依赖 libX11/libGL —— 没显卡驱动的机器程序也起得来，只是走报错那条路）。
+# 编译期只要求 X11 的头文件（装 libx11-dev）；没有就编一个“查不到 DPI / 探不到 GL”并写日志的版本。
+if(NOT WIN32 AND NOT APPLE)
+  include(CheckIncludeFile)
+  check_include_file("X11/Xlib.h" PIGUI_HAVE_X11_HEADERS)
+  if(PIGUI_HAVE_X11_HEADERS)
+    target_compile_definitions(pigui PRIVATE PIGUI_X11=1)
+  else()
+    message(WARNING
+      "没找到 X11/Xlib.h：这份 Linux 二进制拿不到屏幕 DPI、也探不了 OpenGL。\n"
+      "装开发头文件后重新配置（Debian/Ubuntu: apt-get install libx11-dev）。")
+  endif()
+endif()
 
 # 运行时要的文件（libawtk + 可选后端插件 + 可选 SDL2 动态库 + res/）：
 # 用 ALL 的自定义目标拷，不用 POST_BUILD —— POST_BUILD 只在重新链接 exe 时跑，

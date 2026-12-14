@@ -743,15 +743,23 @@ int32_t clip_paste_to(const char* dst_dir, char*** out) {
 }
 
 int32_t clip_pick(const char* init_dir, char*** out) {
+  /* 和 os_pick_folder 同一个原因：Linux 上 nfd_gtk 会和 AWTK 导出的 hb_* 撞库（必崩），
+     暂时不弹原生选文件框。日志里说清楚，别让“按了没反应”变成谜。 */
   (void)init_dir;
   if (out != NULL) *out = NULL;
+  log_warn("piGui: 这个平台暂时弹不了原生选文件框（GTK/Pango 与 AWTK 的 HarfBuzz 撞库）\n");
   return 0;
 }
 
 bool_t clip_set_text_utf8(const char* utf8) {
+  /* 非 Windows：走 AWTK 自己的剪切板（SDL 后端 -> X11 CLIPBOARD 选区）。
+     这个版本的 AWTK 没有 clip_board_set_text，只有 set_data(type, data, size)。 */
   clip_board_t* cb = clip_board();
   if (cb == NULL || utf8 == NULL) return FALSE;
-  return clip_board_set_text(cb, utf8) == RET_OK ? TRUE : FALSE;
+  if (clip_board_set_data(cb, CLIP_BOARD_DATA_TYPE_TEXT, utf8, (uint32_t)strlen(utf8)) != RET_OK) {
+    return FALSE;
+  }
+  return TRUE;
 }
 
 #endif /*_WIN32*/

@@ -48,6 +48,8 @@ void* win_utf8_to_utf16(const char* s);
 char* win_utf16_to_utf8(const void* w);
 bool_t win_file_exists(const char* path_utf8);
 char* win_find_in_path(const char* name_utf8);
+#endif
+
 /** 不区分大小写的子串匹配（ASCII 大小写折叠，其余按字节）。 */
 /** 字符串占几个“格”（CJK/全角/emoji 记 2，组合符号 0），用来对齐表格。 */
 int32_t utf8_disp_width(const char* s);
@@ -59,7 +61,19 @@ bool_t str_contains_ci(const char* haystack, const char* needle);
 /** 大小写不敏感的后缀匹配。 */
 bool_t str_ends_with(const char* text, const char* suffix);
 
-#endif
+/**
+ * @method os_file_exists
+ * 文件在不在（各平台走各自的宽字符/字节接口）。界面到处在用它判断会话/附件还存不存在，
+ * 所以不能只在 Windows 上有实现。
+ */
+bool_t os_file_exists(const char* path_utf8);
+
+/**
+ * @method os_find_in_path
+ * 在 PATH 里找一个可执行程序，找到返回 TKMEM_ALLOC 的全路径，找不到返回 NULL。
+ * Windows 走 SearchPathW，其它平台自己按 PATH 分隔符逐段试（可执行位要置上）。
+ */
+char* os_find_in_path(const char* name_utf8);
 
 /* 环境/路径 */
 char* env_get(const char* name);
@@ -146,6 +160,10 @@ void app_log_flush(void);
  * 只是写日志用：真正决定走不走 GPU 的是 AWTK 的 GL 后端（它自己也会探一次，
  * 探不过就换 awtk_be_soft.dll）。 */
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap);
+
+/* 进程是不是收到过终止信号（Linux：SIGTERM/SIGINT）。
+   收到后不当场死，让主循环里的定时器走正常关窗流程收尾。 */
+bool_t os_terminated(void);
 /* 弹个窗（PIGUI_NO_MSGBOX=1 不弹），给双击启动的人看错误用 */
 void os_message_box(const char* text_utf8, const char* title_utf8);
 

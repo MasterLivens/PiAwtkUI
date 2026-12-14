@@ -25,6 +25,12 @@
 #include "coloremoji.h"
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 
 /* ------------------------------------------------------------ cmap 解析 */
 
@@ -671,11 +677,17 @@ static const char* s_probe_mono =
 static const char* s_ui_candidates[] = {
   "msyh.ttc", "msyh.ttf", "NotoSansSC-VF.ttf", "NotoSansSC-Regular.otf", "SourceHanSansSC-Regular.otf",
   "Deng.ttf", "simhei.ttf", "msjh.ttc", "simsun.ttc", "PingFangSC-Regular.otf",
+  /* Linux 发行版里的叫法（Windows 上没这些文件，不影响那边） */
+  "NotoSansCJK-Regular.ttc", "NotoSansCJKsc-Regular.otf", "NotoSansCJKtc-Regular.otf",
+  "SourceHanSansCN-Regular.otf", "wqy-microhei.ttc", "wqy-zenhei.ttc",
+  "DroidSansFallbackFull.ttf",
 };
 
 /* 代码块：等宽 */
 static const char* s_mono_candidates[] = {
   "CascadiaCode.ttf", "CascadiaMono.ttf", "consola.ttf", "cour.ttf", "mono.ttf",
+  /* Linux 上常见的等宽字体 */
+  "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf", "UbuntuMono-R.ttf", "NotoSansMono-Regular.ttf",
 };
 
 /* 代码块里出现中日韩时用的“等宽 + 中日韩” */
@@ -687,6 +699,8 @@ static const char* s_monocjk_candidates[] = {
 /* 符号（✓ ★ ● ▸ 这类）：小文件优先，别把几十 MB 的 CJK 正文集当符号字体 */
 static const char* s_sym_candidates[] = {
   "segsym.ttf", "SegoeIcons.ttf", "segmdl2.ttf", "arialuni.ttf", "micross.ttf",
+  /* Linux 上带 ✓ ★ ● 这些的是 DejaVu 那一套 */
+  "DejaVuSans.ttf", "FreeSans.ttf",
 };
 
 /* 再找“补缺”字体用的候选（本机 Noto Sans SC 就有雅黑缺的 ✓） */
@@ -694,6 +708,10 @@ static const char* s_sym_candidates[] = {
 static const char* s_bold_candidates[] = {
   "msyhbd.ttc", "msyhbd.ttf", "NotoSansSC-Bold.otf", "NotoSansSC-Bold.ttf",
   "SourceHanSansSC-Bold.otf", "Dengb.ttf", "PingFangSC-Semibold.otf", "simhei.ttf",
+  /* Linux：Noto CJK 的 .ttc 里就含粗体 face，但 load_font_file 取的是第 0 个 face，
+     所以这里还是先找单独的 Bold 文件 */
+  "NotoSansCJK-Bold.ttc", "NotoSansCJKsc-Bold.otf", "SourceHanSansCN-Bold.otf",
+  "DejaVuSans-Bold.ttf",
 };
 static const char* s_bold_mono_candidates[] = {
   "consolab.ttf", "CascadiaCode-Bold.ttf", "Cascadia-Bold.ttf", "DejaVuSansMono-Bold.ttf",
@@ -800,11 +818,51 @@ static int32_t font_dirs(const char* dirs[4], char* local, int32_t local_size) {
   return n;
 }
 
+#ifdef _WIN32
 static const char* dir_for(const char* base, const char* file, char* out, int32_t out_size) {
   if (base == NULL || file == NULL) return NULL;
   tk_snprintf(out, out_size, "%s/%s", base, file);
   return file_exists(out) ? out : NULL;
 }
+#else
+/* Linux 的字体不是平铺在一个目录里的，是按类别分子目录：
+   /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc。
+   所以这里递归往下找（深度限死，别去遍历整个 /usr/share），文件名不分大小写。 */
+static const char* dir_walk(const char* base, const char* file, char* out, int32_t out_size,
+                            int32_t depth) {
+  DIR* d = opendir(base);
+  struct dirent* ent = NULL;
+
+  if (d == NULL) return NULL;
+  while ((ent = readdir(d)) != NULL) {
+    struct stat st;
+    char child[MAX_PATH + 1];
+    if (ent->d_name[0] == '.') continue;
+    tk_snprintf(child, sizeof(child), "%s/%s", base, ent->d_name);
+    if (stat(child, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (depth > 0 && dir_walk(child, file, out, out_size, depth - 1) != NULL) {
+        closedir(d);
+        return out;
+      }
+    } else if (S_ISREG(st.st_mode) && strcasecmp(ent->d_name, file) == 0) {
+      tk_strncpy(out, child, out_size - 1);
+      closedir(d);
+      return out;
+    }
+  }
+  closedir(d);
+  return NULL;
+}
+
+static const char* dir_for(const char* base, const char* file, char* out, int32_t out_size) {
+  if (base == NULL || file == NULL) return NULL;
+  /* 先按平铺目录试一次（自己拷到 ~/.local/share/fonts 的那种），找不到再递归。 */
+  tk_snprintf(out, out_size, "%s/%s", base, file);
+  if (file_exists(out)) return out;
+  return dir_walk(base, file, out, out_size, 3);
+}
+#endif
 
 /* 按候选顺序找第一个存在的文件 */
 static const char* find_first(const char* const* list, uint32_t n, char* out, int32_t out_size) {

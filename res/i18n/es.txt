@@ -234,3 +234,5 @@ waiting=esperando
 thinking=pensando
 running tool=ejecutando herramienta
 writing=escribiendo
+Rendering: GPU (compiled into libawtk; this build has no software fallback).=Renderizado: GPU (compilado en libawtk; esta compilación no tiene modo software).
+Rendering: GPU (compiled into libawtk), but this machine cannot create an OpenGL context.=Renderizado: GPU (compilado en libawtk), pero este equipo no puede crear un contexto OpenGL.

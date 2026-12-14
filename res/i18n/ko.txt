@@ -234,3 +234,5 @@ waiting=대기 중
 thinking=생각 중
 running tool=도구 실행 중
 writing=작성 중
+Rendering: GPU (compiled into libawtk; this build has no software fallback).=렌더링: GPU(libawtk에 내장됨; 이 빌드에는 소프트웨어 폴백이 없습니다).
+Rendering: GPU (compiled into libawtk), but this machine cannot create an OpenGL context.=렌더링: GPU(libawtk에 내장됨)이지만 이 시스템에서 OpenGL 컨텍스트를 만들 수 없습니다.

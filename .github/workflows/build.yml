@@ -25,6 +25,11 @@ jobs:
           submodules: recursive
 
       - name: Install build dependencies
+        # libgtk-3-dev 不是可选的：仓里这份 AWTK 分支给自带 SDL2 的 X11 驱动加了
+        # X11_GetWindowDpiRatio（3rd/SDL/src/video/x11/SDL_x11window.c 里 #include <gtk/gtk.h>），
+        # cmake/third_party_libs.cmake 在 Linux 上因此 pkg_check_modules(... REQUIRED gtk+-3.0)。
+        # 少了这个包，配 SDL2 那一步就断（“required packages were not found: gtk+-3.0”）。
+        # AWTK 的 native file dialog（nfd_gtk）也用 GTK，那条是软失败（没 GTK 就关掉选框）。
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -32,7 +37,8 @@ jobs:
             libgl1-mesa-dev libgles2-mesa-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxss-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
-            libasound2-dev libpulse-dev libdbus-1-dev libudev-dev
+            libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
+            libgtk-3-dev
 
       - name: Fetch and build FreeType ${{ env.FREETYPE_VERSION }}
         run: |
@@ -81,6 +87,28 @@ jobs:
             -DAWTK_TEXT_SHAPING=harfbuzz \
             -DPIGUI_TEST_HOOKS=OFF
           cmake --build build_linux
+
+      # 不阻断构建：只是启一下看看能不能真的起界面，并把“这台机器看到的 DPI / OpenGL”
+      # 写到 CI 日志里（Linux 上这两项是 piGui 自己问 X11/GLX 得到的，看到日志就知道对不对）。
+      # 软失败：跑不起界面时不让 CI 断（GitHub runner 上的 mesa/llvmpipe 不保证）。
+      - name: Smoke test headless (informational)
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y xvfb libgl1-mesa-dri
+          # timeout 要直接包 pigui（xvfb-run 在外层），否则 SIGTERM 只会送给 xvfb-run，
+          # 里面那个进程收不到信号。timeout 只要发过信号就叫 124，所以不拿返回码当判据，
+          # 真正要看到的是日志里那两行（GL 探到了 + 主循环正常结束）。
+          xvfb-run -a -s "-screen 0 1280x800x24" \
+            env PIGUI_LOG=/tmp/pigui_smoke.log PIGUI_NO_MSGBOX=1 timeout -s TERM --kill-after=10 30 \
+            ./build_linux/pigui --demo > /tmp/pigui_smoke.out 2>&1
+          echo "exit=$?（timeout 发过 SIGTERM 就是 124，不是失败）"
+          cat /tmp/pigui_smoke.out || true
+          echo '--- pigui.log ---'
+          cat /tmp/pigui_smoke.log || true
+          echo '--- 判一下 ---'
+          grep -E "这台机器的 OpenGL|屏幕 DPI" /tmp/pigui_smoke.log
+          grep -q "主循环结束" /tmp/pigui_smoke.log && echo "OK：界面起来了，SIGTERM 也按正常关窗收尾" \
+            || echo "注意：没走到主循环（界面没起来？看上面的日志）"
 
       - name: Package Linux artifact
         run: |

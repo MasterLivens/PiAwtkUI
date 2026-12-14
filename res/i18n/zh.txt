@@ -234,3 +234,5 @@ waiting=等待响应
 thinking=思考中
 running tool=执行工具
 writing=生成中
+Rendering: GPU (compiled into libawtk; this build has no software fallback).=渲染：GPU（已编入 libawtk，当前构建不含软件渲染回退）。
+Rendering: GPU (compiled into libawtk), but this machine cannot create an OpenGL context.=渲染：GPU（已编入 libawtk），但本机无法创建 OpenGL 上下文。

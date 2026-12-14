@@ -234,3 +234,5 @@ waiting=đang chờ
 thinking=đang suy nghĩ
 running tool=đang chạy công cụ
 writing=đang viết
+Rendering: GPU (compiled into libawtk; this build has no software fallback).=Kết xuất: GPU (tích hợp trong libawtk; bản dựng này không có chế độ phần mềm).
+Rendering: GPU (compiled into libawtk), but this machine cannot create an OpenGL context.=Kết xuất: GPU (tích hợp trong libawtk), nhưng máy này không thể tạo ngữ cảnh OpenGL.
