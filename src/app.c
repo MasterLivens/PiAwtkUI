@@ -7679,18 +7679,21 @@ ret_t app_open(int argc, char* argv[]) {
       app_logf("步骤：没给项目目录：点左边的「打开」选一个文件夹才会启动 pi");
   }
 
-  /* 无论是否传了项目目录，启动时都主动检测一次本机是否安装了 Node.js 与 pi */
-  if (!pi_has_node()) {
-    app_logf("步骤：启动检测未发现 Node.js，弹出安装提示条");
-    if (s_wInstallBar == NULL || !s_wInstallBar->visible) {
-      add_system_item(TR("Node.js is not installed (required by pi). Click Install Node.js first."));
-      install_bar_show(a.cwd);
-    }
-  } else if (!pi_is_installed()) {
-    app_logf("步骤：启动检测未发现 pi，弹出安装提示条");
-    if (s_wInstallBar == NULL || !s_wInstallBar->visible) {
-      add_system_item(TR("pi is not installed. Click Install to install it via npm."));
-      install_bar_show(a.cwd);
+  /* 启动检测：先查 pi 是否已安装（已装 pi 且能直接运行就不再误报缺 Node.js / npm）；
+   * 只有未安装 pi 时，才进一步检查是否缺 Node.js。 */
+  if (!pi_is_installed()) {
+    if (!pi_has_node()) {
+      app_logf("步骤：启动检测未发现 pi 与 Node.js，弹出安装提示条");
+      if (s_wInstallBar == NULL || !s_wInstallBar->visible) {
+        add_system_item(TR("Node.js is not installed (required by pi). Click Install Node.js first."));
+        install_bar_show(a.cwd);
+      }
+    } else {
+      app_logf("步骤：启动检测未发现 pi，弹出安装提示条");
+      if (s_wInstallBar == NULL || !s_wInstallBar->visible) {
+        add_system_item(TR("pi is not installed. Click Install to install it via npm."));
+        install_bar_show(a.cwd);
+      }
     }
   }
 
