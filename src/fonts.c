@@ -1296,7 +1296,7 @@ static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   int32_t idx;
   font_t* m = NULL;
   if (fb == NULL || g == NULL) return RET_NOT_FOUND; /* 先判空再 fb_find */
-  idx = fb_find(fb, (uint32_t)(uint16_t)chr);
+  idx = fb_find(fb, (sizeof(wchar_t) <= 2) ? (uint32_t)(uint16_t)chr : (uint32_t)chr);
   if (idx < 0) return RET_NOT_FOUND;
   m = fb_member_font(fb, idx);
   if (m == NULL || m->get_glyph == NULL) return RET_NOT_FOUND;
@@ -1305,18 +1305,26 @@ static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   return m->get_glyph(m, chr, font_size, g);
 }
 
-/* UTF-16 码点解码（Windows 上 wchar_t 只有 16 位，emoji 是代理对） */
+/* 码点解码：Windows 上 wchar_t 为 16 位 UTF-16（emoji 是代理对），
+ * Linux/macOS 上 wchar_t 为 32 位 UTF-32（不能强转 uint16_t，否则非 BMP emoji 高 16 位被截断） */
 static uint32_t fb_next_cp(const wchar_t* str, uint32_t len, uint32_t i, uint32_t* used) {
-  uint32_t c = (uint32_t)(uint16_t)str[i];
   *used = 1;
-  if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-    uint32_t d = (uint32_t)(uint16_t)str[i + 1];
-    if (d >= 0xDC00 && d <= 0xDFFF) {
-      c = 0x10000 + (((c - 0xD800) << 10) | (d - 0xDC00));
-      *used = 2;
+#if defined(_WIN32)
+  {
+    uint32_t c = (uint32_t)(uint16_t)str[i];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+      uint32_t d = (uint32_t)(uint16_t)str[i + 1];
+      if (d >= 0xDC00 && d <= 0xDFFF) {
+        c = 0x10000 + (((c - 0xD800) << 10) | (d - 0xDC00));
+        *used = 2;
+      }
     }
+    return c;
   }
-  return c;
+#else
+  (void)len;
+  return (uint32_t)str[i];
+#endif
 }
 
 static uint32_t fb_cp_count(const wchar_t* str, uint32_t len) {
@@ -1532,7 +1540,7 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
         uint32_t cp = fb_next_cp(str + r->str_off, r->str_len, c, &used);
         int16_t adv = (cp < 0x20 || cp == 0x7f) ? (int16_t)0 : (int16_t)(font_size / 2);
         memset(dst, 0, sizeof(glyph_t));
-        dst->chr = (uint16_t)(uint16_t)str[r->str_off + c];
+        dst->chr = str[r->str_off + c];
         dst->x = 0;
         dst->advance = adv;
         dst->str_count = (uint16_t)used;

@@ -117,18 +117,26 @@ bool_t ce_accept(uint32_t cp) {
   return FALSE;
 }
 
-/* UTF-16 码点解码（Windows 上 wchar_t 只有 16 位，emoji 是代理对） */
+/* 码点解码：Windows 上 wchar_t 为 16 位 UTF-16（emoji 是代理对），
+ * Linux/macOS 上 wchar_t 为 32 位 UTF-32（不能强转 uint16_t，否则非 BMP emoji 高 16 位被截断） */
 static uint32_t ce_next_cp(const wchar_t* str, uint32_t len, uint32_t i, uint32_t* used) {
-  uint32_t c = (uint32_t)(uint16_t)str[i];
   *used = 1;
-  if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-    uint32_t d = (uint32_t)(uint16_t)str[i + 1];
-    if (d >= 0xDC00 && d <= 0xDFFF) {
-      c = 0x10000 + (((c - 0xD800) << 10) | (d - 0xDC00));
-      *used = 2;
+#if defined(_WIN32)
+  {
+    uint32_t c = (uint32_t)(uint16_t)str[i];
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
+      uint32_t d = (uint32_t)(uint16_t)str[i + 1];
+      if (d >= 0xDC00 && d <= 0xDFFF) {
+        c = 0x10000 + (((c - 0xD800) << 10) | (d - 0xDC00));
+        *used = 2;
+      }
     }
+    return c;
   }
-  return c;
+#else
+  (void)len;
+  return (uint32_t)str[i];
+#endif
 }
 
 static uint32_t ce_cp_count(const wchar_t* str, uint32_t len) {
@@ -407,7 +415,7 @@ static ce_item_t* ce_find_or_build(uint32_t cp, int32_t font_size) {
   return slot->rgba != NULL ? slot : NULL;
 }
 
-static void ce_fill_glyph(glyph_t* g, ce_item_t* it, uint32_t cp, uint16_t first_unit,
+static void ce_fill_glyph(glyph_t* g, ce_item_t* it, uint32_t cp, wchar_t first_unit,
                           uint16_t str_count, uint32_t gid) {
   memset(g, 0, sizeof(glyph_t));
   g->glyph_index = gid;
@@ -459,11 +467,11 @@ static bool_t ce_match(font_t* f, const char* name, font_size_t font_size) {
 
 static ret_t ce_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t* g) {
   ce_item_t* it = NULL;
-  uint32_t cp = (uint32_t)(uint16_t)chr;
+  uint32_t cp = (sizeof(wchar_t) <= 2) ? (uint32_t)(uint16_t)chr : (uint32_t)chr;
   return_value_if_fail(f != NULL && g != NULL, RET_BAD_PARAMS);
   it = ce_find_or_build(cp, (int32_t)font_size);
   if (it == NULL) return RET_NOT_FOUND;
-  ce_fill_glyph(g, it, cp, (uint16_t)chr, 1, FT_Get_Char_Index(s_face, (FT_Long)cp));
+  ce_fill_glyph(g, it, cp, chr, 1, FT_Get_Char_Index(s_face, (FT_Long)cp));
   return RET_OK;
 }
 
@@ -503,7 +511,7 @@ static ret_t ce_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
     ce_item_t* it = ce_find_or_build(cp, (int32_t)font_size);
     glyph_t* g = glyphs->glyphs + gi;
     uint32_t q = 0;
-    ce_fill_glyph(g, it, cp, (uint16_t)(uint16_t)str[i], (uint16_t)used,
+    ce_fill_glyph(g, it, cp, str[i], (uint16_t)used,
                   FT_Get_Char_Index(s_face, (FT_Long)cp));
     if (it != NULL && g->data != NULL) {
       size_t bytes = (size_t)it->w * (size_t)it->h * 4;
