@@ -96,12 +96,12 @@ jobs:
         run: |
           sudo apt-get install -y xvfb libgl1-mesa-dri
           # timeout 要直接包 pigui（xvfb-run 在外层），否则 SIGTERM 只会送给 xvfb-run，
-          # 里面那个进程收不到信号。timeout 只要发过信号就叫 124，所以不拿返回码当判据，
-          # 真正要看到的是日志里那两行（GL 探到了 + 主循环正常结束）。
+          # 里面那个进程收不到信号。timeout 只要发过信号就叫 124，用 RC 接住避免 set -e 提前中断。
+          RC=0
           xvfb-run -a -s "-screen 0 1280x800x24" \
-            env PIGUI_LOG=/tmp/pigui_smoke.log PIGUI_NO_MSGBOX=1 timeout -s TERM --kill-after=10 30 \
-            ./build_linux/pigui --demo > /tmp/pigui_smoke.out 2>&1
-          echo "exit=$?（timeout 发过 SIGTERM 就是 124，不是失败）"
+            env PIGUI_LOG=/tmp/pigui_smoke.log PIGUI_NO_MSGBOX=1 timeout -s TERM --kill-after=10 15 \
+            ./build_linux/pigui --demo > /tmp/pigui_smoke.out 2>&1 || RC=$?
+          echo "exit=${RC}（timeout 发过 SIGTERM 就是 124，不是失败）"
           cat /tmp/pigui_smoke.out || true
           echo '--- pigui.log ---'
           cat /tmp/pigui_smoke.log || true
@@ -229,6 +229,7 @@ jobs:
             -DAWTK_FREETYPE_SHIM="$PWD/third_party/ft-shim" \
             -DAWTK_FREETYPE_INC="$PWD/third_party/freetype/include" \
             -DAWTK_FREETYPE_LIB="$PWD/third_party/freetype/build/libfreetype.a" \
+            -DCMAKE_SHARED_LINKER_FLAGS="$PWD/third_party/freetype/build/libfreetype.a" \
             -DAWTK_BUILD_DEMOS=OFF \
             -DAWTK_BUILD_TESTS=OFF \
             -DAWTK_BUILD_TOOLS=OFF
