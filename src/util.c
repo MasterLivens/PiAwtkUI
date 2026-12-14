@@ -30,8 +30,8 @@
 #include <dlfcn.h>
 #if defined(__linux__)
 #include <link.h>
-#endif
 #include <ucontext.h>
+#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -1366,7 +1366,6 @@ static Window x11_my_window(const x11_t* api, Display* dpy) {
   x11_free(api, kids);
   return found;
 }
-#endif /*PIGUI_X11*/
 
 /* 按选中的可视化建一个探验用窗口（放在屏幕外）。
  * 两个坑：① 窗口必须用 GL 可视化/色深建，用根窗默认可视化建再去建 GL 上下文，Mesa 会在
@@ -1401,6 +1400,7 @@ static Window x11_gl_probe_window(const x11_t* api, Display* dpy, const XVisualI
   if (api->x_Sync != NULL) api->x_Sync(dpy, 1);
   return win;
 }
+#endif /*PIGUI_X11*/
 
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
   /* 缓存启动时（SDL2 建窗口前）的首次探测结果：
@@ -1576,6 +1576,7 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
 #endif /*PIGUI_X11*/
 }
 
+#if defined(__linux__)
 typedef struct _mod_find_ctx {
   const char* want;
   char* out;
@@ -1613,6 +1614,13 @@ bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
   dl_iterate_phdr(mod_find_cb, &ctx);
   return ctx.found ? TRUE : FALSE;
 }
+#else
+bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
+  (void)name_utf8;
+  if (out != NULL && cap > 0) out[0] = '\0';
+  return FALSE;
+}
+#endif
 
 void os_message_box(const char* text_utf8, const char* title_utf8) {
   fprintf(stderr, "\n%s\n%s\n", title_utf8 == NULL ? "piGui" : title_utf8,
@@ -1936,7 +1944,7 @@ static void log_fault_handler(int sig, siginfo_t* info, void* ucontext) {
     app_logf("!!! 出事地址=0x%llX", (unsigned long long)(uintptr_t)info->si_addr);
   }
   log_mods_refresh();
-#if defined(__x86_64__) && defined(REG_RIP)
+#if defined(__linux__) && defined(__x86_64__) && defined(REG_RIP)
   {
     ucontext_t* uc = (ucontext_t*)ucontext;
     if (uc != NULL) {
