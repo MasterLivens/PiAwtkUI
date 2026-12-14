@@ -1402,6 +1402,23 @@ static Window x11_gl_probe_window(const x11_t* api, Display* dpy, const XVisualI
 }
 
 bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) {
+  /* 缓存启动时（SDL2 建窗口前）的首次探测结果：
+     主循环跑起来之后再调 glXMakeCurrent(dpy, None, NULL) 会把 SDL2/AWTK 当前的 OpenGL 上下文解绑，
+     下一帧渲染立即段错误崩溃（例如点「关于」弹窗时）。 */
+  static bool_t s_gl_done = FALSE;
+  static bool_t s_gl_ok = FALSE;
+  static int32_t s_gl_maj = 0;
+  static int32_t s_gl_min = 0;
+  static char s_gl_rend[256] = {0};
+
+  if (s_gl_done) {
+    if (major != NULL) *major = s_gl_maj;
+    if (minor != NULL) *minor = s_gl_min;
+    if (renderer != NULL && cap > 0) tk_strncpy(renderer, s_gl_rend, (size_t)cap - 1);
+    return s_gl_ok;
+  }
+  s_gl_done = TRUE;
+
   /* 用 GLX 现场建一个上下文，读 GL_VERSION / GL_RENDERER / GL_VENDOR：
      和 Windows 那边用 WGL 探是同一路子。没显卡驱动时 Mesa 会回 llvmpipe（软实现，
      版本仍然很高）；没 libGL / 没 GLX 扩展 / 连不上 X 时这里返回 FALSE。
@@ -1542,11 +1559,13 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
     }
     dlclose(gl);
     if (ver == NULL) return FALSE;
-    if (major != NULL && minor != NULL) sscanf(ver, "%d.%d", (int*)major, (int*)minor);
-    if (renderer != NULL && cap > 0) {
-      snprintf(renderer, (size_t)cap, "%s / %s（版本串 %s）", rend == NULL ? "?" : rend,
-               vend == NULL ? "?" : vend, ver);
-    }
+    sscanf(ver, "%d.%d", (int*)&s_gl_maj, (int*)&s_gl_min);
+    snprintf(s_gl_rend, sizeof(s_gl_rend), "%s / %s（版本串 %s）", rend == NULL ? "?" : rend,
+             vend == NULL ? "?" : vend, ver);
+    s_gl_ok = TRUE;
+    if (major != NULL) *major = s_gl_maj;
+    if (minor != NULL) *minor = s_gl_min;
+    if (renderer != NULL && cap > 0) tk_strncpy(renderer, s_gl_rend, (size_t)cap - 1);
     return TRUE;
   }
 #else  /*PIGUI_X11*/
