@@ -181,7 +181,6 @@ typedef struct _app {
   bool_t hint_new_session; /* 新会话那条提示该不该继续显示（见 hint_new_session_add） */
   attach_t attach[MAX_ATTACH];
   int32_t n_attach;
-  char* pending_ui_id;
   /* 历史消息分页：留住上次 get_messages 的原始 JSON，向上滚到头就再加载更早的 */
   char* msgs_json;
   int32_t msgs_total;
@@ -229,23 +228,8 @@ static void copy_str(char* dst, size_t size, const char* src) {
   snprintf(dst, size, "%s", NZ(src));
 }
 
-static void respond_value(const char* id, const char* value);
-static void respond_confirmed(const char* id, bool_t confirmed);
 static void set_dialog_text(widget_t* dlg, const char* name, const char* text);
 static void disable_im_recursive(widget_t* root);
-
-/* 对话框按钮需要一份 id 副本；用环形缓冲避免悬挂与泄漏。 */
-#define ID_RING 32
-static char* s_id_ring[ID_RING];
-static int32_t s_id_pos = 0;
-static char* dup_id(const char* id) {
-  char* p;
-  s_id_pos = (s_id_pos + 1) % ID_RING;
-  TKMEM_FREE(s_id_ring[s_id_pos]);
-  p = xstrdup(id == NULL ? "" : id);
-  s_id_ring[s_id_pos] = p;
-  return p;
-}
 
 static void disable_im_recursive(widget_t* root) {
   int32_t i;
@@ -259,6 +243,21 @@ static void disable_im_recursive(widget_t* root) {
   for (i = 0; i < (int32_t)root->children->size; i++) {
     disable_im_recursive(WIDGET(root->children->elms[i]));
   }
+}
+
+/* 弹窗里的输入框光 widget_set_focused 不够。
+ *
+ * 这些弹窗的 XML 都给 edit/mledit 配了 open_im_when_focused="false"（不要 AWTK 自带的
+ * 拼音引擎和软键盘弹出来），代价是聚焦时不会去要输入法：input_method 的目标还停在
+ * 主窗口那个输入框、或者已被主窗口失活时清成 NULL。人敲键盘进来的字（Linux 上是
+ * SDL_TEXTINPUT → input_method_dispatch_to_widget）就全被丢掉，弹窗里一个字也打不进去 ——
+ * 表现出来就是“扩展要我回答时答不了”。所以弹窗得自己把输入法目标指过去
+ * （rename_session_open 早就那么干了，见那里注释）。 */
+static void dlg_focus_edit_for_im(widget_t* dlg, const char* name) {
+  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, name, TRUE);
+  if (ed == NULL) return;
+  widget_set_focused(ed, TRUE);
+  input_method_request(input_method(), ed);
 }
 
 static void mark_chat_dirty(void) {
@@ -338,6 +337,254 @@ static void composer_take_over(void) {
   }
   a.hint_new_session = TRUE;
   hint_new_session_add();
+}
+
+/* ------------------------------------------------ 扩展提问（聊天区里的卡片）
+ *
+ * 扩展用 ctx.ui.select / confirm / input / editor 问人时要回一个 extension_ui_response。
+ * 以前是弹模态窗：挡住正在看的聊天、select 只能点固定选项、键盘还打不进去。
+ * 现在改成往聊天区最后插一张“提问卡片”（IT_QUESTION）：选项是卡片上的 chip，
+ * 也可以直接在底部输入框打字回车当答案（select 也能回自由文本——协议里 select 的
+ * value 就是任意字符串）。应答要发回“提问的那个 pi 进程”（后台会话也会问）。
+ */
+#define MAX_PENDING_Q 8
+
+typedef enum _q_state_t { Q_PENDING = 0, Q_ANSWERED, Q_CANCELLED } q_state_t;
+
+typedef struct _pending_q {
+  char id[80];
+  pi_t* pi;
+  char method[16]; /* select | confirm | input | editor */
+  char* title;
+  char* body;    /* confirm 的正文 / input 的 placeholder / editor 的 prefill */
+  char* options; /* select 选项：JSON 数组文本 */
+  q_state_t state;
+} pending_q_t;
+
+static pending_q_t s_q[MAX_PENDING_Q];
+static int32_t s_q_n = 0;
+
+static void respond_ui_to(pi_t* pi, cJSON* resp) {
+  if (resp == NULL) return;
+  if (pi == NULL) pi = a.pi;
+  if (pi == NULL) {
+    cJSON_Delete(resp);
+    return;
+  }
+  pi_send(pi, resp, NULL);
+}
+
+static void respond_value_to(pi_t* pi, const char* id, const char* value) {
+  cJSON* r = cJSON_CreateObject();
+  if (r == NULL) return;
+  cJSON_AddStringToObject(r, "type", "extension_ui_response");
+  cJSON_AddStringToObject(r, "id", id == NULL ? "" : id);
+  if (value == NULL) {
+    cJSON_AddBoolToObject(r, "cancelled", 1);
+  } else {
+    cJSON_AddStringToObject(r, "value", value);
+  }
+  respond_ui_to(pi, r);
+}
+
+static void respond_confirmed_to(pi_t* pi, const char* id, bool_t confirmed) {
+  cJSON* r = cJSON_CreateObject();
+  if (r == NULL) return;
+  cJSON_AddStringToObject(r, "type", "extension_ui_response");
+  cJSON_AddStringToObject(r, "id", id == NULL ? "" : id);
+  if (confirmed) {
+    cJSON_AddBoolToObject(r, "confirmed", 1);
+  } else {
+    cJSON_AddBoolToObject(r, "cancelled", 1);
+  }
+  respond_ui_to(pi, r);
+}
+
+static pending_q_t* q_find(const char* id) {
+  int32_t i;
+  if (id == NULL || id[0] == '\0') return NULL;
+  for (i = 0; i < s_q_n; i++) {
+    if (s_q[i].state == Q_PENDING && tk_str_eq(s_q[i].id, id)) return s_q + i;
+  }
+  return NULL;
+}
+
+static item_t* q_add_card(pending_q_t* q) {
+  item_t* it;
+  if (q == NULL) return NULL;
+  it = tr_append(&(a.tr), IT_QUESTION, q->id);
+  if (it == NULL) return NULL;
+  it->tool = xstrdup(q->method);
+  sb_set(&(it->text), q->title == NULL ? TR("Question") : q->title);
+  if (q->body != NULL) sb_set(&(it->meta), q->body);
+  if (q->options != NULL) sb_set(&(it->args), q->options);
+  it->status = ST_RUNNING;
+  it->settled = FALSE;
+  it->start_ms = now_ms();
+  it->dirty = TRUE;
+  mark_chat_dirty();
+  return it;
+}
+
+/* 收到扩展的提问：登记 + 插卡片（不再弹窗） */
+static void q_ask(pi_t* pi, const char* id, const char* method, const char* title,
+                  const char* body, const char* options_json) {
+  pending_q_t* q;
+  if (id == NULL || method == NULL) return;
+  if (s_q_n >= MAX_PENDING_Q) {
+    /* 排不下了：直接取消，总比让 pi 永远等着强 */
+    if (tk_str_eq(method, "confirm"))
+      respond_confirmed_to(pi, id, FALSE);
+    else
+      respond_value_to(pi, id, NULL);
+    return;
+  }
+  q = s_q + (s_q_n++);
+  memset(q, 0, sizeof(*q));
+  copy_str(q->id, sizeof(q->id), id);
+  copy_str(q->method, sizeof(q->method), method);
+  q->pi = pi;
+  q->title = xstrdup(title == NULL ? TR("Question") : title);
+  q->body = body == NULL ? NULL : xstrdup(body);
+  q->options = options_json == NULL ? NULL : xstrdup(options_json);
+  q->state = Q_PENDING;
+  log_debug("piGui: 扩展提问 %s（%s）→ 聊天区卡片\n", method, id);
+  q_add_card(q);
+}
+
+static void q_mark_done(pending_q_t* q, item_status_t st, const char* answer) {
+  item_t* it = NULL;
+  if (q == NULL) return;
+  q->state = (st == ST_ABORTED) ? Q_CANCELLED : Q_ANSWERED;
+  it = tr_find(&(a.tr), q->id);
+  if (it != NULL && it->type == IT_QUESTION) {
+    it->status = st;
+    it->settled = TRUE;
+    it->end_ms = now_ms();
+    if (answer != NULL) sb_set(&(it->result), answer);
+    it->dirty = TRUE;
+    mark_chat_dirty();
+  }
+}
+
+static void q_resolve_value(pending_q_t* q, const char* value) {
+  if (q == NULL || q->state != Q_PENDING) return;
+  respond_value_to(q->pi, q->id, value);
+  q_mark_done(q, value == NULL ? ST_ABORTED : ST_DONE, value);
+}
+
+static void q_resolve_confirm(pending_q_t* q, bool_t yes) {
+  if (q == NULL || q->state != Q_PENDING) return;
+  respond_confirmed_to(q->pi, q->id, yes);
+  q_mark_done(q, ST_DONE, yes ? TR("Yes") : TR("No"));
+}
+
+static void q_resolve_cancel(pending_q_t* q) {
+  if (q == NULL || q->state != Q_PENDING) return;
+  if (tk_str_eq(q->method, "confirm"))
+    respond_confirmed_to(q->pi, q->id, FALSE);
+  else
+    respond_value_to(q->pi, q->id, NULL);
+  q_mark_done(q, ST_ABORTED, NULL);
+}
+
+/* 卡片上点了一个 chip：select=选项号（-1=取消），confirm=0 确定/1 取消，input/editor=-1 取消 */
+static void on_chat_question_click(item_t* it, int32_t index, const char* text) {
+  pending_q_t* q = q_find(it == NULL ? NULL : it->key);
+  if (q == NULL) return;
+  /* 点完把焦点还给输入框：人接着打字就能直接进输入框（不用再点一下） */
+  if (a.input != NULL) widget_set_focused(a.input, TRUE);
+  if (tk_str_eq(q->method, "confirm")) {
+    if (index == 0)
+      q_resolve_confirm(q, TRUE);
+    else
+      q_resolve_confirm(q, FALSE);
+    return;
+  }
+  if (index < 0) {
+    q_resolve_cancel(q);
+    return;
+  }
+  q_resolve_value(q, text == NULL ? "" : text);
+}
+
+/* 当前该由输入框回答的那个问题：优先前台进程的（同一个 pi），否则最早的待答题 */
+static pending_q_t* q_current(void) {
+  int32_t i;
+  for (i = 0; i < s_q_n; i++) {
+    if (s_q[i].state == Q_PENDING && s_q[i].pi == a.pi) return s_q + i;
+  }
+  for (i = 0; i < s_q_n; i++) {
+    if (s_q[i].state == Q_PENDING) return s_q + i;
+  }
+  return NULL;
+}
+
+static bool_t text_is_yes(const char* s) {
+  if (s == NULL) return FALSE;
+  if (tk_str_ieq(s, "y") || tk_str_ieq(s, "yes") || tk_str_ieq(s, "ok") ||
+      tk_str_ieq(s, "true") || tk_str_eq(s, "1") || tk_str_eq(s, "是") ||
+      tk_str_eq(s, "好") || tk_str_eq(s, "对") || tk_str_eq(s, "确定") || tk_str_eq(s, "确认") ||
+      tk_str_eq(s, "行") || tk_str_eq(s, "嗯"))
+    return TRUE;
+  return FALSE;
+}
+
+static bool_t text_is_no(const char* s) {
+  if (s == NULL) return FALSE;
+  if (tk_str_ieq(s, "n") || tk_str_ieq(s, "no") || tk_str_ieq(s, "false") ||
+      tk_str_eq(s, "0") || tk_str_eq(s, "否") || tk_str_eq(s, "不") || tk_str_eq(s, "取消") ||
+      tk_str_eq(s, "不行") || tk_str_eq(s, "没有"))
+    return TRUE;
+  return FALSE;
+}
+
+/* 输入框回车时先问这个：有待答问题就把这句话当答案用掉，不发成新 prompt。
+ * 返回 0=没在用（照常发送），1=已当答案用掉（可以清输入框），2=处理了但要留着文字。 */
+static int32_t q_try_answer_text(const char* text) {
+  pending_q_t* q = q_current();
+  if (q == NULL) return 0;
+  if (tk_str_eq(q->method, "confirm")) {
+    const char* t = text == NULL ? "" : text;
+    char buf[64];
+    int32_t n = 0;
+    /* 去掉首尾空白再比 */
+    while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+    while (*t != '\0' && n < (int32_t)sizeof(buf) - 1) buf[n++] = *t++;
+    while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
+    buf[n] = '\0';
+    if (text_is_yes(buf)) {
+      q_resolve_confirm(q, TRUE);
+      return 1;
+    }
+    if (text_is_no(buf)) {
+      q_resolve_confirm(q, FALSE);
+      return 1;
+    }
+    add_system_item(TR("Please answer yes or no (or click a button)."));
+    return 2;
+  }
+  q_resolve_value(q, text == NULL ? "" : text);
+  return 1;
+}
+
+/* 转录重建（从 pi 拉历史 / 切会话）后，把还等着答的问题卡片补回去 */
+static void q_restore_cards(void) {
+  int32_t i;
+  for (i = 0; i < s_q_n; i++) {
+    if (s_q[i].state != Q_PENDING) continue;
+    if (tr_find(&(a.tr), s_q[i].id) != NULL) continue;
+    q_add_card(s_q + i);
+  }
+}
+
+/* 那个 pi 进程退了：它名下还等着答的题全标成已取消（不能再等一个不会回话的进程） */
+static void q_cancel_for_pi(pi_t* pi) {
+  int32_t i;
+  if (pi == NULL) return;
+  for (i = 0; i < s_q_n; i++) {
+    if (s_q[i].state == Q_PENDING && s_q[i].pi == pi) q_mark_done(s_q + i, ST_ABORTED, NULL);
+  }
 }
 
 static void update_header(void) {
@@ -563,6 +810,11 @@ static pick_ctx_t* s_pick_ctx[MAX_PICK_CTX];
 static int32_t s_pick_ctx_n = 0;
 static char** s_pick_items = NULL;
 static int32_t s_pick_items_n = 0;
+/* picker_show 自己拷的一份 items。传进来的 items 是调用方的：扩展 select 那条路是
+   show_ext_ui 里 TKMEM_FREE(items) 立刻释放（指向的字符串还是 rec 里 cJSON 的），
+   以前过滤框打不进字就没进过 picker_rebuild，一过滤就读已释放内存 -> 段错。 */
+static char** s_pick_owned = NULL;
+static int32_t s_pick_owned_n = 0;
 /* 跟 s_pick_items 一一对应的“每项自己的 ctx id”（右键菜单要用：
    同一个菜单里每一项得带不同的动作）。NULL = 全部用 s_pick_ext_id。 */
 static char** s_pick_item_ids = NULL;
@@ -592,6 +844,14 @@ static void pick_ctxs_free(void) {
     TKMEM_FREE(s_pick_ctx[i]);
   }
   s_pick_ctx_n = 0;
+}
+
+static void pick_owned_free(void) {
+  int32_t i;
+  for (i = 0; i < s_pick_owned_n; i++) TKMEM_FREE(s_pick_owned[i]);
+  TKMEM_FREE(s_pick_owned);
+  s_pick_owned = NULL;
+  s_pick_owned_n = 0;
 }
 
 static void update_model_button(void) {
@@ -765,7 +1025,7 @@ static ret_t on_pick_item(void* ctx, event_t* e) {
       break;
     case PICK_EXT:
     default:
-      respond_value(c->ext_id, c->text);
+      respond_value_to(a.pi, c->ext_id, c->text);
       break;
   }
   if (s_pick_dlg != NULL) window_close(s_pick_dlg);
@@ -806,9 +1066,36 @@ static ret_t on_pick_filter_changed(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+static ret_t on_pick_cancel(void* ctx, event_t* e);
+
+/* 过滤框里的按键：Enter = 选当前过滤出来的第一项（不用摸鼠标），Esc = 取消。
+ * 扩展为什么要回答的时候，键盘也能把话说完。 */
+static ret_t on_pick_key(void* ctx, event_t* e) {
+  key_event_t* ke = key_event_cast(e);
+  char filter[256] = {0};
+  int32_t i;
+  (void)ctx;
+  if (ke == NULL) return RET_OK;
+  if (ke->key == TK_KEY_ESCAPE) {
+    on_pick_cancel(NULL, e);
+    return RET_STOP;
+  }
+  if (ke->key == TK_KEY_RETURN || ke->key == TK_KEY_KP_ENTER) {
+    if (s_pick_filter != NULL) widget_get_text_utf8(s_pick_filter, filter, sizeof(filter));
+    for (i = 0; i < s_pick_items_n; i++) {
+      const char* text = s_pick_items[i];
+      const char* id = s_pick_item_ids != NULL ? s_pick_item_ids[i] : s_pick_ext_id;
+      if (*filter != '\0' && !str_contains_ci(text, filter)) continue;
+      on_pick_item(pick_ctx_new(s_pick_kind, id, text), e);
+      return RET_STOP;
+    }
+  }
+  return RET_OK;
+}
+
 static ret_t on_pick_cancel(void* ctx, event_t* e) {
   (void)ctx;
-  if (s_pick_kind == PICK_EXT && s_pick_ext_id[0] != '\0') respond_value(s_pick_ext_id, NULL);
+  if (s_pick_kind == PICK_EXT && s_pick_ext_id[0] != '\0') respond_value_to(a.pi, s_pick_ext_id, NULL);
   if (s_pick_dlg != NULL) window_close(s_pick_dlg);
   s_pick_dlg = NULL;
   (void)e;
@@ -828,16 +1115,32 @@ static void picker_show(const char* title, char** items, char** ids, int32_t n, 
   if (s_pick_sv != NULL)
     widget_on(s_pick_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_pick_sv);
   s_pick_filter = widget_lookup(dlg, "filter", TRUE);
+  /* items 是调用方持有的（扩展 select 那条路传完就 TKMEM_FREE，字符串还是 rec 里的
+     cJSON），拷一份自己用，别借指针。 */
+  pick_owned_free();
+  if (n > 0 && items != NULL) {
+    int32_t i;
+    s_pick_owned = (char**)TKMEM_ZALLOCN(char*, n);
+    if (s_pick_owned != NULL) {
+      for (i = 0; i < n; i++) s_pick_owned[i] = xstrdup(items[i] == NULL ? "" : items[i]);
+      s_pick_owned_n = n;
+    }
+  }
+  s_pick_items = s_pick_owned;
+  s_pick_items_n = s_pick_owned == NULL ? 0 : n;
   copy_str(s_pick_ext_id, sizeof(s_pick_ext_id), ext_id);
-  s_pick_items = items;
-  s_pick_items_n = n;
   set_dialog_text(dlg, "lb_title", title);
   widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_pick_cancel, NULL);
   if (s_pick_filter != NULL) {
     widget_set_text_utf8(s_pick_filter, "");
     widget_on(s_pick_filter, EVT_VALUE_CHANGED, on_pick_filter_changed, NULL);
+    /* 边打边过滤：AWTK 的 edit 敲键时只发 VALUE_CHANGING，VALUE_CHANGED 要失焦才发 */
+    widget_on(s_pick_filter, EVT_VALUE_CHANGING, on_pick_filter_changed, NULL);
+    widget_on(s_pick_filter, EVT_KEY_DOWN, on_pick_key, NULL);
   }
   picker_rebuild();
+  /* 过滤框一开就能打字（同样得自己指输入法目标，理由见 dlg_focus_edit_for_im） */
+  dlg_focus_edit_for_im(dlg, "filter");
 }
 
 /* 「语言」按钮：弹一个列表，选完就换（存到 %LOCALAPPDATA%\piGui\lang.txt，下次启动照用）。
@@ -1200,6 +1503,7 @@ static void render_from(cJSON* messages, int32_t start) {
   }
   a.tr.pending = 0;
   hint_new_session_add(); /* 上面 tr_clear 把新会话提示抹了，补回来 */
+  q_restore_cards();      /* 还等着答的提问卡片也补回去 */
   log_debug("piGui: 历史消息条目=%d（从第 %d 条开始）\n", a.tr.n, start);
   mem_probe("历史渲染前");
   chat_rebuild(&(a.chat));
@@ -1257,7 +1561,7 @@ static void load_earlier(void) {
   }
 }
 
-static void show_ext_ui(cJSON* rec);
+static void show_ext_ui(pi_t* pi, cJSON* rec);
 
 /* ------------------------------------------------------------ 多进程：后台会话继续跑
  * 一个会话 = 一个 pi 进程。点别的会话**不打断**正在跑的那轮：
@@ -1548,9 +1852,6 @@ static const char* bg_session_label(worker_t* w) {
 }
 
 /* 后台进程的记录：只更新它自己的运行状态，界面（转录是前台的）一概不动 */
-/* 扩展弹窗（confirm/input/…）必须应答回"提问的那个进程"，不然后台那一轮会一直等 */
-static pi_t* s_ui_pi = NULL;
-
 static void on_record_bg(worker_t* w, cJSON* rec) {
   const char* type = jstr(rec, "type");
   if (type == NULL) return;
@@ -1563,8 +1864,7 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
                 (t != NULL && cJSON_IsString(t)) ? t->valuestring : TR("Extension request"));
     if (t != NULL) cJSON_DeleteItemFromObjectCaseSensitive(rec, "title");
     cJSON_AddStringToObject(rec, "title", buf);
-    s_ui_pi = w->pi;
-    show_ext_ui(rec);
+    show_ext_ui(w->pi, rec);
     return;
   }
   if (tk_str_eq(type, "agent_start")) {
@@ -1583,6 +1883,7 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
       dialog_toast(tip, 3000);
     }
     w->streaming = FALSE;
+    q_cancel_for_pi(w->pi);
     log_debug("piGui: 后台 pi 退出 会话=%s\n", w->session_path == NULL ? "?" : w->session_path);
   } else if (tk_str_eq(type, "response")) {
     const char* command = jstr(rec, "command");
@@ -1780,24 +2081,34 @@ static void on_record(void* ctx, cJSON* rec) {
       }
       cmd_get_state();
       cmd_get_thinking_levels();
-    } else if (tk_str_eq(command, "prompt")) {
-      /* 事件流负责显示 */
+    } else if (tk_str_eq(command, "prompt") || tk_str_eq(command, "follow_up")) {
+      /* 消息正文由事件流负责显示。disposition 是 pi 自己说的：started=已经开跑，
+         queued=确实在跑、排着队，handled=被扩展命令/输入处理器直接吃掉了（不起新轮）。
+         只在 pi 说 queued 时提醒一句（这句文案是真的“当前这轮结束后自动开始”，不是本地猜的）。 */
+      const char* disp = data == NULL ? NULL : jstr(data, "disposition");
+      if (disp != NULL && tk_str_eq(disp, "queued")) {
+        add_system_item(TR("Queued: starts after the current turn"));
+      } else if (disp != NULL && tk_str_eq(disp, "handled")) {
+        /* 扩展命令（如 /pick）当场处理完，不会来 agent_start/agent_settled：
+           把发送时亮起的“等回复”行收掉，否则会一直转下去 */
+        a.streaming = FALSE;
+        a.run_started_ms = 0;
+        chat_tick_live(&(a.chat), FALSE, 0, 0);
+        worker_fg_sync();
+        set_state(TR("· ready"));
+      }
     } else if (tk_str_eq(command, "abort")) {
       a.streaming = FALSE;
       a.run_started_ms = 0;
       chat_tick_live(&(a.chat), FALSE, 0, 0);
       worker_fg_sync();
       set_state(TR("· ready"));
-    } else if (tk_str_eq(command, "follow_up")) {
-      const char* disp = data == NULL ? NULL : jstr(data, "disposition");
-      if (disp != NULL && tk_str_eq(disp, "queued")) add_system_item(TR("Queued: starts after the current turn"));
     }
     return;
   }
 
   if (tk_str_eq(type, "extension_ui_request")) {
-    s_ui_pi = a.pi;
-    show_ext_ui(rec);
+    show_ext_ui(a.pi, rec);
     return;
   }
 
@@ -1805,6 +2116,7 @@ static void on_record(void* ctx, cJSON* rec) {
     char buf[128];
     tk_snprintf(buf, sizeof(buf), TR("pi exited (code %d)"), (int)jnum(rec, "exitCode", 0));
     add_system_item(buf);
+    q_cancel_for_pi(a.pi);
     a.streaming = FALSE;
     a.run_started_ms = 0;
     chat_tick_live(&(a.chat), FALSE, 0, 0);
@@ -1926,37 +2238,6 @@ static void on_record(void* ctx, cJSON* rec) {
 
 /* ------------------------------------------------------------ 扩展 UI */
 
-static void respond_ui(cJSON* resp) {
-  if (a.pi == NULL) return;
-  pi_send(s_ui_pi == NULL ? a.pi : s_ui_pi, resp, NULL);
-}
-
-static void respond_value(const char* id, const char* value) {
-  cJSON* r = cJSON_CreateObject();
-  if (r == NULL) return;
-  cJSON_AddStringToObject(r, "type", "extension_ui_response");
-  cJSON_AddStringToObject(r, "id", id == NULL ? "" : id);
-  if (value == NULL) {
-    cJSON_AddBoolToObject(r, "cancelled", 1);
-  } else {
-    cJSON_AddStringToObject(r, "value", value);
-  }
-  respond_ui(r);
-}
-
-static void respond_confirmed(const char* id, bool_t confirmed) {
-  cJSON* r = cJSON_CreateObject();
-  if (r == NULL) return;
-  cJSON_AddStringToObject(r, "type", "extension_ui_response");
-  cJSON_AddStringToObject(r, "id", id == NULL ? "" : id);
-  if (confirmed) {
-    cJSON_AddBoolToObject(r, "confirmed", 1);
-  } else {
-    cJSON_AddBoolToObject(r, "cancelled", 1);
-  }
-  respond_ui(r);
-}
-
 static widget_t* top_dialog(const char* name) {
   return widget_lookup(window_manager(), name, FALSE);
 }
@@ -1967,57 +2248,6 @@ static ret_t on_close_dialog(void* ctx, event_t* e) {
   (void)ctx;
   if (dlg != NULL) window_close(dlg);
   return RET_OK;
-}
-
-static ret_t on_ext_confirm_ok(void* ctx, event_t* e) {
-  char* id = (char*)ctx;
-  respond_confirmed(id, TRUE);
-  return on_close_dialog(NULL, e);
-}
-
-static ret_t on_ext_confirm_cancel(void* ctx, event_t* e) {
-  char* id = (char*)ctx;
-  respond_confirmed(id, FALSE);
-  return on_close_dialog(NULL, e);
-}
-
-static ret_t on_ext_select_item(void* ctx, event_t* e) {
-  char* id = (char*)ctx;
-  widget_t* btn = WIDGET(e->target);
-  char text[512];
-  widget_get_text_utf8(btn, text, sizeof(text));
-  respond_value(id, text);
-  return on_close_dialog(NULL, e);
-}
-
-static ret_t on_ext_cancel(void* ctx, event_t* e) {
-  char* id = (char*)ctx;
-  respond_value(id, NULL);
-  return on_close_dialog(NULL, e);
-}
-
-static ret_t on_ext_input_ok(void* ctx, event_t* e) {
-  char* id = (char*)ctx;
-  widget_t* dlg = top_dialog("dlg_input");
-  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, "ed_value", TRUE);
-  char text[2048] = {0};
-  if (ed != NULL) widget_get_text_utf8(ed, text, sizeof(text));
-  respond_value(id, text);
-  return on_close_dialog(NULL, e);
-}
-
-static ret_t on_ext_editor_ok(void* ctx, event_t* e) {
-  char* id = (char*)ctx;
-  widget_t* dlg = top_dialog("dlg_editor");
-  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, "ed_value", TRUE);
-  char* text = NULL;
-  if (ed != NULL) {
-    static char buf[INPUT_BUF];
-    widget_get_text_utf8(ed, buf, sizeof(buf));
-    text = buf;
-  }
-  respond_value(id, text == NULL ? "" : text);
-  return on_close_dialog(NULL, e);
 }
 
 static void set_dialog_text(widget_t* dlg, const char* name, const char* text) {
@@ -2093,7 +2323,7 @@ static void status_set(const char* key, const char* text) {
   update_side_foot();
 }
 
-static void show_ext_ui(cJSON* rec) {
+static void show_ext_ui(pi_t* pi, cJSON* rec) {
   const char* method = jstr(rec, "method");
   const char* id = jstr(rec, "id");
   const char* title = jstr(rec, "title");
@@ -2157,74 +2387,36 @@ static void show_ext_ui(cJSON* rec) {
     return;
   }
 
-  /* 需要应答的对话框 */
+  /* 需要应答的（select/confirm/input/editor）：不弹窗，往聊天区发一张提问卡片。
+     选项点 chip；自由输入走底部输入框的回车（见 send_current_text / q_try_answer_text）。 */
   if (id == NULL) return;
 
   if (tk_str_eq(method, "confirm")) {
-    widget_t* dlg = open_dialog("dlg_confirm");
-    if (dlg == NULL) {
-      respond_confirmed(id, FALSE);
-      return;
-    }
     message = jstr(rec, "message");
-    set_dialog_text(dlg, "lb_title", title);
-    set_dialog_text(dlg, "lb_msg", message);
-    widget_set_text_utf8(dlg, title == NULL ? TR("Confirm") : title);
-    {
-      char* idcopy = dup_id(id);
-      widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_ext_confirm_ok, idcopy);
-      widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_ext_confirm_cancel, idcopy);
-    }
-    TKMEM_FREE(a.pending_ui_id);
-    a.pending_ui_id = xstrdup(id);
+    q_ask(pi, id, "confirm", title == NULL ? TR("Confirm") : title, message, NULL);
     return;
   }
 
   if (tk_str_eq(method, "input") || tk_str_eq(method, "editor")) {
     bool_t is_editor = tk_str_eq(method, "editor");
-    widget_t* dlg = open_dialog(is_editor ? "dlg_editor" : "dlg_input");
-    if (dlg == NULL) {
-      respond_value(id, NULL);
-      return;
-    }
-    disable_im_recursive(dlg);
-    set_dialog_text(dlg, "lb_title", title);
-    {
-      widget_t* ed = widget_lookup(dlg, "ed_value", TRUE);
-      const char* prefill = jstr(rec, is_editor ? "prefill" : "placeholder");
-      if (ed != NULL && prefill != NULL) widget_set_text_utf8(ed, prefill);
-    }
-    {
-      char* idcopy = dup_id(id);
-      widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK,
-                is_editor ? on_ext_editor_ok : on_ext_input_ok, idcopy);
-      widget_on(widget_lookup(dlg, "btn_cancel", TRUE), EVT_CLICK, on_ext_cancel, idcopy);
-    }
+    const char* prefill = jstr(rec, is_editor ? "prefill" : "placeholder");
+    q_ask(pi, id, is_editor ? "editor" : "input",
+          title == NULL ? TR("Question") : title, prefill, NULL);
     return;
   }
 
   if (tk_str_eq(method, "select")) {
     cJSON* options = JGET(rec, "options");
-    char** items = NULL;
-    int32_t n = 0;
-    int32_t cap = 0;
-    cJSON* opt = NULL;
-    if (cJSON_IsArray(options)) {
-      cJSON_ArrayForEach(opt, options) {
-        if (!cJSON_IsString(opt)) continue;
-        if (n >= cap) {
-          cap = cap == 0 ? 32 : cap * 2;
-          items = (char**)TKMEM_REALLOC(items, sizeof(char*) * (size_t)cap);
-        }
-        items[n++] = opt->valuestring;
-      }
-    }
-    if (n == 0) {
-      respond_value(id, NULL);
+    char* json = NULL;
+    int32_t n = cJSON_IsArray(options) ? cJSON_GetArraySize(options) : 0;
+    if (n > 0) json = cJSON_PrintUnformatted(options);
+    if (n == 0 || json == NULL) {
+      TKMEM_FREE(json);
+      respond_value_to(pi, id, NULL);
       return;
     }
-    picker_show(title == NULL ? TR("Choose") : title, items, NULL, n, PICK_EXT, id);
-    TKMEM_FREE(items);
+    q_ask(pi, id, "select", title == NULL ? TR("Choose") : title, NULL, json);
+    TKMEM_FREE(json);
   }
 }
 
@@ -5239,6 +5431,16 @@ static void send_current_text(const char* text) {
   sb_t msg;
   int32_t i;
   if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
+  /* 还有扩展提的问题等着答：这句话当答案用掉，不发成新消息 */
+  {
+    int32_t qr = q_try_answer_text(text);
+    if (qr == 1) {
+      clear_input();
+      attach_clear();
+      return;
+    }
+    if (qr == 2) return;
+  }
   /* 开口了就不再提醒“在这里输入”，界面里那条提示也拿掉 */
   hint_new_session_clear();
   if (!pi_is_alive(a.pi)) {
@@ -5263,8 +5465,15 @@ static void send_current_text(const char* text) {
   }
   if (msg.len == 0) sb_append(&msg, TR("(empty message)"));
 
-  /* 上一轮还没结束：不打断，走 follow_up 排队（pi 在当前轮结束后自动开始这一轮） */
-  cJSON_AddStringToObject(cmd, "type", a.streaming ? "follow_up" : "prompt");
+  /* 不管本地以为自己在不在跑，一律发 prompt + streamingBehavior=followUp，让 pi 自己定：
+   * 闲着就 disposition=started（真的开始这一轮），在跑就 disposition=queued（本轮完自动接上）。
+   *
+   * 以前是本地按 a.streaming 选 follow_up 还是 prompt。a.streaming 一旦和 pi 对不上（事件
+   * 漏了一条、响应慢了一步），就会在 pi 已经闲着的时候发 follow_up —— pi 对闲着的 follow_up
+   * 只回 disposition=queued 就把消息攒在队列里永远不动，界面就一句“已排队：当前这轮结束后
+   * 自动开始”。人那边就是“我回它的话，发出去只提示正在排队，永远没反应”。 */
+  cJSON_AddStringToObject(cmd, "type", "prompt");
+  cJSON_AddStringToObject(cmd, "streamingBehavior", "followUp");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
   {
     bool_t was_streaming = a.streaming;
@@ -6428,6 +6637,11 @@ static ret_t pump_timer(const timer_info_t* timer) {
               if (it->start_ms > 0) ref_ms = it->start_ms;
               break;
             }
+            if (it->type == IT_QUESTION && it->status == ST_RUNNING) {
+              phase = TR("waiting for you");
+              if (it->start_ms > 0) ref_ms = it->start_ms;
+              break;
+            }
             if (it->type == IT_ASSISTANT && it->streaming && it->text.len > 0) {
               phase = TR("writing");
               break;
@@ -7446,6 +7660,7 @@ ret_t app_open(int argc, char* argv[]) {
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
   chat_set_dirty_hook(app_mark_chat_dirty_hook);
+  chat_set_question_hook(on_chat_question_click);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 
   widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
@@ -7811,7 +8026,6 @@ void app_close(void) {
   TKMEM_FREE(a.model_label);
   TKMEM_FREE(a.filter_text);
   TKMEM_FREE(a.pending_send);
-  TKMEM_FREE(a.pending_ui_id);
   TKMEM_FREE(a.thinking_level);
   TKMEM_FREE(a.msgs_json);
   pick_ctxs_free();

@@ -13,7 +13,11 @@ typedef enum _item_type {
   IT_ASSISTANT,  /* 助手回答（Markdown） */
   IT_THINKING,   /* 思考过程 */
   IT_TOOL,       /* 工具调用 */
-  IT_SYSTEM      /* 系统事件：压缩、重试、错误、队列 */
+  IT_SYSTEM,     /* 系统事件：压缩、重试、错误、队列 */
+  IT_QUESTION    /* 扩展提问（内嵌在聊天区的卡片，等用户点选项或在输入框作答）：
+                    key=请求 id；tool=方法名 select/confirm/input/editor；text=标题；
+                    meta=正文/提示；args=select 的选项（JSON 数组文本）；result=已答内容；
+                    status: ST_RUNNING=待答，ST_DONE=已答，ST_ABORTED=已取消 */
 } item_type_t;
 
 typedef enum _item_status {

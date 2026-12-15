@@ -42,6 +42,10 @@ float chat_scale(void);
 typedef void (*chat_dirty_hook_t)(void);
 void chat_set_dirty_hook(chat_dirty_hook_t hook);
 
+/** 提问卡片（IT_QUESTION）上点了选项 / 取消：index = 选项号（-1 = 取消），text = 选项文字。 */
+typedef void (*chat_question_hook_t)(item_t* it, int32_t index, const char* text);
+void chat_set_question_hook(chat_question_hook_t hook);
+
 /**
  * 定时推进运行中条目的动态提示（等待首字、思考计时、工具耗时、过程栏脉冲）。
  * 仅在运行期间按 ~250ms 调用，空闲时不调用（零开销）。

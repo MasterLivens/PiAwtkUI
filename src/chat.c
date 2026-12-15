@@ -8,6 +8,8 @@
 #include "highlight.h"
 #include "clip.h"
 #include "util.h"
+#include <cJSON.h>
+// 提问卡片的选项列表就是 JSON 数组（见 IT_QUESTION）
 /* label 的折行就是拿这个算的（header-only），选区要算到字一级就得用同一套，
    自己另写一套折行必然跟画出来的对不上。 */
 #include "base/line_parser.h"
@@ -49,6 +51,7 @@ static const char* row_style(item_t* it) {
     case IT_USER: return "row_user";
     case IT_TOOL: return "row_tool";
     case IT_SYSTEM: return "row_system";
+    case IT_QUESTION: return "row_question";
     default: return "row_plain";
   }
 }
@@ -79,6 +82,34 @@ static chat_dirty_hook_t s_dirty_hook = NULL;
 
 void chat_set_dirty_hook(chat_dirty_hook_t hook) {
   s_dirty_hook = hook;
+}
+
+static chat_question_hook_t s_question_hook = NULL;
+
+void chat_set_question_hook(chat_question_hook_t hook) {
+  s_question_hook = hook;
+}
+
+static ret_t on_question_opt_click(void* ctx, event_t* e) {
+  item_t* it = (item_t*)ctx;
+  widget_t* w = WIDGET(e->target);
+  const char* idx_s;
+  const char* qtext;
+  int32_t idx = -1;
+  if (it == NULL || w == NULL) return RET_OK;
+  idx_s = widget_get_prop_str(w, "qidx", NULL);
+  if (idx_s != NULL) idx = atoi(idx_s);
+  qtext = widget_get_prop_str(w, "qtext", NULL);
+  if (s_question_hook != NULL) {
+    if (qtext != NULL) {
+      s_question_hook(it, idx, qtext);
+    } else {
+      char text[512] = {0};
+      widget_get_text_utf8(w, text, sizeof(text));
+      s_question_hook(it, idx, text);
+    }
+  }
+  return RET_STOP;
 }
 
 static void chat_notify_dirty(void) {
@@ -3257,6 +3288,37 @@ static bool_t is_blank_sb(const sb_t* s) {
   return TRUE;
 }
 
+/* 提问卡片上的一个选项：一项一行、占满内容宽（上下排列）。
+ * 选项文字可以是多行的（扩展给的选项带 \n 或者很长要换行），所以用 list_item（整行可点）
+ * 里套一个会自动折行的 label，按量出来的高度把这一项撑开，不再用固定高度的按钮（会被截断）。 */
+static void q_option_add(widget_t* row, item_t* it, const char* text, int32_t index,
+                        int32_t* py, int32_t max_w, int32_t min_h) {
+  widget_t* li;
+  widget_t* lb;
+  char ib[16];
+  int32_t pad_x = (int32_t)(14 * s_chat_scale);
+  int32_t pad_y = (int32_t)(8 * s_chat_scale);
+  int32_t h = min_h;
+  if (text == NULL || text[0] == '\0') text = " ";
+  li = list_item_create(row, PAD, *py, max_w, min_h);
+  if (li == NULL) return;
+  widget_set_name(li, "qopt");
+  widget_use_style(li, "q_option");
+  style_scale_visit(li);
+  tk_snprintf(ib, sizeof(ib), "%d", index);
+  widget_set_prop_str(li, "qidx", ib);
+  widget_set_prop_str(li, "qtext", text);
+  widget_on(li, EVT_CLICK, on_question_opt_click, it);
+  lb = add_label(li, "q_opt_text", text);
+  if (lb != NULL) {
+    int32_t th = label_layout(lb, pad_x, pad_y, max_w - 2 * pad_x);
+    h = tk_max(min_h, th + 2 * pad_y);
+    widget_move_resize(lb, pad_x, pad_y, max_w - 2 * pad_x, th);
+  }
+  widget_move_resize(li, PAD, *py, max_w, h);
+  *py += h + (int32_t)(8 * s_chat_scale);
+}
+
 static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
   int32_t inner_w = content_w - 2 * PAD;
   int32_t y = PAD;
@@ -3428,6 +3490,61 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
         y += wy + INNER_PAD + 6;
       }
     }
+  } else if (it->type == IT_QUESTION) {
+    /* 扩展提问卡片：标题 + 说明 + 选项 chip（或“已答：xxx”）；不再弹模态窗。 */
+    const char* method = it->tool == NULL ? "select" : it->tool;
+    bool_t running = (it->status == ST_RUNNING);
+    widget_t* lb = add_label(row, "t_qtitle", sb_str(&(it->text)));
+    it->lb_body = lb;
+    y += label_layout(lb, PAD, y, inner_w) + (int32_t)(6 * chat_scale());
+    if (it->meta.len > 0 && !is_blank_sb(&(it->meta))) {
+      widget_t* mb = add_label(row, "t_qbody", sb_str(&(it->meta)));
+      y += label_layout(mb, PAD, y, inner_w) + (int32_t)(6 * chat_scale());
+    }
+    if (!running) {
+      sb_t line;
+      widget_t* ab;
+      sb_init(&line);
+      if (it->status == ST_ABORTED) {
+        sb_append(&line, TR("Question cancelled"));
+      } else {
+        const char* ans = sb_str(&(it->result));
+        sb_appendf(&line, TR("Answered: %s"), (ans != NULL && ans[0] != '\0') ? ans : "…");
+      }
+      ab = add_label(row, "t_qbody", sb_str(&line));
+      y += label_layout(ab, PAD, y, inner_w);
+      sb_free(&line);
+    } else {
+      int32_t chip_h = tk_max(34, (int32_t)(40 * chat_scale()));
+      int32_t cy = y;
+      if (tk_str_eq(method, "confirm")) {
+        q_option_add(row, it, TR("Confirm"), 0, &cy, inner_w, chip_h);
+        q_option_add(row, it, TR("Cancel"), 1, &cy, inner_w, chip_h);
+      } else if (tk_str_eq(method, "select")) {
+        cJSON* arr = it->args.len > 0 ? cJSON_Parse(sb_str(&(it->args))) : NULL;
+        int32_t idx = 0;
+        cJSON* opt = NULL;
+        if (cJSON_IsArray(arr)) {
+          cJSON_ArrayForEach(opt, arr) {
+            if (!cJSON_IsString(opt)) continue;
+            q_option_add(row, it, opt->valuestring, idx, &cy, inner_w, chip_h);
+            idx++;
+          }
+        }
+        if (arr != NULL) cJSON_Delete(arr);
+        q_option_add(row, it, TR("Cancel"), -1, &cy, inner_w, chip_h);
+      }
+      y = cy;
+      {
+        const char* hint = tk_str_eq(method, "confirm")
+                               ? TR("Please answer yes or no (or click a button).")
+                               : (tk_str_eq(method, "select")
+                                      ? TR("Pick an option above, or type your own answer below.")
+                                      : TR("Type your answer below and press Enter."));
+        widget_t* hb = add_label(row, "t_qbody", hint);
+        y += label_layout(hb, PAD, y, inner_w);
+      }
+    }
   } else { /* IT_SYSTEM */
     widget_t* lb = add_label(row, "t_meta", sb_str(&it->text));
     it->lb_body = lb;
@@ -3523,6 +3640,9 @@ static bool_t chat_has_visible_running(const transcript_t* tr) {
     if (it->type == IT_USER) break;
     if (it->type == IT_TOOL && it->status == ST_RUNNING) return TRUE;
     if (it->type == IT_THINKING && !it->settled && it->status == ST_RUNNING) return TRUE;
+    /* 有张开着、还等着人回答的提问卡片：这轮在等人，不是在模型那儿等，
+       别在下面再转一行“Waiting for model response”误导人 */
+    if (it->type == IT_QUESTION && it->status == ST_RUNNING) return TRUE;
     if (it->type == IT_ASSISTANT && it->streaming && !is_blank_sb(&it->text)) return TRUE;
   }
   return FALSE;

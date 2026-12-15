@@ -236,6 +236,21 @@
             text_align_v="top"/>
   </style>
 
+  <!-- 扩展提问卡片（IT_QUESTION）：标题大一点、正文和提示也放大一档，别看着费劲 -->
+  <style name="t_qtitle">
+    <normal text_color="#F5F5F5" font_name="default_bold" font_size="21" text_align_h="left"
+            text_align_v="top" line_gap="8"/>
+  </style>
+  <style name="t_qbody">
+    <normal text_color="#C6C6C6" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="6"/>
+  </style>
+  <!-- 提问卡片里每个选项的字（可折行，选项里带换行/长文本也不截断） -->
+  <style name="q_opt_text">
+    <normal text_color="#EAEAEA" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="top" line_gap="5"/>
+  </style>
+
   <style name="t_dim">
     <normal text_color="#AFAFAF" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top"/>
@@ -358,6 +373,7 @@
     <pressed bg_color="#3A3A3A" round_radius="6"/>
     <over bg_color="#333333" round_radius="6"/>
   </style>
+
 
   <!-- 选择框（dlg_select）里那种整行条目：左对齐、能省略 -->
   <style name="plist" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="12"
@@ -502,6 +518,18 @@
     <normal bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
     <over bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
     <pressed bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+  </style>
+  <!-- 提问卡片里的单个选项（整行可点、可多行） -->
+  <style name="q_option" border_color="#5A6068">
+    <normal bg_color="#2B323D" round_radius="8"/>
+    <over bg_color="#38414F" round_radius="8"/>
+    <pressed bg_color="#3E4756" round_radius="8"/>
+  </style>
+  <!-- 扩展提问卡片（聊天区里的 select/confirm/input/editor 题） -->
+  <style name="row_question">
+    <normal bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
+    <over bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
+    <pressed bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
   </style>
 </list_item>
 
