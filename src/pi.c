@@ -897,6 +897,17 @@ static void* reader_thread_posix(void* param) {
 
 bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_t cb, void* cb_ctx,
                 char** err_msg) {
+  /* 项目目录已经不在了（被删掉、临时目录被清、挂载盘拔了）：两个平台都在 fork 之前拦掉。
+     以前是让子进程自己去 chdir：POSIX 那边 chdir 失败就 _exit(127)，界面只看到
+     「pi exited (code 127)」，日志里一行「pi 退出码=127」，侧栏还是一直在重试——
+     人那边表现为「文件夹能打开，可会话就是起不来」。 */
+  if (pi != NULL && cwd != NULL && !path_is_dir(cwd)) {
+    log_warn("piGui: 项目目录不存在，不启动 pi：%s\n", cwd);
+    app_logf("步骤：项目目录不存在，不启动 pi：%s", cwd);
+    if (err_msg != NULL)
+      *err_msg = xstrdupf(TR("Project folder does not exist (it may have been deleted):\n%s"), cwd);
+    return FALSE;
+  }
 #ifdef _WIN32
   SECURITY_ATTRIBUTES sa;
   HANDLE h_stdout_write = NULL;

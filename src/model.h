@@ -70,5 +70,7 @@ void tr_clear(transcript_t* tr);
 item_t* tr_append(transcript_t* tr, item_type_t type, const char* key);
 item_t* tr_find(transcript_t* tr, const char* key);
 item_t* tr_last(transcript_t* tr, item_type_t type);
+/* 从记录里拿掉一条（连带释放）：界面上的行要调用方跟着 chat_rebuild 重排。 */
+bool_t tr_remove(transcript_t* tr, item_t* it);
 
 #endif /*PIGUI_MODEL_H*/

@@ -178,6 +178,7 @@ typedef struct _app {
   char* pending_send;
   bool_t state_ready;
   bool_t side_focus_row; /* 刚打开/切了会话：下次刷侧栅要把那一行滚进可视区 */
+  bool_t hint_new_session; /* 新会话那条提示该不该继续显示（见 hint_new_session_add） */
   attach_t attach[MAX_ATTACH];
   int32_t n_attach;
   char* pending_ui_id;
@@ -292,6 +293,51 @@ static void add_system_item_f(const char* fmt, ...) {
   vsnprintf(buf, sizeof(buf), fmt, ap);
   va_end(ap);
   add_system_item(buf);
+}
+
+/* 新建会话后把焦点交给输入框，并在聊天区留一条看得见的提示。
+ *
+ * 为什么要有这个函数：点完侧栏项目行的「+」，焦点还在刚才那个按钮/侧栏上，
+ * 人接着打字就什么都进不来；而 pi 那边 new_session 只是一条命令，会话文件要到
+ * 第一条消息才真落盘，侧栏那一刻也不会多出一行——两件事叠在一起，看上去就是
+ * “点了加号，会话建不出来”。（真鼠标自动化测试复现的：点完「+」 focused 不在 input，
+ * 直接打字 input 还是空的。） */
+/* 新会话那条提示要能抗住“从 pi 拉历史重建转录”，也要能在人开口后真的消失。
+ *
+ * 为什么单独拆出来：new_session 的回执紧跟一次 get_messages，render_from 开头就
+ * tr_clear，刚加的那条提示跟着被抹掉 —— 人那边看到的就是“新会话已建立…”一闪就没了
+ * （不到一秒）。所以拿个标记记住“这个会话还没开口”，转录每重建一次就补回去一次。
+ * 条目带个固定的 key，补的时候不会叠好几条，人发出第一条消息时也能拿得出来抹掉。 */
+#define HINT_NEW_SESSION_KEY "pigui:hint-new-session"
+
+static void hint_new_session_add(void) {
+  item_t* it;
+  if (!a.hint_new_session) return;
+  if (tr_find(&(a.tr), HINT_NEW_SESSION_KEY) != NULL) return; /* 已经有了就别叠 */
+  it = tr_append(&(a.tr), IT_SYSTEM, HINT_NEW_SESSION_KEY);
+  if (it == NULL) return;
+  sb_set(&(it->text), TR("New session started: type below and press Enter."));
+  it->settled = TRUE;
+  it->start_ms = now_ms();
+  mark_chat_dirty();
+}
+
+/* 人开口了：不再提，而且界面里那条提示也得真没掉（不只是不再补）。 */
+static void hint_new_session_clear(void) {
+  item_t* it;
+  a.hint_new_session = FALSE;
+  it = tr_find(&(a.tr), HINT_NEW_SESSION_KEY);
+  if (it == NULL) return;
+  if (tr_remove(&(a.tr), it)) chat_rebuild(&(a.chat));
+}
+
+static void composer_take_over(void) {
+  if (a.input != NULL) {
+    widget_set_text_utf8(a.input, "");
+    widget_set_focused(a.input, TRUE);
+  }
+  a.hint_new_session = TRUE;
+  hint_new_session_add();
 }
 
 static void update_header(void) {
@@ -1103,7 +1149,10 @@ static void render_from(cJSON* messages, int32_t start) {
   int32_t seen = 0;
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
-  if (!cJSON_IsArray(messages)) return;
+  if (!cJSON_IsArray(messages)) {
+    hint_new_session_add();
+    return;
+  }
   if (start > 0) {
     item_t* it = tr_append(&(a.tr), IT_SYSTEM, NULL);
     if (it != NULL) {
@@ -1150,6 +1199,7 @@ static void render_from(cJSON* messages, int32_t start) {
     }
   }
   a.tr.pending = 0;
+  hint_new_session_add(); /* 上面 tr_clear 把新会话提示抹了，补回来 */
   log_debug("piGui: 历史消息条目=%d（从第 %d 条开始）\n", a.tr.n, start);
   mem_probe("历史渲染前");
   chat_rebuild(&(a.chat));
@@ -1581,6 +1631,7 @@ static void worker_promote(worker_t* w) {
   TKMEM_FREE(a.session_path);
   a.session_path = w->session_path == NULL ? NULL : xstrdup(w->session_path);
   a.streaming = w->streaming;
+  a.hint_new_session = FALSE; /* 切到一个已有的会话，不该带“新会话”提示 */
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
   chat_rebuild(&(a.chat));
@@ -2214,6 +2265,7 @@ static bool_t start_process(const char* dir) {
     add_system_item_f(TR("Started pi in %s"), dir_basename(dir));
     set_state(TR("· starting"));
     update_header();
+    composer_take_over();
     cmd_get_state();
     cmd_get_models();
     cmd_get_commands();
@@ -2240,6 +2292,7 @@ static void open_session(session_info_t* s) {
   worker_t* fg;
   if (s == NULL || s->path == NULL) return;
   a.side_focus_row = TRUE; /* 人主动切会话才滚到那一行（刷新时别老自动滚，见 refresh_sidebar_now） */
+  a.hint_new_session = FALSE; /* 这是打开已有会话，不该带“新会话”提示 */
   log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd);
   worker_fg_sync();
 
@@ -2376,6 +2429,7 @@ static void new_chat(void) {
       cmd_get_commands();
       cmd_get_stats();
       refresh_sidebar_now();
+      composer_take_over();
       TKMEM_FREE(err);
       return;
     }
@@ -2390,9 +2444,15 @@ static void new_chat(void) {
   a.session_path = NULL;
   TKMEM_FREE(a.session_name);
   a.session_name = NULL;
+  /* 上面发的是 new_session：pi 那边转录已经清空了，这边不跟着清就会把旧会话的内容
+     接着显示在新会话里（看着像“点了没反应”）。 */
+  tr_clear(&(a.tr));
+  a.cur_assistant = NULL;
+  chat_rebuild(&(a.chat));
   worker_fg_sync();
   cmd_get_state();
   update_header();
+  composer_take_over();
 }
 
 /* 在指定文件夹下新建一个会话（侧栏项目行右边的「+」）。
@@ -5179,6 +5239,8 @@ static void send_current_text(const char* text) {
   sb_t msg;
   int32_t i;
   if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
+  /* 开口了就不再提醒“在这里输入”，界面里那条提示也拿掉 */
+  hint_new_session_clear();
   if (!pi_is_alive(a.pi)) {
     add_system_item(TR("pi is not running; cannot send"));
     return;
@@ -5706,7 +5768,6 @@ static ret_t wheel_test_timer(const timer_info_t* timer) {
   log_debug("piGui: 注入滚轮 dy=%d x=%d y=%d\n", evt.dy, (int)evt.x, (int)evt.y);
   window_manager_dispatch_input_event(window_manager(), e);
   log_debug("piGui: 注入后 dy=%d x=%d y=%d yoff=%d virtual=%d\n", evt.dy, (int)evt.x, (int)evt.y, a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->yoffset,
-            a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h,
             a.sv_chat == NULL ? -1 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h);
   return s_test_wheel_left > 0 ? RET_REPEAT : RET_REMOVE;
 }

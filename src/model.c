@@ -88,3 +88,16 @@ item_t* tr_last(transcript_t* tr, item_type_t type) {
   }
   return NULL;
 }
+
+bool_t tr_remove(transcript_t* tr, item_t* it) {
+  int32_t i;
+  return_value_if_fail(tr != NULL && it != NULL, FALSE);
+  for (i = 0; i < tr->n; i++) {
+    if (tr->v[i] != it) continue;
+    item_free(it);
+    tr->n--;
+    for (; i < tr->n; i++) tr->v[i] = tr->v[i + 1];
+    return TRUE;
+  }
+  return FALSE;
+}
