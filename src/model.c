@@ -17,6 +17,7 @@ static void item_free(item_t* it) {
   sb_free(&(it->meta));
   sb_free(&(it->args));
   sb_free(&(it->result));
+  sb_free(&(it->images));
   TKMEM_FREE(it->tool);
   TKMEM_FREE(it);
 }
@@ -67,6 +68,7 @@ item_t* tr_append(transcript_t* tr, item_type_t type, const char* key) {
   sb_init(&(it->meta));
   sb_init(&(it->args));
   sb_init(&(it->result));
+  sb_init(&(it->images));
   if (key != NULL) tk_strncpy(it->key, key, sizeof(it->key) - 1);
   if (!tr_push(tr, it)) return NULL; /* 入不了表就已被释放：不能把废指针递回调用方 */
   return it;

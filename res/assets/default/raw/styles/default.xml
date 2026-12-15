@@ -52,6 +52,26 @@
     <normal/>
   </style>
 
+  <!-- 输入框里的附件图标（一个附件一个，悬停出右上角 ×） -->
+  <style name="att_chip" border_color="#4A4A4A">
+    <normal bg_color="#2B2B2B" round_radius="8"/>
+    <over bg_color="#333333" round_radius="8" border_color="#6A6A6A"/>
+    <pressed bg_color="#3A3A3A" round_radius="8" border_color="#6A6A6A"/>
+  </style>
+
+  <!-- 聊天里的图片缩略图（view：自绘 bitmap，点开看大图） -->
+  <style name="img_thumb" border_color="#3A3A3A">
+    <normal bg_color="#121212" round_radius="6"/>
+    <over bg_color="#1A1A1A" round_radius="6" border_color="#5A6068"/>
+    <pressed bg_color="#202020" round_radius="6" border_color="#5A6068"/>
+  </style>
+  <!-- 图片查看器里的画布区域 -->
+  <style name="img_well">
+    <normal bg_color="#101010" round_radius="8"/>
+    <over bg_color="#101010" round_radius="8"/>
+    <pressed bg_color="#101010" round_radius="8"/>
+  </style>
+
   <style name="code_well">
     <normal bg_color="#121212" round_radius="6"/>
   </style>
@@ -245,6 +265,11 @@
     <normal text_color="#C6C6C6" font_name="default" font_size="16" text_align_h="left"
             text_align_v="top" line_gap="6"/>
   </style>
+  <!-- 附件图标（非图片文件走这个；emoji 字形由字体回退链补） -->
+  <style name="att_icon">
+    <normal text_color="#E2E2E2" font_name="default" font_size="20" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
   <!-- 提问卡片里每个选项的字（可折行，选项里带换行/长文本也不截断） -->
   <style name="q_opt_text">
     <normal text_color="#EAEAEA" font_name="default" font_size="16" text_align_h="left"
@@ -367,6 +392,13 @@
        以前 text_align_h="left" + 左右不等宽内边距（8/6），框子比文字宽时就贴着左边，
        看上去整排都没对齐（用户：“delete、undo 这些文字还是没居中”）。
        列表那种（选择框里的 pitem）另用 plist，保持左对齐——列表靠左边才能扫读。 -->
+  <!-- 附件图标右上角的“×”（悬停才显示） -->
+  <style name="att_close" border_color="#00000000" text_color="#FFFFFF" font_name="default"
+         font_size="12" text_align_h="center" text_align_v="middle">
+    <normal bg_color="#C0392B" round_radius="8"/>
+    <over bg_color="#E0503F" round_radius="8"/>
+    <pressed bg_color="#A93226" round_radius="8"/>
+  </style>
   <style name="chip" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="12"
          text_align_h="center" margin_left="8" margin_right="8" ellipses="true">
     <normal bg_color="#242424" round_radius="6"/>

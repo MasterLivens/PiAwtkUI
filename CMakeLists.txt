@@ -168,6 +168,7 @@ set(PIGUI_SRC
   src/util.c
   src/i18n.c
   src/clip.c
+  src/imgview.c
   src/fonts.c
   src/style_scale.c
   src/coloremoji.c

@@ -7,6 +7,7 @@
 #include "fonts.h"
 #include "highlight.h"
 #include "clip.h"
+#include "imgview.h"
 #include "util.h"
 #include <cJSON.h>
 // 提问卡片的选项列表就是 JSON 数组（见 IT_QUESTION）
@@ -88,6 +89,37 @@ static chat_question_hook_t s_question_hook = NULL;
 
 void chat_set_question_hook(chat_question_hook_t hook) {
   s_question_hook = hook;
+}
+
+static chat_image_open_hook_t s_image_open_hook = NULL;
+
+void chat_set_image_open_hook(chat_image_open_hook_t hook) {
+  s_image_open_hook = hook;
+}
+
+/* 缩略图：自绘控件（list_item 只负责可点和底色），按需从 imgview 的缓存拿 bitmap 画。 */
+static ret_t on_thumb_paint(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  paint_event_t* pe = paint_event_cast(e);
+  const char* path = w == NULL ? NULL : widget_get_prop_str(w, "imgpath", NULL);
+  (void)ctx;
+  if (w == NULL || pe == NULL || pe->c == NULL || path == NULL) return RET_OK;
+  {
+    bitmap_t* bmp = img_file_bitmap(path, NULL, NULL);
+    if (bmp != NULL) {
+      img_draw_fit(pe->c, bmp, (int32_t)(2 * s_chat_scale), (int32_t)(2 * s_chat_scale),
+                   w->w - (int32_t)(4 * s_chat_scale), w->h - (int32_t)(4 * s_chat_scale), FALSE);
+    }
+  }
+  return RET_OK;
+}
+
+static ret_t on_thumb_click(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  const char* path = w == NULL ? NULL : widget_get_prop_str(w, "imgpath", NULL);
+  (void)ctx;
+  if (path != NULL && s_image_open_hook != NULL) s_image_open_hook(path);
+  return RET_STOP;
 }
 
 static ret_t on_question_opt_click(void* ctx, event_t* e) {
@@ -3288,6 +3320,75 @@ static bool_t is_blank_sb(const sb_t* s) {
   return TRUE;
 }
 
+/* 把 it->images 里的图片文件排成缩略图（一行放不下就换行），
+   每张是 list_item（可点：打开查看器）+ 自绘 bitmap。返回新的 y（没图时原样返回）。 */
+static int32_t row_render_images(item_t* it, widget_t* row, int32_t y, int32_t inner_w) {
+  size_t i = 0;
+  int32_t cx = PAD;
+  int32_t cy = y;
+  int32_t line_h = 0;
+  int32_t placed = 0;
+  int32_t max_side = (int32_t)(220 * s_chat_scale);
+  int32_t gap = (int32_t)(10 * s_chat_scale);
+  int32_t min_side = (int32_t)(36 * s_chat_scale);
+  if (it == NULL || it->images.len == 0 || it->images.p == NULL) return y;
+  while (i < it->images.len) {
+    size_t start = i;
+    char* path;
+    bitmap_t* bmp;
+    int32_t bw = 0, bh = 0;
+    int32_t tw, th;
+    widget_t* w;
+    while (i < it->images.len && it->images.p[i] != '\n') i++;
+    path = xstrndup(it->images.p + start, i - start);
+    if (i < it->images.len) i++;
+    if (path[0] == '\0') {
+      TKMEM_FREE(path);
+      continue;
+    }
+    bmp = img_file_bitmap(path, &bw, &bh);
+    if (bmp == NULL || bw <= 0 || bh <= 0) {
+      TKMEM_FREE(path);
+      continue;
+    }
+    {
+      float_t k = tk_min((float_t)max_side / (float_t)bw, (float_t)max_side / (float_t)bh);
+      if (k > 1.0f) k = 1.0f;
+      tw = (int32_t)((float_t)bw * k);
+      th = (int32_t)((float_t)bh * k);
+      if (tw < min_side) tw = min_side;
+      if (th < min_side) th = min_side;
+    }
+    if (tw + 4 > inner_w) {
+      float_t k = (float_t)(inner_w - 4) / (float_t)tw;
+      tw = inner_w - 4;
+      th = (int32_t)((float_t)th * k);
+      if (th < min_side) th = min_side;
+    }
+    if (cx > PAD && cx + tw + 4 > PAD + inner_w) {
+      cx = PAD;
+      cy += line_h + gap;
+      line_h = 0;
+    }
+    /* 用 view 而不是 list_item：list_item 自己实现了 on_paint_self，EVT_PAINT 不会派发；
+       view 没有 on_paint_self，才能挂自绘；点击用 EVT_POINTER_DOWN（所有 widget 都会派发） */
+    w = view_create(row, cx, cy, tw + 4, th + 4);
+    if (w != NULL) {
+      widget_set_name(w, "imgthumb");
+      widget_use_style(w, "img_thumb");
+      widget_set_prop_str(w, "imgpath", path);
+      widget_on(w, EVT_PAINT, on_thumb_paint, NULL);
+      widget_on(w, EVT_POINTER_DOWN, on_thumb_click, NULL);
+      cx += tw + 4 + gap;
+      if (th + 4 > line_h) line_h = th + 4;
+      placed++;
+    }
+    TKMEM_FREE(path);
+  }
+  if (placed == 0) return y;
+  return cy + line_h + (int32_t)(4 * chat_scale());
+}
+
 /* 提问卡片上的一个选项：一项一行、占满内容宽（上下排列）。
  * 选项文字可以是多行的（扩展给的选项带 \n 或者很长要换行），所以用 list_item（整行可点）
  * 里套一个会自动折行的 label，按量出来的高度把这一项撑开，不再用固定高度的按钮（会被截断）。 */
@@ -3340,26 +3441,34 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     it->lb_body = lb;
     row_w = tk_min(content_w, lb->w + 2 * PAD);
     y += h + PAD;
+    /* 消息里带的图片文件：缩略图（点开看大图） */
+    if (it->images.len > 0) {
+      y = row_render_images(it, row, y, inner_w);
+      row_w = content_w;
+    }
   } else if (it->type == IT_ASSISTANT) {
-    if (is_blank_sb(&it->text)) {
+    if (is_blank_sb(&it->text) && it->images.len == 0) {
       it->row_h = 0;
       return 0;
     }
+    if (!is_blank_sb(&it->text)) {
 #ifdef WITH_MD4C
-    if (it->settled) {
-      widget_t* body = NULL;
-      y = chat_render_markdown(row, sb_str(&it->text), y, content_w, inner_w, &body, FALSE, PAD);
-      it->lb_body = body;
-    } else {
+      if (it->settled) {
+        widget_t* body = NULL;
+        y = chat_render_markdown(row, sb_str(&it->text), y, content_w, inner_w, &body, FALSE, PAD);
+        it->lb_body = body;
+      } else {
+        widget_t* lb = add_label(row, "t_md", sb_str(&it->text));
+        it->lb_body = lb;
+        y += label_layout(lb, PAD, y, inner_w);
+      }
+#else
       widget_t* lb = add_label(row, "t_md", sb_str(&it->text));
       it->lb_body = lb;
       y += label_layout(lb, PAD, y, inner_w);
-    }
-#else
-    widget_t* lb = add_label(row, "t_md", sb_str(&it->text));
-    it->lb_body = lb;
-    y += label_layout(lb, PAD, y, inner_w);
 #endif
+    }
+    if (it->images.len > 0) y = row_render_images(it, row, y, inner_w);
   } else if (it->type == IT_THINKING) {
     sb_t line;
     widget_t* lb;
@@ -3490,6 +3599,8 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
         y += wy + INNER_PAD + 6;
       }
     }
+    /* 展开的工具结果里带的图片（如 read 读到图片）：缩略图 */
+    if (it->expanded && it->images.len > 0) y = row_render_images(it, row, y, inner_w);
   } else if (it->type == IT_QUESTION) {
     /* 扩展提问卡片：标题 + 说明 + 选项 chip（或“已答：xxx”）；不再弹模态窗。 */
     const char* method = it->tool == NULL ? "select" : it->tool;
@@ -3549,6 +3660,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     widget_t* lb = add_label(row, "t_meta", sb_str(&it->text));
     it->lb_body = lb;
     y += label_layout(lb, PAD, y, inner_w);
+    if (it->images.len > 0) y = row_render_images(it, row, y, inner_w);
   }
 
   it->row_h = y;

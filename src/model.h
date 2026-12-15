@@ -42,6 +42,7 @@ typedef struct _item {
   sb_t meta;    /* 单行摘要（工具名/命令/路径） */
   sb_t args;    /* 工具输入（JSON 文本） */
   sb_t result;  /* 工具输出（文本） */
+  sb_t images;  /* 这条消息/结果里带的图片文件（一行一个绝对路径；由 imgview.c 的收集器填） */
   int64_t start_ms;
   int64_t end_ms;
 

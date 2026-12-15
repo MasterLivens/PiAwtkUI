@@ -45,6 +45,9 @@ void chat_set_dirty_hook(chat_dirty_hook_t hook);
 /** 提问卡片（IT_QUESTION）上点了选项 / 取消：index = 选项号（-1 = 取消），text = 选项文字。 */
 typedef void (*chat_question_hook_t)(item_t* it, int32_t index, const char* text);
 void chat_set_question_hook(chat_question_hook_t hook);
+/** 点了聊天里图片缩略图：交给应用打开图片查看器。 */
+typedef void (*chat_image_open_hook_t)(const char* path);
+void chat_set_image_open_hook(chat_image_open_hook_t hook);
 
 /**
  * 定时推进运行中条目的动态提示（等待首字、思考计时、工具耗时、过程栏脉冲）。

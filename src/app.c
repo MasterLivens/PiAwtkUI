@@ -5,6 +5,7 @@
 #include "app.h"
 #include "chat.h"
 #include "i18n.h"
+#include "imgview.h"
 #include "clip.h"
 #include "coloremoji.h"
 #include "fonts.h"
@@ -97,6 +98,14 @@ static widget_t* s_btnClip = NULL;
 static widget_t* s_btnClipX = NULL;
 static widget_t* s_lbAttach = NULL;
 static widget_t* s_wSidebar = NULL; /* 侧栏容器（多选工具条挂在它身上） */
+static widget_t* s_wComposer = NULL; /* 输入区（附件图标条挂在它身上） */
+static widget_t* s_attBar = NULL;    /* 输入框里的附件图标条（动态建，见 att_bar_rebuild） */
+static int32_t s_att_gen = 0;        /* 附件列表一变就 ++，relayout 时据此重建图标 */
+static int32_t s_att_built_gen = -1;
+static int32_t s_att_built_chip = 0;
+static void att_bar_ensure(void);
+static void att_bar_rebuild(void);
+static void att_bar_relayout(void);
 /* 多选模式时侧栏顶部那条：选了几个 + 删除 + 好了（动态建，见 sel_bar_ensure） */
 static widget_t* s_wSelBar = NULL;
 static widget_t* s_lbSelCount = NULL;
@@ -705,6 +714,14 @@ static void content_to_text(cJSON* content, sb_t* out) {
   }
 }
 
+/* 把一条消息/工具结果里带的图片（文本里的图片路径 + base64 image block）收进 it->images。
+   路径相对当前项目目录解析；重复的会去重。 */
+static void item_set_images(item_t* it, cJSON* content) {
+  if (it == NULL) return;
+  sb_clear(&(it->images));
+  if (content != NULL) img_collect_from_content(content, a.cwd, &(it->images));
+}
+
 static void content_to_thinking(cJSON* content, sb_t* out) {
   if (!cJSON_IsArray(content)) return;
   {
@@ -1212,9 +1229,9 @@ static void on_tool_start(item_t* it, const char* tool, cJSON* args, int64_t whe
 static void on_tool_end(item_t* it, cJSON* result, bool_t is_error, double duration_ms) {
   if (result != NULL) {
     sb_t txt;
+    cJSON* content = cJSON_IsObject(result) ? JGET(result, "content") : result;
     sb_init(&txt);
     if (cJSON_IsObject(result)) {
-      cJSON* content = JGET(result, "content");
       content_to_text(content, &txt);
       if (txt.len == 0) {
         char* raw = cJSON_PrintUnformatted(result);
@@ -1224,10 +1241,11 @@ static void on_tool_end(item_t* it, cJSON* result, bool_t is_error, double durat
         }
       }
     } else {
-      content_to_text(result, &txt);
+      content_to_text(content, &txt);
     }
     sb_set(&(it->result), sb_str(&txt));
     sb_free(&txt);
+    item_set_images(it, content);
   }
   it->status = is_error ? ST_ERROR : ST_DONE;
   it->end_ms = it->start_ms + (int64_t)duration_ms;
@@ -1270,6 +1288,7 @@ static void apply_assistant_message(item_t* it, cJSON* msg) {
   content_to_text(content, &text);
   sb_set(&(it->text), sb_str(&text));
   sb_free(&text);
+  item_set_images(it, content);
 
   if (cJSON_IsArray(content)) {
     cJSON* item = NULL;
@@ -1332,6 +1351,7 @@ static void on_message_start(cJSON* rec) {
     item_t* it = add_item(IT_USER, NULL);
     if (it != NULL) {
       content_to_text(JGET(msg, "content"), &(it->text));
+      item_set_images(it, JGET(msg, "content"));
       it->settled = TRUE;
     }
   } else if (tk_str_eq(role, "assistant")) {
@@ -1439,6 +1459,7 @@ static void on_message_end(cJSON* rec) {
       /* message_start 时已经填过一次，这里以最终内容为准，先清空避免重复 */
       sb_clear(&(it->text));
       content_to_text(JGET(msg, "content"), &(it->text));
+      item_set_images(it, JGET(msg, "content"));
       it->settled = TRUE;
       it->dirty = TRUE;
       mark_chat_dirty();
@@ -1472,6 +1493,7 @@ static void render_from(cJSON* messages, int32_t start) {
       item_t* it = tr_append(&(a.tr), IT_USER, NULL);
       if (it != NULL) {
         content_to_text(JGET(msg, "content"), &(it->text));
+        item_set_images(it, JGET(msg, "content"));
         it->settled = TRUE;
       }
     } else if (tk_str_eq(role, "assistant")) {
@@ -1490,6 +1512,7 @@ static void render_from(cJSON* messages, int32_t start) {
         content_to_text(JGET(msg, "content"), &txt);
         sb_set(&(tool->result), sb_str(&txt));
         sb_free(&txt);
+        item_set_images(tool, JGET(msg, "content"));
         tool->status = jbool(msg, "isError") ? ST_ERROR : ST_DONE;
         tool->dirty = TRUE;
       }
@@ -1497,6 +1520,7 @@ static void render_from(cJSON* messages, int32_t start) {
       item_t* it = tr_append(&(a.tr), IT_SYSTEM, NULL);
       if (it != NULL) {
         content_to_text(JGET(msg, "content"), &(it->text));
+        item_set_images(it, JGET(msg, "content"));
         it->settled = TRUE;
       }
     }
@@ -5199,27 +5223,192 @@ static bool_t ext_is_image(const char* path) {
   return mime_from_ext(path) != NULL ? TRUE : FALSE;
 }
 
-static void update_attach_ui(void) {
-  if (s_btnClipX != NULL) widget_set_visible(s_btnClipX, a.n_attach > 0 ? TRUE : FALSE);
-  if (s_lbAttach != NULL) {
-    if (a.n_attach == 0) {
-      widget_set_visible(s_lbAttach, FALSE);
-    } else {
+/* ---- 输入区里的附件图标条 ----
+ * 以前只用一个 label 把文件名拼成一行；现在一个附件一个图标（图片优先画缩略图，其它文件用 📄），
+ * 鼠标移上去右上角冒出 ×，点 × 只去掉这一个（不用“全部清除”）。
+ * 图标条挂在 composer 里输入框上方；composer 会因它变高（见 relayout_window）。 */
+#define ATT_CHIP_BASE 38
+
+static void att_remove_at(int32_t idx) {
+  int32_t i;
+  if (idx < 0 || idx >= a.n_attach) return;
+  TKMEM_FREE(a.attach[idx].path);
+  for (i = idx; i + 1 < a.n_attach; i++) a.attach[i] = a.attach[i + 1];
+  a.n_attach--;
+  memset(&a.attach[a.n_attach], 0, sizeof(a.attach[0]));
+  update_attach_ui();
+}
+
+static ret_t att_close_idle(const idle_info_t* info) {
+  int32_t idx = (int32_t)(intptr_t)info->ctx;
+  att_remove_at(idx);
+  return RET_REMOVE;
+}
+
+/* 附件图标：缩略图/图标 + 悬停时右上角画一个红色 × （自绘，不用子按钮：
+   子按钮显隐在 GPU 的离屏快照/缓存下刷不稳，而且 ≤38px 的小方块里命中/失焦都别扭）。
+   点在 × 那一块上就删这个附件（下一拍删，别在派发里拆自己）。 */
+static void att_chip_badge_rect(widget_t* chip, int32_t* bx, int32_t* by, int32_t* bs) {
+  int32_t b = SC(18);
+  *bs = b;
+  *bx = chip->w - b - SC(1);
+  *by = SC(1);
+}
+
+static ret_t on_att_chip_paint(void* ctx, event_t* e) {
+  widget_t* chip = WIDGET(e->target);
+  paint_event_t* pe = paint_event_cast(e);
+  canvas_t* c = pe == NULL ? NULL : pe->c;
+  const char* path;
+  (void)ctx;
+  if (chip == NULL || c == NULL) return RET_OK;
+  path = widget_get_prop_str(chip, "imgpath", NULL);
+  if (path != NULL) {
+    bitmap_t* bmp = img_file_bitmap(path, NULL, NULL);
+    int32_t pad = SC(3);
+    if (bmp != NULL && chip->w > 2 * pad && chip->h > 2 * pad)
+      img_draw_fit(c, bmp, pad, pad, chip->w - 2 * pad, chip->h - 2 * pad, FALSE);
+  }
+  if (widget_get_prop_bool(chip, "hover", FALSE)) {
+    int32_t bx = 0, by = 0, bs = 0;
+    int32_t m;
+    att_chip_badge_rect(chip, &bx, &by, &bs);
+    canvas_set_fill_color(c, color_init(192, 57, 43, 255));
+    canvas_fill_rect(c, bx, by, bs, bs);
+    m = SC(5);
+    /* canvas_draw_line 只实现横/竖线（斜线在 release 下直接 NOT_IMPL、什么都不画），
+       所以 × 用小白方块沿两条对角线拼出来（2px 粗），哪个渲染后端都能画 */
+    {
       int32_t i;
-      sb_t s;
-      sb_init(&s);
-      sb_appendf(&s, TR("Attachments %d:"), a.n_attach);
-      for (i = 0; i < a.n_attach && i < 3; i++) {
-        if (i > 0) sb_append(&s, ", ");
-        sb_append(&s, a.attach[i].path == NULL ? "?" : dir_basename(a.attach[i].path));
+      int32_t span = bs - 2 * m;
+      int32_t t = tk_max(1, SC(2));
+      if (span > 0) {
+        canvas_set_fill_color(c, color_init(255, 255, 255, 255));
+        for (i = 0; i < span; i++) {
+          canvas_fill_rect(c, bx + m + i, by + m + i, t, t);
+          canvas_fill_rect(c, bx + bs - m - t - i, by + m + i, t, t);
+        }
       }
-      if (a.n_attach > 3) sb_append(&s, " …");
-      sb_append(&s, TR("(only the paths go to pi; pi reads them itself)"));
-      widget_set_text_utf8(s_lbAttach, sb_str(&s));
-      sb_free(&s);
-      widget_set_visible(s_lbAttach, TRUE);
     }
   }
+  return RET_OK;
+}
+
+static ret_t on_att_chip_enter(void* ctx, event_t* e) {
+  widget_t* chip = (widget_t*)ctx;
+  (void)e;
+  if (chip == NULL) return RET_OK;
+  widget_set_prop_bool(chip, "hover", TRUE);
+  widget_invalidate_force(chip, NULL);
+  if (chip->parent != NULL) widget_invalidate_force(chip->parent, NULL);
+  return RET_OK;
+}
+
+/* 鼠标离开图标后等一小会儿再收 ×：光标移到 × 那块上时也可能触发 LEAVE，
+   定时器里再看指针还在不在图标框内。定时器挂在 chip 上，chip 被销毁时自动撤。 */
+static ret_t att_chip_hide_timer(const timer_info_t* info) {
+  widget_t* chip = WIDGET(info->ctx);
+  point_t p;
+  xy_t px, py;
+  if (chip == NULL) return RET_REMOVE;
+  p.x = 0;
+  p.y = 0;
+  widget_to_screen(chip, &p);
+  px = window_manager_get_pointer_x(window_manager());
+  py = window_manager_get_pointer_y(window_manager());
+  if (px >= p.x && py >= p.y && px < p.x + chip->w && py < p.y + chip->h) return RET_REMOVE;
+  widget_set_prop_bool(chip, "hover", FALSE);
+  widget_invalidate_force(chip, NULL);
+  if (chip->parent != NULL) widget_invalidate_force(chip->parent, NULL);
+  return RET_REMOVE;
+}
+
+static ret_t on_att_chip_leave(void* ctx, event_t* e) {
+  widget_t* chip = (widget_t*)ctx;
+  (void)e;
+  if (chip != NULL) widget_add_timer(chip, att_chip_hide_timer, 140);
+  return RET_OK;
+}
+
+static ret_t on_att_chip_down(void* ctx, event_t* e) {
+  widget_t* chip = (widget_t*)ctx;
+  pointer_event_t* pe = pointer_event_cast(e);
+  point_t p;
+  int32_t lx, ly, bx = 0, by = 0, bs = 0, idx;
+  if (chip == NULL || pe == NULL) return RET_OK;
+  p.x = 0;
+  p.y = 0;
+  widget_to_screen(chip, &p);
+  lx = (int32_t)pe->x - p.x;
+  ly = (int32_t)pe->y - p.y;
+  att_chip_badge_rect(chip, &bx, &by, &bs);
+  if (lx < bx || ly < by || lx >= bx + bs || ly >= by + bs) return RET_OK;
+  idx = widget_get_prop_int(chip, "attidx", -1);
+  if (idx >= 0) {
+    idle_add(att_close_idle, (void*)(intptr_t)idx);
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+static void att_bar_ensure(void) {
+  if (s_attBar != NULL || s_wComposer == NULL) return;
+  s_attBar = view_create(s_wComposer, SC(12), SC(7), SC(200), SC(ATT_CHIP_BASE));
+  if (s_attBar == NULL) return;
+  widget_set_name(s_attBar, "attbar");
+  widget_set_visible(s_attBar, FALSE);
+}
+
+static void att_bar_rebuild(void) {
+  int32_t i;
+  int32_t chip = SC(ATT_CHIP_BASE);
+  int32_t gap = SC(6);
+  att_bar_ensure();
+  if (s_attBar == NULL) return;
+  widget_destroy_children(s_attBar);
+  for (i = 0; i < a.n_attach; i++) {
+    const char* path = a.attach[i].path;
+    widget_t* c = view_create(s_attBar, i * (chip + gap), 0, chip, chip);
+    if (c == NULL) continue;
+    widget_set_name(c, "attchip");
+    widget_use_style(c, "att_chip");
+    widget_set_prop_int(c, "attidx", i);
+    widget_set_prop_bool(c, "hover", FALSE);
+    widget_on(c, EVT_POINTER_ENTER, on_att_chip_enter, c);
+    widget_on(c, EVT_POINTER_LEAVE, on_att_chip_leave, c);
+    widget_on(c, EVT_POINTER_DOWN, on_att_chip_down, c);
+    widget_on(c, EVT_AFTER_PAINT, on_att_chip_paint, NULL);
+    if (a.attach[i].is_image && path != NULL && img_file_bitmap(path, NULL, NULL) != NULL) {
+      widget_set_prop_str(c, "imgpath", path);
+    } else {
+      widget_t* lb = label_create(c, 0, 0, chip, chip);
+      if (lb != NULL) {
+        widget_set_name(lb, "atticon");
+        widget_use_style(lb, "att_icon");
+        widget_set_text_utf8(lb, a.attach[i].is_image ? "\xf0\x9f\x96\xbc" : "\xf0\x9f\x93\x84");
+        widget_set_sensitive(lb, FALSE);
+      }
+    }
+  }
+  widget_invalidate_force(s_attBar, NULL);
+  if (s_attBar->parent != NULL) widget_invalidate_force(s_attBar->parent, NULL);
+}
+
+static void att_bar_relayout(void) {
+  int32_t i;
+  int32_t chip = SC(ATT_CHIP_BASE);
+  int32_t gap = SC(6);
+  if (s_attBar == NULL || s_attBar->children == NULL) return;
+  for (i = 0; i < (int32_t)s_attBar->children->size; i++) {
+    widget_t* c = WIDGET(s_attBar->children->elms[i]);
+    widget_move_resize(c, i * (chip + gap), 0, chip, chip);
+  }
+}
+
+static void update_attach_ui(void) {
+  if (s_btnClipX != NULL) widget_set_visible(s_btnClipX, a.n_attach > 0 ? TRUE : FALSE);
+  if (s_lbAttach != NULL) widget_set_visible(s_lbAttach, FALSE); /* 旧的一行文件名不显示了，改图标条 */
+  s_att_gen++;
   relayout_window();
 }
 
@@ -6026,7 +6215,6 @@ static ret_t on_chat_scroll(void* ctx, event_t* e) {
 static widget_t* s_wRail = NULL;
 static widget_t* s_wContent = NULL;
 static widget_t* s_wHeader = NULL;
-static widget_t* s_wComposer = NULL;
 static widget_t* s_btnAbout = NULL;
 static widget_t* s_edFilter = NULL;
 static widget_t* s_btnStop = NULL;
@@ -6352,14 +6540,35 @@ static void relayout_window(void) {
     s_comp_two_row = two;
     s_comp_lines_a = lines;
   }
-  comp_h = s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H;
-  comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
-  if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, comp_h);
-  row_y = comp_h - SC(46);
-  if (a.input != NULL)
-    widget_move_resize(a.input, SC(12), SC(8), in_w,
-                       tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) -
-                                                  (s_comp_two_row ? s_comp_lines_a * SC(38) : 0)));
+  {
+    int32_t att_h = (a.n_attach > 0) ? (SC(ATT_CHIP_BASE) + SC(10)) : 0;
+    comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h;
+    comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
+    if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, comp_h);
+    row_y = comp_h - SC(46);
+    if (a.input != NULL)
+      widget_move_resize(a.input, SC(12), SC(8) + att_h, in_w,
+                         tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) - att_h -
+                                                    (s_comp_two_row ? s_comp_lines_a * SC(38) : 0)));
+    att_bar_ensure();
+    if (s_attBar != NULL) {
+      if (s_att_built_gen != s_att_gen || s_att_built_chip != SC(ATT_CHIP_BASE)) {
+        att_bar_rebuild();
+        s_att_built_gen = s_att_gen;
+        s_att_built_chip = SC(ATT_CHIP_BASE);
+      }
+      if (a.n_attach <= 0) {
+        if (s_attBar->visible) {
+          widget_set_visible(s_attBar, FALSE);
+          if (s_wComposer != NULL) widget_invalidate_force(s_wComposer, NULL);
+        }
+      } else {
+        widget_move_resize(s_attBar, SC(12), SC(7), in_w, SC(ATT_CHIP_BASE));
+        widget_set_visible(s_attBar, TRUE);
+        att_bar_relayout();
+      }
+    }
+  }
   btn_w = SC(76);
   btn_h = SC(38);
   send_x = comp_w - SC(12) - btn_w;
@@ -6404,7 +6613,7 @@ static void relayout_window(void) {
     int32_t think_w = tk_max(SC(70), tk_min(SC(120), in_w / 8));
     int32_t clip_w = SC(64);
     int32_t clipx_w = SC(64);
-    int32_t think_x, think_y, clip_x, clipx_x, att_x, att_w, mode_x, mode_w;
+    int32_t think_x, think_y, clip_x, clipx_x, mode_x, mode_w;
     int32_t show_clear = TRUE;
 
     model_w = tk_min(SC(300), in_w / 3);
@@ -6429,9 +6638,7 @@ static void relayout_window(void) {
       clipx_x = clip_x + clip_w + SC(6);
     }
     if (clipx_x + clipx_w > b_limit) show_clear = FALSE; /* 窄到两个按钮塞不下：只留“附件” */
-    att_x = clipx_x + clipx_w + SC(10);
-    att_w = b_limit - att_x;
-    mode_x = att_x;
+    mode_x = clipx_x + clipx_w + SC(10);
     mode_w = b_limit - mode_x;
 
     if (a.cb_model != NULL) widget_move_resize(a.cb_model, SC(12), chip_y, model_w, SC(32));
@@ -6453,16 +6660,9 @@ static void relayout_window(void) {
         widget_set_visible(s_btnClipX, TRUE);
       }
     }
-    if (s_lbAttach != NULL) {
-      if (a.n_attach == 0 || att_w < SC(60)) {
-        widget_set_visible(s_lbAttach, FALSE);
-      } else {
-        widget_move_resize(s_lbAttach, att_x, row_y + SC(6), att_w, SC(26));
-        widget_set_visible(s_lbAttach, TRUE);
-      }
-    }
+    if (s_lbAttach != NULL) widget_set_visible(s_lbAttach, FALSE);
     if (a.lb_mode != NULL) {
-      if (a.n_attach > 0 || mode_w < SC(60)) {
+      if (mode_w < SC(60)) {
         widget_set_visible(a.lb_mode, FALSE);
       } else {
         widget_set_visible(a.lb_mode, TRUE);
@@ -7595,6 +7795,78 @@ static ret_t zoom_test_timer(const timer_info_t* timer) {
 }
 #endif /* PIGUI_ENABLE_TEST_HOOKS (zoom) */
 
+/* ------------------------------------------------------------ 图片查看器
+ * 点聊天里的缩略图打开：模态弹窗，图片按窗口大小等比缩放居中；点一下图 / Close / Esc 关掉。 */
+static widget_t* s_imgDlg = NULL;
+static bitmap_t* s_imgBmp = NULL;
+
+static ret_t on_img_area_paint(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  paint_event_t* pe = paint_event_cast(e);
+  (void)ctx;
+  if (w == NULL || pe == NULL || pe->c == NULL || s_imgBmp == NULL) return RET_OK;
+  img_draw_fit(pe->c, s_imgBmp, 0, 0, w->w, w->h, TRUE);
+  return RET_OK;
+}
+
+static void image_viewer_close(void) {
+  if (s_imgDlg != NULL) {
+    widget_t* dlg = s_imgDlg;
+    s_imgDlg = NULL;
+    window_close(dlg);
+  }
+  s_imgBmp = NULL;
+}
+
+static ret_t on_img_close(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  image_viewer_close();
+  return RET_OK;
+}
+
+static ret_t on_img_dlg_key(void* ctx, event_t* e) {
+  key_event_t* ke = key_event_cast(e);
+  (void)ctx;
+  if (ke == NULL) return RET_OK;
+  if (ke->key == TK_KEY_ESCAPE || ke->key == TK_KEY_RETURN || ke->key == TK_KEY_KP_ENTER) {
+    image_viewer_close();
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+static void open_image_viewer(const char* path) {
+  widget_t* dlg;
+  widget_t* area;
+  widget_t* btn;
+  bitmap_t* bmp;
+  int32_t bw = 0, bh = 0;
+  char title[512];
+  if (path == NULL || *path == '\0') return;
+  bmp = img_file_bitmap(path, &bw, &bh);
+  if (bmp == NULL) {
+    add_system_item_f(TR("Cannot open image: %s"), path);
+    return;
+  }
+  image_viewer_close();
+  dlg = open_dialog("dlg_image");
+  if (dlg == NULL) return;
+  s_imgDlg = dlg;
+  s_imgBmp = bmp;
+  tk_snprintf(title, sizeof(title), "%s  ·  %dx%d", dir_basename(path), bw, bh);
+  set_text_safe(widget_lookup(dlg, "lb_title", TRUE), title);
+  area = widget_lookup(dlg, "img_area", TRUE);
+  if (area != NULL) {
+    widget_on(area, EVT_PAINT, on_img_area_paint, NULL);
+    widget_on(area, EVT_POINTER_DOWN, on_img_close, NULL);
+  }
+  btn = widget_lookup(dlg, "btn_ok", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_img_close, NULL);
+  widget_on(dlg, EVT_KEY_DOWN, on_img_dlg_key, NULL);
+  widget_invalidate_force(dlg, NULL);
+}
+
 ret_t app_open(int argc, char* argv[]) {
   const char* env_project = NULL;
   (void)argc;
@@ -7661,6 +7933,7 @@ ret_t app_open(int argc, char* argv[]) {
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
   chat_set_dirty_hook(app_mark_chat_dirty_hook);
   chat_set_question_hook(on_chat_question_click);
+  chat_set_image_open_hook(open_image_viewer);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 
   widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
