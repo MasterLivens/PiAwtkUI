@@ -737,18 +737,326 @@ void clip_clean_temp(int32_t n) {
   (void)n;
 }
 
-bool_t clip_has_attachment(void) {
+static bool_t clip_run_capture(const char* exe, char* const argv[], sb_t* out);
+
+/* ---------------- 非 Windows 的剪贴板：取文件 / 图片 ----------------
+ * AWTK 在 SDL 上的剪贴板只有纯文本。Linux 下文件（文件管理器里复制）和图片（截图）
+ * 得从系统剪贴板读：优先 wl-paste（Wayland），退而用 xclip（X11）。
+ *   text/uri-list -> file:///path 列表（文件管理器复制的文件）
+ *   image/png 等  -> 截图/复制的图片，落成文件再当附件
+ * 没有这些工具/剪贴板里没附件就返回 0，照旧按普通文本粘贴。 */
+static bool_t clip_buf_has(const sb_t* buf, const char* tok) {
+  size_t tl;
+  size_t i;
+  if (buf == NULL || buf->p == NULL || buf->len == 0 || tok == NULL) return FALSE;
+  tl = strlen(tok);
+  if (tl == 0 || buf->len < tl) return FALSE;
+  for (i = 0; i + tl <= buf->len; i++) {
+    if (memcmp(buf->p + i, tok, tl) == 0) return TRUE;
+  }
   return FALSE;
 }
 
-int32_t clip_paste(char*** out) {
-  if (out != NULL) *out = NULL;
-  return 0;
+static char* clip_linux_cmd(const char* name, const char* const* args, sb_t* out) {
+  char* exe = os_find_in_path(name);
+  if (exe == NULL) return NULL;
+  {
+    char* argv[12];
+    int k = 0;
+    int i = 0;
+    argv[k++] = exe;
+    while (args != NULL && args[i] != NULL && k < 11) argv[k++] = (char*)args[i++];
+    argv[k] = NULL;
+    if (!clip_run_capture(exe, argv, out)) {
+      TKMEM_FREE(exe);
+      return NULL;
+    }
+  }
+  return exe;
+}
+
+/* 列出剪贴板里有哪些 MIME 类型（wl-paste --list-types 或 xclip TARGETS） */
+static bool_t clip_linux_types(sb_t* out) {
+  bool_t ok = FALSE;
+  if (getenv("WAYLAND_DISPLAY") != NULL) {
+    static const char* const args[] = {"--list-types", NULL};
+    char* exe = clip_linux_cmd("wl-paste", args, out);
+    if (exe != NULL) {
+      ok = out->len > 0 ? TRUE : FALSE;
+      TKMEM_FREE(exe);
+    }
+  }
+  if (!ok) {
+    static const char* const args[] = {"-selection", "clipboard", "-t", "TARGETS", "-o", NULL};
+    char* exe = clip_linux_cmd("xclip", args, out);
+    if (exe != NULL) {
+      ok = out->len > 0 ? TRUE : FALSE;
+      TKMEM_FREE(exe);
+    }
+  }
+  return ok;
+}
+
+/* 按指定 MIME 取剪贴板内容（二进制安全，放进 out.len/out.p） */
+static bool_t clip_linux_get(const char* mime, sb_t* out) {
+  sb_t types;
+  bool_t ok = FALSE;
+  sb_init(&types);
+  if (!clip_linux_types(&types)) {
+    sb_free(&types);
+    return FALSE;
+  }
+  if (!clip_buf_has(&types, mime)) {
+    sb_free(&types);
+    return FALSE;
+  }
+  sb_free(&types);
+  if (getenv("WAYLAND_DISPLAY") != NULL) {
+    const char* args[4];
+    args[0] = "--type";
+    args[1] = mime;
+    args[2] = "--no-newline";
+    args[3] = NULL;
+    {
+      char* exe = clip_linux_cmd("wl-paste", args, out);
+      if (exe != NULL) {
+        ok = out->len > 0 ? TRUE : FALSE;
+        TKMEM_FREE(exe);
+      }
+    }
+  }
+  if (!ok) {
+    const char* args[6];
+    args[0] = "-selection";
+    args[1] = "clipboard";
+    args[2] = "-t";
+    args[3] = mime;
+    args[4] = "-o";
+    args[5] = NULL;
+    {
+      char* exe = clip_linux_cmd("xclip", args, out);
+      if (exe != NULL) {
+        ok = out->len > 0 ? TRUE : FALSE;
+        TKMEM_FREE(exe);
+      }
+    }
+  }
+  return ok;
+}
+
+static int clip_hex_val(int c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+/* file:///home/a%20b.png -> /home/a b.png */
+static char* clip_uri_to_path(const char* uri) {
+  const char* p;
+  sb_t out;
+  if (uri == NULL || strncmp(uri, "file://", 7) != 0) return NULL;
+  p = uri + 7;
+  if (strncmp(p, "localhost/", 10) == 0) {
+    p += 9;
+  } else if (*p != '/') {
+    const char* slash = strchr(p, '/');
+    if (slash == NULL) return NULL;
+    p = slash;
+  }
+  sb_init(&out);
+  while (*p != '\0') {
+    int h1, h2;
+    if (*p == '%' && (h1 = clip_hex_val((unsigned char)p[1])) >= 0 &&
+        (h2 = clip_hex_val((unsigned char)p[2])) >= 0) {
+      sb_append_char(&out, (char)((h1 << 4) | h2));
+      p += 3;
+    } else {
+      sb_append_char(&out, *p);
+      p++;
+    }
+  }
+  {
+    char* path = out.p == NULL ? NULL : xstrdup(out.p);
+    sb_free(&out);
+    return path;
+  }
+}
+
+static bool_t clip_linux_is_regular(const char* path) {
+  struct stat st;
+  if (path == NULL || path[0] == '\0') return FALSE;
+  return stat(path, &st) == 0 && S_ISREG(st.st_mode) ? TRUE : FALSE;
+}
+
+static bool_t clip_linux_is_dir(const char* path) {
+  struct stat st;
+  if (path == NULL || path[0] == '\0') return FALSE;
+  return stat(path, &st) == 0 && S_ISDIR(st.st_mode) ? TRUE : FALSE;
+}
+
+/* 把剪贴板里的文件复制到会话附件目录（已经在里面就不动；重名就加时间戳） */
+static char* clip_linux_archive_file(const char* src, const char* dst_dir) {
+  char* parent;
+  char* cand;
+  const char* base;
+  size_t len = 0;
+  char* data;
+  if (src == NULL || src[0] == '\0') return NULL;
+  if (dst_dir == NULL || dst_dir[0] == '\0') return xstrdup(src);
+  if (!clip_linux_is_regular(src)) return xstrdup(src);
+  parent = path_parent(src);
+  if (parent != NULL && strcmp(parent, dst_dir) == 0) {
+    TKMEM_FREE(parent);
+    return xstrdup(src);
+  }
+  TKMEM_FREE(parent);
+  path_ensure_dir(dst_dir);
+  base = dir_basename(src);
+  if (base == NULL || base[0] == '\0') return xstrdup(src);
+  cand = path_join(dst_dir, base);
+  if (cand != NULL && os_file_exists(cand)) {
+    static int32_t seq = 0;
+    time_t t = time(NULL);
+    struct tm tmv;
+    char ts[32];
+    const char* dot = strrchr(base, '.');
+    tmv = *localtime(&t);
+    tk_snprintf(ts, sizeof(ts), "%04d%02d%02d-%02d%02d%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1,
+                tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(++seq % 100));
+    TKMEM_FREE(cand);
+    if (dot != NULL && dot > base) {
+      char* stem = xstrndup(base, (size_t)(dot - base));
+      cand = xstrdupf("%s/%s-%s%s", dst_dir, stem == NULL ? "file" : stem, ts, dot);
+      TKMEM_FREE(stem);
+    } else {
+      cand = xstrdupf("%s/%s-%s", dst_dir, base, ts);
+    }
+  }
+  if (cand == NULL) return xstrdup(src);
+  data = read_file_all(src, &len);
+  if (data != NULL && write_file_all(cand, data, len)) {
+    TKMEM_FREE(data);
+    log_debug("piGui: 粘贴文件已归档到会话目录 %s\n", cand);
+    return cand;
+  }
+  TKMEM_FREE(data);
+  TKMEM_FREE(cand);
+  return xstrdup(src);
+}
+
+static char** clip_linux_push(char** list, int32_t* n, int32_t* cap, char* item) {
+  if (item == NULL) return list;
+  if (*n >= *cap) {
+    int32_t ncap = *cap == 0 ? 8 : (*cap) * 2;
+    char** nl = (char**)TKMEM_REALLOC(list, sizeof(char*) * (size_t)ncap);
+    if (nl == NULL) {
+      TKMEM_FREE(item);
+      return list;
+    }
+    list = nl;
+    *cap = ncap;
+  }
+  list[(*n)++] = item;
+  return list;
+}
+
+bool_t clip_has_attachment(void) {
+  sb_t types;
+  bool_t ret = FALSE;
+  sb_init(&types);
+  if (clip_linux_types(&types)) {
+    ret = clip_buf_has(&types, "text/uri-list") || clip_buf_has(&types, "image/png") ||
+          clip_buf_has(&types, "image/jpeg") || clip_buf_has(&types, "image/bmp") ||
+          clip_buf_has(&types, "image/gif");
+  }
+  sb_free(&types);
+  return ret;
 }
 
 int32_t clip_paste_to(const char* dst_dir, char*** out) {
-  (void)dst_dir;
-  return clip_paste(out);
+  char** list = NULL;
+  int32_t n = 0;
+  int32_t cap = 0;
+  const char* dir = (dst_dir != NULL && dst_dir[0] != '\0') ? dst_dir : clip_temp_dir();
+  sb_t buf;
+  if (out != NULL) *out = NULL;
+  sb_init(&buf);
+  path_ensure_dir(dir);
+
+  /* 1) 文件管理器里复制的文件：text/uri-list */
+  if (clip_linux_get("text/uri-list", &buf)) {
+    const char* p = buf.p;
+    const size_t len = buf.len;
+    size_t i = 0;
+    while (i < len) {
+      size_t start = i;
+      while (i < len && p[i] != '\n' && p[i] != '\r' && p[i] != '\0') i++;
+      if (i > start) {
+        char* uri = xstrndup(p + start, i - start);
+        if (uri != NULL) {
+          char* path = clip_uri_to_path(uri);
+          TKMEM_FREE(uri);
+          if (path != NULL) {
+            char* archived = clip_linux_archive_file(path, dir);
+            TKMEM_FREE(path);
+            if (archived != NULL) list = clip_linux_push(list, &n, &cap, archived);
+          }
+        }
+      }
+      while (i < len && (p[i] == '\n' || p[i] == '\r' || p[i] == '\0')) i++;
+    }
+    sb_clear(&buf);
+  }
+
+  /* 2) 剪贴板里是图片（截图/复制的图）：落成文件 */
+  if (n == 0) {
+    static const struct {
+      const char* mime;
+      const char* ext;
+    } imgs[] = {{"image/png", ".png"},
+                {"image/jpeg", ".jpg"},
+                {"image/bmp", ".bmp"},
+                {"image/gif", ".gif"},
+                {NULL, NULL}};
+    int32_t k;
+    for (k = 0; imgs[k].mime != NULL && n == 0; k++) {
+      if (clip_linux_get(imgs[k].mime, &buf)) {
+        static int32_t seq = 0;
+        time_t t = time(NULL);
+        struct tm tmv = *localtime(&t);
+        char name[96];
+        char* path;
+        tk_snprintf(name, sizeof(name), "paste-%04d%02d%02d-%02d%02d%02d-%02d%s",
+                    tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min,
+                    tmv.tm_sec, (int)(++seq % 100), imgs[k].ext);
+        path = path_join(dir, name);
+        if (path != NULL) {
+          if (write_file_all(path, buf.p, buf.len)) {
+            log_debug("piGui: 剪贴板里的图片存成 %s（%u 字节）\n", path, (unsigned)buf.len);
+            list = clip_linux_push(list, &n, &cap, path);
+          } else {
+            TKMEM_FREE(path);
+          }
+        }
+        sb_clear(&buf);
+      }
+    }
+  }
+
+  sb_free(&buf);
+  if (out != NULL) {
+    *out = list;
+  } else {
+    int32_t i;
+    for (i = 0; i < n; i++) TKMEM_FREE(list[i]);
+    TKMEM_FREE(list);
+  }
+  return n;
+}
+
+int32_t clip_paste(char*** out) {
+  return clip_paste_to(NULL, out);
 }
 
 static bool_t clip_run_capture(const char* exe, char* const argv[], sb_t* out) {
