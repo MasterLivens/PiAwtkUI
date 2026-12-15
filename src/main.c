@@ -139,6 +139,33 @@ static char** argv_utf8(int* argc) {
 }
 #endif
 
+#ifdef PIGUI_UIAUTOMATION
+#include "automation_agent/automation_agent.h"
+/* tk_socket_init / tk_socket_deinit 确确实实从 libawtk 里导出来，但它们的声明在
+   types_def.h 的 WITH_SOCKET 块里（我们这边没定义 LINUX，所以那个块不开），
+   就在开发专用的这一段里自己声明一下，不去改公共编译开关。 */
+ret_t tk_socket_init(void);
+ret_t tk_socket_deinit(void);
+/* 想让代理监听哪个端口（tools/uiauto/socket_compat.h 里的宏会把它接给 httpd_create，
+   因为 awtk-ui-automation 自已在 httpd_create(8000, 1) 里把端口写死了）。 */
+int pigui_uiauto_port = 0;
+/* 开发用：把 AWTK 官方的 UI 自动化代理（appium 协议）跑起来，用真鼠标点控件。
+   只在 -DPIGUI_UIAUTOMATION=ON 的开发构建里有，正式包不链这个东西。
+   端口：PIGUI_UIAUTO_PORT（默认 8000）。用法见 tools/uiauto_test.py。 */
+static void uiauto_start(void) {
+  char* e = env_get("PIGUI_UIAUTO_PORT");
+  int port = e == NULL ? 8000 : atoi(e);
+  if (e != NULL) TKMEM_FREE(e);
+  tk_socket_init();
+  pigui_uiauto_port = port;
+  if (automation_agent_start(port) != RET_OK) {
+    app_logf("步骤：UI 自动化代理起不来（端口 %d）", port);
+  } else {
+    app_logf("步骤：UI 自动化代理已在端口 %d 起来（appium 协议 /wd/hub）", port);
+  }
+}
+#endif /*PIGUI_UIAUTOMATION*/
+
 int main(int argc, char* argv[]) {
   widget_t* win = NULL;
 
@@ -342,6 +369,9 @@ int main(int argc, char* argv[]) {
   }
   app_logf("步骤：主窗口已打开，进入主循环");
   app_log_flush();
+#ifdef PIGUI_UIAUTOMATION
+  uiauto_start();
+#endif
   win = window_manager();
   (void)win;
 
@@ -349,6 +379,10 @@ int main(int argc, char* argv[]) {
 
   app_logf("步骤：主循环结束（关窗口）");
   app_log_flush();
+#ifdef PIGUI_UIAUTOMATION
+  automation_agent_stop();
+  tk_socket_deinit();
+#endif
   app_close();
   tk_exit();
   return 0;

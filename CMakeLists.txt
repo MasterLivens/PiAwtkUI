@@ -145,6 +145,15 @@ endif()
 # ON 就保留控制台子系统（在终端里启动能看到日志）；默认 OFF = GUI 子系统，不开黑框。
 option(PIGUI_CONSOLE "Link as a console-subsystem app so stdout logs show in a terminal" OFF)
 
+# AWTK 官方 UI 自动化引擎（appium 协议）：只能在开发机上做“真点击”测试，正式包里一律 OFF。
+#   git clone https://github.com/zlgopen/awtk-restful-httpd.git ../awtk-restful-httpd
+#   git clone https://github.com/zlgopen/awtk-ui-automation.git  ../awtk-ui-automation
+#   cmake … -DPIGUI_UIAUTOMATION=ON；跑的时候 PIGUI_UIAUTO_PORT=8000 ./pigui
+#   然后 curl 打 http://127.0.0.1:<port>/wd/hub/…（现成脚本：python3 tools/uiauto_test.py）
+option(PIGUI_UIAUTOMATION "Build in AWTK's UI automation agent (dev only; appium protocol over HTTP)" OFF)
+set(UIAUTOMATION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../awtk-ui-automation" CACHE PATH "awtk-ui-automation 源码根")
+set(RESTFUL_HTTPD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../awtk-restful-httpd" CACHE PATH "awtk-restful-httpd 源码根")
+
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
 set(PIGUI_VERSION "0.0.7" CACHE STRING "piGui version (About page / exe resource / package name)")
@@ -234,6 +243,43 @@ function(pigui_target name awtk_lib out_name)
   endif()
   if(PIGUI_TEST_HOOKS)
     target_compile_definitions(${name} PRIVATE PIGUI_ENABLE_TEST_HOOKS)
+  endif()
+  if(PIGUI_UIAUTOMATION)
+    if(NOT EXISTS "${UIAUTOMATION_DIR}/src/automation_agent/automation_agent.c")
+      message(FATAL_ERROR "PIGUI_UIAUTOMATION=ON 但没看到 ${UIAUTOMATION_DIR}：\n\
+        git clone https://github.com/zlgopen/awtk-restful-httpd.git ../awtk-restful-httpd\n\
+        git clone https://github.com/zlgopen/awtk-ui-automation.git  ../awtk-ui-automation")
+    endif()
+    if(NOT EXISTS "${RESTFUL_HTTPD_DIR}/src/httpd/httpd.c")
+      message(FATAL_ERROR "PIGUI_UIAUTOMATION=ON 但没看到 ${RESTFUL_HTTPD_DIR}：\n\
+        git clone https://github.com/zlgopen/awtk-restful-httpd.git ../awtk-restful-httpd")
+    endif()
+    # 这两个库在 AWTK 官方那边是 scons 工程；本项目走 CMake，直接把源文件加进目标。
+    set(PIGUI_UIAUTO_SRC
+      "${RESTFUL_HTTPD_DIR}/src/httpd/http_connection.c"
+      "${RESTFUL_HTTPD_DIR}/src/httpd/httpd.c"
+      "${RESTFUL_HTTPD_DIR}/src/httpd/http_parser.c"
+      "${RESTFUL_HTTPD_DIR}/src/httpd/http_route.c"
+      "${UIAUTOMATION_DIR}/src/automation_agent/automation_agent.c"
+      "${UIAUTOMATION_DIR}/src/automation_agent/base64.c")
+    target_sources(${name} PRIVATE ${PIGUI_UIAUTO_SRC})
+    target_include_directories(${name} PRIVATE
+      "${RESTFUL_HTTPD_DIR}/src" "${UIAUTOMATION_DIR}/src")
+    # 那两个库用的是旧名（socket_init/socket_close/tcp_listen/tcp_accept），
+    # 本仓 AWTK 叫 tk_socket_* / tk_tcp_*：用 -include 塞一张对照表，不去改人家的源码。
+    foreach(_uia_src IN LISTS PIGUI_UIAUTO_SRC)
+      set_source_files_properties(${_uia_src} PROPERTIES
+        COMPILE_FLAGS "-DWITH_SOCKET=1 -include ${CMAKE_CURRENT_SOURCE_DIR}/tools/uiauto/socket_compat.h")
+    endforeach()
+    # 他们的 base64_encode/decode 跟本项目 src/util.c 里的同名但签名/语义完全不同，
+    # 不改名会在链接时撞在一起（“multiple definition of base64_encode”）。
+    foreach(_agent_src "${UIAUTOMATION_DIR}/src/automation_agent/automation_agent.c"
+                       "${UIAUTOMATION_DIR}/src/automation_agent/base64.c")
+      get_source_file_property(_agent_flags ${_agent_src} COMPILE_FLAGS)
+      set_source_files_properties(${_agent_src} PROPERTIES
+        COMPILE_FLAGS "${_agent_flags} -Dbase64_encode=piagent_base64_encode -Dbase64_decode=piagent_base64_decode")
+    endforeach()
+    target_compile_definitions(${name} PRIVATE PIGUI_UIAUTOMATION=1)
   endif()
 endfunction()
 
