@@ -287,6 +287,39 @@ jobs:
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
+      - name: Smoke test & capture macOS screenshot
+        continue-on-error: true
+        run: |
+          VER=$(sed -n 's/.*set(PIGUI_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt | head -n 1)
+          STAGE="dist/piGui-${VER}-macos-arm64"
+          mkdir -p dist/smoke
+          PIGUI_LOG="$PWD/dist/smoke/pigui.log" PIGUI_NO_MSGBOX=1 \
+            "${STAGE}/pigui" --demo --no-max > dist/smoke/stdout.log 2>&1 &
+          PID=$!
+          sleep 6
+          screencapture -x dist/smoke/macos-demo.png || true
+          kill -TERM "$PID" 2>/dev/null || true
+          for _ in $(seq 1 15); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 0.5
+          done
+          kill -KILL "$PID" 2>/dev/null || true
+          echo '--- stdout.log ---'
+          cat dist/smoke/stdout.log || true
+          echo '--- pigui.log ---'
+          cat dist/smoke/pigui.log || true
+          ls -lh dist/smoke/macos-demo.png || true
+
+      - name: Upload macOS smoke screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: piGui-macos-smoke-screenshot
+          path: |
+            dist/smoke/macos-demo.png
+            dist/smoke/pigui.log
+          if-no-files-found: ignore
+
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
