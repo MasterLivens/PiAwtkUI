@@ -195,6 +195,8 @@ int main(int argc, char* argv[]) {
     int32_t gmin = 0;
 #ifdef _WIN32
     const char* awtk_lib = "awtk.dll";
+#elif defined(__APPLE__)
+    const char* awtk_lib = "libawtk.dylib";
 #else
     const char* awtk_lib = "libawtk.so";
 #endif

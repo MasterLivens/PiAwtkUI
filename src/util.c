@@ -32,6 +32,8 @@
 #if defined(__linux__)
 #include <link.h>
 #include <ucontext.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
 #endif
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1570,6 +1572,23 @@ bool_t os_gl_probe(int32_t* major, int32_t* minor, char* renderer, int32_t cap) 
     if (renderer != NULL && cap > 0) tk_strncpy(renderer, s_gl_rend, (size_t)cap - 1);
     return TRUE;
   }
+#elif defined(__APPLE__)
+  /* macOS 原生通过 Cocoa/CGL 提供 OpenGL 4.1 Core Profile，不需要 X11/GLX 探测。 */
+  (void)gl;
+  (void)ver;
+  (void)rend;
+  (void)vend;
+  (void)ver_buf;
+  (void)rend_buf;
+  (void)vend_buf;
+  s_gl_maj = 4;
+  s_gl_min = 1;
+  snprintf(s_gl_rend, sizeof(s_gl_rend), "Apple OpenGL (macOS)");
+  s_gl_ok = TRUE;
+  if (major != NULL) *major = s_gl_maj;
+  if (minor != NULL) *minor = s_gl_min;
+  if (renderer != NULL && cap > 0) tk_strncpy(renderer, s_gl_rend, (size_t)cap - 1);
+  return TRUE;
 #else  /*PIGUI_X11*/
   (void)gl;
   log_warn("piGui: 这份二进制没编进 X11 支持（PIGUI_X11 未定义）：探不了 OpenGL\n");
@@ -1614,6 +1633,26 @@ bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
   ctx.found = FALSE;
   dl_iterate_phdr(mod_find_cb, &ctx);
   return ctx.found ? TRUE : FALSE;
+}
+#elif defined(__APPLE__)
+bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
+  uint32_t i;
+  uint32_t n;
+  if (name_utf8 == NULL || out == NULL || cap < 1) return FALSE;
+  out[0] = '\0';
+  n = _dyld_image_count();
+  for (i = 0; i < n; i++) {
+    const char* path = _dyld_get_image_name(i);
+    const char* base;
+    if (path == NULL || path[0] == '\0') continue;
+    base = strrchr(path, '/');
+    base = (base == NULL) ? path : base + 1;
+    if (strstr(base, name_utf8) != NULL) {
+      snprintf(out, (size_t)cap, "%s", path);
+      return TRUE;
+    }
+  }
+  return FALSE;
 }
 #else
 bool_t os_module_file(const char* name_utf8, char* out, int32_t cap) {
