@@ -8,16 +8,6 @@
 #include <stdio.h>
 #include <time.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else /*_WIN32*/
-#include <dirent.h>
-#include <errno.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#endif /*_WIN32*/
-
 #define HEAD_BYTES (96 * 1024)
 #define TAIL_BYTES (64 * 1024)
 #define MAX_TITLE 120
@@ -28,7 +18,7 @@ static char* s_root = NULL;
 const char* sessions_root_dir(void) {
   if (s_root != NULL) return s_root;
   {
-    char* env = env_get("PI_CODING_AGENT_SESSION_DIR");
+    char* env = platform_get_env("PI_CODING_AGENT_SESSION_DIR");
     if (env != NULL && *env != '\0') {
       s_root = env;
       return s_root;
@@ -36,7 +26,7 @@ const char* sessions_root_dir(void) {
     TKMEM_FREE(env);
   }
   {
-    char* dir = user_profile_dir();
+    char* dir = platform_get_home_dir();
     if (dir == NULL) {
       s_root = xstrdup("sessions");
       return s_root;
@@ -248,38 +238,25 @@ static void scan_session_info_buf(char* buf, char** out_custom) {
 
 /* 读取文件开头（+ 大文件末尾的 session_info 改名记录），解析会话头与标题。 */
 static void parse_session_head(const char* path, session_info_t* out) {
-  FILE* f = NULL;
+  fs_file_t* f = NULL;
   char* buf;
-  size_t got;
-  long fsize = 0;
+  int32_t got;
+  int64_t fsize = 0;
   char* p;
   char* line_end;
   char* custom_name = NULL;
   int state = 0; /* 0=找 header，1=找首条用户消息 */
 
-#ifdef _WIN32
-  /* 会话目录在中文用户名下时 ANSI fopen 打不开，列表永远空 */
-  {
-    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
-    if (wp == NULL) return;
-    f = _wfopen(wp, L"rb");
-    TKMEM_FREE(wp);
-  }
-#else
-  f = fopen(path, "rb");
-#endif
-
+  f = fs_open_file(os_fs(), path, "rb");
   if (f == NULL) return;
-  if (fseek(f, 0, SEEK_END) == 0) {
-    fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-  }
+  fsize = fs_file_size(f);
   buf = (char*)TKMEM_ALLOC(HEAD_BYTES + 1);
   if (buf == NULL) {
-    fclose(f);
+    fs_file_close(f);
     return;
   }
-  got = fread(buf, 1, HEAD_BYTES, f);
+  got = fs_file_read(f, buf, HEAD_BYTES);
+  if (got < 0) got = 0;
   buf[got] = '\0';
 
   p = buf;
@@ -340,15 +317,16 @@ static void parse_session_head(const char* path, session_info_t* out) {
   }
 
   /* 文件超过 HEAD_BYTES 时，再读末尾 64KB 找追加在文件尾的 session_info 改名记录 */
-  if (fsize > (long)HEAD_BYTES) {
-    long off = fsize > (long)TAIL_BYTES ? (fsize - (long)TAIL_BYTES) : 0;
-    if (fseek(f, off, SEEK_SET) == 0) {
-      size_t tgot = fread(buf, 1, TAIL_BYTES, f);
+  if (fsize > (int64_t)HEAD_BYTES) {
+    int64_t off = fsize > (int64_t)TAIL_BYTES ? (fsize - (int64_t)TAIL_BYTES) : 0;
+    if (fs_file_seek(f, (int32_t)off) == RET_OK) {
+      int32_t tgot = fs_file_read(f, buf, TAIL_BYTES);
+      if (tgot < 0) tgot = 0;
       buf[tgot] = '\0';
       scan_session_info_buf(buf, &custom_name);
     }
   }
-  fclose(f);
+  fs_file_close(f);
   TKMEM_FREE(buf);
 
   if (custom_name != NULL) {
@@ -357,15 +335,7 @@ static void parse_session_head(const char* path, session_info_t* out) {
   }
 }
 
-#ifdef _WIN32
-static int64_t filetime_to_ms(const FILETIME* ft) {
-  ULARGE_INTEGER ull;
-  ull.QuadPart = (((ULONGLONG)ft->dwHighDateTime) << 32) | ft->dwLowDateTime;
-  return (int64_t)(ull.QuadPart / 10000ULL) - 11644473600000LL;
-}
-#endif /*_WIN32*/
-
-/* 会话排序用的比较器：不按平台分，只要 mtime_ms 口径一致（自 1970 的毫秒）。 */
+/* 会话排序用的比较器：只要 mtime_ms 口径一致（自 1970 的毫秒）。 */
 static int session_cmp_mtime(const void* a, const void* b) {
   const session_info_t* x = *(const session_info_t* const*)a;
   const session_info_t* y = *(const session_info_t* const*)b;
@@ -374,103 +344,7 @@ static int session_cmp_mtime(const void* a, const void* b) {
   return tk_str_cmp(x->path, y->path);
 }
 
-#ifdef _WIN32
-static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
-  char* pattern = xstrdupf("%s/*.jsonl", dir_utf8);
-  wchar_t* wp = win_utf8_to_utf16(pattern);
-  WIN32_FIND_DATAW fd;
-  HANDLE h;
-
-  if (wp == NULL) {
-    TKMEM_FREE(pattern);
-    return;
-  }
-  h = FindFirstFileW(wp, &fd);
-  TKMEM_FREE(wp);
-  TKMEM_FREE(pattern);
-  if (h == INVALID_HANDLE_VALUE) return;
-
-  do {
-    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-    {
-      char* name = win_utf16_to_utf8(fd.cFileName);
-      char* full = path_join(dir_utf8, name);
-      session_info_t* s = TKMEM_ZALLOC(session_info_t);
-      if (s != NULL) {
-        project_t* p;
-        s->path = full;
-        s->mtime_ms = filetime_to_ms(&fd.ftLastWriteTime);
-        parse_session_head(full, s);
-        full = NULL; /* 归 session 所有 */
-
-        p = catalog_find_project(c, s->cwd != NULL ? s->cwd : dir_utf8);
-        if (p == NULL) {
-          p = TKMEM_ZALLOC(project_t);
-          if (p != NULL) {
-            p->dir = xstrdup(s->cwd != NULL ? s->cwd : dir_utf8);
-            p->name = xstrdup(dir_basename(p->dir));
-            if (!catalog_push(c, p)) p = NULL; /* 收录失败：p 已被释放，别拿它去 project_push */
-          }
-        }
-        if (p != NULL) {
-          if (s->mtime_ms > p->mtime_ms) p->mtime_ms = s->mtime_ms;
-          project_push(p, s);
-          c->total++;
-        } else {
-          session_info_free(s);
-        }
-      } else {
-        TKMEM_FREE(full);
-      }
-      TKMEM_FREE(name);
-    }
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-}
-
-static void scan_root(catalog_t* c, const char* root) {
-  char* pattern = xstrdupf("%s/*", root);
-  wchar_t* wp = win_utf8_to_utf16(pattern);
-  WIN32_FIND_DATAW fd;
-  HANDLE h;
-
-  if (wp == NULL) {
-    TKMEM_FREE(pattern);
-    return;
-  }
-  h = FindFirstFileW(wp, &fd);
-  TKMEM_FREE(wp);
-  TKMEM_FREE(pattern);
-  if (h == INVALID_HANDLE_VALUE) return;
-
-  do {
-    const wchar_t* name = fd.cFileName;
-    if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) continue;
-    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-    {
-      char* sub = win_utf16_to_utf8(name);
-      char* full = path_join(root, sub);
-      scan_project_dir(c, full);
-      TKMEM_FREE(full);
-      TKMEM_FREE(sub);
-    }
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-}
-#else /*_WIN32*/
-
-/* stat 里的修改时间 -> 自 1970 的毫秒（跟 Windows 那边 filetime_to_ms 同一个口径）。 */
-static int64_t stat_mtime_ms(const struct stat* st) {
-#if defined(__APPLE__) || defined(__FreeBSD__)
-  return (int64_t)st->st_mtimespec.tv_sec * 1000LL +
-         (int64_t)st->st_mtimespec.tv_nsec / 1000000LL;
-#else
-  return (int64_t)st->st_mtim.tv_sec * 1000LL + (int64_t)st->st_mtim.tv_nsec / 1000000LL;
-#endif
-}
-
-/* 把一个会话文件收进目录表：和 Windows 版 scan_project_dir 里同一段逻辑（只是取名字/
- * 时间的方式不一样）。会话属于哪个项目看 jsonl 里的 cwd，看丌到才用所在目录。 */
+/* 把一个会话文件收进目录表：会话属于哪个项目看 jsonl 里的 cwd，看不到才用所在目录。 */
 static void scan_add_session(catalog_t* c, const char* dir_utf8, const char* full,
                              int64_t mtime_ms) {
   session_info_t* s = TKMEM_ZALLOC(session_info_t);
@@ -485,7 +359,7 @@ static void scan_add_session(catalog_t* c, const char* dir_utf8, const char* ful
       if (p != NULL) {
         p->dir = xstrdup(s->cwd != NULL ? s->cwd : dir_utf8);
         p->name = xstrdup(dir_basename(p->dir));
-        if (!catalog_push(c, p)) p = NULL; /* 收录失败：p 已释放，别拿它去 project_push */
+        if (!catalog_push(c, p)) p = NULL;
       }
     }
     if (p != NULL) {
@@ -499,49 +373,51 @@ static void scan_add_session(catalog_t* c, const char* dir_utf8, const char* ful
 }
 
 static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
-  DIR* d = opendir(dir_utf8);
-  struct dirent* de;
+  fs_dir_t* d = fs_open_dir(os_fs(), dir_utf8);
+  fs_item_t item;
   if (d == NULL) return;
-  while ((de = readdir(d)) != NULL) {
-    const char* name = de->d_name;
+  while (fs_dir_read(d, &item) == RET_OK) {
+    const char* name = item.name;
     size_t len = strlen(name);
-    struct stat st;
     char* full;
     if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
     if (len < 6 || strcmp(name + len - 6, ".jsonl") != 0) continue;
     full = path_join(dir_utf8, name);
     if (full == NULL) continue;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (!path_exists(full) || path_is_dir(full)) {
       TKMEM_FREE(full);
       continue;
     }
-    scan_add_session(c, dir_utf8, full, stat_mtime_ms(&st));
+    {
+      fs_stat_info_t fst;
+      int64_t mtime_ms = 0;
+      if (fs_stat(os_fs(), full, &fst) == RET_OK) mtime_ms = (int64_t)fst.mtime * 1000LL;
+      scan_add_session(c, dir_utf8, full, mtime_ms);
+    }
     TKMEM_FREE(full);
   }
-  closedir(d);
+  fs_dir_close(d);
 }
 
 static void scan_root(catalog_t* c, const char* root) {
-  DIR* d = opendir(root);
-  struct dirent* de;
-  if (d == NULL) return; /* 还没有会话目录：空迥面，不是错 */
-  while ((de = readdir(d)) != NULL) {
-    const char* name = de->d_name;
-    struct stat st;
+  fs_dir_t* d = fs_open_dir(os_fs(), root);
+  fs_item_t item;
+  if (d == NULL) return;
+  while (fs_dir_read(d, &item) == RET_OK) {
+    const char* name = item.name;
     char* full;
     if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
     full = path_join(root, name);
     if (full == NULL) continue;
-    if (stat(full, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    if (!path_is_dir(full)) {
       TKMEM_FREE(full);
       continue;
     }
     scan_project_dir(c, full);
     TKMEM_FREE(full);
   }
-  closedir(d);
+  fs_dir_close(d);
 }
-#endif /*_WIN32*/
 
 void catalog_scan(catalog_t* c) {
   const char* root = sessions_root_dir();
@@ -595,27 +471,12 @@ void catalog_scan(catalog_t* c) {
   TKMEM_FREE(added);
 }
 
-#ifdef _WIN32
-static int64_t file_mtime_ms_win(const char* path) {
-  int64_t ret = 0;
-  wchar_t* w = win_utf8_to_utf16(path);
-  WIN32_FILE_ATTRIBUTE_DATA info;
-  if (w == NULL) return 0;
-  if (GetFileAttributesExW(w, GetFileExInfoStandard, &info)) {
-    ret = filetime_to_ms(&(info.ftLastWriteTime));
-  }
-  TKMEM_FREE(w);
-  return ret;
+static int64_t file_mtime_ms_local(const char* path) {
+  fs_stat_info_t fst;
+  if (path == NULL) return 0;
+  if (fs_stat(os_fs(), path, &fst) != RET_OK) return 0;
+  return (int64_t)fst.mtime * 1000LL;
 }
-#define file_mtime_ms_local(p) file_mtime_ms_win(p)
-#else /*_WIN32*/
-static int64_t file_mtime_ms_posix(const char* path) {
-  struct stat st;
-  if (path == NULL || stat(path, &st) != 0) return 0;
-  return stat_mtime_ms(&st);
-}
-#define file_mtime_ms_local(p) file_mtime_ms_posix(p)
-#endif /*_WIN32*/
 
 session_info_t* session_info_load(const char* path) {
   session_info_t* s = NULL;
@@ -657,53 +518,8 @@ char* sessions_trash_dir(void) {
   return dir;
 }
 
-#ifdef _WIN32
-static bool_t win_delete_file(const char* path) {
-  void* w = win_utf8_to_utf16(path);
-  BOOL ok = FALSE;
-  if (w == NULL) return FALSE;
-  ok = DeleteFileW((const wchar_t*)w);
-  TKMEM_FREE(w);
-  if (!ok) log_warn("piGui: 删文件失败 %s（gle=%lu）\n", path, GetLastError());
-  return ok ? TRUE : FALSE;
-}
-
-/* 先当同盘处理（MoveFileExW 最干净），跨盘就复制 + 删原件 */
-static bool_t win_move_file(const char* src, const char* dst) {
-  void* sw = win_utf8_to_utf16(src);
-  void* dw = win_utf8_to_utf16(dst);
-  BOOL ok = FALSE;
-  if (sw == NULL || dw == NULL) {
-    TKMEM_FREE(sw);
-    TKMEM_FREE(dw);
-    return FALSE;
-  }
-  /* 不覆盖：两边都可能已经有同名文件（回收/还原都可能是往回挪）。
-     同名的情况由 move_named 另起一个名字解决。 */
-  ok = MoveFileExW((const wchar_t*)sw, (const wchar_t*)dw, 0);
-  if (!ok && GetLastError() == ERROR_NOT_SAME_DEVICE) {
-    /* bFailIfExists=TRUE：目标已存在就报错，不静默覆盖（同名由 move_named 另外起名，
-     * 这里再兜一层防竞态窗口里的覆盖） */
-    ok = CopyFileW((const wchar_t*)sw, (const wchar_t*)dw, TRUE);
-    if (ok) DeleteFileW((const wchar_t*)sw);
-  }
-  if (!ok) log_warn("piGui: 挪文件失败 %s -> %s（gle=%lu）\n", src, dst, GetLastError());
-  TKMEM_FREE(sw);
-  TKMEM_FREE(dw);
-  return ok ? TRUE : FALSE;
-}
-#endif /*_WIN32*/
-
-/* 目标文件在不在（Windows 走宽字符，别的路径里有非 ASCII 也认）。 */
 static bool_t file_exists_local(const char* p) {
-#ifdef _WIN32
-  return win_file_exists(p);
-#else
-  FILE* f = p == NULL ? NULL : fopen(p, "rb");
-  if (f == NULL) return FALSE;
-  fclose(f);
-  return TRUE;
-#endif
+  return path_exists(p);
 }
 
 /* 把 src 挪到 dstDir\fname：目录自动建；名字撞了就加 ~2 ~3（哪边都不覆盖）。
@@ -740,32 +556,13 @@ static bool_t move_named(const char* src, const char* dstDir, const char* fname,
       if (n > 200) break;
     }
   }
-#ifdef _WIN32
-  done = win_move_file(src, dst);
-#else
-  /* 同盘：rename 一把抹平；跳盘（EXDEV）：复制一遂删原件（跟 Windows 那边
-     MoveFileExW 失败后走 CopyFileW+DeleteFileW 同一个意思）。 */
-  done = (rename(src, dst) == 0) ? TRUE : FALSE;
-  if (!done && errno == EXDEV) {
-    FILE* in = fopen(src, "rb");
-    FILE* out = fopen(dst, "wb");
-    bool_t ok = (in != NULL && out != NULL);
-    char buf[65536];
-    size_t got;
-    while (ok && (got = fread(buf, 1, sizeof(buf), in)) > 0) {
-      if (fwrite(buf, 1, got, out) != got) ok = FALSE;
-    }
-    if (in != NULL) fclose(in);
-    if (out != NULL) fclose(out);
-    if (ok) {
-      done = (remove(src) == 0) ? TRUE : FALSE;
-    } else {
-      if (out != NULL) remove(dst);
-      log_warn("piGui: 跳盘复制失败 %s -> %s\n", src, dst);
-    }
+  /* 同盘：rename 一把抹平；跳盘：复制一遍删原件。 */
+  done = (fs_file_rename(os_fs(), src, dst) == RET_OK) ? TRUE : FALSE;
+  if (!done && fs_copy_file(os_fs(), src, dst) == RET_OK) {
+    done = (file_remove(src) == RET_OK) ? TRUE : FALSE;
+    if (!done) file_remove(dst);
   }
   if (!done) log_warn("piGui: 挪文件失败 %s -> %s\n", src, dst);
-#endif
   if (done && out != NULL && out_size > 0) tk_snprintf(out, out_size, "%s", dst);
   TKMEM_FREE(dst);
   return done;
@@ -784,13 +581,9 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
   if (path == NULL || *path == '\0') return FALSE;
   if (dst != NULL && dst_size > 0) dst[0] = '\0';
 
-  if (env_get_bool("PIGUI_PURGE")) {
-#ifdef _WIN32
-    done = win_delete_file(path);
+  if (platform_env_get_bool("PIGUI_PURGE")) {
+    done = (file_remove(path) == RET_OK) ? TRUE : FALSE;
     if (done) log_debug("piGui: 删会话（PIGUI_PURGE，不进回收）%s\n", path);
-#else
-    done = remove(path) == 0 ? TRUE : FALSE;
-#endif
     return done;
   }
 
@@ -799,28 +592,8 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
   proj = parent == NULL ? (char*)"misc" : dir_basename(parent);
   fname = dir_basename(path);
   {
-    int y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
-#ifdef _WIN32
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    y = (int)st.wYear;
-    mo = (int)st.wMonth;
-    d = (int)st.wDay;
-    hh = (int)st.wHour;
-    mi = (int)st.wMinute;
-    ss = (int)st.wSecond;
-#else
-    time_t now = time(NULL);
-    struct tm lt;
-    if (localtime_r(&now, &lt) != NULL) {
-      y = 1900 + lt.tm_year;
-      mo = lt.tm_mon + 1;
-      d = lt.tm_mday;
-      hh = lt.tm_hour;
-      mi = lt.tm_min;
-      ss = lt.tm_sec;
-    }
-#endif
+    int32_t y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
+    platform_get_time_parts((int64_t)time(NULL), TRUE, &y, &mo, &d, &hh, &mi, &ss);
     /* 一次删除一个时间戳目录：一批一堆不会互相盖，看时间就知道是哪次删的 */
     stamp = xstrdupf("%04d%02d%02d-%02d%02d%02d", y, mo, d, hh, mi, ss);
   }
@@ -861,39 +634,28 @@ bool_t sessions_undelete(const char* trash_path, const char* orig_path, char* ds
 /* 从会话文件末尾扫描最后一条有效条目的 id（用于追加 session_info 时正确挂上 parentId，
  * 避免破坏 pi 的树状 parentId 链导致重开会话变空）。同时跳过之前缺少 parentId 的旧 rename-* 条目。 */
 static bool_t find_last_entry_id(const char* path, char* out_id, size_t out_cap) {
-  FILE* f = NULL;
+  fs_file_t* f = NULL;
   char* buf = NULL;
-  long fsize = 0;
-  long off = 0;
-  size_t got = 0;
+  int64_t fsize = 0;
+  int64_t off = 0;
+  int32_t got = 0;
   char* p;
   bool_t found = FALSE;
   if (path == NULL || out_id == NULL || out_cap == 0) return FALSE;
   out_id[0] = '\0';
-#ifdef _WIN32
-  {
-    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
-    if (wp != NULL) {
-      f = _wfopen(wp, L"rb");
-      TKMEM_FREE(wp);
-    }
-  }
-#else
-  f = fopen(path, "rb");
-#endif
+  f = fs_open_file(os_fs(), path, "rb");
   if (f == NULL) return FALSE;
-  if (fseek(f, 0, SEEK_END) == 0) {
-    fsize = ftell(f);
-    off = fsize > (long)TAIL_BYTES ? (fsize - (long)TAIL_BYTES) : 0;
-    fseek(f, off, SEEK_SET);
-  }
+  fsize = fs_file_size(f);
+  off = fsize > (int64_t)TAIL_BYTES ? (fsize - (int64_t)TAIL_BYTES) : 0;
+  fs_file_seek(f, (int32_t)off);
   buf = (char*)TKMEM_ALLOC(TAIL_BYTES + 1);
   if (buf == NULL) {
-    fclose(f);
+    fs_file_close(f);
     return FALSE;
   }
-  got = fread(buf, 1, TAIL_BYTES, f);
-  fclose(f);
+  got = fs_file_read(f, buf, TAIL_BYTES);
+  if (got < 0) got = 0;
+  fs_file_close(f);
   buf[got] = '\0';
 
   p = buf;
@@ -930,7 +692,7 @@ static bool_t find_last_entry_id(const char* path, char* out_id, size_t out_cap)
 }
 
 bool_t sessions_rename_file(const char* path, const char* new_title) {
-  FILE* f = NULL;
+  fs_file_t* f = NULL;
   char* clean = NULL;
   cJSON* obj = NULL;
   char* json = NULL;
@@ -950,14 +712,9 @@ bool_t sessions_rename_file(const char* path, const char* new_title) {
     int64_t ms = now_ms();
     tk_snprintf(id_buf, sizeof(id_buf), "rename-%lld", (long long)ms);
     {
-      time_t now = time(NULL);
-      struct tm tm_utc;
-#ifdef _WIN32
-      gmtime_s(&tm_utc, &now);
-#else
-      gmtime_r(&now, &tm_utc);
-#endif
-      strftime(ts_buf, sizeof(ts_buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+      int32_t y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
+      platform_get_time_parts((int64_t)time(NULL), FALSE, &y, &mo, &d, &hh, &mi, &ss);
+      tk_snprintf(ts_buf, sizeof(ts_buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", y, mo, d, hh, mi, ss);
     }
   }
   obj = cJSON_CreateObject();
@@ -979,24 +736,13 @@ bool_t sessions_rename_file(const char* path, const char* new_title) {
   TKMEM_FREE(clean);
   if (json == NULL) return FALSE;
 
-#ifdef _WIN32
-  {
-    wchar_t* wp = (wchar_t*)win_utf8_to_utf16(path);
-    if (wp != NULL) {
-      f = _wfopen(wp, L"ab");
-      TKMEM_FREE(wp);
-    }
-  }
-#else
-  f = fopen(path, "ab");
-#endif
+  f = fs_open_file(os_fs(), path, "ab");
   if (f != NULL) {
-    size_t len = strlen(json);
-    if (fwrite(json, 1, len, f) == len && fputc('\n', f) != EOF) {
-      fflush(f);
+    int32_t len = (int32_t)strlen(json);
+    if (fs_file_write(f, json, len) == len && fs_file_write(f, "\n", 1) == 1) {
       ok = TRUE;
     }
-    fclose(f);
+    fs_file_close(f);
   }
   cJSON_free(json);
   if (ok) log_debug("piGui: 会话改名 %s -> %s\n", path, new_title);

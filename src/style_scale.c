@@ -120,7 +120,7 @@ static ret_t ss_dump_visit(void* ctx, const void* data) {
 }
 
 void style_scale_dump(widget_t* root) {
-  char* e = env_get("PIGUI_SCALE_DEBUG");
+  char* e = platform_get_env("PIGUI_SCALE_DEBUG");
   if (root == NULL || e == NULL) {
     if (e != NULL) TKMEM_FREE(e);
     return;

@@ -25,12 +25,6 @@
 #include "coloremoji.h"
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
-#include <dirent.h>
-#include <strings.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#endif
 
 /* ------------------------------------------------------------ cmap 解析 */
 
@@ -781,77 +775,32 @@ static int32_t cp_count(const char* s) {
 }
 
 static bool_t file_exists(const char* path) {
-  FILE* fp = fopen(path, "rb");
-  if (fp == NULL) return FALSE;
-  fclose(fp);
-  return TRUE;
+  return file_exist(path);
 }
 
-/* 字体搜索目录：按平台搜索系统字体目录 + 用户字体目录 */
-static int32_t font_dirs(const char* dirs[4], char* local, int32_t local_size) {
-  int32_t n = 0;
-#ifdef _WIN32
-  const char* env = getenv("LOCALAPPDATA");
-  dirs[n++] = "C:/Windows/Fonts";
-  if (env != NULL && *env != '\0') {
-    tk_snprintf(local, local_size, "%s/Microsoft/Windows/Fonts", env);
-    dirs[n++] = local;
-  }
-#elif defined(__APPLE__)
-  const char* home = getenv("HOME");
-  dirs[n++] = "/System/Library/Fonts";
-  dirs[n++] = "/System/Library/Fonts/Supplemental";
-  dirs[n++] = "/Library/Fonts";
-  if (home != NULL && *home != '\0') {
-    tk_snprintf(local, local_size, "%s/Library/Fonts", home);
-    dirs[n++] = local;
-  }
-#else
-  const char* home = getenv("HOME");
-  dirs[n++] = "/usr/share/fonts";
-  dirs[n++] = "/usr/local/share/fonts";
-  if (home != NULL && *home != '\0') {
-    tk_snprintf(local, local_size, "%s/.local/share/fonts", home);
-    dirs[n++] = local;
-  }
-#endif
-  return n;
-}
-
-#ifdef _WIN32
-static const char* dir_for(const char* base, const char* file, char* out, int32_t out_size) {
-  if (base == NULL || file == NULL) return NULL;
-  tk_snprintf(out, out_size, "%s/%s", base, file);
-  return file_exists(out) ? out : NULL;
-}
-#else
-/* Linux 的字体不是平铺在一个目录里的，是按类别分子目录：
-   /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc。
-   所以这里递归往下找（深度限死，别去遍历整个 /usr/share），文件名不分大小写。 */
 static const char* dir_walk(const char* base, const char* file, char* out, int32_t out_size,
                             int32_t depth) {
-  DIR* d = opendir(base);
-  struct dirent* ent = NULL;
+  fs_dir_t* d = fs_open_dir(os_fs(), base);
+  fs_item_t item;
 
   if (d == NULL) return NULL;
-  while ((ent = readdir(d)) != NULL) {
-    struct stat st;
+  while (fs_dir_read(d, &item) == RET_OK) {
+    const char* name = item.name;
     char child[MAX_PATH + 1];
-    if (ent->d_name[0] == '.') continue;
-    tk_snprintf(child, sizeof(child), "%s/%s", base, ent->d_name);
-    if (stat(child, &st) != 0) continue;
-    if (S_ISDIR(st.st_mode)) {
+    if (name[0] == '.') continue;
+    tk_snprintf(child, sizeof(child), "%s/%s", base, name);
+    if (item.is_dir) {
       if (depth > 0 && dir_walk(child, file, out, out_size, depth - 1) != NULL) {
-        closedir(d);
+        fs_dir_close(d);
         return out;
       }
-    } else if (S_ISREG(st.st_mode) && strcasecmp(ent->d_name, file) == 0) {
+    } else if (item.is_reg_file && tk_str_ieq(name, file)) {
       tk_strncpy(out, child, out_size - 1);
-      closedir(d);
+      fs_dir_close(d);
       return out;
     }
   }
-  closedir(d);
+  fs_dir_close(d);
   return NULL;
 }
 
@@ -862,21 +811,50 @@ static const char* dir_for(const char* base, const char* file, char* out, int32_
   if (file_exists(out)) return out;
   return dir_walk(base, file, out, out_size, 3);
 }
-#endif
+
+/* 字体搜索目录（系统字体 + 用户字体）：缓存平台提供的列表。 */
+static int32_t font_dirs(const char* dirs[4], char* local, int32_t local_size) {
+  static char* s_dirs[4] = {NULL, NULL, NULL, NULL};
+  int32_t n = 0;
+  int32_t i = 0;
+  (void)local;
+  (void)local_size;
+  if (s_dirs[0] == NULL) {
+    int32_t ndirs = 0;
+    char** all = platform_get_font_dirs(&ndirs);
+    for (i = 0; all != NULL && i < ndirs; i++) {
+      if (n < 4) {
+        s_dirs[n++] = all[i];
+      } else {
+        TKMEM_FREE(all[i]);
+      }
+    }
+    TKMEM_FREE(all);
+  }
+  n = 0;
+  for (i = 0; i < 4 && s_dirs[i] != NULL; i++) dirs[n++] = s_dirs[i];
+  return n;
+}
 
 /* 按候选顺序找第一个存在的文件 */
 static const char* find_first(const char* const* list, uint32_t n, char* out, int32_t out_size) {
-  const char* dirs[4];
-  char local[MAX_PATH + 1] = {0};
-  int32_t ndirs = font_dirs(dirs, local, sizeof(local));
-  uint32_t d = 0;
+  char** dirs = NULL;
+  int32_t ndirs = 0;
+  int32_t d = 0;
   uint32_t i = 0;
-  for (d = 0; d < (uint32_t)ndirs; d++) {
+  const char* found = NULL;
+  dirs = platform_get_font_dirs(&ndirs);
+  for (d = 0; dirs != NULL && d < ndirs && found == NULL; d++) {
     for (i = 0; i < n; i++) {
-      if (dir_for(dirs[d], list[i], out, out_size) != NULL) return out;
+      if (dir_for(dirs[d], list[i], out, out_size) != NULL) {
+        found = out;
+        break;
+      }
     }
   }
-  return NULL;
+  for (d = 0; dirs != NULL && d < ndirs; d++) TKMEM_FREE(dirs[d]);
+  TKMEM_FREE(dirs);
+  return found;
 }
 
 /* 是不是等宽：post.isFixedPitch 很多中日韩字体不标（宋体/黑体都是 0），
@@ -906,12 +884,7 @@ static bool_t cov_is_mono(font_cov_t* fc) {
 #define SYM_MAX_BYTES (8 * 1024 * 1024)
 
 static bool_t file_small_enough(const char* path, int32_t max_bytes) {
-  FILE* fp = fopen(path, "rb");
-  long sz = 0;
-  if (fp == NULL) return FALSE;
-  fseek(fp, 0, SEEK_END);
-  sz = ftell(fp);
-  fclose(fp);
+  int32_t sz = file_get_size(path);
   return (sz > 0 && sz <= max_bytes) ? TRUE : FALSE;
 }
 
@@ -1170,7 +1143,7 @@ static font_t* load_font_file(const char* name, const char* path, uint32_t face)
     {
       char tag[80];
       tk_snprintf(tag, sizeof(tag), "建好 %s", name);
-      mem_probe(tag);
+      platform_mem_probe(tag);
     }
   }
   return font;
@@ -1308,23 +1281,7 @@ static ret_t fb_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
 /* 码点解码：Windows 上 wchar_t 为 16 位 UTF-16（emoji 是代理对），
  * Linux/macOS 上 wchar_t 为 32 位 UTF-32（不能强转 uint16_t，否则非 BMP emoji 高 16 位被截断） */
 static uint32_t fb_next_cp(const wchar_t* str, uint32_t len, uint32_t i, uint32_t* used) {
-  *used = 1;
-#if defined(_WIN32)
-  {
-    uint32_t c = (uint32_t)(uint16_t)str[i];
-    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-      uint32_t d = (uint32_t)(uint16_t)str[i + 1];
-      if (d >= 0xDC00 && d <= 0xDFFF) {
-        c = 0x10000 + (((c - 0xD800) << 10) | (d - 0xDC00));
-        *used = 2;
-      }
-    }
-    return c;
-  }
-#else
-  (void)len;
-  return (uint32_t)str[i];
-#endif
+  return platform_wchar_next_cp(str, len, i, used);
 }
 
 static uint32_t fb_cp_count(const wchar_t* str, uint32_t len) {
@@ -1775,8 +1732,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
   bool_t no_chain = FALSE;
   {
     /* env_get 返新串：以前只判 NULL 不释放，启动就泄两份 */
-    char* e1 = env_get("PIGUI_NO_FALLBACK");
-    char* e2 = env_get("PIGUI_GLYPH_CHECK");
+    char* e1 = platform_get_env("PIGUI_NO_FALLBACK");
+    char* e2 = platform_get_env("PIGUI_GLYPH_CHECK");
     no_chain = (e1 != NULL);
     s_glyph_check = (e2 != NULL) ? 1 : 0;
     if (e1 != NULL) TKMEM_FREE(e1);
@@ -2016,7 +1973,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
    *     字体“没用了”而不装，非 emoji 的 BMP 外字符就没字形了。 */
   font_t* cemoji = NULL;
   font_cov_t* cemoji_cov = NULL;
-  char* e_noemoji = env_get("PIGUI_NO_COLOR_EMOJI");
+  char* e_noemoji = platform_get_env("PIGUI_NO_COLOR_EMOJI");
   bool_t no_emoji = (e_noemoji != NULL);
   if (e_noemoji != NULL) TKMEM_FREE(e_noemoji);
   if (!no_chain && ce_supported() && !no_emoji &&
@@ -2297,7 +2254,7 @@ static void fb_debug_report(void) {
    * 注意：这会真的把链上每张 face 读进来，所以只在 PIGUI_FONT_DEBUG=1 时跑，
    * 否则“用到才读”就白做了（启动就把所有字体读光）。 */
   {
-    char* e = env_get("PIGUI_FONT_DEBUG");
+    char* e = platform_get_env("PIGUI_FONT_DEBUG");
     bool_t on = (e != NULL);
     if (e != NULL) TKMEM_FREE(e);
     if (!on) return;

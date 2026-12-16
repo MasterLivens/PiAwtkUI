@@ -120,23 +120,7 @@ bool_t ce_accept(uint32_t cp) {
 /* 码点解码：Windows 上 wchar_t 为 16 位 UTF-16（emoji 是代理对），
  * Linux/macOS 上 wchar_t 为 32 位 UTF-32（不能强转 uint16_t，否则非 BMP emoji 高 16 位被截断） */
 static uint32_t ce_next_cp(const wchar_t* str, uint32_t len, uint32_t i, uint32_t* used) {
-  *used = 1;
-#if defined(_WIN32)
-  {
-    uint32_t c = (uint32_t)(uint16_t)str[i];
-    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len) {
-      uint32_t d = (uint32_t)(uint16_t)str[i + 1];
-      if (d >= 0xDC00 && d <= 0xDFFF) {
-        c = 0x10000 + (((c - 0xD800) << 10) | (d - 0xDC00));
-        *used = 2;
-      }
-    }
-    return c;
-  }
-#else
-  (void)len;
-  return (uint32_t)str[i];
-#endif
+  return platform_wchar_next_cp(str, len, i, used);
 }
 
 static uint32_t ce_cp_count(const wchar_t* str, uint32_t len) {
@@ -319,8 +303,8 @@ static uint8_t* ce_compose(uint32_t cp, int32_t* io_w, int32_t* io_h, int32_t* i
 /* 开发用：把合成的 RGBA 存成 BMP（PIGUI_CE_DUMP=<目录>），用来看合成对不对 */
 static void ce_dump(const ce_item_t* it, uint32_t cp) {
   char path[MAX_PATH + 1] = {0};
-  char* dir = env_get("PIGUI_CE_DUMP");
-  FILE* fp = NULL;
+  char* dir = platform_get_env("PIGUI_CE_DUMP");
+  fs_file_t* fp = NULL;
   uint8_t* row = NULL;
   int32_t y = 0, x = 0;
   int32_t rowbytes = it->w * 3;
@@ -336,7 +320,7 @@ static void ce_dump(const ce_item_t* it, uint32_t cp) {
   TKMEM_FREE(dir);
   row = (uint8_t*)TKMEM_ALLOC((uint32_t)stride);
   if (row == NULL) return;
-  fp = fopen(path, "wb");
+  fp = fs_open_file(os_fs(), path, "wb");
   if (fp == NULL) {
     TKMEM_FREE(row);
     return;
@@ -362,8 +346,8 @@ static void ce_dump(const ce_item_t* it, uint32_t cp) {
     hdr[4] = (uint8_t)(fsz >> 16); hdr[5] = (uint8_t)(fsz >> 24);
     hdr[10] = (uint8_t)off; hdr[11] = (uint8_t)(off >> 8);
   }
-  fwrite(hdr, 1, 14, fp);
-  fwrite(info, 1, 40, fp);
+  fs_file_write(fp, hdr, 14);
+  fs_file_write(fp, info, 40);
   for (y = it->h - 1; y >= 0; y--) { /* BMP 行从下往上 */
     const uint8_t* src = it->rgba + (size_t)y * (size_t)it->w * 4;
     memset(row, 0, (uint32_t)stride);
@@ -373,9 +357,9 @@ static void ce_dump(const ce_item_t* it, uint32_t cp) {
       row[x * 3 + 1] = src[x * 4 + 1];
       row[x * 3 + 2] = src[x * 4 + 0];
     }
-    fwrite(row, 1, (size_t)stride, fp);
+    fs_file_write(fp, row, (uint32_t)stride);
   }
-  fclose(fp);
+  fs_file_close(fp);
   TKMEM_FREE(row);
   log_debug("piGui: 存了合成位图 %s\n", path);
 }

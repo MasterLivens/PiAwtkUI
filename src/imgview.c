@@ -178,7 +178,7 @@ static bool_t img_path_char(unsigned char c) {
 
 static void img_try_file(const char* path, sb_t* out, int32_t* added, int32_t max_add) {
   if (*added >= max_add || path == NULL || *path == '\0') return;
-  if (!os_file_exists(path)) return;
+  if (!path_exists(path)) return;
   if (path_is_dir(path)) return;
   if (img_list_has(out, path)) return;
   img_list_push(out, path);
@@ -376,7 +376,7 @@ static char* img_save_b64(const char* data, const char* mime) {
   path_ensure_dir(dir);
   path_ensure_dir(sub);
   path = xstrdupf("%s/img-%016llx%s", sub, (unsigned long long)h, ext);
-  if (!os_file_exists(path)) {
+  if (!path_exists(path)) {
     int32_t len = 0;
     uint8_t* raw = img_b64_decode(data, &len);
     if (raw == NULL || len <= 0) {

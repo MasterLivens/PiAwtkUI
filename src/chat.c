@@ -200,7 +200,7 @@ static int32_t s_layout_debug = -1; /* -1 = 还没读环境变量 */
 /* 开发用：PIGUI_LAYOUT_DEBUG=1 时挨个打 label 的位置/尺寸，查排版错位 */
 static bool_t layout_debug_on(void) {
   if (s_layout_debug < 0) {
-    char* e = env_get("PIGUI_LAYOUT_DEBUG");
+    char* e = platform_get_env("PIGUI_LAYOUT_DEBUG");
     s_layout_debug = e != NULL ? 1 : 0;
     if (e != NULL) TKMEM_FREE(e);
   }
@@ -389,7 +389,7 @@ typedef struct _md_state {
 static int32_t s_piece_debug = -1;
 static bool_t piece_debug_on(void) {
   if (s_piece_debug < 0) {
-    char* e = env_get("PIGUI_PIECE_DEBUG");
+    char* e = platform_get_env("PIGUI_PIECE_DEBUG");
     s_piece_debug = e != NULL ? 1 : 0;
     if (e != NULL) TKMEM_FREE(e);
   }
@@ -400,7 +400,7 @@ static const char* md_code_style(void) {
   /* 只读一次，结果缓存：以前每选一次代码样式就泄一个 env_get 的新串 */
   static int s_code_style = -1;
   if (s_code_style < 0) {
-    char* e = env_get("PIGUI_CODE_FONT_DEFAULT");
+    char* e = platform_get_env("PIGUI_CODE_FONT_DEFAULT");
     s_code_style = e != NULL ? 1 : 0;
     if (e != NULL) TKMEM_FREE(e);
   }
@@ -1862,7 +1862,7 @@ bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy) {
 static int32_t s_sel_debug = -1;
 
 static bool_t sel_debug_on(void) {
-  if (s_sel_debug < 0) s_sel_debug = env_exists("PIGUI_SELDEBUG") ? 1 : 0;
+  if (s_sel_debug < 0) s_sel_debug = platform_env_exist("PIGUI_SELDEBUG") ? 1 : 0;
   return s_sel_debug == 1;
 }
 

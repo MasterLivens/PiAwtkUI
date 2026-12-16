@@ -12,9 +12,6 @@
 #include "util.h"
 #include <stdlib.h>
 #include <string.h>
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 typedef struct _tr_entry {
   char* key;
@@ -406,65 +403,11 @@ static const char* lang_file_read(void) {
 }
 
 const char* i18n_system_lang(void) {
-#ifdef _WIN32
-  /* GetUserDefaultUILanguage：装 Windows 时选的显示语言（不是区域格式）。
-     主语言号就够用了：zh/ja/ko/de/fr/es/ru/vi，剩下的归英文。 */
-  const WORD prim = PRIMARYLANGID(GetUserDefaultUILanguage());
-  switch (prim) {
-    case LANG_CHINESE:
-      return "zh";
-    case LANG_JAPANESE:
-      return "ja";
-    case LANG_KOREAN:
-      return "ko";
-    case LANG_GERMAN:
-      return "de";
-    case LANG_FRENCH:
-      return "fr";
-    case LANG_SPANISH:
-      return "es";
-    case LANG_RUSSIAN:
-      return "ru";
-    case 0x2a /* LANG_VIETNAMESE，MinGW 各版本名字不一样，直接写号；
-                  以前写的 0x47 是 LANG_GUJARATI（古吉拉特语），越南系统永远匹不上 */:
-      return "vi";
-    default:
-      break;
-  }
-#else /*_WIN32*/
-  /* Linux/macOS：看 locale（LC_ALL > LC_MESSAGES > LANG）的主语言号。
-     不读的话默认就是英文，中文系统上界面跟系统不一致。 */
-  {
-    const char* v = getenv("LC_ALL");
-    if (v == NULL || v[0] == '\0') v = getenv("LC_MESSAGES");
-    if (v == NULL || v[0] == '\0') v = getenv("LANG");
-    if (v != NULL && v[0] != '\0') {
-      char code[8];
-      int32_t i = 0;
-      while (v[i] != '\0' && i < (int32_t)sizeof(code) - 1 && v[i] != '.' && v[i] != '_' &&
-             v[i] != '@' && v[i] != '-') {
-        code[i] = v[i];
-        i++;
-      }
-      code[i] = '\0';
-      if (i == 2) {
-        if (tk_str_eq(code, "zh")) return "zh";
-        if (tk_str_eq(code, "ja")) return "ja";
-        if (tk_str_eq(code, "ko")) return "ko";
-        if (tk_str_eq(code, "de")) return "de";
-        if (tk_str_eq(code, "fr")) return "fr";
-        if (tk_str_eq(code, "es")) return "es";
-        if (tk_str_eq(code, "ru")) return "ru";
-        if (tk_str_eq(code, "vi")) return "vi";
-      }
-    }
-  }
-#endif /*_WIN32*/
-  return "en";
+  return platform_get_system_lang();
 }
 
 void i18n_init(const char* res_root) {
-  char* env = env_get("PIGUI_LANG");
+  char* env = platform_get_env("PIGUI_LANG");
   const char* code;
 
   if (res_root != NULL) tk_strncpy(s_res_root, res_root, sizeof(s_res_root) - 1);

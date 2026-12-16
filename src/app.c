@@ -1529,9 +1529,9 @@ static void render_from(cJSON* messages, int32_t start) {
   hint_new_session_add(); /* 上面 tr_clear 把新会话提示抹了，补回来 */
   q_restore_cards();      /* 还等着答的提问卡片也补回去 */
   log_debug("piGui: 历史消息条目=%d（从第 %d 条开始）\n", a.tr.n, start);
-  mem_probe("历史渲染前");
+  platform_mem_probe("历史渲染前");
   chat_rebuild(&(a.chat));
-  mem_probe("历史渲染后");
+  platform_mem_probe("历史渲染后");
 }
 
 /* 留住本次 get_messages 的全部消息，先只渲染最近 MAX_LOAD_ITEMS 条；
@@ -2702,7 +2702,7 @@ static void new_chat_in_folder(const char* dir) {
 static void pick_folder_and_open(void) {
   char* dir;
   log_debug("piGui: 弹系统「选文件夹」框（初始=%s）\n", a.last_dir == NULL ? "(无)" : a.last_dir);
-  dir = os_pick_folder(a.last_dir);
+  dir = platform_pick_folder(a.last_dir);
   if (dir == NULL) {
     log_debug("piGui: 没选文件夹（用户取消，或系统弹框失败）\n");
     return;
@@ -2989,7 +2989,7 @@ static void sel_range_to(const char* path) {
 static void sel_prune(void) {
   int32_t i;
   for (i = s_sel_n - 1; i >= 0; i--) {
-    if (s_sel[i] == NULL || !os_file_exists(s_sel[i])) sel_remove_at(i);
+    if (s_sel[i] == NULL || !path_exists(s_sel[i])) sel_remove_at(i);
   }
 }
 
@@ -3548,7 +3548,7 @@ static ret_t on_install_pi_click(void* ctx, event_t* e) {
     item_t* it = tr_append(&(a.tr), IT_TOOL, need_node ? "node-install" : "pi-install");
     if (it != NULL) {
       if (need_node) {
-        char* custom = env_get("PIGUI_NODE_INSTALL_CMD");
+        char* custom = platform_get_env("PIGUI_NODE_INSTALL_CMD");
         it->tool = xstrdup("winget");
         if (custom != NULL && custom[0] != '\0') {
           sb_append(&(it->meta), custom);
@@ -3571,7 +3571,7 @@ static ret_t on_install_pi_click(void* ctx, event_t* e) {
         }
         TKMEM_FREE(custom);
       } else {
-        char* custom = env_get("PIGUI_PI_INSTALL_CMD");
+        char* custom = platform_get_env("PIGUI_PI_INSTALL_CMD");
         it->tool = xstrdup("npm");
         sb_append(&(it->meta), (custom != NULL && custom[0] != '\0')
                                    ? custom
@@ -3762,7 +3762,7 @@ static void install_poll_step(void) {
 
 static ret_t on_no_model_strata_yes(void* ctx, event_t* e) {
   (void)ctx;
-  os_open_url("https://stratallm.org");
+  platform_open_url("https://stratallm.org");
   add_system_item(TR("Opened Strata official website: https://stratallm.org (GitHub: https://github.com/Niko1221/Strata)"));
   state_flash(TR("Opened https://stratallm.org"));
   return on_close_dialog(NULL, e);
@@ -4165,7 +4165,7 @@ static void do_delete(char** paths, int32_t n) {
     worker_t* w = NULL;
     char dst[1024];
     if (p == NULL || *p == '\0') continue;
-    if (!os_file_exists(p)) {
+    if (!path_exists(p)) {
       failed++;
       continue;
     }
@@ -4695,7 +4695,7 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
 
   if (on_session && s != NULL) {
     session_state_t st = session_state(s->path);
-    if (s->path != NULL && !os_file_exists(s->path)) {
+    if (s->path != NULL && !path_exists(s->path)) {
       /* 文件没了：项留着但灰掉，点一下说为什么（全隐藏的话用户只当菜单坏了） */
       const char* why = TR("The session file is gone.");
       menu_add_dis("op", TR("Open"), why, NULL, "Enter", why);
@@ -5062,7 +5062,7 @@ static void refresh_sidebar_now(void) {
     int32_t j;
     {
       sidebar_add_project_row(sv, &y, p);
-      if (env_get_bool("PIGUI_ROWS"))
+      if (platform_env_get_bool("PIGUI_ROWS"))
         log_debug("piGui: 侧栏行 %d = 项目 %s 会话数=%d 目录=%s%s\n", row_no++, p->name, p->n,
                   p->dir == NULL ? "?" : p->dir, p->added ? TR("(added)") : "");
     }
@@ -5141,7 +5141,7 @@ static void refresh_sidebar_now(void) {
         widget_on(row, EVT_CONTEXT_MENU, on_session_context, s);
         widget_on(row, EVT_POINTER_ENTER, on_row_enter, s);
         widget_on(row, EVT_POINTER_LEAVE, on_row_leave, s);
-        if (env_get_bool("PIGUI_ROWS"))
+        if (platform_env_get_bool("PIGUI_ROWS"))
           log_debug("piGui: 侧栏行 %d = 会话 %s 状态=%s 时间=%s\n", row_no++, title,
                     session_state_word(st), when);
         y += SIDEBAR_ROW_H;
@@ -5455,7 +5455,7 @@ static void add_attachments(char** paths, int32_t n) {
 /* 计算当前会话对应的粘贴附件目录（优先放在当前 pi 会话目录的 attachments/ 子目录，
  * 避免落进系统 %TEMP% 导致历史文件丢失；可用 PIGUI_PASTE_DIR 覆盖）。 */
 static char* session_attachments_dir(void) {
-  char* ov = env_get("PIGUI_PASTE_DIR");
+  char* ov = platform_get_env("PIGUI_PASTE_DIR");
   if (ov != NULL && ov[0] != '\0') return ov;
   TKMEM_FREE(ov);
   if (a.session_path != NULL && a.session_path[0] != '\0') {
@@ -5707,7 +5707,7 @@ static ret_t on_input_key(void* ctx, event_t* e) {
   key_event_t* evt = key_event_cast(e);
   (void)ctx;
   if (evt == NULL) return RET_OK;
-  if (env_get_bool("PIGUI_KEYDEBUG"))
+  if (platform_env_get_bool("PIGUI_KEYDEBUG"))
     log_debug("piGui: 按键(输入框) key=%d ctrl=%d shift=%d alt=%d\n", evt->key, evt->ctrl,
               evt->shift, evt->alt);
 
@@ -5732,7 +5732,7 @@ static ret_t on_input_key(void* ctx, event_t* e) {
       paste_as_attachment();
       return RET_STOP;
     }
-    if (env_get_bool("PIGUI_KEYDEBUG")) {
+    if (platform_env_get_bool("PIGUI_KEYDEBUG")) {
       const char* t = clip_board_get_text();
       log_debug("piGui: 剪贴板文本（AWTK 读到）=%s\n", t == NULL ? "(null)" : t);
     }
@@ -5845,7 +5845,7 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
       int32_t gmin = 0;
       char rend[256];
       rend[0] = '\0';
-      if (os_gl_probe(&gmaj, &gmin, rend, sizeof(rend))) {
+      if (platform_get_gl_info(&gmaj, &gmin, rend, sizeof(rend))) {
         sb_appendf(&s, "%s OpenGL %d.%d (%s)\n\n",
                    TR("Rendering: GPU (compiled into libawtk; this build has no software fallback)."),
                    gmaj, gmin, rend);
@@ -5902,13 +5902,13 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
   key_event_t* evt = key_event_cast(e);
   (void)ctx;
   if (evt == NULL) return RET_OK;
-  if (env_get_bool("PIGUI_KEYDEBUG"))
+  if (platform_env_get_bool("PIGUI_KEYDEBUG"))
     log_debug("piGui: 按键(窗口) key=%d ctrl=%d shift=%d alt=%d\n", evt->key, evt->ctrl, evt->shift,
               evt->alt);
   s_mod_ctrl = evt->ctrl;
   s_mod_shift = evt->shift; /* 鼠标点的时候要看这两个（pointer 事件不带） */
   if (evt->ctrl) {
-    if (env_get_bool("PIGUI_KEYDEBUG")) {
+    if (platform_env_get_bool("PIGUI_KEYDEBUG")) {
       widget_t* t = ui_focus_widget();
       log_debug("piGui: Ctrl+键 时焦点=%s / %s 打字中=%d\n", t == NULL ? "-" : widget_get_type(t),
                 t == NULL ? "-" : t->name, (int)ui_is_typing());
@@ -6146,7 +6146,7 @@ static ret_t wheel_test_timer(const timer_info_t* timer) {
   s_test_wheel_left--;
   /* PIGUI_WHEEL_DIR=1 才向下滚（默认向上，验证“看前面的历史”） */
   {
-    char* d = env_get("PIGUI_WHEEL_DIR");
+    char* d = platform_get_env("PIGUI_WHEEL_DIR");
     if (d != NULL) {
       s_test_wheel_dir = atoi(d) > 0 ? 1 : -1;
       TKMEM_FREE(d);
@@ -6350,7 +6350,7 @@ static ret_t on_sv_bar_value(void* ctx, event_t* e) {
   off = tk_max(0, tk_min(off, (int64_t)(vh - sv->h)));
   if ((int32_t)off == (int32_t)SCROLL_VIEW(sv)->yoffset) return RET_OK;
   scroll_view_set_offset(sv, 0, (int32_t)off);
-  if (env_get_bool("PIGUI_DEBUG"))
+  if (platform_env_get_bool("PIGUI_DEBUG"))
     log_debug("piGui: 拖滚动条 value=%d/%d -> %s yoff=%d\n", value, vh, sv->name, (int32_t)off);
   if (sv == a.sv_chat) chat_follow_note();
   return RET_OK;
@@ -6361,7 +6361,7 @@ static ret_t on_sv_bar_value(void* ctx, event_t* e) {
    用来验证“拖滑块 -> 滚动视图跟着走”这条路（真鼠标注入在这台机器上被安全软件挡了，点不进去）。 */
 static ret_t bar_drag_test_timer(const timer_info_t* timer) {
   widget_t* bar = sv_bar_of(a.sv_chat);
-  char* v = env_get("PIGUI_BARDRAG");
+  char* v = platform_get_env("PIGUI_BARDRAG");
   int32_t vh = a.sv_chat == NULL ? 0 : (int32_t)SCROLL_VIEW(a.sv_chat)->virtual_h;
   if (bar != NULL && v != NULL && vh > 0) {
     double f = atof(v);
@@ -6533,7 +6533,7 @@ static void relayout_window(void) {
     bool_t two = (SC(12) + need > limit0) ? TRUE : FALSE;
     int32_t lines = 1;
     if (two && model_w0 + SC(8) + think_w0 > in_w) lines = 2;
-    if (two != s_comp_two_row && env_get_bool("PIGUI_LAYOUT_DEBUG"))
+    if (two != s_comp_two_row && platform_env_get_bool("PIGUI_LAYOUT_DEBUG"))
       log_debug("piGui: 排版：按钮排%s（一排可用 %d 需要 %d 模型思考占 %d 排 缩放=%.2f）\n",
                 two ? "拆成多排" : "一排放得下", (int)(limit0 - SC(12)), (int)need, lines,
                 app_scale());
@@ -6765,7 +6765,7 @@ static int32_t s_max_tries = 0;
 static ret_t maximize_timer(const timer_info_t* timer) {
   if (s_no_max || s_max_tries >= 10) return RET_REMOVE;
   s_max_tries++;
-  if (os_maximize_window()) {
+  if (platform_maximize_window()) {
     mark_chat_dirty();
     mark_sidebar_dirty();
     return RET_REMOVE;
@@ -6774,7 +6774,7 @@ static ret_t maximize_timer(const timer_info_t* timer) {
 }
 
 static ret_t pump_timer(const timer_info_t* timer) {
-  if (os_terminated()) {
+  if (platform_is_terminated()) {
     /* kill / timeout / Ctrl+C：退出，但走正常关窗（app_close 会 pi_stop 收掉 pi 子进程），
        别把子进程和没写完的日志丢在那儿。 */
     app_logf("步骤：收到终止信号，按正常关窗流程退出");
@@ -6911,10 +6911,10 @@ static int32_t scale_percent_read_file(void) {
   if (dir == NULL) return 0;
   f = path_join(dir, "scale.txt");
   if (f != NULL) {
-    FILE* fp = fopen(f, "rb");
-    if (fp != NULL) {
-      if (fscanf(fp, "%d", &pct) != 1) pct = 0;
-      fclose(fp);
+    char* text = read_file_all(f, NULL);
+    if (text != NULL) {
+      if (sscanf(text, "%d", &pct) != 1) pct = 0;
+      TKMEM_FREE(text);
     }
     TKMEM_FREE(f);
   }
@@ -6929,11 +6929,9 @@ static void scale_percent_write_file(int32_t pct) {
   path_ensure_dir(dir);
   f = path_join(dir, "scale.txt");
   if (f != NULL) {
-    FILE* fp = fopen(f, "wb");
-    if (fp != NULL) {
-      fprintf(fp, "%d\n", pct);
-      fclose(fp);
-    }
+    char buf[32];
+    int32_t n = tk_snprintf(buf, sizeof(buf), "%d\n", pct);
+    if (n > 0) write_file_all(f, buf, (size_t)n);
     TKMEM_FREE(f);
   }
   TKMEM_FREE(dir);
@@ -6941,11 +6939,11 @@ static void scale_percent_write_file(int32_t pct) {
 
 /* 字号不写死像素：XML 和代码里的字号一律是磅（point），磅→像素由 AWTK 拿下面这个 DPI 换算：
  *   font_scale = (屏幕 DPI ÷ 96) × 用户倍数 × 系统“文本大小”倍数
- * DPI 从系统取（os_window_dpi，不写死 96），用户放大倍数和系统“文本大小”倍数打包进去：
+ * DPI 从系统取（platform_get_window_dpi，不写死 96），用户放大倍数和系统“文本大小”倍数打包进去：
  * 所以 XML 里那套像素字号是固定的，换屏幕 / 按 Ctrl+= / 在系统里调大文本都只改这一个值。
  * PIGUI_FONT_DPI 是给回归测试用的（当成“这台屏的 DPI 是多少”，折算进比例）。 */
 static float scale_dpi_override(void) {
-  char* v = env_get("PIGUI_FONT_DPI");
+  char* v = platform_get_env("PIGUI_FONT_DPI");
   float dpi = 0;
   if (v != NULL) {
     dpi = (float)atof(v);
@@ -6960,14 +6958,14 @@ static float scale_dpi_override(void) {
  * PIGUI_TEXT_SCALE=1.25 强制指定；PIGUI_NO_TEXT_SCALE=1 完全不跟（回归测试用固定值）。 */
 static float text_scale_get(void) {
   float v = 0;
-  char* e = env_get("PIGUI_TEXT_SCALE");
+  char* e = platform_get_env("PIGUI_TEXT_SCALE");
   if (e != NULL) {
     v = (float)atof(e);
     TKMEM_FREE(e);
   }
   if (v > 0) return v;
-  if (env_get_bool("PIGUI_NO_TEXT_SCALE")) return 1.0f;
-  v = os_text_scale();
+  if (platform_env_get_bool("PIGUI_NO_TEXT_SCALE")) return 1.0f;
+  v = platform_get_text_scale();
   return v < 1.0f ? 1.0f : v;
 }
 
@@ -6975,7 +6973,7 @@ static float text_scale_get(void) {
  * 同一个值既驱动布局 SC()，也交给 AWTK 的 font_scale，字和框才不会对不上。跳屏后重算。 */
 static void scale_compute(void) {
   float ov = scale_dpi_override();
-  s_dpi = (ov > 0.0f) ? ov : (a.win != NULL ? os_window_dpi_scale() : os_dpi_scale());
+  s_dpi = (ov > 0.0f) ? ov : (a.win != NULL ? platform_get_window_dpi_scale() : platform_get_dpi_scale());
   if (s_dpi < 0.5f) s_dpi = 1.0f;
   s_text_scale = text_scale_get();
   s_scale = s_dpi * s_user_zoom * s_text_scale;
@@ -6988,7 +6986,7 @@ static void scale_compute(void) {
 
 static void scale_init(void) {
   float s = 0;
-  char* v = env_get("PIGUI_SCALE");
+  char* v = platform_get_env("PIGUI_SCALE");
   if (v != NULL) {
     s = (float)atof(v);
     TKMEM_FREE(v);
@@ -7205,7 +7203,7 @@ static widget_t* open_dialog(const char* name) {
     dlg_fit(dlg); /* 按钮按窗口大小重排（不重排就会掉到窗口外面） */
     widget_invalidate_force(dlg, NULL);
     /* 开发用：PIGUI_POS=1 也把弹窗的位上打一遍（真鼠标测需等布局算完） */
-    if (env_get_bool("PIGUI_POS")) widget_add_timer(dlg, pos_dlg_timer, 80);
+    if (platform_env_get_bool("PIGUI_POS")) widget_add_timer(dlg, pos_dlg_timer, 80);
   }
   return dlg;
 }
@@ -7237,7 +7235,7 @@ static void scale_apply_now(void) {
   widget_t* sv = a.sv_chat;
   int32_t old_total = a.chat.total_h;
   int32_t old_off = sv != NULL ? (int32_t)SCROLL_VIEW(sv)->yoffset : 0;
-  const bool_t zdbg = env_get_bool("PIGUI_DEBUG");
+  const bool_t zdbg = platform_env_get_bool("PIGUI_DEBUG");
   int64_t t0 = now_ms(), t1 = t0, t2 = t0, t3 = t0;
   bool_t old_follow = a.chat.follow;
 
@@ -7300,7 +7298,7 @@ static void scale_apply_now(void) {
     char tag[40];
     s_n++;
     tk_snprintf(tag, sizeof(tag), "第%d次缩放后", s_n);
-    mem_probe(tag); /* PIGUI_MEM=1：看不停缩放是不是一路涨 */
+    platform_mem_probe(tag); /* PIGUI_MEM=1：看不停缩放是不是一路涨 */
   }
   s_in_apply = FALSE;
 }
@@ -7356,13 +7354,13 @@ static void scale_reset(void) {
 
 /* 跳屏 / 改系统缩放：DPI 变了就重算比例并重绘；重新最大化让客户区适配新屏 */
 static ret_t dpi_timer(const timer_info_t* info) {
-  float d = a.win != NULL ? os_window_dpi_scale() : 0;
+  float d = a.win != NULL ? platform_get_window_dpi_scale() : 0;
   (void)info;
   if (d > 0.5f && (d - s_dpi > 0.01f || s_dpi - d > 0.01f)) {
     log_debug("piGui: 屏幕 DPI 变 %.2f -> %.2f\n", s_dpi, d);
     scale_compute();
     scale_apply();
-    os_maximize_window();
+    platform_maximize_window();
   }
   return RET_REPEAT;
 }
@@ -7456,7 +7454,7 @@ static ret_t jump_test_timer(const timer_info_t* timer) {
  * do_delete（跳过确认框），用来测“删一批 → 列表要更新 → 再点剩下的行不能崩”。
  * 只在测试用的一次性会话目录上跑，别在真会话上用。 */
 static ret_t del_test_timer(const timer_info_t* timer) {
-  char* needle = env_get("PIGUI_DELTEST");
+  char* needle = platform_get_env("PIGUI_DELTEST");
   int32_t i, j, n = 0;
   (void)timer;
   if (needle == NULL) return RET_REMOVE;
@@ -7503,7 +7501,7 @@ static ret_t sel_test_visit(void* ctx, const void* data) {
 
 static ret_t sel_test_timer(const timer_info_t* timer) {
   widget_t* sv = a.sv_sessions;
-  char* needle = env_get("PIGUI_SELTEST");
+  char* needle = platform_get_env("PIGUI_SELTEST");
   int32_t before = 0;
   int32_t after = 0;
   (void)timer;
@@ -7535,7 +7533,7 @@ static ret_t click_text_visit(void* ctx, const void* data) {
     char txt[256] = {0};
     const char* sp = widget_get_prop_str(w, "spath", NULL);
     if (lb != NULL) widget_get_text_utf8(lb, txt, sizeof(txt));
-    if (env_get_bool("PIGUI_ROWS"))
+    if (platform_env_get_bool("PIGUI_ROWS"))
       log_debug("piGui: 测试找标题：孩子=%s 文本=[%s] 路径=%s\n", lb == NULL ? "(无)" : lb->name, txt,
                 sp == NULL ? "?" : sp);
     /* 也按会话文件路径匹：环境变量递中文会被系统码页弄乱（PowerShell/GBK），
@@ -7714,7 +7712,7 @@ static ret_t pos_test_timer(const timer_info_t* timer) {
   }
   /* PIGUI_POSLOOP=1 就一直打（两秒一遍）：界面上多了/挪了东西（多选那条、右键菜单）
      也能拿到新坐标，测的时候不用猜。 */
-  return env_get_bool("PIGUI_POSLOOP") ? RET_REPEAT : RET_REMOVE;
+  return platform_env_get_bool("PIGUI_POSLOOP") ? RET_REPEAT : RET_REMOVE;
 }
 
 /* 开发用：弹窗也打一遍位（--clickwin 可以直接拿这些坐标点） */
@@ -7730,7 +7728,7 @@ static ret_t pos_dlg_timer(const timer_info_t* timer) {
 #ifdef PIGUI_ENABLE_TEST_HOOKS
 /* 开发用：PIGUI_LANG_PICK=xx 几秒后换成那门语言（走与点列表项同一条路，不存盘） */
 static ret_t lang_pick_test_timer(const timer_info_t* timer) {
-  char* code = env_get("PIGUI_LANG_PICK");
+  char* code = platform_get_env("PIGUI_LANG_PICK");
   (void)timer;
   if (code == NULL || code[0] == '\0') return RET_REMOVE;
   log_debug("piGui: 测试：换语言 %s\n", code);
@@ -7872,7 +7870,7 @@ ret_t app_open(int argc, char* argv[]) {
   (void)argc;
   (void)argv;
   memset(&a, 0, sizeof(a));
-  mem_probe("tk_init 之后");
+  platform_mem_probe("tk_init 之后");
   app_logf("步骤：开始准备字体和会话目录（资源目录 %s）",
            s_res_root == NULL ? "(没找到)" : s_res_root);
   clip_clean_temp(7); /* 粘贴图片用的临时目录，超过 7 天的自动清 */
@@ -7882,13 +7880,13 @@ ret_t app_open(int argc, char* argv[]) {
   fonts_install(s_res_root);
   {
     /* 开发用：PIGUI_PROBE="乱码文本" 把每个字的覆盖情况打出来，方便定位缺哪个字体 */
-    char* probe = env_get("PIGUI_PROBE");
+    char* probe = platform_get_env("PIGUI_PROBE");
     if (probe != NULL) {
       fonts_probe(probe);
       TKMEM_FREE(probe);
     }
   }
-  mem_probe("字体加载完");
+  platform_mem_probe("字体加载完");
   app_logf("步骤：字体准备完（系统字体里拿到的字体名会在上面几行里）");
   chat_set_scale(s_scale);
   s_app_started_ms = now_ms();
@@ -7919,7 +7917,7 @@ ret_t app_open(int argc, char* argv[]) {
   a.lb_mode = widget_lookup(a.win, "lb_mode", TRUE);
   a.lb_side_foot = widget_lookup(a.win, "lb_side_foot", TRUE);
 
-  mem_probe("窗口打开");
+  platform_mem_probe("窗口打开");
   cache_layout_widgets();
   i18n_apply_tree(a.win); /* XML 里的英文 key -> 当前语言（只要一次） */
   rail_apply_icons(a.win);
@@ -7958,11 +7956,11 @@ ret_t app_open(int argc, char* argv[]) {
   sv_wire(a.sv_chat);
   sv_wire(a.sv_sessions);
 #ifdef PIGUI_ENABLE_TEST_HOOKS
-  if (env_exists("PIGUI_BARDRAG")) {
+  if (platform_env_exist("PIGUI_BARDRAG")) {
     widget_add_timer(a.win, bar_drag_test_timer, 8000);
   }
   {
-    char* s = env_get("PIGUI_WHEEL");
+    char* s = platform_get_env("PIGUI_WHEEL");
     if (s != NULL) {
       s_test_wheel_left = tk_max(1, atoi(s));
       TKMEM_FREE(s);
@@ -7970,7 +7968,7 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
 #endif /* PIGUI_ENABLE_TEST_HOOKS (bar_drag/wheel 注册) */
-  if (env_exists("PIGUI_WHEEL_DEBUG")) {
+  if (platform_env_exist("PIGUI_WHEEL_DEBUG")) {
     widget_on(window_manager(), EVT_WHEEL, on_wheel_debug, NULL);
     widget_on(window_manager(), EVT_POINTER_MOVE, on_pointer_move_debug, NULL);
     if (a.sv_chat != NULL) {
@@ -8003,7 +8001,7 @@ ret_t app_open(int argc, char* argv[]) {
   widget_add_timer(a.win, dpi_timer, 800);
   app_logf("步骤：主窗口控件/事件/定时器都接好了");
 #ifdef PIGUI_ENABLE_TEST_HOOKS
-  if (env_get_bool("PIGUI_CRASH_TEST")) {
+  if (platform_env_get_bool("PIGUI_CRASH_TEST")) {
     /* 开发者用：看看崩了时日志里能不能留下现场（只有设了这个环境变量才会故意崩） */
     volatile int* p = NULL;
     app_logf("步骤：PIGUI_CRASH_TEST：故意崩一下，看日志里的现场");
@@ -8015,17 +8013,17 @@ ret_t app_open(int argc, char* argv[]) {
 #ifdef PIGUI_ENABLE_TEST_HOOKS
   {
     /* 开发用：自动打开“关于”，看字体来源与署名行 */
-    char* s = env_get("PIGUI_ABOUT");
+    char* s = platform_get_env("PIGUI_ABOUT");
     if (s != NULL) {
       TKMEM_FREE(s);
       widget_add_timer(a.win, about_test_timer, 2500);
     }
   }
   {
-    char* s = env_get("PIGUI_CLICK2");
-    char* tx = env_get("PIGUI_CLICK_TEXT");
+    char* s = platform_get_env("PIGUI_CLICK2");
+    char* tx = platform_get_env("PIGUI_CLICK_TEXT");
     if (s != NULL || tx != NULL) {
-      char* ms = env_get("PIGUI_CLICK2_MS");
+      char* ms = platform_get_env("PIGUI_CLICK2_MS");
       int32_t d = ms == NULL ? 9000 : (int32_t)atoi(ms);
       TKMEM_FREE(ms);
       if (s != NULL) {
@@ -8040,30 +8038,30 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   {
-    char* s = env_get("PIGUI_JUMPTEST");
+    char* s = platform_get_env("PIGUI_JUMPTEST");
     if (s != NULL) {
       TKMEM_FREE(s);
       widget_add_timer(a.win, jump_test_timer, 8000);
     }
   }
   {
-    char* s = env_get("PIGUI_DELTEST");
+    char* s = platform_get_env("PIGUI_DELTEST");
     if (s != NULL) {
       TKMEM_FREE(s);
       widget_add_timer(a.win, del_test_timer, 6000);
     }
   }
   {
-    char* s = env_get("PIGUI_SELTEST");
+    char* s = platform_get_env("PIGUI_SELTEST");
     if (s != NULL) {
       TKMEM_FREE(s);
       widget_add_timer(a.win, sel_test_timer, 9500);
     }
   }
   {
-    char* s = env_get("PIGUI_SEND2");
+    char* s = platform_get_env("PIGUI_SEND2");
     if (s != NULL) {
-      char* ms = env_get("PIGUI_SEND2_MS");
+      char* ms = platform_get_env("PIGUI_SEND2_MS");
       int32_t d = ms == NULL ? 6000 : (int32_t)atoi(ms);
       TKMEM_FREE(ms);
       s_pending_send2 = s; /* 本函数接管 */
@@ -8071,10 +8069,10 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   {
-    if (env_get_bool("PIGUI_PASTE")) widget_add_timer(a.win, paste_test_timer, 3000);
+    if (platform_env_get_bool("PIGUI_PASTE")) widget_add_timer(a.win, paste_test_timer, 3000);
   }
   {
-    char* s = env_get("PIGUI_KEY");
+    char* s = platform_get_env("PIGUI_KEY");
     if (s != NULL) {
       tk_strncpy(s_key_seq, s, sizeof(s_key_seq) - 1);
       TKMEM_FREE(s);
@@ -8083,7 +8081,7 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   {
-    char* s = env_get("PIGUI_CLICK_MANY");
+    char* s = platform_get_env("PIGUI_CLICK_MANY");
     if (s != NULL) {
       char* tok = strtok(s, ",");
       while (tok != NULL && s_many_n < (int32_t)(sizeof(s_many) / sizeof(s_many[0]))) {
@@ -8095,7 +8093,7 @@ ret_t app_open(int argc, char* argv[]) {
     }
   }
   {
-    char* s = env_get("PIGUI_CLICK");
+    char* s = platform_get_env("PIGUI_CLICK");
     if (s != NULL) {
       s_test_click = (int32_t)atoi(s);
       log_debug("piGui: 测试钩子 idx=%d\n", s_test_click);
@@ -8106,27 +8104,27 @@ ret_t app_open(int argc, char* argv[]) {
 #endif /* PIGUI_ENABLE_TEST_HOOKS (about/click2/jump/del/sel/send2/paste/key/many/click 注册) */
   {
     /* 开发用：PIGUI_POS=1 隔两秒打控件树位置（配合 tools/typeit.exe --clickwin） */
-    if (env_get_bool("PIGUI_POS")) widget_add_timer(a.win, pos_test_timer, 2000);
+    if (platform_env_get_bool("PIGUI_POS")) widget_add_timer(a.win, pos_test_timer, 2000);
   }
 #ifdef PIGUI_ENABLE_TEST_HOOKS
   {
     /* 开发用：PIGUI_PICK=1 几秒后自动弹“选文件夹”（验证「新建/打开」那条链路） */
-    if (env_get_bool("PIGUI_PICK")) widget_add_timer(a.win, pick_test_timer, 2500);
+    if (platform_env_get_bool("PIGUI_PICK")) widget_add_timer(a.win, pick_test_timer, 2500);
     /* 开发用：PIGUI_LANG_PICK=de 几秒后换语言（验证换完界面会不会跟着变） */
-    if (env_exists("PIGUI_LANG_PICK")) widget_add_timer(a.win, lang_pick_test_timer, 2500);
+    if (platform_env_exist("PIGUI_LANG_PICK")) widget_add_timer(a.win, lang_pick_test_timer, 2500);
   }
 #else
   {
-    char* s = env_get("PIGUI_LANG_PICK");
+    char* s = platform_get_env("PIGUI_LANG_PICK");
     if (s != NULL) TKMEM_FREE(s);
   }
 #endif
 #ifdef PIGUI_ENABLE_TEST_HOOKS
   {
     /* 开发用：PIGUI_CLICK_PLUS=N 或 "0,1,0"：隔几秒真点项目行的「+」（验证新建会话、且不折叠） */
-    char* s = env_get("PIGUI_CLICK_PLUS");
+    char* s = platform_get_env("PIGUI_CLICK_PLUS");
     if (s != NULL) {
-      char* ms = env_get("PIGUI_CLICK_PLUS_MS");
+      char* ms = platform_get_env("PIGUI_CLICK_PLUS_MS");
       int32_t d = ms == NULL ? 2500 : (int32_t)atoi(ms);
       char* tok = strtok(s, ",");
       while (tok != NULL && s_plus_n < (int32_t)(sizeof(s_plus) / sizeof(s_plus[0]))) {
@@ -8143,15 +8141,15 @@ ret_t app_open(int argc, char* argv[]) {
   }
   {
     /* 开发用：直接加一个附件，验证图片/文件发送链路 */
-    char* s = env_get("PIGUI_ATTACH");
+    char* s = platform_get_env("PIGUI_ATTACH");
     if (s != NULL) {
       attach_add(s);
       TKMEM_FREE(s);
     }
   }
-  if (env_get_bool("PIGUI_TOP")) widget_add_timer(a.win, scroll_top_test_timer, 5000);
+  if (platform_env_get_bool("PIGUI_TOP")) widget_add_timer(a.win, scroll_top_test_timer, 5000);
   {
-    char* sat = env_get("PIGUI_ZOOM_AT");
+    char* sat = platform_get_env("PIGUI_ZOOM_AT");
     if (sat != NULL) {
       int32_t pct = atoi(sat);
       TKMEM_FREE(sat);
@@ -8160,10 +8158,10 @@ ret_t app_open(int argc, char* argv[]) {
         widget_add_timer(a.win, zoom_at_timer, 2500);
       }
     }
-    char* s = env_get("PIGUI_ZOOM");
+    char* s = platform_get_env("PIGUI_ZOOM");
     if (s != NULL) {
       int32_t ms = 1200;
-      char* sms = env_get("PIGUI_ZOOM_MS");
+      char* sms = platform_get_env("PIGUI_ZOOM_MS");
       s_test_zoom_left = (int32_t)atoi(s);
       if (sms != NULL) {
         ms = (int32_t)atoi(sms);
@@ -8200,9 +8198,9 @@ ret_t app_open(int argc, char* argv[]) {
         project = argv[i];
       }
     }
-    if (a.pending_send == NULL) a.pending_send = env_get("PIGUI_SEND");
+    if (a.pending_send == NULL) a.pending_send = platform_get_env("PIGUI_SEND");
     if (project == NULL) {
-      project = project_env = env_get("PIGUI_PROJECT");
+      project = project_env = platform_get_env("PIGUI_PROJECT");
     }
     if (project != NULL && *project != '\0') {
       app_logf("步骤：项目目录 = %s", project);
@@ -8248,7 +8246,7 @@ ret_t app_open(int argc, char* argv[]) {
 
 #ifdef PIGUI_DEMO_BUILT
   {
-    bool_t demo = env_get_bool("PIGUI_DEMO");
+    bool_t demo = platform_env_get_bool("PIGUI_DEMO");
     int32_t i;
     for (i = 1; i < argc; i++) {
       if (argv[i] != NULL && tk_str_eq(argv[i], "--demo")) demo = TRUE;
@@ -8261,7 +8259,7 @@ ret_t app_open(int argc, char* argv[]) {
   }
 #endif
 
-  if (env_get_bool("PIGUI_NO_MAX")) s_no_max = TRUE;
+  if (platform_env_get_bool("PIGUI_NO_MAX")) s_no_max = TRUE;
 
   return RET_OK;
 }
