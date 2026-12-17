@@ -285,6 +285,11 @@
     <normal text_color="#9C9C9C" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top"/>
   </style>
+  <!-- 排队消息撤回条：输入框顶部一行小字（排队内容首行 + Alt+Q 提示） -->
+  <style name="t_queued">
+    <normal text_color="#8FB4E8" font_name="default" font_size="12" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
 
   <style name="brand">
     <normal text_color="#EAEAEA" font_name="default" font_size="16" text_align_h="left"

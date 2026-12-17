@@ -152,6 +152,22 @@ typedef struct _model_entry {
 } model_entry_t;
 
 #define MAX_ATTACH 8
+/* 排队消息撤回（Alt+Q）：最近一次发送的原始输入 + 附件 + 完整消息文本快照 */
+static void queue_undo_arm(void);
+static void queue_undo_clear(void);
+static void queue_undo_on_queue_update(cJSON* rec);
+static bool_t queue_undo_withdraw(void);
+static void queue_undo_prepare(const char* raw_text);
+static void queue_undo_on_disposition(const char* disp);
+static void queue_undo_restore_then_clear(void);
+static char* s_q_sent_msg = NULL;
+static char* s_q_raw_text = NULL;
+static char* s_q_attach[MAX_ATTACH];
+static int32_t s_q_attach_n = 0;
+static bool_t s_q_sent_pending = FALSE;
+static bool_t s_q_armed = FALSE;
+static bool_t s_q_clear_pending = FALSE;
+static widget_t* s_lbQueued = NULL;
 #define MAX_LOAD_ITEMS 120
 typedef struct _attach {
   char* path;
@@ -2169,6 +2185,7 @@ static void fork_handle_response(cJSON* data) {
     }
   }
   /* pi 已经把活动会话切成新的分叉文件了：旧转录先清掉，再重新拉历史和状态 */
+  queue_undo_clear();
   a.hint_new_session = FALSE;
   TKMEM_FREE(a.session_path);
   a.session_path = NULL;
@@ -2319,7 +2336,11 @@ static void on_record(void* ctx, cJSON* rec) {
       fork_handle_messages(data);
     } else if (tk_str_eq(command, "fork") || tk_str_eq(command, "clone")) {
       fork_handle_response(data);
+    } else if (tk_str_eq(command, "clear_queue")) {
+      if (s_q_clear_pending) queue_undo_restore_then_clear();
+      else queue_undo_clear();
     } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
+      queue_undo_clear();
       if (data != NULL && jbool(data, "cancelled")) add_system_item(TR("Session switch cancelled by an extension"));
       cmd_get_messages();
       cmd_get_state();
@@ -2340,6 +2361,7 @@ static void on_record(void* ctx, cJSON* rec) {
          queued=确实在跑、排着队，handled=被扩展命令/输入处理器直接吃掉了（不起新轮）。
          只在 pi 说 queued 时提醒一句（这句文案是真的“当前这轮结束后自动开始”，不是本地猜的）。 */
       const char* disp = data == NULL ? NULL : jstr(data, "disposition");
+      queue_undo_on_disposition(disp);
       if (disp != NULL && tk_str_eq(disp, "queued")) {
         add_system_item(TR("Queued: starts after the current turn"));
       } else if (disp != NULL && tk_str_eq(disp, "handled")) {
@@ -2381,6 +2403,8 @@ static void on_record(void* ctx, cJSON* rec) {
 
   /* 会话事件 */
   if (tk_str_eq(type, "agent_start")) {
+    /* 新一轮开始：之前排队的那条要么已开始执行、要么已经不在队列里，撤回机会作废 */
+    queue_undo_clear();
     a.streaming = TRUE;
     worker_fg_sync();
     if (a.run_started_ms <= 0) a.run_started_ms = now_ms();
@@ -2443,6 +2467,7 @@ static void on_record(void* ctx, cJSON* rec) {
     cJSON* follow = JGET(rec, "followUp");
     a.queue_count = (cJSON_IsArray(steering) ? cJSON_GetArraySize(steering) : 0) +
                     (cJSON_IsArray(follow) ? cJSON_GetArraySize(follow) : 0);
+    queue_undo_on_queue_update(rec);
     update_header();
   } else if (tk_str_eq(type, "compaction_start")) {
     add_system_item(TR("Compacting context…"));
@@ -5860,6 +5885,171 @@ static ret_t on_drop_file(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* ------------------------------------------------ 排队消息撤回（Alt+Q）
+ * 消息发出去后 pi 回 disposition=queued：除了聊天区那条提示，输入框顶部用小字
+ * 显示排队消息的首行 + “Alt+Q 撤回重新编辑”。按 Alt+Q 发 clear_queue，回执到了
+ * 把原始输入（文本 + 附件）放回输入框。消息离开队列（开始执行/切会话）就撤掉这次机会。 */
+static void queue_bar_ensure(void) {
+  if (s_lbQueued != NULL || s_wComposer == NULL) return;
+  s_lbQueued = label_create(s_wComposer, SC(12), SC(4), SC(200), SC(20));
+  if (s_lbQueued == NULL) return;
+  widget_set_name(s_lbQueued, "lb_queued");
+  widget_use_style(s_lbQueued, "t_queued");
+  style_scale_visit(s_lbQueued);
+  widget_set_prop_bool(s_lbQueued, WIDGET_PROP_ELLIPSES, TRUE);
+  widget_set_prop_bool(s_lbQueued, WIDGET_PROP_WORD_WRAP, FALSE);
+  widget_set_sensitive(s_lbQueued, FALSE); /* 纯显示，别挡住输入框点击 */
+  widget_set_visible(s_lbQueued, FALSE);
+}
+
+static void queue_bar_update(void) {
+  widget_t* to_hide = NULL;
+  queue_bar_ensure();
+  if (s_lbQueued == NULL) return;
+  if (!s_q_armed) {
+    if (s_lbQueued->visible) {
+      widget_set_visible(s_lbQueued, FALSE);
+      to_hide = s_lbQueued;
+    }
+  } else {
+    char first[180];
+    size_t n = 0;
+    const char* p = s_q_raw_text == NULL ? "" : s_q_raw_text;
+    char buf[512];
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    while (*p != '\0' && *p != '\n' && *p != '\r' && n + 1 < sizeof(first)) {
+      first[n++] = *p++;
+    }
+    while (n > 0 && (first[n - 1] == ' ' || first[n - 1] == '\t')) n--;
+    first[n] = '\0';
+    if (first[0] == '\0') {
+      if (s_q_attach_n > 0 && s_q_attach[0] != NULL)
+        tk_snprintf(first, sizeof(first), "%s", dir_basename(s_q_attach[0]));
+      else
+        tk_snprintf(first, sizeof(first), "%s", TR("(empty message)"));
+    }
+    tk_snprintf(buf, sizeof(buf), TR("Queued: %s  ·  Alt+Q to withdraw and edit"), first);
+    widget_set_text_utf8(s_lbQueued, buf);
+    widget_set_sensitive(s_lbQueued, FALSE);
+    widget_set_visible(s_lbQueued, TRUE);
+  }
+  (void)to_hide;
+  relayout_window();
+}
+
+static void queue_undo_free_snapshot(void) {
+  int32_t i;
+  TKMEM_FREE(s_q_sent_msg);
+  TKMEM_FREE(s_q_raw_text);
+  for (i = 0; i < s_q_attach_n; i++) {
+    TKMEM_FREE(s_q_attach[i]);
+    s_q_attach[i] = NULL;
+  }
+  s_q_attach_n = 0;
+}
+
+static void queue_undo_prepare(const char* raw_text) {
+  int32_t i;
+  /* 新发一条：旧的排队撤回机会作废（队列里现在有新的这条） */
+  queue_undo_free_snapshot();
+  s_q_sent_pending = TRUE;
+  s_q_armed = FALSE;
+  s_q_clear_pending = FALSE;
+  s_q_sent_msg = xstrdup(raw_text == NULL ? "" : raw_text); /* 先占位，后面换成完整 msg */
+  s_q_raw_text = xstrdup(raw_text == NULL ? "" : raw_text);
+  for (i = 0; i < a.n_attach && i < MAX_ATTACH; i++) {
+    if (a.attach[i].path != NULL) s_q_attach[s_q_attach_n++] = xstrdup(a.attach[i].path);
+  }
+  if (s_lbQueued != NULL && s_lbQueued->visible) {
+    widget_set_visible(s_lbQueued, FALSE);
+    relayout_window();
+  }
+}
+
+/* 发送时把完整 msg（含附件说明）记下来，用来在 queue_update 里判断这条还在不在队列里 */
+static void queue_undo_set_sent_msg(const char* full_msg) {
+  if (!s_q_sent_pending) return;
+  TKMEM_FREE(s_q_sent_msg);
+  s_q_sent_msg = xstrdup(full_msg == NULL ? "" : full_msg);
+}
+
+static void queue_undo_arm(void) {
+  s_q_sent_pending = FALSE;
+  s_q_armed = TRUE;
+  s_q_clear_pending = FALSE;
+  queue_bar_update();
+}
+
+static void queue_undo_clear(void) {
+  bool_t had_ui = s_q_armed && s_lbQueued != NULL && s_lbQueued->visible;
+  queue_undo_free_snapshot();
+  s_q_sent_pending = FALSE;
+  s_q_armed = FALSE;
+  s_q_clear_pending = FALSE;
+  if (had_ui || (s_lbQueued != NULL && s_lbQueued->visible)) {
+    if (s_lbQueued != NULL) widget_set_visible(s_lbQueued, FALSE);
+    relayout_window();
+  }
+}
+
+static void queue_undo_on_disposition(const char* disp) {
+  if (!s_q_sent_pending) return;
+  if (disp != NULL && tk_str_eq(disp, "queued")) {
+    queue_undo_arm();
+  } else {
+    /* started / handled / 空：没进队列，没有可撤回的 */
+    queue_undo_clear();
+  }
+}
+
+static bool_t queue_undo_withdraw(void) {
+  cJSON* cmd;
+  if (!s_q_armed) return FALSE;
+  if (s_q_clear_pending) return TRUE;
+  if (a.pi == NULL || !pi_is_alive(a.pi)) return FALSE;
+  cmd = cJSON_CreateObject();
+  if (cmd == NULL) return FALSE;
+  cJSON_AddStringToObject(cmd, "type", "clear_queue");
+  pi_send(a.pi, cmd, "clear_queue");
+  s_q_clear_pending = TRUE;
+  log_debug("piGui: Alt+Q 撤回排队消息\n");
+  return TRUE;
+}
+
+static void queue_undo_restore_then_clear(void) {
+  int32_t i;
+  char* raw = s_q_raw_text;
+  s_q_raw_text = NULL; /* 交给输入框，别被 clear 释放掉 */
+  if (a.input != NULL) widget_set_text_utf8(a.input, raw == NULL ? "" : raw);
+  TKMEM_FREE(raw);
+  attach_clear();
+  for (i = 0; i < s_q_attach_n; i++) {
+    if (s_q_attach[i] != NULL) attach_add(s_q_attach[i]);
+  }
+  if (a.input != NULL) widget_set_focused(a.input, TRUE);
+  queue_undo_clear();
+  state_flash(TR("Withdrawn from queue"));
+}
+
+static void queue_undo_on_queue_update(cJSON* rec) {
+  cJSON* lists[2];
+  int32_t li;
+  if (!s_q_armed || s_q_clear_pending) return;
+  if (s_q_sent_msg == NULL) return;
+  lists[0] = JGET(rec, "followUp");
+  lists[1] = JGET(rec, "steering");
+  for (li = 0; li < 2; li++) {
+    cJSON* arr = lists[li];
+    cJSON* it = NULL;
+    if (!cJSON_IsArray(arr)) continue;
+    cJSON_ArrayForEach(it, arr) {
+      if (cJSON_IsString(it) && tk_str_eq(it->valuestring, s_q_sent_msg)) return; /* 还在队列里 */
+    }
+  }
+  /* 已经不在了：要么开始执行了，要么被别处清了 —— 撤回机会作废 */
+  queue_undo_clear();
+}
+
 static void send_current_text(const char* text) {
   cJSON* cmd;
   sb_t msg;
@@ -5909,10 +6099,13 @@ static void send_current_text(const char* text) {
   cJSON_AddStringToObject(cmd, "type", "prompt");
   cJSON_AddStringToObject(cmd, "streamingBehavior", "followUp");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
+  queue_undo_prepare(text);
+  queue_undo_set_sent_msg(sb_str(&msg));
   {
     bool_t was_streaming = a.streaming;
     char* id = pi_send(a.pi, cmd, was_streaming ? "followup" : "prompt");
     if (id == NULL) {
+      queue_undo_clear();
       add_system_item(TR("Send failed"));
     } else if (!was_streaming) {
       a.run_started_ms = now_ms();
@@ -6152,6 +6345,10 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
               evt->alt);
   s_mod_ctrl = evt->ctrl;
   s_mod_shift = evt->shift; /* 鼠标点的时候要看这两个（pointer 事件不带） */
+  if (evt->alt && !evt->ctrl && evt->key == TK_KEY_q) {
+    if (queue_undo_withdraw()) return RET_STOP;
+    return RET_OK;
+  }
   if (evt->ctrl) {
     if (env_get_bool("PIGUI_KEYDEBUG")) {
       widget_t* t = ui_focus_widget();
@@ -6786,15 +6983,27 @@ static void relayout_window(void) {
     s_comp_lines_a = lines;
   }
   {
+    int32_t queued_h = (s_q_armed) ? SC(22) : 0;
     int32_t att_h = (a.n_attach > 0) ? (SC(ATT_CHIP_BASE) + SC(10)) : 0;
-    comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h;
+    comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h + queued_h;
     comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
     if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, comp_h);
     row_y = comp_h - SC(46);
     if (a.input != NULL)
-      widget_move_resize(a.input, SC(12), SC(8) + att_h, in_w,
-                         tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) - att_h -
+      widget_move_resize(a.input, SC(12), SC(8) + queued_h + att_h, in_w,
+                         tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) - queued_h - att_h -
                                                     (s_comp_two_row ? s_comp_lines_a * SC(38) : 0)));
+    queue_bar_ensure();
+    if (s_lbQueued != NULL) {
+      if (queued_h > 0) {
+        widget_move_resize(s_lbQueued, SC(12), SC(4), in_w, SC(20));
+        widget_set_sensitive(s_lbQueued, FALSE);
+        widget_set_visible(s_lbQueued, TRUE);
+      } else {
+        widget_set_visible(s_lbQueued, FALSE);
+        widget_set_sensitive(s_lbQueued, FALSE);
+      }
+    }
     att_bar_ensure();
     if (s_attBar != NULL) {
       if (s_att_built_gen != s_att_gen || s_att_built_chip != SC(ATT_CHIP_BASE)) {
@@ -6809,7 +7018,7 @@ static void relayout_window(void) {
           if (s_wComposer != NULL) widget_invalidate_force(s_wComposer, NULL);
         }
       } else {
-        widget_move_resize(s_attBar, SC(12), SC(7), in_w, SC(ATT_CHIP_BASE));
+        widget_move_resize(s_attBar, SC(12), SC(7) + queued_h, in_w, SC(ATT_CHIP_BASE));
         widget_set_sensitive(s_attBar, TRUE);
         widget_set_visible(s_attBar, TRUE);
         att_bar_relayout();
@@ -9095,6 +9304,7 @@ void app_close(void) {
   TKMEM_FREE(a.msgs_json);
   TKMEM_FREE(s_fork_user_text);
   TKMEM_FREE(s_fork_name_pending);
+  queue_undo_free_snapshot();
   pick_ctxs_free();
   image_viewer_close();
   q_cleanup();
