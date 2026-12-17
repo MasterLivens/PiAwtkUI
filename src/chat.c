@@ -99,6 +99,7 @@ void chat_set_image_open_hook(chat_image_open_hook_t hook) {
 
 static chat_fork_hook_t s_fork_hook = NULL;
 static transcript_t* s_tr = NULL;
+static bool_t is_blank_sb(const sb_t* s);
 
 void chat_set_fork_hook(chat_fork_hook_t hook) {
   s_fork_hook = hook;
