@@ -97,6 +97,19 @@ void chat_set_image_open_hook(chat_image_open_hook_t hook) {
   s_image_open_hook = hook;
 }
 
+static chat_fork_hook_t s_fork_hook = NULL;
+
+void chat_set_fork_hook(chat_fork_hook_t hook) {
+  s_fork_hook = hook;
+}
+
+static ret_t on_fork_btn_click(void* ctx, event_t* e) {
+  item_t* it = (item_t*)ctx;
+  (void)e;
+  if (it != NULL && s_fork_hook != NULL) s_fork_hook(it);
+  return RET_STOP;
+}
+
 /* 缩略图：自绘控件（list_item 只负责可点和底色），按需从 imgview 的缓存拿 bitmap 画。 */
 static ret_t on_thumb_paint(void* ctx, event_t* e) {
   widget_t* w = WIDGET(e->target);
@@ -3473,6 +3486,20 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 #endif
     }
     if (it->images.len > 0) y = row_render_images(it, row, y, inner_w);
+    /* 每条已完成的 LLM 回复末尾挂一个 Fork：以这一轮用户提问为分叉点另开会话 */
+    if (it->settled && it->status == ST_DONE && !is_blank_sb(&(it->text))) {
+      int32_t bw = tk_max(52, (int32_t)(56 * s_chat_scale));
+      int32_t bh = tk_max(24, (int32_t)(26 * s_chat_scale));
+      widget_t* btn = button_create(row, PAD, y + (int32_t)(2 * s_chat_scale), bw, bh);
+      if (btn != NULL) {
+        widget_set_name(btn, "btn_fork");
+        widget_use_style(btn, "flat");
+        style_scale_visit(btn);
+        widget_set_text_utf8(btn, TR("Fork"));
+        widget_on(btn, EVT_CLICK, on_fork_btn_click, it);
+        y += bh + (int32_t)(2 * s_chat_scale);
+      }
+    }
   } else if (it->type == IT_THINKING) {
     sb_t line;
     widget_t* lb;

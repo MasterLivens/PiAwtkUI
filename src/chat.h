@@ -49,6 +49,10 @@ void chat_set_question_hook(chat_question_hook_t hook);
 typedef void (*chat_image_open_hook_t)(const char* path);
 void chat_set_image_open_hook(chat_image_open_hook_t hook);
 
+/** 点了某条 LLM 回复末尾的 Fork 按钮：应用以它所在那一轮的提问为分叉点新建会话。 */
+typedef void (*chat_fork_hook_t)(item_t* assistant_it);
+void chat_set_fork_hook(chat_fork_hook_t hook);
+
 /**
  * 定时推进运行中条目的动态提示（等待首字、思考计时、工具耗时、过程栏脉冲）。
  * 仅在运行期间按 ~250ms 调用，空闲时不调用（零开销）。

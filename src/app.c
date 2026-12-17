@@ -2005,6 +2005,154 @@ static void worker_promote(worker_t* w) {
 }
 
 
+/* ------------------------------------------------------------ 回复末尾 Fork
+ * 每条已完成的 LLM 回复末尾有 Fork 按钮：以该轮用户提问为分叉点，让 pi 新建一个
+ * 分叉会话（原会话不动），返回被分叉的那句提问并放进输入框，改完/直接发送就能走
+ * 另一条对话方向。RPC 的 fork 只接受“可 fork 的用户消息 entryId”，所以先
+ * get_fork_messages 取列表，再按“从末尾数第几个用户消息”对上这一轮。 */
+static bool_t s_fork_wait_msgs = FALSE;
+static bool_t s_fork_note_pending = FALSE;
+static char* s_fork_user_text = NULL;
+static int32_t s_fork_users_after = 0;
+
+static bool_t fork_text_eq(const char* a, const char* b) {
+  size_t la, lb;
+  if (a == NULL || b == NULL) return a == b;
+  while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+  while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+  la = strlen(a);
+  lb = strlen(b);
+  while (la > 0 && (a[la - 1] == ' ' || a[la - 1] == '\t' || a[la - 1] == '\r' || a[la - 1] == '\n')) la--;
+  while (lb > 0 && (b[lb - 1] == ' ' || b[lb - 1] == '\t' || b[lb - 1] == '\r' || b[lb - 1] == '\n')) lb--;
+  return la == lb && (la == 0 || memcmp(a, b, la) == 0);
+}
+
+static void on_chat_fork(item_t* assistant_it) {
+  int32_t i;
+  int32_t idx = -1;
+  int32_t ui = -1;
+  int32_t users_after = 0;
+  item_t* user = NULL;
+  if (assistant_it == NULL) return;
+  if (s_fork_wait_msgs) return; /* 上一次点 Fork 还在等 pi 回话，别连着发 */
+  if (a.pi == NULL || !pi_is_alive(a.pi)) {
+    add_system_item(TR("pi is not running; cannot fork"));
+    return;
+  }
+  if (a.streaming) {
+    add_system_item(TR("Wait until the current turn finishes before forking"));
+    return;
+  }
+  for (i = 0; i < a.tr.n; i++) {
+    if (a.tr.v[i] == assistant_it) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return;
+  for (i = idx - 1; i >= 0; i--) {
+    if (a.tr.v[i] != NULL && a.tr.v[i]->type == IT_USER) {
+      ui = i;
+      user = a.tr.v[i];
+      break;
+    }
+  }
+  if (user == NULL) {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  for (i = ui + 1; i < a.tr.n; i++) {
+    if (a.tr.v[i] != NULL && a.tr.v[i]->type == IT_USER) users_after++;
+  }
+  TKMEM_FREE(s_fork_user_text);
+  s_fork_user_text = xstrdup(sb_str(&user->text));
+  s_fork_users_after = users_after;
+  s_fork_wait_msgs = TRUE;
+  log_debug("piGui: 请求分叉（本轮用户消息后还有 %d 条用户消息）\n", (int)users_after);
+  pi_send_simple(a.pi, "get_fork_messages");
+}
+
+static void fork_handle_messages(cJSON* data) {
+  cJSON* msgs = data == NULL ? NULL : JGET(data, "messages");
+  int32_t n = cJSON_IsArray(msgs) ? cJSON_GetArraySize(msgs) : 0;
+  int32_t want = n - 1 - s_fork_users_after;
+  int32_t chosen = -1;
+  int32_t i;
+  const char* entry_id = NULL;
+  if (!s_fork_wait_msgs) return;
+  s_fork_wait_msgs = FALSE;
+  if (n <= 0) {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  if (want >= 0 && want < n) {
+    cJSON* m = cJSON_GetArrayItem(msgs, want);
+    if (fork_text_eq(jstr(m, "text"), s_fork_user_text)) chosen = want;
+  }
+  if (chosen < 0) {
+    /* 文本对不上（换行/附件拼法不同）：从预期位置往两边找同样的文字 */
+    int32_t from = (want >= 0 && want < n) ? want : n - 1;
+    for (i = from; i >= 0; i--) {
+      cJSON* m = cJSON_GetArrayItem(msgs, i);
+      if (fork_text_eq(jstr(m, "text"), s_fork_user_text)) {
+        chosen = i;
+        break;
+      }
+    }
+    for (i = from + 1; chosen < 0 && i < n; i++) {
+      cJSON* m = cJSON_GetArrayItem(msgs, i);
+      if (fork_text_eq(jstr(m, "text"), s_fork_user_text)) {
+        chosen = i;
+        break;
+      }
+    }
+  }
+  if (chosen < 0 && want >= 0 && want < n) chosen = want; /* 至少按位置兜底 */
+  if (chosen < 0) {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  entry_id = jstr(cJSON_GetArrayItem(msgs, chosen), "entryId");
+  if (entry_id == NULL || *entry_id == '\0') {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "fork");
+    cJSON_AddStringToObject(cmd, "entryId", entry_id);
+    pi_send(a.pi, cmd, "fork");
+  }
+}
+
+static void fork_handle_response(cJSON* data) {
+  bool_t cancelled = data != NULL && jbool(data, "cancelled");
+  const char* text = data == NULL ? NULL : jstr(data, "text");
+  if (cancelled) {
+    add_system_item(TR("Fork cancelled by an extension"));
+    return;
+  }
+  /* pi 已经把活动会话切成新的分叉文件了：旧转录先清掉，再重新拉历史和状态 */
+  a.hint_new_session = FALSE;
+  TKMEM_FREE(a.session_path);
+  a.session_path = NULL;
+  tr_clear(&(a.tr));
+  a.cur_assistant = NULL;
+  chat_rebuild(&(a.chat));
+  if (text != NULL && a.input != NULL) {
+    widget_set_text_utf8(a.input, text);
+    widget_set_focused(a.input, TRUE);
+  }
+  s_fork_note_pending = TRUE;
+  cmd_get_messages();
+  cmd_get_state();
+  cmd_get_models();
+  cmd_get_stats();
+  cmd_get_commands();
+  a.sidebar_dirty = TRUE;
+}
+
 static void on_record(void* ctx, cJSON* rec) {
   worker_t* w = (worker_t*)ctx;
   const char* type = jstr(rec, "type");
@@ -2121,6 +2269,14 @@ static void on_record(void* ctx, cJSON* rec) {
       update_header();
     } else if (tk_str_eq(command, "get_messages")) {
       load_messages(JGET(data, "messages"));
+      if (s_fork_note_pending) {
+        s_fork_note_pending = FALSE;
+        add_system_item(TR("Forked into a new session; the prompt is in the input box."));
+      }
+    } else if (tk_str_eq(command, "get_fork_messages")) {
+      fork_handle_messages(data);
+    } else if (tk_str_eq(command, "fork")) {
+      fork_handle_response(data);
     } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
       if (data != NULL && jbool(data, "cancelled")) add_system_item(TR("Session switch cancelled by an extension"));
       cmd_get_messages();
@@ -8503,6 +8659,7 @@ ret_t app_open(int argc, char* argv[]) {
   chat_set_dirty_hook(app_mark_chat_dirty_hook);
   chat_set_question_hook(on_chat_question_click);
   chat_set_image_open_hook(open_image_viewer);
+  chat_set_fork_hook(on_chat_fork);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 
   widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
@@ -8889,6 +9046,7 @@ void app_close(void) {
   TKMEM_FREE(a.pending_send);
   TKMEM_FREE(a.thinking_level);
   TKMEM_FREE(a.msgs_json);
+  TKMEM_FREE(s_fork_user_text);
   pick_ctxs_free();
   image_viewer_close();
   q_cleanup();
