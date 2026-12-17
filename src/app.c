@@ -2050,7 +2050,11 @@ static void on_chat_fork(item_t* assistant_it) {
     }
   }
   if (idx < 0) return;
-  for (i = idx - 1; i >= 0; i--) {
+  /* 点在回复 R 末尾的 Fork = 从 R 之后分叉（新会话要保留到 R 为止）。
+   * pi 的 fork 只能“在某条用户消息之前”分叉，所以取 R 之后的那条用户消息 U：
+   * fork before U 正好留下到 R 为止的历史。R 已经是最后一条回复（后面没有用户消息）时
+   * 用 clone（复制当前活动分支）。 */
+  for (i = idx + 1; i < a.tr.n; i++) {
     if (a.tr.v[i] != NULL && a.tr.v[i]->type == IT_USER) {
       ui = i;
       user = a.tr.v[i];
@@ -2058,7 +2062,11 @@ static void on_chat_fork(item_t* assistant_it) {
     }
   }
   if (user == NULL) {
-    add_system_item(TR("Cannot fork here"));
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "clone");
+    log_debug("piGui: 请求分叉（最后一条回复 → clone）\n");
+    pi_send(a.pi, cmd, "clone");
     return;
   }
   for (i = ui + 1; i < a.tr.n; i++) {
@@ -2068,7 +2076,7 @@ static void on_chat_fork(item_t* assistant_it) {
   s_fork_user_text = xstrdup(sb_str(&user->text));
   s_fork_users_after = users_after;
   s_fork_wait_msgs = TRUE;
-  log_debug("piGui: 请求分叉（本轮用户消息后还有 %d 条用户消息）\n", (int)users_after);
+  log_debug("piGui: 请求分叉（下一条用户消息之后还有 %d 条用户消息）\n", (int)users_after);
   pi_send_simple(a.pi, "get_fork_messages");
 }
 
@@ -2140,10 +2148,8 @@ static void fork_handle_response(cJSON* data) {
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
   chat_rebuild(&(a.chat));
-  if (text != NULL && a.input != NULL) {
-    widget_set_text_utf8(a.input, text);
-    widget_set_focused(a.input, TRUE);
-  }
+  (void)text; /* RPC fork 返回的是“被分叉那条用户消息”的文本；这里是从回复之后分叉，不往输入框塞 */
+  if (a.input != NULL) widget_set_focused(a.input, TRUE);
   s_fork_note_pending = TRUE;
   cmd_get_messages();
   cmd_get_state();
@@ -2271,11 +2277,11 @@ static void on_record(void* ctx, cJSON* rec) {
       load_messages(JGET(data, "messages"));
       if (s_fork_note_pending) {
         s_fork_note_pending = FALSE;
-        add_system_item(TR("Forked into a new session; the prompt is in the input box."));
+        add_system_item(TR("Forked into a new session."));
       }
     } else if (tk_str_eq(command, "get_fork_messages")) {
       fork_handle_messages(data);
-    } else if (tk_str_eq(command, "fork")) {
+    } else if (tk_str_eq(command, "fork") || tk_str_eq(command, "clone")) {
       fork_handle_response(data);
     } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
       if (data != NULL && jbool(data, "cancelled")) add_system_item(TR("Session switch cancelled by an extension"));

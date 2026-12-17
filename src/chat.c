@@ -98,6 +98,7 @@ void chat_set_image_open_hook(chat_image_open_hook_t hook) {
 }
 
 static chat_fork_hook_t s_fork_hook = NULL;
+static transcript_t* s_tr = NULL;
 
 void chat_set_fork_hook(chat_fork_hook_t hook) {
   s_fork_hook = hook;
@@ -108,6 +109,27 @@ static ret_t on_fork_btn_click(void* ctx, event_t* e) {
   (void)e;
   if (it != NULL && s_fork_hook != NULL) s_fork_hook(it);
   return RET_STOP;
+}
+
+/* 这条助手回复是不是它那一轮的最后一条（后面直到下一条用户消息/末尾之间没有别的
+   思考/工具/助手消息）？中间阶段汇报不挂 Fork，每轮只在最终回复末尾挂一个。 */
+static bool_t row_is_turn_final_assistant(const item_t* it) {
+  int32_t i, idx = -1;
+  if (it == NULL || s_tr == NULL) return FALSE;
+  for (i = 0; i < s_tr->n; i++) {
+    if (s_tr->v[i] == it) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return FALSE;
+  for (i = idx + 1; i < s_tr->n; i++) {
+    const item_t* nx = s_tr->v[i];
+    if (nx == NULL || nx->type == IT_SYSTEM) continue;
+    if (nx->type == IT_USER) return TRUE;
+    return FALSE;
+  }
+  return TRUE;
 }
 
 /* 缩略图：自绘控件（list_item 只负责可点和底色），按需从 imgview 的缓存拿 bitmap 画。 */
@@ -3486,8 +3508,9 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 #endif
     }
     if (it->images.len > 0) y = row_render_images(it, row, y, inner_w);
-    /* 每条已完成的 LLM 回复末尾挂一个 Fork：以这一轮用户提问为分叉点另开会话 */
-    if (it->settled && it->status == ST_DONE && !is_blank_sb(&(it->text))) {
+    /* 每条已完成的 LLM 回复末尾挂一个 Fork：从这条回复之后分叉（新会话保留到这条回复为止） */
+    if (it->settled && it->status == ST_DONE && !is_blank_sb(&(it->text)) &&
+        row_is_turn_final_assistant(it)) {
       int32_t bw = tk_max(52, (int32_t)(56 * s_chat_scale));
       int32_t bh = tk_max(24, (int32_t)(26 * s_chat_scale));
       widget_t* btn = button_create(row, PAD, y + (int32_t)(2 * s_chat_scale), bw, bh);
@@ -3700,6 +3723,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 
 /* 重新发号：没重排的行也要走一遍，删过行之后行号才对得上（很便宜） */
 void chat_init(chat_view_t* cv, widget_t* scroll, transcript_t* tr) {
+  s_tr = tr;
   cv->scroll = scroll;
   cv->tr = tr;
   cv->width = scroll == NULL ? 600 : scroll->w;
