@@ -1383,6 +1383,8 @@ static void apply_assistant_message(item_t* it, cJSON* msg) {
   }
   it->settled = TRUE;
   it->streaming = FALSE;
+  it->status = ST_DONE; /* 之前只改了 settled/streaming，status 还停在 ST_RUNNING，
+                           导致这次进程中实时收到的回复不显示 Fork（只有历史加载的才显示） */
   it->end_ms = now_ms();
   it->dirty = TRUE;
   mark_chat_dirty();

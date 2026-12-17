@@ -3509,7 +3509,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     }
     if (it->images.len > 0) y = row_render_images(it, row, y, inner_w);
     /* 每条已完成的 LLM 回复末尾挂一个 Fork：从这条回复之后分叉（新会话保留到这条回复为止） */
-    if (it->settled && it->status == ST_DONE && !is_blank_sb(&(it->text)) &&
+    if (it->settled && !it->streaming && it->status != ST_ERROR && !is_blank_sb(&(it->text)) &&
         row_is_turn_final_assistant(it)) {
       /* Fork 用图标表示（对比色按钮 + 分叉/切换图标），不占文字长度 */
       int32_t bw = tk_max(30, (int32_t)(30 * s_chat_scale));
