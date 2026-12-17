@@ -2013,6 +2013,7 @@ static void worker_promote(worker_t* w) {
 static bool_t s_fork_wait_msgs = FALSE;
 static bool_t s_fork_note_pending = FALSE;
 static char* s_fork_user_text = NULL;
+static char* s_fork_name_pending = NULL;
 static int32_t s_fork_users_after = 0;
 
 static bool_t fork_text_eq(const char* a, const char* b) {
@@ -2141,6 +2142,32 @@ static void fork_handle_response(cJSON* data) {
     add_system_item(TR("Fork cancelled by an extension"));
     return;
   }
+  /* 分叉出来的新会话命名成 fork_<原会话名>（原会话名优先取显示名/本地标题） */
+  {
+    const char* base = a.session_name;
+    session_info_t* s = NULL;
+    if ((base == NULL || *base == '\0') && a.session_path != NULL &&
+        catalog_find_session(a.session_path, &s) && s != NULL)
+      base = s->title;
+    if (base == NULL || *base == '\0') base = "session";
+    {
+      char* fname = xstrdupf("fork_%s", base);
+      if (fname != NULL) {
+        cJSON* cmd = cJSON_CreateObject();
+        if (cmd != NULL) {
+          cJSON_AddStringToObject(cmd, "type", "set_session_name");
+          cJSON_AddStringToObject(cmd, "name", fname);
+          pi_send(a.pi, cmd, "rename");
+        }
+        TKMEM_FREE(a.session_name);
+        a.session_name = xstrdup(fname);
+        TKMEM_FREE(s_fork_name_pending);
+        s_fork_name_pending = xstrdup(fname);
+        update_header();
+        TKMEM_FREE(fname);
+      }
+    }
+  }
   /* pi 已经把活动会话切成新的分叉文件了：旧转录先清掉，再重新拉历史和状态 */
   a.hint_new_session = FALSE;
   TKMEM_FREE(a.session_path);
@@ -2203,6 +2230,15 @@ static void on_record(void* ctx, cJSON* rec) {
         TKMEM_FREE(a.session_path);
         a.session_path = xstrdup(file);
         catalog_ensure_session(a.session_path);
+        if (s_fork_name_pending != NULL) {
+          session_info_t* fs = NULL;
+          if (catalog_find_session(a.session_path, &fs) && fs != NULL) {
+            TKMEM_FREE(fs->title);
+            fs->title = xstrdup(s_fork_name_pending);
+          }
+          TKMEM_FREE(s_fork_name_pending);
+          a.sidebar_dirty = TRUE;
+        }
       }
       if (name != NULL) {
         TKMEM_FREE(a.session_name);
@@ -5563,6 +5599,9 @@ static void att_bar_ensure(void) {
   if (s_attBar == NULL) return;
   widget_set_name(s_attBar, "attbar");
   widget_set_visible(s_attBar, FALSE);
+  /* AWTK 命中测试只看 sensitive/enable，不看 visible：隐藏的 attbar 若仍 sensitive，
+     会盖在输入框第一行上把点击吃掉（鼠标是箭头、点了焦点还丢）。 */
+  widget_set_sensitive(s_attBar, FALSE);
 }
 
 static void att_bar_rebuild(void) {
@@ -6764,12 +6803,14 @@ static void relayout_window(void) {
         s_att_built_chip = SC(ATT_CHIP_BASE);
       }
       if (a.n_attach <= 0) {
+        widget_set_sensitive(s_attBar, FALSE);
         if (s_attBar->visible) {
           widget_set_visible(s_attBar, FALSE);
           if (s_wComposer != NULL) widget_invalidate_force(s_wComposer, NULL);
         }
       } else {
         widget_move_resize(s_attBar, SC(12), SC(7), in_w, SC(ATT_CHIP_BASE));
+        widget_set_sensitive(s_attBar, TRUE);
         widget_set_visible(s_attBar, TRUE);
         att_bar_relayout();
       }
@@ -9053,6 +9094,7 @@ void app_close(void) {
   TKMEM_FREE(a.thinking_level);
   TKMEM_FREE(a.msgs_json);
   TKMEM_FREE(s_fork_user_text);
+  TKMEM_FREE(s_fork_name_pending);
   pick_ctxs_free();
   image_viewer_close();
   q_cleanup();
