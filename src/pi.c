@@ -42,7 +42,10 @@ typedef pthread_mutex_t pi_lock_t;
 
 #define READ_CHUNK 16384
 #define MAX_QUEUED 50000
-#define PI_MAX_LINE (8 * 1024 * 1024) /* 单行上限：无上限时一条坏输出能把内存吃光 */
+/* 单行上限：无上限时一条坏输出能把内存吃光。但 RPC 的 get_messages 响应是一整行 JSON，
+   长会话里把全部历史（含图片 base64）一次发回来很容易超过 8MB —— 之前 8MB 上限会把
+   整条历史响应直接丢掉，点开会话就是空屏。放宽到 128MB。 */
+#define PI_MAX_LINE (128 * 1024 * 1024)
 
 typedef struct _line_node {
   struct _line_node* next;
