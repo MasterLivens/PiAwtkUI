@@ -2040,6 +2040,10 @@ static bool_t button_at_walk(widget_t* w, int32_t svx, int32_t svy, int32_t acc_
   if (!w->visible) return FALSE;
   if (svx < cx || svx >= cx + w->w || svy < cy || svy >= cy + w->h) return FALSE;
   if (tk_str_eq(widget_get_type(w), WIDGET_TYPE_BUTTON)) return TRUE;
+  /* 图片缩略图（view，点开看图器）和提问卡片的选项条（list_item，点选答案）也是“可点的非文字
+     控件”：不挡住的话按下时会走下面的“吸附最近文字叶子”，把人带进拖选状态（点开图片后鼠标
+     一动就在选字了）。 */
+  if (w->name != NULL && (tk_str_eq(w->name, "imgthumb") || tk_str_eq(w->name, "qopt"))) return TRUE;
   if (w->children != NULL) {
     for (i = (int32_t)w->children->size - 1; i >= 0; i--) {
       if (button_at_walk(WIDGET(w->children->elms[i]), svx, svy, cx, cy)) return TRUE;
