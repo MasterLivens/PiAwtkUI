@@ -56,6 +56,7 @@ typedef struct _item {
   /* 连续思考/工具过程分组折叠（仅挂在每组首条 item 上） */
   bool_t group_open;
   bool_t group_toggled;
+  bool_t group_auto_open; /* 本轮运行中自动张开过：两步之间短暂没有 running 项时别又缩回去 */
   widget_t* group_row;
   int32_t group_row_h;
   int32_t group_sig;

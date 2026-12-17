@@ -3743,6 +3743,23 @@ static void render_group_row(item_t* first, widget_t* row, int32_t col_w, int32_
   }
 }
 
+/* 本轮（最后一条用户消息之后）已经出现过任何实际内容？
+   两步之间短暂没有 running 项时用它压住底部“Waiting for model response…”行，
+   否则这行会随着思考/工具切换反复冒出又消失，高度和滚动条也是一跳一跳。 */
+static bool_t chat_turn_has_content(const transcript_t* tr) {
+  int32_t i;
+  if (tr == NULL) return FALSE;
+  for (i = tr->n - 1; i >= 0; i--) {
+    const item_t* it = tr->v[i];
+    if (it == NULL) continue;
+    if (it->type == IT_USER) break;
+    if (it->type == IT_THINKING || it->type == IT_TOOL || it->type == IT_QUESTION) return TRUE;
+    if (it->type == IT_ASSISTANT && !is_blank_sb(&it->text)) return TRUE;
+    if (it->type == IT_SYSTEM) return TRUE;
+  }
+  return FALSE;
+}
+
 static bool_t chat_has_visible_running(const transcript_t* tr) {
   int32_t i;
   if (tr == NULL) return FALSE;
@@ -3840,24 +3857,42 @@ void chat_layout(chat_view_t* cv) {
       /* 连续 >= 2 步思考/工具时折叠为 1 条摘要栏；单条工具（如一键安装日志）或单条思考直接展示 */
       if (n_think + n_tool >= 2) {
         item_t* first = cv->tr->v[start];
-        bool_t open = first->group_toggled ? first->group_open : proc_live;
+        bool_t turn_live = cv->waiting; /* 本轮还在跑（a.streaming） */
+        bool_t open;
+        bool_t live_hdr;
         int32_t sig;
         widget_t* grow;
+
+        /* 一轮运行中：自动展开过的过程组就保持展开，直到整轮结束。
+           以前是 open = proc_live，两步之间的空档（思考结束→工具开始、工具结束→下一次思考、
+           末尾文本开始流出）proc_live 会短暂变 FALSE，组就缩起来，下一步又张开，
+           内容高度和滚动条跟着一跳一跳。 */
+        if (first->group_toggled) {
+          open = first->group_open;
+        } else {
+          if (proc_live) first->group_auto_open = TRUE;
+          if (!turn_live && !proc_live) first->group_auto_open = FALSE;
+          open = proc_live || (first->group_auto_open && turn_live);
+        }
+        live_hdr = proc_live || (open && turn_live);
 
         for (j = start + 1; j <= end; j++) cv->tr->v[j]->group_row = NULL;
         first->group_open = open;
         grow = ensure_group_row(first, cv->scroll);
         if (grow != NULL) {
+          /* 不要把耗时算进 sig：耗时每 100ms 都变，会不停销毁重建摘要栏（还会整页重画）。
+             运行中的耗时/小点由 chat_tick_live 原地刷，收尾时 open 一变自然会重建。 */
           sig = ((n_think & 0x3ff) << 20) ^ ((n_tool & 0x3ff) << 10) ^
-                ((int32_t)(total_ms / 100) << 2) ^ (proc_live ? 2 : 0) ^ (open ? 1 : 0);
+                (live_hdr ? 2 : 0) ^ (open ? 1 : 0);
           if (sig == 0) sig = 1;
           if (first->group_sig != sig) {
             s_seq_row = start;
             s_seq_n = 0;
             s_seq_key = (int64_t)first->uid * SEQ_ROW_STRIDE;
-            render_group_row(first, grow, col_w, n_think, n_tool, total_ms, open, proc_live);
+            render_group_row(first, grow, col_w, n_think, n_tool, total_ms, open, live_hdr);
             first->group_sig = sig;
             changed = TRUE;
+            widget_invalidate_force(grow, NULL);
           }
           widget_move_resize(grow, col_x, y, col_w, first->group_row_h);
           y += first->group_row_h + GAP;
@@ -3891,6 +3926,7 @@ void chat_layout(chat_view_t* cv) {
               row_render(it, row, col_w);
               it->dirty = FALSE;
               changed = TRUE;
+              widget_invalidate_force(row, NULL); /* 内容变了但高度没变时 move_resize 不会标脏 */
             }
             if (it->row_h <= 0) {
               widget_move_resize(row, col_x, y, 0, 0);
@@ -3927,6 +3963,7 @@ void chat_layout(chat_view_t* cv) {
           row_w = row_render(it, row, col_w);
           it->dirty = FALSE;
           changed = TRUE;
+          widget_invalidate_force(row, NULL); /* 同上：内容变了高度可能不变 */
         } else {
           /* 选区键按不变的 it->uid 编址，未脏行的 pi_seq 不会变，无需递归重标整棵控件树 */
           row_w = (it->type == IT_USER) ? it->row->w : col_w;
@@ -3946,7 +3983,7 @@ void chat_layout(chat_view_t* cv) {
   }
 
   /* 发出消息后、模型尚未返回首字/思考/工具前：底部显示动态等待提示行 */
-  if (cv->waiting && !chat_has_visible_running(cv->tr)) {
+  if (cv->waiting && !chat_has_visible_running(cv->tr) && !chat_turn_has_content(cv->tr)) {
     int64_t el = (cv->wait_start_ms > 0) ? (now_ms() - cv->wait_start_ms) : 0;
     char wbuf[256];
     int32_t wh = 32;
@@ -4006,6 +4043,7 @@ void chat_layout(chat_view_t* cv) {
         }
       }
       if (!found && !is_bar(child)) {
+        widget_invalidate_force(child, NULL);
         widget_destroy(child);
         changed = TRUE;
       }
@@ -4019,20 +4057,27 @@ void chat_layout(chat_view_t* cv) {
   if (cv->follow) chat_scroll_to_bottom(cv);
   log_debug("piGui: chat_layout n=%d total=%d h=%d yoff=%d\n", cv->tr->n, cv->total_h,
             cv->scroll->h, (int32_t)SCROLL_VIEW(cv->scroll)->yoffset);
-  if (changed) widget_invalidate_force(cv->scroll, NULL);
+  /* 不在这里把整个 scroll_view 标脏：行重排/移位时 widget_move_resize 已标脏旧/新位置，
+     上面每个重建过的行也单独标了脏。以前整块重画会让可见区域所有 label 每帧重新初始化
+     字形，流式输出时主线程全耗在这上面，输入框和输入法跟着卡。 */
+  (void)changed;
 }
 
 void chat_tick_live(chat_view_t* cv, bool_t streaming, int64_t turn_start_ms, int32_t frame) {
   int32_t i;
   bool_t need_wait;
   bool_t have_wait;
+  bool_t was_live;
   if (cv == NULL || cv->tr == NULL) return;
+  was_live = cv->waiting;
   cv->waiting = streaming;
   cv->wait_start_ms = turn_start_ms;
   cv->anim_frame = frame;
   s_anim_frame = frame;
+  /* 一轮刚结束：通知重排，把运行中自动展开的过程组收回去 */
+  if (was_live && !streaming) chat_notify_dirty();
 
-  need_wait = streaming && !chat_has_visible_running(cv->tr);
+  need_wait = streaming && !chat_has_visible_running(cv->tr) && !chat_turn_has_content(cv->tr);
   have_wait = (cv->wait_row != NULL);
   if (need_wait != have_wait) {
     chat_notify_dirty();

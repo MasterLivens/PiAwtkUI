@@ -358,7 +358,7 @@ static void composer_take_over(void) {
  */
 #define MAX_PENDING_Q 8
 
-typedef enum _q_state_t { Q_PENDING = 0, Q_ANSWERED, Q_CANCELLED } q_state_t;
+typedef enum _q_state_t { Q_FREE = 0, Q_PENDING, Q_ANSWERED, Q_CANCELLED } q_state_t;
 
 typedef struct _pending_q {
   char id[80];
@@ -435,20 +435,37 @@ static item_t* q_add_card(pending_q_t* q) {
   return it;
 }
 
+/* 槽位收尾：释放字符串并把槽位标成空闲，下次提问可复用。
+   以前只改 state、s_q_n 一直涨，第 9 次提问起就全部被直接取消，字符串也一直漏。 */
+static void q_release(pending_q_t* q) {
+  if (q == NULL) return;
+  TKMEM_FREE(q->title);
+  TKMEM_FREE(q->body);
+  TKMEM_FREE(q->options);
+  memset(q, 0, sizeof(*q));
+  q->state = Q_FREE;
+}
+
 /* 收到扩展的提问：登记 + 插卡片（不再弹窗） */
 static void q_ask(pi_t* pi, const char* id, const char* method, const char* title,
                   const char* body, const char* options_json) {
-  pending_q_t* q;
+  pending_q_t* q = NULL;
+  int32_t i;
   if (id == NULL || method == NULL) return;
-  if (s_q_n >= MAX_PENDING_Q) {
-    /* 排不下了：直接取消，总比让 pi 永远等着强 */
+  for (i = 0; i < MAX_PENDING_Q; i++) {
+    if (s_q[i].state == Q_FREE) {
+      q = s_q + i;
+      break;
+    }
+  }
+  if (q == NULL) {
+    /* 8 个同时未答都占满了：直接取消，总比让 pi 永远等着强 */
     if (tk_str_eq(method, "confirm"))
       respond_confirmed_to(pi, id, FALSE);
     else
       respond_value_to(pi, id, NULL);
     return;
   }
-  q = s_q + (s_q_n++);
   memset(q, 0, sizeof(*q));
   copy_str(q->id, sizeof(q->id), id);
   copy_str(q->method, sizeof(q->method), method);
@@ -457,15 +474,17 @@ static void q_ask(pi_t* pi, const char* id, const char* method, const char* titl
   q->body = body == NULL ? NULL : xstrdup(body);
   q->options = options_json == NULL ? NULL : xstrdup(options_json);
   q->state = Q_PENDING;
+  if (s_q_n < i + 1) s_q_n = i + 1; /* 只用来遍历：高水位，可回退 */
   log_debug("piGui: 扩展提问 %s（%s）→ 聊天区卡片\n", method, id);
   q_add_card(q);
 }
 
 static void q_mark_done(pending_q_t* q, item_status_t st, const char* answer) {
   item_t* it = NULL;
-  if (q == NULL) return;
-  q->state = (st == ST_ABORTED) ? Q_CANCELLED : Q_ANSWERED;
-  it = tr_find(&(a.tr), q->id);
+  char id[sizeof(q->id)];
+  if (q == NULL || q->state != Q_PENDING) return;
+  copy_str(id, sizeof(id), q->id);
+  it = tr_find(&(a.tr), id);
   if (it != NULL && it->type == IT_QUESTION) {
     it->status = st;
     it->settled = TRUE;
@@ -474,6 +493,14 @@ static void q_mark_done(pending_q_t* q, item_status_t st, const char* answer) {
     it->dirty = TRUE;
     mark_chat_dirty();
   }
+  q_release(q);
+  while (s_q_n > 0 && s_q[s_q_n - 1].state == Q_FREE) s_q_n--;
+}
+
+static void q_cleanup(void) {
+  int32_t i;
+  for (i = 0; i < s_q_n; i++) q_release(s_q + i);
+  s_q_n = 0;
 }
 
 static void q_resolve_value(pending_q_t* q, const char* value) {
@@ -517,14 +544,14 @@ static void on_chat_question_click(item_t* it, int32_t index, const char* text) 
   q_resolve_value(q, text == NULL ? "" : text);
 }
 
-/* 当前该由输入框回答的那个问题：优先前台进程的（同一个 pi），否则最早的待答题 */
+/* 当前该由输入框回答的那个问题：只认当前前台进程（a.pi）的待答题。
+   以前还会回退到“任意待答题”，于是后台会话/切走会话遗留的提问会把用户在输入框
+   敲的普通消息当成答案吞掉；那些提问的卡片仍然可以点 chip 回答。 */
 static pending_q_t* q_current(void) {
   int32_t i;
+  if (a.pi == NULL) return NULL;
   for (i = 0; i < s_q_n; i++) {
     if (s_q[i].state == Q_PENDING && s_q[i].pi == a.pi) return s_q + i;
-  }
-  for (i = 0; i < s_q_n; i++) {
-    if (s_q[i].state == Q_PENDING) return s_q + i;
   }
   return NULL;
 }
@@ -1790,6 +1817,9 @@ static void worker_close(worker_t* w) {
     if (a.pi == w->pi) a.pi = NULL;
   }
   if (w->pi != NULL) {
+    /* 这个进程名下的待答提问先标成已取消：否则槽位里留着悬空 pi 指针，
+       之后点卡片会把应答发给已释放的进程 */
+    q_cancel_for_pi(w->pi);
     pi_stop(w->pi);
     pi_destroy(w->pi);
     w->pi = NULL;
@@ -5229,19 +5259,26 @@ static bool_t ext_is_image(const char* path) {
  * 图标条挂在 composer 里输入框上方；composer 会因它变高（见 relayout_window）。 */
 #define ATT_CHIP_BASE 38
 
-static void att_remove_at(int32_t idx) {
+/* 按路径删：点击时记下的下标等到 idle 里可能已经过期（同一拍点了两个 ×、
+   或中间列表变了），用路径找才不会删错。 */
+static void att_remove_path(const char* path) {
   int32_t i;
-  if (idx < 0 || idx >= a.n_attach) return;
-  TKMEM_FREE(a.attach[idx].path);
-  for (i = idx; i + 1 < a.n_attach; i++) a.attach[i] = a.attach[i + 1];
+  if (path == NULL || path[0] == '\0') return;
+  for (i = 0; i < a.n_attach; i++) {
+    if (a.attach[i].path != NULL && tk_str_eq(a.attach[i].path, path)) break;
+  }
+  if (i >= a.n_attach) return;
+  TKMEM_FREE(a.attach[i].path);
+  for (; i + 1 < a.n_attach; i++) a.attach[i] = a.attach[i + 1];
   a.n_attach--;
   memset(&a.attach[a.n_attach], 0, sizeof(a.attach[0]));
   update_attach_ui();
 }
 
 static ret_t att_close_idle(const idle_info_t* info) {
-  int32_t idx = (int32_t)(intptr_t)info->ctx;
-  att_remove_at(idx);
+  char* path = (char*)info->ctx;
+  att_remove_path(path);
+  TKMEM_FREE(path);
   return RET_REMOVE;
 }
 
@@ -5334,7 +5371,9 @@ static ret_t on_att_chip_down(void* ctx, event_t* e) {
   widget_t* chip = (widget_t*)ctx;
   pointer_event_t* pe = pointer_event_cast(e);
   point_t p;
-  int32_t lx, ly, bx = 0, by = 0, bs = 0, idx;
+  int32_t lx, ly, bx = 0, by = 0, bs = 0;
+  const char* path;
+  char* copy;
   if (chip == NULL || pe == NULL) return RET_OK;
   p.x = 0;
   p.y = 0;
@@ -5343,10 +5382,13 @@ static ret_t on_att_chip_down(void* ctx, event_t* e) {
   ly = (int32_t)pe->y - p.y;
   att_chip_badge_rect(chip, &bx, &by, &bs);
   if (lx < bx || ly < by || lx >= bx + bs || ly >= by + bs) return RET_OK;
-  idx = widget_get_prop_int(chip, "attidx", -1);
-  if (idx >= 0) {
-    idle_add(att_close_idle, (void*)(intptr_t)idx);
-    return RET_STOP;
+  path = widget_get_prop_str(chip, "attpath", NULL);
+  if (path != NULL && path[0] != '\0') {
+    copy = xstrdup(path);
+    if (copy != NULL) {
+      idle_add(att_close_idle, copy);
+      return RET_STOP;
+    }
   }
   return RET_OK;
 }
@@ -5372,7 +5414,7 @@ static void att_bar_rebuild(void) {
     if (c == NULL) continue;
     widget_set_name(c, "attchip");
     widget_use_style(c, "att_chip");
-    widget_set_prop_int(c, "attidx", i);
+    widget_set_prop_str(c, "attpath", path == NULL ? "" : path);
     widget_set_prop_bool(c, "hover", FALSE);
     widget_on(c, EVT_POINTER_ENTER, on_att_chip_enter, c);
     widget_on(c, EVT_POINTER_LEAVE, on_att_chip_leave, c);
@@ -5620,12 +5662,12 @@ static void send_current_text(const char* text) {
   sb_t msg;
   int32_t i;
   if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
-  /* 还有扩展提的问题等着答：这句话当答案用掉，不发成新消息 */
-  {
+  /* 还有扩展提的问题等着答：这句话当答案用掉，不发成新消息。
+     空格子回车（只挂附件）不算答案；答完只清文字，不动用户已经挂好的附件。 */
+  if (text != NULL && *text != '\0') {
     int32_t qr = q_try_answer_text(text);
     if (qr == 1) {
       clear_input();
-      attach_clear();
       return;
     }
     if (qr == 2) return;
@@ -7809,13 +7851,30 @@ static ret_t on_img_area_paint(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+/* 弹窗被其他路径销毁（关窗/切会话等）时把全局指针和位图收干净 */
+static ret_t on_img_dlg_destroy(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  (void)ctx;
+  if (s_imgDlg != NULL && w == s_imgDlg) {
+    s_imgDlg = NULL;
+    if (s_imgBmp != NULL) {
+      bitmap_destroy(s_imgBmp);
+      s_imgBmp = NULL;
+    }
+  }
+  return RET_OK;
+}
+
 static void image_viewer_close(void) {
+  if (s_imgBmp != NULL) {
+    bitmap_destroy(s_imgBmp);
+    s_imgBmp = NULL;
+  }
   if (s_imgDlg != NULL) {
     widget_t* dlg = s_imgDlg;
-    s_imgDlg = NULL;
+    s_imgDlg = NULL; /* 先置 NULL：下面 window_close 触发 EVT_DESTROY 时不会再动位图 */
     window_close(dlg);
   }
-  s_imgBmp = NULL;
 }
 
 static ret_t on_img_close(void* ctx, event_t* e) {
@@ -7844,16 +7903,22 @@ static void open_image_viewer(const char* path) {
   int32_t bw = 0, bh = 0;
   char title[512];
   if (path == NULL || *path == '\0') return;
-  bmp = img_file_bitmap(path, &bw, &bh);
+  image_viewer_close();
+  /* 单独加载一份全分辨率位图（不借缩略图缓存）：看图器开着的时候聊天还在刷新，
+     缓存淘汰会把缓存的 bitmap_destroy 掉，攥着它的指针会悬空。 */
+  bmp = img_load_owned(path, &bw, &bh);
   if (bmp == NULL) {
     add_system_item_f(TR("Cannot open image: %s"), path);
     return;
   }
-  image_viewer_close();
   dlg = open_dialog("dlg_image");
-  if (dlg == NULL) return;
+  if (dlg == NULL) {
+    bitmap_destroy(bmp);
+    return;
+  }
   s_imgDlg = dlg;
   s_imgBmp = bmp;
+  widget_on(dlg, EVT_DESTROY, on_img_dlg_destroy, NULL);
   tk_snprintf(title, sizeof(title), "%s  ·  %dx%d", dir_basename(path), bw, bh);
   set_text_safe(widget_lookup(dlg, "lb_title", TRUE), title);
   area = widget_lookup(dlg, "img_area", TRUE);
@@ -7995,6 +8060,25 @@ ret_t app_open(int argc, char* argv[]) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_about, NULL);
     b = widget_lookup(a.win, "btn_lang", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_lang, NULL);
+  }
+  /* 诊断用：PIGUI_FPS=1 打开 AWTK 自带 FPS 显示（右上角）；PIGUI_MAX_FPS=N 限制最大帧率 */
+  {
+    char* v = env_get("PIGUI_FPS");
+    if (v != NULL && v[0] != '\0' && atoi(v) != 0) {
+      window_manager_set_show_fps(window_manager(), TRUE);
+      if (a.win != NULL && a.win->w > 160) {
+        window_manager_set_show_fps_position(window_manager(), (xy_t)(a.win->w - 74), 6);
+      }
+      log_warn("piGui: FPS 显示已打开（PIGUI_FPS=1）\n");
+    }
+    TKMEM_FREE(v);
+    v = env_get("PIGUI_MAX_FPS");
+    if (v != NULL && atoi(v) > 0) {
+      uint32_t mf = (uint32_t)atoi(v);
+      window_manager_set_max_fps(window_manager(), mf);
+      log_warn("piGui: 最大帧率限制 = %u（PIGUI_MAX_FPS）\n", mf);
+    }
+    TKMEM_FREE(v);
   }
   widget_add_timer(a.win, pump_timer, PUMP_INTERVAL);
   widget_add_timer(a.win, undo_tick, 300); /* 撤销条的 10 秒（鼠标在上面会暂停） */
@@ -8302,5 +8386,7 @@ void app_close(void) {
   TKMEM_FREE(a.thinking_level);
   TKMEM_FREE(a.msgs_json);
   pick_ctxs_free();
+  image_viewer_close();
+  q_cleanup();
   memset(&a, 0, sizeof(a));
 }

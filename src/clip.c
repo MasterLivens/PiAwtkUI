@@ -716,6 +716,7 @@ bool_t clip_set_text_utf8(const char* utf8) {
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 const char* clip_temp_dir(void) {
   static char s_dir[512];
@@ -1059,12 +1060,16 @@ int32_t clip_paste(char*** out) {
   return clip_paste_to(NULL, out);
 }
 
+#define CLIP_CAPTURE_TIMEOUT_MS 3000
+
 static bool_t clip_run_capture(const char* exe, char* const argv[], sb_t* out) {
   int fd[2];
   pid_t pid;
   int st = 0;
   bool_t exited = FALSE;
   bool_t eof = FALSE;
+  bool_t timed_out = FALSE;
+  int64_t t0 = 0;
   char buf[1024];
   void (*p_sdl_pump)(void) = NULL;
   if (exe == NULL || argv == NULL || out == NULL) return FALSE;
@@ -1090,7 +1095,13 @@ static bool_t clip_run_capture(const char* exe, char* const argv[], sb_t* out) {
   close(fd[1]);
   fcntl(fd[0], F_SETFL, fcntl(fd[0], F_GETFL, 0) | O_NONBLOCK);
   p_sdl_pump = (void (*)(void))dlsym(RTLD_DEFAULT, "SDL_PumpEvents");
+  t0 = now_ms();
   while (!eof || !exited) {
+    /* 辅助工具（wl-paste/xclip）异常卡住时不能把粘贴无限期挂起：超时直接杀掉子进程 */
+    if (now_ms() - t0 > CLIP_CAPTURE_TIMEOUT_MS) {
+      timed_out = TRUE;
+      break;
+    }
     if (p_sdl_pump != NULL) p_sdl_pump();
     if (!eof) {
       struct pollfd pfd;
@@ -1125,6 +1136,15 @@ static bool_t clip_run_capture(const char* exe, char* const argv[], sb_t* out) {
     }
   }
   close(fd[0]);
+  if (timed_out) {
+    if (!exited) {
+      kill(pid, SIGKILL);
+      waitpid(pid, &st, 0);
+    }
+    sb_clear(out);
+    log_debug("piGui: 剪贴板助手超时（%s），已放弃\n", exe);
+    return FALSE;
+  }
   return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? TRUE : FALSE;
 }
 

@@ -12,6 +12,9 @@
 /* ---------------------------------------------------------------- 读图缓存 */
 
 #define IMG_CACHE_MAX 32
+/* 缓存按像素总量限额（约 48MB @4B/px），不能只看张数：32 张 4000x3000 的照片
+   解出来是 1.5GB。超过预算就从最久没用的开始丢，直到装得下。 */
+#define IMG_CACHE_BUDGET_PIXELS (12 * 1024 * 1024)
 typedef struct _img_cache_entry {
   char* path;
   bitmap_t bmp;
@@ -21,6 +24,7 @@ typedef struct _img_cache_entry {
 static img_cache_entry_t s_cache[IMG_CACHE_MAX];
 static int32_t s_cache_n = 0;
 static int64_t s_seq = 0;
+static int64_t s_cache_pixels = 0;
 
 static bool_t img_load_bitmap_file(const char* path, bitmap_t* out) {
   assets_manager_t* am = assets_manager();
@@ -39,6 +43,41 @@ static bool_t img_load_bitmap_file(const char* path, bitmap_t* out) {
   return TRUE;
 }
 
+bitmap_t* img_load_owned(const char* path, int32_t* out_w, int32_t* out_h) {
+  bitmap_t* bmp;
+  if (path == NULL || *path == '\0') return NULL;
+  bmp = (bitmap_t*)TKMEM_ZALLOC(bitmap_t);
+  if (bmp == NULL) return NULL;
+  if (!img_load_bitmap_file(path, bmp)) {
+    TKMEM_FREE(bmp);
+    return NULL;
+  }
+  bmp->should_free_handle = TRUE;
+  if (out_w != NULL) *out_w = (int32_t)bmp->w;
+  if (out_h != NULL) *out_h = (int32_t)bmp->h;
+  return bmp;
+}
+
+static void img_cache_evict_index(int32_t idx) {
+  int32_t k;
+  if (idx < 0 || idx >= s_cache_n) return;
+  s_cache_pixels -= (int64_t)s_cache[idx].bmp.w * (int64_t)s_cache[idx].bmp.h;
+  TKMEM_FREE(s_cache[idx].path);
+  bitmap_destroy(&(s_cache[idx].bmp));
+  for (k = idx; k + 1 < s_cache_n; k++) s_cache[k] = s_cache[k + 1];
+  s_cache_n--;
+  memset(&(s_cache[s_cache_n]), 0, sizeof(s_cache[0]));
+}
+
+static void img_cache_evict_oldest(void) {
+  int32_t k, oldest = 0;
+  if (s_cache_n <= 0) return;
+  for (k = 1; k < s_cache_n; k++) {
+    if (s_cache[k].seq < s_cache[oldest].seq) oldest = k;
+  }
+  img_cache_evict_index(oldest);
+}
+
 bitmap_t* img_file_bitmap(const char* path, int32_t* out_w, int32_t* out_h) {
   int32_t i;
   if (path == NULL || *path == '\0') return NULL;
@@ -52,20 +91,17 @@ bitmap_t* img_file_bitmap(const char* path, int32_t* out_w, int32_t* out_h) {
   }
   {
     bitmap_t bmp;
+    int64_t pixels;
     if (!img_load_bitmap_file(path, &bmp)) return NULL;
-    if (s_cache_n >= IMG_CACHE_MAX) {
-      int32_t k, oldest = 0;
-      for (k = 1; k < s_cache_n; k++) {
-        if (s_cache[k].seq < s_cache[oldest].seq) oldest = k;
-      }
-      TKMEM_FREE(s_cache[oldest].path);
-      bitmap_destroy(&(s_cache[oldest].bmp));
-      for (k = oldest; k + 1 < s_cache_n; k++) s_cache[k] = s_cache[k + 1];
-      s_cache_n--;
+    pixels = (int64_t)bmp.w * (int64_t)bmp.h;
+    while (s_cache_n > 0 &&
+           (s_cache_n >= IMG_CACHE_MAX || s_cache_pixels + pixels > IMG_CACHE_BUDGET_PIXELS)) {
+      img_cache_evict_oldest();
     }
     s_cache[s_cache_n].path = xstrdup(path);
     s_cache[s_cache_n].bmp = bmp;
     s_cache[s_cache_n].seq = ++s_seq;
+    s_cache_pixels += pixels;
     if (out_w != NULL) *out_w = (int32_t)bmp.w;
     if (out_h != NULL) *out_h = (int32_t)bmp.h;
     return &(s_cache[s_cache_n++].bmp);
