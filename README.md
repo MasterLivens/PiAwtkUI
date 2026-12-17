@@ -13,6 +13,10 @@ Windows + MinGW is the primary target (with Linux and macOS builds as well); pi 
 
 ![piGui Screenshot](docs/screenshot.jpg)
 
+| Linux (CI smoke test) | macOS (CI smoke test) |
+|---|---|
+| ![Linux](docs/screenshot-linux.png) | ![macOS](docs/screenshot-macos.png) |
+
 > **Credit**: this entire project — interaction and visual design, implementation, crash hunting,
 > internationalisation, test scripts and documentation — was completed by `qwen3.8-flash-next-iq3_s`.
 

@@ -162,7 +162,7 @@ jobs:
         run: |
           sudo apt-get install -y xvfb libgl1-mesa-dri imagemagick fonts-noto-cjk ./dist/pigui_*_amd64.deb
           mkdir -p dist/smoke
-          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash -c '
             export PIGUI_LOG=dist/smoke/pigui.log
             export PIGUI_NO_MSGBOX=1
             /usr/bin/pigui --demo --no-max > dist/smoke/stdout.log 2>&1 &
@@ -431,4 +431,5 @@ jobs:
             artifacts/*.zip
             artifacts/*.tar.gz
             artifacts/*.deb
+            artifacts/*.png
           generate_release_notes: true

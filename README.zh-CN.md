@@ -12,6 +12,10 @@
 
 ![piGui 界面截图](docs/screenshot.jpg)
 
+| Linux（CI 虚机启动截图） | macOS（CI 真机启动截图） |
+|---|---|
+| ![Linux](docs/screenshot-linux.png) | ![macOS](docs/screenshot-macos.png) |
+
 > **说明**：本项目从头到尾全部由 `qwen3.8-flash-next-iq3_s` 完成
 > （交互与视觉设计、代码实现、崩溃排查、多语言、测试脚本、文档都是它做的）。
 
