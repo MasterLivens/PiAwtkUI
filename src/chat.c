@@ -3511,14 +3511,16 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
     /* 每条已完成的 LLM 回复末尾挂一个 Fork：从这条回复之后分叉（新会话保留到这条回复为止） */
     if (it->settled && it->status == ST_DONE && !is_blank_sb(&(it->text)) &&
         row_is_turn_final_assistant(it)) {
-      int32_t bw = tk_max(52, (int32_t)(56 * s_chat_scale));
-      int32_t bh = tk_max(24, (int32_t)(26 * s_chat_scale));
+      /* Fork 用图标表示（对比色按钮 + 分叉/切换图标），不占文字长度 */
+      int32_t bw = tk_max(30, (int32_t)(30 * s_chat_scale));
+      int32_t bh = tk_max(24, (int32_t)(24 * s_chat_scale));
       widget_t* btn = button_create(row, PAD, y + (int32_t)(2 * s_chat_scale), bw, bh);
       if (btn != NULL) {
         widget_set_name(btn, "btn_fork");
-        widget_use_style(btn, "flat");
+        widget_use_style(btn, "fork_btn");
         style_scale_visit(btn);
-        widget_set_text_utf8(btn, TR("Fork"));
+        widget_set_text_utf8(btn, "\xf0\x9f\x94\x80"); /* 🔀 分叉/换方向 */
+        widget_set_prop_str(btn, "tips", TR("Fork"));
         widget_on(btn, EVT_CLICK, on_fork_btn_click, it);
         y += bh + (int32_t)(2 * s_chat_scale);
       }
