@@ -111,8 +111,11 @@ static ret_t on_fork_btn_click(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
-/* 这条助手回复是不是它那一轮的最后一条（后面直到下一条用户消息/末尾之间没有别的
-   思考/工具/助手消息）？中间阶段汇报（后面还跟着思考/工具过程）不挂 Fork。 */
+/* 这条助手回复是不是它那一轮的最后一条 LLM 文字回复？
+   判据：从它往后直到下一条用户消息/转录末尾，没有**另一条非空助手文字回复**。
+   中间阶段汇报后面还会再出一条最终回复 → 不是最后一条，不挂 Fork；
+   最终回复后面可能还跟着同一条消息里的思考项（Thinking process）或工具项，
+   但这些不代表还有后续回答，仍然算最后一条，要挂 Fork。 */
 static bool_t row_is_turn_final_assistant(const item_t* it) {
   int32_t i, idx = -1;
   if (it == NULL || s_tr == NULL) return FALSE;
@@ -125,9 +128,9 @@ static bool_t row_is_turn_final_assistant(const item_t* it) {
   if (idx < 0) return FALSE;
   for (i = idx + 1; i < s_tr->n; i++) {
     const item_t* nx = s_tr->v[i];
-    if (nx == NULL || nx->type == IT_SYSTEM) continue;
+    if (nx == NULL) continue;
     if (nx->type == IT_USER) return TRUE;
-    return FALSE;
+    if (nx->type == IT_ASSISTANT && !is_blank_sb(&(nx->text))) return FALSE;
   }
   return TRUE;
 }
