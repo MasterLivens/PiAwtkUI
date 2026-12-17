@@ -3874,7 +3874,9 @@ void chat_layout(chat_view_t* cv) {
           if (!turn_live && !proc_live) first->group_auto_open = FALSE;
           open = proc_live || (first->group_auto_open && turn_live);
         }
-        live_hdr = proc_live || (open && turn_live);
+        /* 只有整轮里最后那一段（后面没有非空文字/别的条目）才算 Working：
+           中间夹了阶段汇报拆出的前一个过程组已经结束了，不能继续转小点。 */
+        live_hdr = proc_live || (open && turn_live && end == cv->tr->n - 1);
 
         for (j = start + 1; j <= end; j++) cv->tr->v[j]->group_row = NULL;
         first->group_open = open;
