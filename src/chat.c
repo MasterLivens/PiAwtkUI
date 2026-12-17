@@ -2100,6 +2100,8 @@ static bool_t button_at_sv(widget_t* sv, int32_t svx, int32_t svy) {
   return FALSE;
 }
 
+static bool_t chat_point_on_bar(int32_t wx, int32_t wy);
+
 static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   widget_t* sv = (widget_t*)ctx;
   pointer_event_t* evt = pointer_event_cast(e);
@@ -2109,6 +2111,7 @@ static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   int32_t svx = 0, svy = 0, vpx = 0, vpy = 0;
   bool_t exact = TRUE;
   if (sv == NULL || evt == NULL) return RET_OK;
+  if (chat_point_on_bar((int32_t)evt->x, (int32_t)evt->y)) return RET_OK; /* 滚动条：交给它自己拖 */
   sv_point_both(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy, &vpx, &vpy);
   if (vpx < 0 || vpy < 0 || vpx >= sv->w || vpy >= sv->h) {
     /* 点在聊天区外面（比如侧栏、输入框）：清掉选区 */
@@ -2232,11 +2235,30 @@ static ret_t on_chat_pointer_up(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* 聊天滚动条（bar_chat）是 scroll_view 的兄弟控件，但几何上盖在它右边 10px 内。
+   拖选监听的 BEFORE_CHILDREN 比滚动条自己的滑块更早看到按下/移动；不排除这块的话，
+   按下滚动条会被当成拖选文字：选区抢走 pointer move（RET_STOP），滑块收不到移动，
+   看起来就是滚动条按了不动、松手还选中一片文字。 */
+static widget_t* s_sel_bar = NULL;
+
+static bool_t chat_point_on_bar(int32_t wx, int32_t wy) {
+  point_t p;
+  if (s_sel_bar == NULL || !s_sel_bar->visible || s_sel_bar->w <= 0 || s_sel_bar->h <= 0)
+    return FALSE;
+  p.x = 0;
+  p.y = 0;
+  widget_to_screen(s_sel_bar, &p);
+  return (wx >= p.x && wx < p.x + s_sel_bar->w && wy >= p.y && wy < p.y + s_sel_bar->h) ? TRUE
+                                                                                       : FALSE;
+}
+
 void chat_wire_selection(widget_t* sv) {
   widget_t* win;
   s_sv = sv;
+  s_sel_bar = NULL;
   chat_clear_selection();
   if (sv == NULL) return;
+  if (sv->parent != NULL) s_sel_bar = widget_lookup(sv->parent, "bar_chat", FALSE);
   /* 桌面端靠滚轮和右侧滚动条滚屏，关掉 scroll_view 左键内容拖拽，否则跟左键拖选文字打架 */
   scroll_view_set_xslidable(sv, FALSE);
   scroll_view_set_yslidable(sv, FALSE);
