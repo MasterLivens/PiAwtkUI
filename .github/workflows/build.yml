@@ -100,8 +100,7 @@ jobs:
           strip --strip-unneeded "${STAGE}/pigui" "${STAGE}"/*.so* 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
           cp -r res/i18n/* "${STAGE}/res/i18n/"
-          cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
-          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          cp README.md README.zh-CN.md THIRD-PARTY.md LICENSE "${STAGE}/"
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
@@ -162,7 +161,7 @@ jobs:
         run: |
           sudo apt-get install -y xvfb libgl1-mesa-dri imagemagick fonts-noto-cjk ./dist/pigui_*_amd64.deb
           mkdir -p dist/smoke
-          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash -c '
             export PIGUI_LOG=dist/smoke/pigui.log
             export PIGUI_NO_MSGBOX=1
             /usr/bin/pigui --demo --no-max > dist/smoke/stdout.log 2>&1 &
@@ -282,8 +281,7 @@ jobs:
           codesign --force --sign - "${STAGE}/pigui" "${STAGE}"/*.dylib 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
           cp -r res/i18n/* "${STAGE}/res/i18n/"
-          cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
-          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          cp README.md README.zh-CN.md THIRD-PARTY.md LICENSE "${STAGE}/"
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
@@ -431,4 +429,5 @@ jobs:
             artifacts/*.zip
             artifacts/*.tar.gz
             artifacts/*.deb
+            artifacts/*.png
           generate_release_notes: true

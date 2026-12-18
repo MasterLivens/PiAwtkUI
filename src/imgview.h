@@ -16,6 +16,14 @@
 bitmap_t* img_file_bitmap(const char* path, int32_t* out_w, int32_t* out_h);
 
 /**
+ * 单独加载一份图片（不进共享缓存，全分辨率），返回的 bitmap 归调用方所有，
+ * 用完必须 bitmap_destroy()。给图片查看器用：查看器开着的时候聊天还在刷新缩略图，
+ * 不能把缓存里的 bitmap 指针一直攥在手里（缓存淘汰会把它 bitmap_destroy 掉）。
+ * 失败返回 NULL。
+ */
+bitmap_t* img_load_owned(const char* path, int32_t* out_w, int32_t* out_h);
+
+/**
  * 把 bitmap 等比缩放画进 (x, y, w, h) 这个矩形里（居中）。
  * upscale=FALSE 时小图不放大（缩略图用）。
  */

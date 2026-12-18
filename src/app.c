@@ -16,6 +16,7 @@
 #include "style_scale.h"
 
 #include <cJSON.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -76,6 +77,7 @@ static void update_header(void);
 static void refresh_sidebar_now(void);
 static void row_menu_act(const char* id);
 static void dlg_fit(widget_t* dlg);
+static void img_dlg_layout(widget_t* dlg);
 static void set_text_safe(widget_t* w, const char* text);
 static void do_stop(char** paths, int32_t n, bool_t keep_sel);
 static void ask_stop(char** paths, int32_t n);
@@ -150,6 +152,22 @@ typedef struct _model_entry {
 } model_entry_t;
 
 #define MAX_ATTACH 8
+/* 排队消息撤回（Alt+Q）：最近一次发送的原始输入 + 附件 + 完整消息文本快照 */
+static void queue_undo_arm(void);
+static void queue_undo_clear(void);
+static void queue_undo_on_queue_update(cJSON* rec);
+static bool_t queue_undo_withdraw(void);
+static void queue_undo_prepare(const char* raw_text);
+static void queue_undo_on_disposition(const char* disp);
+static void queue_undo_restore_then_clear(void);
+static char* s_q_sent_msg = NULL;
+static char* s_q_raw_text = NULL;
+static char* s_q_attach[MAX_ATTACH];
+static int32_t s_q_attach_n = 0;
+static bool_t s_q_sent_pending = FALSE;
+static bool_t s_q_armed = FALSE;
+static bool_t s_q_clear_pending = FALSE;
+static widget_t* s_lbQueued = NULL;
 #define MAX_LOAD_ITEMS 120
 typedef struct _attach {
   char* path;
@@ -358,7 +376,7 @@ static void composer_take_over(void) {
  */
 #define MAX_PENDING_Q 8
 
-typedef enum _q_state_t { Q_PENDING = 0, Q_ANSWERED, Q_CANCELLED } q_state_t;
+typedef enum _q_state_t { Q_FREE = 0, Q_PENDING, Q_ANSWERED, Q_CANCELLED } q_state_t;
 
 typedef struct _pending_q {
   char id[80];
@@ -435,20 +453,37 @@ static item_t* q_add_card(pending_q_t* q) {
   return it;
 }
 
+/* 槽位收尾：释放字符串并把槽位标成空闲，下次提问可复用。
+   以前只改 state、s_q_n 一直涨，第 9 次提问起就全部被直接取消，字符串也一直漏。 */
+static void q_release(pending_q_t* q) {
+  if (q == NULL) return;
+  TKMEM_FREE(q->title);
+  TKMEM_FREE(q->body);
+  TKMEM_FREE(q->options);
+  memset(q, 0, sizeof(*q));
+  q->state = Q_FREE;
+}
+
 /* 收到扩展的提问：登记 + 插卡片（不再弹窗） */
 static void q_ask(pi_t* pi, const char* id, const char* method, const char* title,
                   const char* body, const char* options_json) {
-  pending_q_t* q;
+  pending_q_t* q = NULL;
+  int32_t i;
   if (id == NULL || method == NULL) return;
-  if (s_q_n >= MAX_PENDING_Q) {
-    /* 排不下了：直接取消，总比让 pi 永远等着强 */
+  for (i = 0; i < MAX_PENDING_Q; i++) {
+    if (s_q[i].state == Q_FREE) {
+      q = s_q + i;
+      break;
+    }
+  }
+  if (q == NULL) {
+    /* 8 个同时未答都占满了：直接取消，总比让 pi 永远等着强 */
     if (tk_str_eq(method, "confirm"))
       respond_confirmed_to(pi, id, FALSE);
     else
       respond_value_to(pi, id, NULL);
     return;
   }
-  q = s_q + (s_q_n++);
   memset(q, 0, sizeof(*q));
   copy_str(q->id, sizeof(q->id), id);
   copy_str(q->method, sizeof(q->method), method);
@@ -457,15 +492,17 @@ static void q_ask(pi_t* pi, const char* id, const char* method, const char* titl
   q->body = body == NULL ? NULL : xstrdup(body);
   q->options = options_json == NULL ? NULL : xstrdup(options_json);
   q->state = Q_PENDING;
+  if (s_q_n < i + 1) s_q_n = i + 1; /* 只用来遍历：高水位，可回退 */
   log_debug("piGui: 扩展提问 %s（%s）→ 聊天区卡片\n", method, id);
   q_add_card(q);
 }
 
 static void q_mark_done(pending_q_t* q, item_status_t st, const char* answer) {
   item_t* it = NULL;
-  if (q == NULL) return;
-  q->state = (st == ST_ABORTED) ? Q_CANCELLED : Q_ANSWERED;
-  it = tr_find(&(a.tr), q->id);
+  char id[sizeof(q->id)];
+  if (q == NULL || q->state != Q_PENDING) return;
+  copy_str(id, sizeof(id), q->id);
+  it = tr_find(&(a.tr), id);
   if (it != NULL && it->type == IT_QUESTION) {
     it->status = st;
     it->settled = TRUE;
@@ -474,6 +511,14 @@ static void q_mark_done(pending_q_t* q, item_status_t st, const char* answer) {
     it->dirty = TRUE;
     mark_chat_dirty();
   }
+  q_release(q);
+  while (s_q_n > 0 && s_q[s_q_n - 1].state == Q_FREE) s_q_n--;
+}
+
+static void q_cleanup(void) {
+  int32_t i;
+  for (i = 0; i < s_q_n; i++) q_release(s_q + i);
+  s_q_n = 0;
 }
 
 static void q_resolve_value(pending_q_t* q, const char* value) {
@@ -517,14 +562,14 @@ static void on_chat_question_click(item_t* it, int32_t index, const char* text) 
   q_resolve_value(q, text == NULL ? "" : text);
 }
 
-/* 当前该由输入框回答的那个问题：优先前台进程的（同一个 pi），否则最早的待答题 */
+/* 当前该由输入框回答的那个问题：只认当前前台进程（a.pi）的待答题。
+   以前还会回退到“任意待答题”，于是后台会话/切走会话遗留的提问会把用户在输入框
+   敲的普通消息当成答案吞掉；那些提问的卡片仍然可以点 chip 回答。 */
 static pending_q_t* q_current(void) {
   int32_t i;
+  if (a.pi == NULL) return NULL;
   for (i = 0; i < s_q_n; i++) {
     if (s_q[i].state == Q_PENDING && s_q[i].pi == a.pi) return s_q + i;
-  }
-  for (i = 0; i < s_q_n; i++) {
-    if (s_q[i].state == Q_PENDING) return s_q + i;
   }
   return NULL;
 }
@@ -1338,6 +1383,8 @@ static void apply_assistant_message(item_t* it, cJSON* msg) {
   }
   it->settled = TRUE;
   it->streaming = FALSE;
+  it->status = ST_DONE; /* 之前只改了 settled/streaming，status 还停在 ST_RUNNING，
+                           导致这次进程中实时收到的回复不显示 Fork（只有历史加载的才显示） */
   it->end_ms = now_ms();
   it->dirty = TRUE;
   mark_chat_dirty();
@@ -1790,6 +1837,9 @@ static void worker_close(worker_t* w) {
     if (a.pi == w->pi) a.pi = NULL;
   }
   if (w->pi != NULL) {
+    /* 这个进程名下的待答提问先标成已取消：否则槽位里留着悬空 pi 指针，
+       之后点卡片会把应答发给已释放的进程 */
+    q_cancel_for_pi(w->pi);
     pi_stop(w->pi);
     pi_destroy(w->pi);
     w->pi = NULL;
@@ -1973,6 +2023,188 @@ static void worker_promote(worker_t* w) {
 }
 
 
+/* ------------------------------------------------------------ 回复末尾 Fork
+ * 每条已完成的 LLM 回复末尾有 Fork 按钮：以该轮用户提问为分叉点，让 pi 新建一个
+ * 分叉会话（原会话不动），返回被分叉的那句提问并放进输入框，改完/直接发送就能走
+ * 另一条对话方向。RPC 的 fork 只接受“可 fork 的用户消息 entryId”，所以先
+ * get_fork_messages 取列表，再按“从末尾数第几个用户消息”对上这一轮。 */
+static bool_t s_fork_wait_msgs = FALSE;
+static bool_t s_fork_note_pending = FALSE;
+static char* s_fork_user_text = NULL;
+static char* s_fork_name_pending = NULL;
+static int32_t s_fork_users_after = 0;
+
+static bool_t fork_text_eq(const char* a, const char* b) {
+  size_t la, lb;
+  if (a == NULL || b == NULL) return a == b;
+  while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+  while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+  la = strlen(a);
+  lb = strlen(b);
+  while (la > 0 && (a[la - 1] == ' ' || a[la - 1] == '\t' || a[la - 1] == '\r' || a[la - 1] == '\n')) la--;
+  while (lb > 0 && (b[lb - 1] == ' ' || b[lb - 1] == '\t' || b[lb - 1] == '\r' || b[lb - 1] == '\n')) lb--;
+  return la == lb && (la == 0 || memcmp(a, b, la) == 0);
+}
+
+static void on_chat_fork(item_t* assistant_it) {
+  int32_t i;
+  int32_t idx = -1;
+  int32_t ui = -1;
+  int32_t users_after = 0;
+  item_t* user = NULL;
+  if (assistant_it == NULL) return;
+  if (s_fork_wait_msgs) return; /* 上一次点 Fork 还在等 pi 回话，别连着发 */
+  if (a.pi == NULL || !pi_is_alive(a.pi)) {
+    add_system_item(TR("pi is not running; cannot fork"));
+    return;
+  }
+  if (a.streaming) {
+    add_system_item(TR("Wait until the current turn finishes before forking"));
+    return;
+  }
+  for (i = 0; i < a.tr.n; i++) {
+    if (a.tr.v[i] == assistant_it) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return;
+  /* 点在回复 R 末尾的 Fork = 从 R 之后分叉（新会话要保留到 R 为止）。
+   * pi 的 fork 只能“在某条用户消息之前”分叉，所以取 R 之后的那条用户消息 U：
+   * fork before U 正好留下到 R 为止的历史。R 已经是最后一条回复（后面没有用户消息）时
+   * 用 clone（复制当前活动分支）。 */
+  for (i = idx + 1; i < a.tr.n; i++) {
+    if (a.tr.v[i] != NULL && a.tr.v[i]->type == IT_USER) {
+      ui = i;
+      user = a.tr.v[i];
+      break;
+    }
+  }
+  if (user == NULL) {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "clone");
+    log_debug("piGui: 请求分叉（最后一条回复 → clone）\n");
+    pi_send(a.pi, cmd, "clone");
+    return;
+  }
+  for (i = ui + 1; i < a.tr.n; i++) {
+    if (a.tr.v[i] != NULL && a.tr.v[i]->type == IT_USER) users_after++;
+  }
+  TKMEM_FREE(s_fork_user_text);
+  s_fork_user_text = xstrdup(sb_str(&user->text));
+  s_fork_users_after = users_after;
+  s_fork_wait_msgs = TRUE;
+  log_debug("piGui: 请求分叉（下一条用户消息之后还有 %d 条用户消息）\n", (int)users_after);
+  pi_send_simple(a.pi, "get_fork_messages");
+}
+
+static void fork_handle_messages(cJSON* data) {
+  cJSON* msgs = data == NULL ? NULL : JGET(data, "messages");
+  int32_t n = cJSON_IsArray(msgs) ? cJSON_GetArraySize(msgs) : 0;
+  int32_t want = n - 1 - s_fork_users_after;
+  int32_t chosen = -1;
+  int32_t i;
+  const char* entry_id = NULL;
+  if (!s_fork_wait_msgs) return;
+  s_fork_wait_msgs = FALSE;
+  if (n <= 0) {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  if (want >= 0 && want < n) {
+    cJSON* m = cJSON_GetArrayItem(msgs, want);
+    if (fork_text_eq(jstr(m, "text"), s_fork_user_text)) chosen = want;
+  }
+  if (chosen < 0) {
+    /* 文本对不上（换行/附件拼法不同）：从预期位置往两边找同样的文字 */
+    int32_t from = (want >= 0 && want < n) ? want : n - 1;
+    for (i = from; i >= 0; i--) {
+      cJSON* m = cJSON_GetArrayItem(msgs, i);
+      if (fork_text_eq(jstr(m, "text"), s_fork_user_text)) {
+        chosen = i;
+        break;
+      }
+    }
+    for (i = from + 1; chosen < 0 && i < n; i++) {
+      cJSON* m = cJSON_GetArrayItem(msgs, i);
+      if (fork_text_eq(jstr(m, "text"), s_fork_user_text)) {
+        chosen = i;
+        break;
+      }
+    }
+  }
+  if (chosen < 0 && want >= 0 && want < n) chosen = want; /* 至少按位置兜底 */
+  if (chosen < 0) {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  entry_id = jstr(cJSON_GetArrayItem(msgs, chosen), "entryId");
+  if (entry_id == NULL || *entry_id == '\0') {
+    add_system_item(TR("Cannot fork here"));
+    return;
+  }
+  {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "fork");
+    cJSON_AddStringToObject(cmd, "entryId", entry_id);
+    pi_send(a.pi, cmd, "fork");
+  }
+}
+
+static void fork_handle_response(cJSON* data) {
+  bool_t cancelled = data != NULL && jbool(data, "cancelled");
+  const char* text = data == NULL ? NULL : jstr(data, "text");
+  if (cancelled) {
+    add_system_item(TR("Fork cancelled by an extension"));
+    return;
+  }
+  /* 分叉出来的新会话命名成 fork_<原会话名>（原会话名优先取显示名/本地标题） */
+  {
+    const char* base = a.session_name;
+    session_info_t* s = NULL;
+    if ((base == NULL || *base == '\0') && a.session_path != NULL &&
+        catalog_find_session(a.session_path, &s) && s != NULL)
+      base = s->title;
+    if (base == NULL || *base == '\0') base = "session";
+    {
+      char* fname = xstrdupf("fork_%s", base);
+      if (fname != NULL) {
+        cJSON* cmd = cJSON_CreateObject();
+        if (cmd != NULL) {
+          cJSON_AddStringToObject(cmd, "type", "set_session_name");
+          cJSON_AddStringToObject(cmd, "name", fname);
+          pi_send(a.pi, cmd, "rename");
+        }
+        TKMEM_FREE(a.session_name);
+        a.session_name = xstrdup(fname);
+        TKMEM_FREE(s_fork_name_pending);
+        s_fork_name_pending = xstrdup(fname);
+        update_header();
+        TKMEM_FREE(fname);
+      }
+    }
+  }
+  /* pi 已经把活动会话切成新的分叉文件了：旧转录先清掉，再重新拉历史和状态 */
+  queue_undo_clear();
+  a.hint_new_session = FALSE;
+  TKMEM_FREE(a.session_path);
+  a.session_path = NULL;
+  tr_clear(&(a.tr));
+  a.cur_assistant = NULL;
+  chat_rebuild(&(a.chat));
+  (void)text; /* RPC fork 返回的是“被分叉那条用户消息”的文本；这里是从回复之后分叉，不往输入框塞 */
+  if (a.input != NULL) widget_set_focused(a.input, TRUE);
+  s_fork_note_pending = TRUE;
+  cmd_get_messages();
+  cmd_get_state();
+  cmd_get_models();
+  cmd_get_stats();
+  cmd_get_commands();
+  a.sidebar_dirty = TRUE;
+}
+
 static void on_record(void* ctx, cJSON* rec) {
   worker_t* w = (worker_t*)ctx;
   const char* type = jstr(rec, "type");
@@ -2017,6 +2249,15 @@ static void on_record(void* ctx, cJSON* rec) {
         TKMEM_FREE(a.session_path);
         a.session_path = xstrdup(file);
         catalog_ensure_session(a.session_path);
+        if (s_fork_name_pending != NULL) {
+          session_info_t* fs = NULL;
+          if (catalog_find_session(a.session_path, &fs) && fs != NULL) {
+            TKMEM_FREE(fs->title);
+            fs->title = xstrdup(s_fork_name_pending);
+          }
+          TKMEM_FREE(s_fork_name_pending);
+          a.sidebar_dirty = TRUE;
+        }
       }
       if (name != NULL) {
         TKMEM_FREE(a.session_name);
@@ -2089,7 +2330,19 @@ static void on_record(void* ctx, cJSON* rec) {
       update_header();
     } else if (tk_str_eq(command, "get_messages")) {
       load_messages(JGET(data, "messages"));
+      if (s_fork_note_pending) {
+        s_fork_note_pending = FALSE;
+        add_system_item(TR("Forked into a new session."));
+      }
+    } else if (tk_str_eq(command, "get_fork_messages")) {
+      fork_handle_messages(data);
+    } else if (tk_str_eq(command, "fork") || tk_str_eq(command, "clone")) {
+      fork_handle_response(data);
+    } else if (tk_str_eq(command, "clear_queue")) {
+      if (s_q_clear_pending) queue_undo_restore_then_clear();
+      else queue_undo_clear();
     } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
+      queue_undo_clear();
       if (data != NULL && jbool(data, "cancelled")) add_system_item(TR("Session switch cancelled by an extension"));
       cmd_get_messages();
       cmd_get_state();
@@ -2110,6 +2363,7 @@ static void on_record(void* ctx, cJSON* rec) {
          queued=确实在跑、排着队，handled=被扩展命令/输入处理器直接吃掉了（不起新轮）。
          只在 pi 说 queued 时提醒一句（这句文案是真的“当前这轮结束后自动开始”，不是本地猜的）。 */
       const char* disp = data == NULL ? NULL : jstr(data, "disposition");
+      queue_undo_on_disposition(disp);
       if (disp != NULL && tk_str_eq(disp, "queued")) {
         add_system_item(TR("Queued: starts after the current turn"));
       } else if (disp != NULL && tk_str_eq(disp, "handled")) {
@@ -2151,6 +2405,8 @@ static void on_record(void* ctx, cJSON* rec) {
 
   /* 会话事件 */
   if (tk_str_eq(type, "agent_start")) {
+    /* 新一轮开始：之前排队的那条要么已开始执行、要么已经不在队列里，撤回机会作废 */
+    queue_undo_clear();
     a.streaming = TRUE;
     worker_fg_sync();
     if (a.run_started_ms <= 0) a.run_started_ms = now_ms();
@@ -2213,6 +2469,7 @@ static void on_record(void* ctx, cJSON* rec) {
     cJSON* follow = JGET(rec, "followUp");
     a.queue_count = (cJSON_IsArray(steering) ? cJSON_GetArraySize(steering) : 0) +
                     (cJSON_IsArray(follow) ? cJSON_GetArraySize(follow) : 0);
+    queue_undo_on_queue_update(rec);
     update_header();
   } else if (tk_str_eq(type, "compaction_start")) {
     add_system_item(TR("Compacting context…"));
@@ -5229,19 +5486,26 @@ static bool_t ext_is_image(const char* path) {
  * 图标条挂在 composer 里输入框上方；composer 会因它变高（见 relayout_window）。 */
 #define ATT_CHIP_BASE 38
 
-static void att_remove_at(int32_t idx) {
+/* 按路径删：点击时记下的下标等到 idle 里可能已经过期（同一拍点了两个 ×、
+   或中间列表变了），用路径找才不会删错。 */
+static void att_remove_path(const char* path) {
   int32_t i;
-  if (idx < 0 || idx >= a.n_attach) return;
-  TKMEM_FREE(a.attach[idx].path);
-  for (i = idx; i + 1 < a.n_attach; i++) a.attach[i] = a.attach[i + 1];
+  if (path == NULL || path[0] == '\0') return;
+  for (i = 0; i < a.n_attach; i++) {
+    if (a.attach[i].path != NULL && tk_str_eq(a.attach[i].path, path)) break;
+  }
+  if (i >= a.n_attach) return;
+  TKMEM_FREE(a.attach[i].path);
+  for (; i + 1 < a.n_attach; i++) a.attach[i] = a.attach[i + 1];
   a.n_attach--;
   memset(&a.attach[a.n_attach], 0, sizeof(a.attach[0]));
   update_attach_ui();
 }
 
 static ret_t att_close_idle(const idle_info_t* info) {
-  int32_t idx = (int32_t)(intptr_t)info->ctx;
-  att_remove_at(idx);
+  char* path = (char*)info->ctx;
+  att_remove_path(path);
+  TKMEM_FREE(path);
   return RET_REMOVE;
 }
 
@@ -5334,7 +5598,9 @@ static ret_t on_att_chip_down(void* ctx, event_t* e) {
   widget_t* chip = (widget_t*)ctx;
   pointer_event_t* pe = pointer_event_cast(e);
   point_t p;
-  int32_t lx, ly, bx = 0, by = 0, bs = 0, idx;
+  int32_t lx, ly, bx = 0, by = 0, bs = 0;
+  const char* path;
+  char* copy;
   if (chip == NULL || pe == NULL) return RET_OK;
   p.x = 0;
   p.y = 0;
@@ -5343,10 +5609,13 @@ static ret_t on_att_chip_down(void* ctx, event_t* e) {
   ly = (int32_t)pe->y - p.y;
   att_chip_badge_rect(chip, &bx, &by, &bs);
   if (lx < bx || ly < by || lx >= bx + bs || ly >= by + bs) return RET_OK;
-  idx = widget_get_prop_int(chip, "attidx", -1);
-  if (idx >= 0) {
-    idle_add(att_close_idle, (void*)(intptr_t)idx);
-    return RET_STOP;
+  path = widget_get_prop_str(chip, "attpath", NULL);
+  if (path != NULL && path[0] != '\0') {
+    copy = xstrdup(path);
+    if (copy != NULL) {
+      idle_add(att_close_idle, copy);
+      return RET_STOP;
+    }
   }
   return RET_OK;
 }
@@ -5357,6 +5626,9 @@ static void att_bar_ensure(void) {
   if (s_attBar == NULL) return;
   widget_set_name(s_attBar, "attbar");
   widget_set_visible(s_attBar, FALSE);
+  /* AWTK 命中测试只看 sensitive/enable，不看 visible：隐藏的 attbar 若仍 sensitive，
+     会盖在输入框第一行上把点击吃掉（鼠标是箭头、点了焦点还丢）。 */
+  widget_set_sensitive(s_attBar, FALSE);
 }
 
 static void att_bar_rebuild(void) {
@@ -5372,7 +5644,7 @@ static void att_bar_rebuild(void) {
     if (c == NULL) continue;
     widget_set_name(c, "attchip");
     widget_use_style(c, "att_chip");
-    widget_set_prop_int(c, "attidx", i);
+    widget_set_prop_str(c, "attpath", path == NULL ? "" : path);
     widget_set_prop_bool(c, "hover", FALSE);
     widget_on(c, EVT_POINTER_ENTER, on_att_chip_enter, c);
     widget_on(c, EVT_POINTER_LEAVE, on_att_chip_leave, c);
@@ -5615,17 +5887,182 @@ static ret_t on_drop_file(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* ------------------------------------------------ 排队消息撤回（Alt+Q）
+ * 消息发出去后 pi 回 disposition=queued：除了聊天区那条提示，输入框顶部用小字
+ * 显示排队消息的首行 + “Alt+Q 撤回重新编辑”。按 Alt+Q 发 clear_queue，回执到了
+ * 把原始输入（文本 + 附件）放回输入框。消息离开队列（开始执行/切会话）就撤掉这次机会。 */
+static void queue_bar_ensure(void) {
+  if (s_lbQueued != NULL || s_wComposer == NULL) return;
+  s_lbQueued = label_create(s_wComposer, SC(12), SC(4), SC(200), SC(20));
+  if (s_lbQueued == NULL) return;
+  widget_set_name(s_lbQueued, "lb_queued");
+  widget_use_style(s_lbQueued, "t_queued");
+  style_scale_visit(s_lbQueued);
+  widget_set_prop_bool(s_lbQueued, WIDGET_PROP_ELLIPSES, TRUE);
+  widget_set_prop_bool(s_lbQueued, WIDGET_PROP_WORD_WRAP, FALSE);
+  widget_set_sensitive(s_lbQueued, FALSE); /* 纯显示，别挡住输入框点击 */
+  widget_set_visible(s_lbQueued, FALSE);
+}
+
+static void queue_bar_update(void) {
+  widget_t* to_hide = NULL;
+  queue_bar_ensure();
+  if (s_lbQueued == NULL) return;
+  if (!s_q_armed) {
+    if (s_lbQueued->visible) {
+      widget_set_visible(s_lbQueued, FALSE);
+      to_hide = s_lbQueued;
+    }
+  } else {
+    char first[180];
+    size_t n = 0;
+    const char* p = s_q_raw_text == NULL ? "" : s_q_raw_text;
+    char buf[512];
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    while (*p != '\0' && *p != '\n' && *p != '\r' && n + 1 < sizeof(first)) {
+      first[n++] = *p++;
+    }
+    while (n > 0 && (first[n - 1] == ' ' || first[n - 1] == '\t')) n--;
+    first[n] = '\0';
+    if (first[0] == '\0') {
+      if (s_q_attach_n > 0 && s_q_attach[0] != NULL)
+        tk_snprintf(first, sizeof(first), "%s", dir_basename(s_q_attach[0]));
+      else
+        tk_snprintf(first, sizeof(first), "%s", TR("(empty message)"));
+    }
+    tk_snprintf(buf, sizeof(buf), TR("Queued: %s  ·  Alt+Q to withdraw and edit"), first);
+    widget_set_text_utf8(s_lbQueued, buf);
+    widget_set_sensitive(s_lbQueued, FALSE);
+    widget_set_visible(s_lbQueued, TRUE);
+  }
+  (void)to_hide;
+  relayout_window();
+}
+
+static void queue_undo_free_snapshot(void) {
+  int32_t i;
+  TKMEM_FREE(s_q_sent_msg);
+  TKMEM_FREE(s_q_raw_text);
+  for (i = 0; i < s_q_attach_n; i++) {
+    TKMEM_FREE(s_q_attach[i]);
+    s_q_attach[i] = NULL;
+  }
+  s_q_attach_n = 0;
+}
+
+static void queue_undo_prepare(const char* raw_text) {
+  int32_t i;
+  /* 新发一条：旧的排队撤回机会作废（队列里现在有新的这条） */
+  queue_undo_free_snapshot();
+  s_q_sent_pending = TRUE;
+  s_q_armed = FALSE;
+  s_q_clear_pending = FALSE;
+  s_q_sent_msg = xstrdup(raw_text == NULL ? "" : raw_text); /* 先占位，后面换成完整 msg */
+  s_q_raw_text = xstrdup(raw_text == NULL ? "" : raw_text);
+  for (i = 0; i < a.n_attach && i < MAX_ATTACH; i++) {
+    if (a.attach[i].path != NULL) s_q_attach[s_q_attach_n++] = xstrdup(a.attach[i].path);
+  }
+  if (s_lbQueued != NULL && s_lbQueued->visible) {
+    widget_set_visible(s_lbQueued, FALSE);
+    relayout_window();
+  }
+}
+
+/* 发送时把完整 msg（含附件说明）记下来，用来在 queue_update 里判断这条还在不在队列里 */
+static void queue_undo_set_sent_msg(const char* full_msg) {
+  if (!s_q_sent_pending) return;
+  TKMEM_FREE(s_q_sent_msg);
+  s_q_sent_msg = xstrdup(full_msg == NULL ? "" : full_msg);
+}
+
+static void queue_undo_arm(void) {
+  s_q_sent_pending = FALSE;
+  s_q_armed = TRUE;
+  s_q_clear_pending = FALSE;
+  queue_bar_update();
+}
+
+static void queue_undo_clear(void) {
+  bool_t had_ui = s_q_armed && s_lbQueued != NULL && s_lbQueued->visible;
+  queue_undo_free_snapshot();
+  s_q_sent_pending = FALSE;
+  s_q_armed = FALSE;
+  s_q_clear_pending = FALSE;
+  if (had_ui || (s_lbQueued != NULL && s_lbQueued->visible)) {
+    if (s_lbQueued != NULL) widget_set_visible(s_lbQueued, FALSE);
+    relayout_window();
+  }
+}
+
+static void queue_undo_on_disposition(const char* disp) {
+  if (!s_q_sent_pending) return;
+  if (disp != NULL && tk_str_eq(disp, "queued")) {
+    queue_undo_arm();
+  } else {
+    /* started / handled / 空：没进队列，没有可撤回的 */
+    queue_undo_clear();
+  }
+}
+
+static bool_t queue_undo_withdraw(void) {
+  cJSON* cmd;
+  if (!s_q_armed) return FALSE;
+  if (s_q_clear_pending) return TRUE;
+  if (a.pi == NULL || !pi_is_alive(a.pi)) return FALSE;
+  cmd = cJSON_CreateObject();
+  if (cmd == NULL) return FALSE;
+  cJSON_AddStringToObject(cmd, "type", "clear_queue");
+  pi_send(a.pi, cmd, "clear_queue");
+  s_q_clear_pending = TRUE;
+  log_debug("piGui: Alt+Q 撤回排队消息\n");
+  return TRUE;
+}
+
+static void queue_undo_restore_then_clear(void) {
+  int32_t i;
+  char* raw = s_q_raw_text;
+  s_q_raw_text = NULL; /* 交给输入框，别被 clear 释放掉 */
+  if (a.input != NULL) widget_set_text_utf8(a.input, raw == NULL ? "" : raw);
+  TKMEM_FREE(raw);
+  attach_clear();
+  for (i = 0; i < s_q_attach_n; i++) {
+    if (s_q_attach[i] != NULL) attach_add(s_q_attach[i]);
+  }
+  if (a.input != NULL) widget_set_focused(a.input, TRUE);
+  queue_undo_clear();
+  state_flash(TR("Withdrawn from queue"));
+}
+
+static void queue_undo_on_queue_update(cJSON* rec) {
+  cJSON* lists[2];
+  int32_t li;
+  if (!s_q_armed || s_q_clear_pending) return;
+  if (s_q_sent_msg == NULL) return;
+  lists[0] = JGET(rec, "followUp");
+  lists[1] = JGET(rec, "steering");
+  for (li = 0; li < 2; li++) {
+    cJSON* arr = lists[li];
+    cJSON* it = NULL;
+    if (!cJSON_IsArray(arr)) continue;
+    cJSON_ArrayForEach(it, arr) {
+      if (cJSON_IsString(it) && tk_str_eq(it->valuestring, s_q_sent_msg)) return; /* 还在队列里 */
+    }
+  }
+  /* 已经不在了：要么开始执行了，要么被别处清了 —— 撤回机会作废 */
+  queue_undo_clear();
+}
+
 static void send_current_text(const char* text) {
   cJSON* cmd;
   sb_t msg;
   int32_t i;
   if ((text == NULL || *text == '\0') && a.n_attach == 0) return;
-  /* 还有扩展提的问题等着答：这句话当答案用掉，不发成新消息 */
-  {
+  /* 还有扩展提的问题等着答：这句话当答案用掉，不发成新消息。
+     空格子回车（只挂附件）不算答案；答完只清文字，不动用户已经挂好的附件。 */
+  if (text != NULL && *text != '\0') {
     int32_t qr = q_try_answer_text(text);
     if (qr == 1) {
       clear_input();
-      attach_clear();
       return;
     }
     if (qr == 2) return;
@@ -5664,10 +6101,13 @@ static void send_current_text(const char* text) {
   cJSON_AddStringToObject(cmd, "type", "prompt");
   cJSON_AddStringToObject(cmd, "streamingBehavior", "followUp");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
+  queue_undo_prepare(text);
+  queue_undo_set_sent_msg(sb_str(&msg));
   {
     bool_t was_streaming = a.streaming;
     char* id = pi_send(a.pi, cmd, was_streaming ? "followup" : "prompt");
     if (id == NULL) {
+      queue_undo_clear();
       add_system_item(TR("Send failed"));
     } else if (!was_streaming) {
       a.run_started_ms = now_ms();
@@ -5907,6 +6347,10 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
               evt->alt);
   s_mod_ctrl = evt->ctrl;
   s_mod_shift = evt->shift; /* 鼠标点的时候要看这两个（pointer 事件不带） */
+  if (evt->alt && !evt->ctrl && evt->key == TK_KEY_q) {
+    if (queue_undo_withdraw()) return RET_STOP;
+    return RET_OK;
+  }
   if (evt->ctrl) {
     if (platform_env_get_bool("PIGUI_KEYDEBUG")) {
       widget_t* t = ui_focus_widget();
@@ -6541,15 +6985,27 @@ static void relayout_window(void) {
     s_comp_lines_a = lines;
   }
   {
+    int32_t queued_h = (s_q_armed) ? SC(22) : 0;
     int32_t att_h = (a.n_attach > 0) ? (SC(ATT_CHIP_BASE) + SC(10)) : 0;
-    comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h;
+    comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h + queued_h;
     comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
     if (s_wComposer != NULL) widget_move_resize(s_wComposer, PAD_X, comp_y, comp_w, comp_h);
     row_y = comp_h - SC(46);
     if (a.input != NULL)
-      widget_move_resize(a.input, SC(12), SC(8) + att_h, in_w,
-                         tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) - att_h -
+      widget_move_resize(a.input, SC(12), SC(8) + queued_h + att_h, in_w,
+                         tk_max(SC(40), comp_h - SC(8) - SC(46) - SC(6) - queued_h - att_h -
                                                     (s_comp_two_row ? s_comp_lines_a * SC(38) : 0)));
+    queue_bar_ensure();
+    if (s_lbQueued != NULL) {
+      if (queued_h > 0) {
+        widget_move_resize(s_lbQueued, SC(12), SC(4), in_w, SC(20));
+        widget_set_sensitive(s_lbQueued, FALSE);
+        widget_set_visible(s_lbQueued, TRUE);
+      } else {
+        widget_set_visible(s_lbQueued, FALSE);
+        widget_set_sensitive(s_lbQueued, FALSE);
+      }
+    }
     att_bar_ensure();
     if (s_attBar != NULL) {
       if (s_att_built_gen != s_att_gen || s_att_built_chip != SC(ATT_CHIP_BASE)) {
@@ -6558,12 +7014,14 @@ static void relayout_window(void) {
         s_att_built_chip = SC(ATT_CHIP_BASE);
       }
       if (a.n_attach <= 0) {
+        widget_set_sensitive(s_attBar, FALSE);
         if (s_attBar->visible) {
           widget_set_visible(s_attBar, FALSE);
           if (s_wComposer != NULL) widget_invalidate_force(s_wComposer, NULL);
         }
       } else {
-        widget_move_resize(s_attBar, SC(12), SC(7), in_w, SC(ATT_CHIP_BASE));
+        widget_move_resize(s_attBar, SC(12), SC(7) + queued_h, in_w, SC(ATT_CHIP_BASE));
+        widget_set_sensitive(s_attBar, TRUE);
         widget_set_visible(s_attBar, TRUE);
         att_bar_relayout();
       }
@@ -7200,7 +7658,11 @@ static widget_t* open_dialog(const char* name) {
         dlg->h = dh;
       }
     }
-    dlg_fit(dlg); /* 按钮按窗口大小重排（不重排就会掉到窗口外面） */
+    if (tk_str_eq(name, "dlg_image")) {
+      img_dlg_layout(dlg); /* 看图器自己排：标题/按钮/缩放条/图片区 + 可拖边 */
+    } else {
+      dlg_fit(dlg); /* 按钮按窗口大小重排（不重排就会掉到窗口外面） */
+    }
     widget_invalidate_force(dlg, NULL);
     /* 开发用：PIGUI_POS=1 也把弹窗的位上打一遍（真鼠标测需等布局算完） */
     if (platform_env_get_bool("PIGUI_POS")) widget_add_timer(dlg, pos_dlg_timer, 80);
@@ -7794,26 +8256,492 @@ static ret_t zoom_test_timer(const timer_info_t* timer) {
 #endif /* PIGUI_ENABLE_TEST_HOOKS (zoom) */
 
 /* ------------------------------------------------------------ 图片查看器
- * 点聊天里的缩略图打开：模态弹窗，图片按窗口大小等比缩放居中；点一下图 / Close / Esc 关掉。 */
+ * 点聊天里的缩略图打开：弹窗支持拖边/角改大小、标题栏双击或按钮最大化；
+ * 底部缩放条调缩放比例（5%~800%，对数刻度），图比视口大时按住图拖动平移；
+ * 单击图（没拖动）/ Close / Esc / Enter 关闭。 */
+#define IMG_ZOOM_MIN 0.05f
+#define IMG_ZOOM_MAX 8.0f
+
+typedef enum _img_drag_t {
+  IMG_DRAG_NONE = 0,
+  IMG_DRAG_PAN,
+  IMG_DRAG_ZOOM,
+  IMG_DRAG_MOVE,
+  IMG_DRAG_RS_RIGHT,
+  IMG_DRAG_RS_BOTTOM,
+  IMG_DRAG_RS_CORNER
+} img_drag_t;
+
 static widget_t* s_imgDlg = NULL;
 static bitmap_t* s_imgBmp = NULL;
+static int32_t s_img_bw = 0;
+static int32_t s_img_bh = 0;
+static float s_img_zoom = 1.0f; /* 100% = 原图像素 */
+static bool_t s_img_fit = TRUE; /* 没手动缩放过：跟着视口大小自适应 */
+static float s_img_pan_x = 0.0f;
+static float s_img_pan_y = 0.0f;
+static bool_t s_img_max = FALSE;
+static int32_t s_img_rest_x = 0, s_img_rest_y = 0, s_img_rest_w = 0, s_img_rest_h = 0;
+static img_drag_t s_img_drag = IMG_DRAG_NONE;
+static int32_t s_img_drag_x0 = 0, s_img_drag_y0 = 0;
+static int32_t s_img_drag_dx0 = 0, s_img_drag_dy0 = 0;
+static int32_t s_img_drag_w0 = 0, s_img_drag_h0 = 0;
+static float s_img_drag_panx0 = 0.0f, s_img_drag_pany0 = 0.0f;
+static bool_t s_img_drag_moved = FALSE;
+static bool_t s_img_close_pending = FALSE;
+static int64_t s_img_last_title_click = 0;
+
+static void img_dlg_origin(widget_t* dlg, int32_t* ox, int32_t* oy) {
+  point_t p;
+  p.x = 0;
+  p.y = 0;
+  widget_to_screen(dlg, &p);
+  *ox = (int32_t)p.x;
+  *oy = (int32_t)p.y;
+}
+
+static void img_area_size(int32_t* w, int32_t* h) {
+  widget_t* area = s_imgDlg == NULL ? NULL : widget_lookup(s_imgDlg, "img_area", TRUE);
+  *w = area == NULL ? 0 : area->w;
+  *h = area == NULL ? 0 : area->h;
+}
+
+static float img_fit_zoom(int32_t vw, int32_t vh) {
+  float z;
+  if (s_img_bw <= 0 || s_img_bh <= 0 || vw <= 0 || vh <= 0) return 1.0f;
+  z = tk_min((float)vw / (float)s_img_bw, (float)vh / (float)s_img_bh);
+  if (z < IMG_ZOOM_MIN) z = IMG_ZOOM_MIN;
+  if (z > IMG_ZOOM_MAX) z = IMG_ZOOM_MAX;
+  return z;
+}
+
+static float img_effective_zoom(int32_t vw, int32_t vh) {
+  return s_img_fit ? img_fit_zoom(vw, vh) : s_img_zoom;
+}
+
+static void img_clamp_pan(int32_t vw, int32_t vh, float z) {
+  float sw = (float)s_img_bw * z;
+  float sh = (float)s_img_bh * z;
+  float mx = sw > (float)vw ? (sw - (float)vw) * 0.5f : 0.0f;
+  float my = sh > (float)vh ? (sh - (float)vh) * 0.5f : 0.0f;
+  if (s_img_pan_x > mx) s_img_pan_x = mx;
+  if (s_img_pan_x < -mx) s_img_pan_x = -mx;
+  if (s_img_pan_y > my) s_img_pan_y = my;
+  if (s_img_pan_y < -my) s_img_pan_y = -my;
+  if (mx <= 0.0f) s_img_pan_x = 0.0f;
+  if (my <= 0.0f) s_img_pan_y = 0.0f;
+}
+
+static double img_zoom_to_t(float z) {
+  double lo = log((double)IMG_ZOOM_MIN);
+  double hi = log((double)IMG_ZOOM_MAX);
+  if (z <= IMG_ZOOM_MIN) return 0.0;
+  if (z >= IMG_ZOOM_MAX) return 1.0;
+  return (log((double)z) - lo) / (hi - lo);
+}
+
+static float img_t_to_zoom(double t) {
+  double lo = log((double)IMG_ZOOM_MIN);
+  double hi = log((double)IMG_ZOOM_MAX);
+  if (t < 0.0) t = 0.0;
+  if (t > 1.0) t = 1.0;
+  return (float)exp(lo + t * (hi - lo));
+}
+
+/* 刷新缩放百分比文字 / 缩放条 / 图片区重绘 */
+static void img_update_ui(void) {
+  widget_t* dlg = s_imgDlg;
+  widget_t* area = NULL;
+  widget_t* bar = NULL;
+  widget_t* lb = NULL;
+  int32_t vw = 0, vh = 0;
+  float z;
+  if (dlg == NULL) return;
+  area = widget_lookup(dlg, "img_area", TRUE);
+  if (area != NULL) {
+    vw = area->w;
+    vh = area->h;
+  }
+  z = img_effective_zoom(vw, vh);
+  img_clamp_pan(vw, vh, z);
+  lb = widget_lookup(dlg, "lb_zoom", TRUE);
+  if (lb != NULL) {
+    char buf[32];
+    tk_snprintf(buf, sizeof(buf), "%d%%", (int)tk_roundi(z * 100.0f));
+    widget_set_text_utf8(lb, buf);
+  }
+  bar = widget_lookup(dlg, "zoom_bar", TRUE);
+  if (bar != NULL) widget_invalidate_force(bar, NULL);
+  if (area != NULL) widget_invalidate_force(area, NULL);
+}
+
+/* 看图器弹窗内部排版（窗口尺寸一变就重算）：标题 + 最大化/关闭、图片区、缩放条、边缘拖手 */
+static void img_dlg_layout(widget_t* dlg) {
+  widget_t* w = NULL;
+  int32_t pad = SC(16);
+  int32_t top = SC(12);
+  int32_t title_h = SC(30);
+  int32_t btn_w = SC(84);
+  int32_t btn_h = SC(30);
+  int32_t gap = SC(8);
+  int32_t zrow_h = SC(28);
+  int32_t img_y = 0;
+  int32_t img_bottom = 0;
+  int32_t zy = 0;
+  int32_t hs = SC(8);
+  if (dlg == NULL) return;
+
+  w = widget_lookup(dlg, "lb_title", TRUE);
+  if (w != NULL) dlg_pin(w, pad, top, tk_max(SC(60), dlg->w - 2 * pad - 2 * btn_w - gap - SC(8)), title_h);
+  w = widget_lookup(dlg, "btn_ok", TRUE);
+  if (w != NULL) dlg_pin(w, dlg->w - pad - btn_w, top, btn_w, btn_h);
+  w = widget_lookup(dlg, "btn_max", TRUE);
+  if (w != NULL) dlg_pin(w, dlg->w - pad - 2 * btn_w - gap, top, btn_w, btn_h);
+
+  img_y = top + title_h + SC(10);
+  img_bottom = dlg->h - pad - zrow_h - SC(10);
+  w = widget_lookup(dlg, "img_area", TRUE);
+  if (w != NULL) dlg_pin(w, pad, img_y, tk_max(SC(80), dlg->w - 2 * pad),
+                         tk_max(SC(80), img_bottom - img_y));
+
+  zy = dlg->h - pad - zrow_h;
+  w = widget_lookup(dlg, "lb_zoom", TRUE);
+  if (w != NULL) dlg_pin(w, pad, zy, SC(56), zrow_h);
+  w = widget_lookup(dlg, "zoom_bar", TRUE);
+  if (w != NULL)
+    dlg_pin(w, pad + SC(60), zy + SC(5), tk_max(SC(60), dlg->w - 2 * pad - SC(60)), zrow_h - SC(10));
+
+  w = widget_lookup(dlg, "img_rs_r", TRUE);
+  if (w != NULL) dlg_pin(w, dlg->w - hs, 0, hs, dlg->h);
+  w = widget_lookup(dlg, "img_rs_b", TRUE);
+  if (w != NULL) dlg_pin(w, 0, dlg->h - hs, tk_max(SC(16), dlg->w - hs), hs);
+  w = widget_lookup(dlg, "img_rs_br", TRUE);
+  if (w != NULL) dlg_pin(w, dlg->w - hs * 2, dlg->h - hs * 2, hs * 2, hs * 2);
+
+  img_update_ui();
+}
 
 static ret_t on_img_area_paint(void* ctx, event_t* e) {
   widget_t* w = WIDGET(e->target);
   paint_event_t* pe = paint_event_cast(e);
+  canvas_t* c = pe == NULL ? NULL : pe->c;
+  int32_t vw, vh;
+  float z, sw, sh;
+  int32_t dx, dy, dw, dh;
+  rect_t src, dst, clip;
   (void)ctx;
-  if (w == NULL || pe == NULL || pe->c == NULL || s_imgBmp == NULL) return RET_OK;
-  img_draw_fit(pe->c, s_imgBmp, 0, 0, w->w, w->h, TRUE);
+  if (w == NULL || c == NULL || s_imgBmp == NULL || s_img_bw <= 0 || s_img_bh <= 0) return RET_OK;
+  vw = w->w;
+  vh = w->h;
+  if (vw <= 0 || vh <= 0) return RET_OK;
+  z = img_effective_zoom(vw, vh);
+  img_clamp_pan(vw, vh, z);
+  sw = (float)s_img_bw * z;
+  sh = (float)s_img_bh * z;
+  dw = tk_max(1, (int32_t)(sw + 0.5f));
+  dh = tk_max(1, (int32_t)(sh + 0.5f));
+  dx = (int32_t)(((float)vw - sw) * 0.5f + s_img_pan_x + 0.5f);
+  dy = (int32_t)(((float)vh - sh) * 0.5f + s_img_pan_y + 0.5f);
+  src = rect_init(0, 0, (wh_t)s_img_bw, (wh_t)s_img_bh);
+  dst = rect_init((xy_t)dx, (xy_t)dy, (wh_t)dw, (wh_t)dh);
+  clip = rect_init(0, 0, (wh_t)vw, (wh_t)vh);
+  {
+    rect_t old_clip;
+    canvas_get_clip_rect(c, &old_clip);
+    canvas_set_clip_rect_ex(c, &clip, TRUE);
+    canvas_draw_image(c, s_imgBmp, &src, &dst);
+    canvas_set_clip_rect(c, &old_clip);
+  }
+  return RET_OK;
+}
+
+static ret_t on_img_zoom_paint(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  paint_event_t* pe = paint_event_cast(e);
+  canvas_t* c = pe == NULL ? NULL : pe->c;
+  int32_t vw = 0, vh = 0;
+  float z, t;
+  int32_t track_y, track_h, kw, fill_w, kx;
+  (void)ctx;
+  if (w == NULL || c == NULL || w->w <= 0 || w->h <= 0) return RET_OK;
+  img_area_size(&vw, &vh);
+  z = img_effective_zoom(vw, vh);
+  t = (float)img_zoom_to_t(z);
+  track_h = tk_max(SC(4), SC(6));
+  track_y = (w->h - track_h) / 2;
+  canvas_set_fill_color(c, color_init(0x3A, 0x3E, 0x44, 0xff));
+  canvas_fill_rect(c, 0, track_y, w->w, track_h);
+  fill_w = (int32_t)((float)w->w * t + 0.5f);
+  canvas_set_fill_color(c, color_init(0x4C, 0x8D, 0xF6, 0xff));
+  canvas_fill_rect(c, 0, track_y, fill_w, track_h);
+  kw = tk_max(SC(10), SC(12));
+  kx = fill_w - kw / 2;
+  if (kx < 0) kx = 0;
+  if (kx + kw > w->w) kx = w->w - kw;
+  canvas_set_fill_color(c, color_init(0xEA, 0xEA, 0xEA, 0xff));
+  canvas_fill_rect(c, kx, 0, kw, w->h);
+  return RET_OK;
+}
+
+static ret_t on_img_grip_paint(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  paint_event_t* pe = paint_event_cast(e);
+  canvas_t* c = pe == NULL ? NULL : pe->c;
+  int32_t k = tk_max(2, SC(3));
+  int32_t gap = k + SC(2);
+  int32_t i;
+  (void)ctx;
+  if (w == NULL || c == NULL) return RET_OK;
+  canvas_set_fill_color(c, color_init(0x9A, 0xA0, 0xA8, 0xff));
+  for (i = 0; i < 3; i++) {
+    canvas_fill_rect(c, w->w - k - SC(2) - i * gap, w->h - k - SC(2), k, k);
+    if (i > 0) canvas_fill_rect(c, w->w - k - SC(2), w->h - k - SC(2) - i * gap, k, k);
+  }
+  return RET_OK;
+}
+
+static void img_set_zoom(float z, bool_t fit) {
+  int32_t vw = 0, vh = 0;
+  if (z < IMG_ZOOM_MIN) z = IMG_ZOOM_MIN;
+  if (z > IMG_ZOOM_MAX) z = IMG_ZOOM_MAX;
+  s_img_zoom = z;
+  s_img_fit = fit;
+  img_area_size(&vw, &vh);
+  img_clamp_pan(vw, vh, img_effective_zoom(vw, vh));
+  img_update_ui();
+}
+
+static ret_t on_img_area_down(void* ctx, event_t* e) {
+  pointer_event_t* evt = pointer_event_cast(e);
+  (void)ctx;
+  if (evt == NULL) return RET_OK;
+  if (evt->button != 0 && evt->button != 1) return RET_OK;
+  s_img_drag = IMG_DRAG_PAN;
+  s_img_drag_x0 = (int32_t)evt->x;
+  s_img_drag_y0 = (int32_t)evt->y;
+  s_img_drag_panx0 = s_img_pan_x;
+  s_img_drag_pany0 = s_img_pan_y;
+  s_img_drag_moved = FALSE;
+  return RET_STOP;
+}
+
+static ret_t on_img_zoom_down(void* ctx, event_t* e) {
+  widget_t* bar = WIDGET(e->target);
+  pointer_event_t* evt = pointer_event_cast(e);
+  int32_t ox = 0, oy = 0, lx = 0;
+  float z;
+  (void)ctx;
+  if (bar == NULL || evt == NULL) return RET_OK;
+  if (evt->button != 0 && evt->button != 1) return RET_OK;
+  img_dlg_origin(s_imgDlg, &ox, &oy);
+  lx = (int32_t)evt->x - ox - bar->x;
+  z = img_t_to_zoom(bar->w > 0 ? (double)lx / (double)bar->w : 0.0);
+  s_img_drag = IMG_DRAG_ZOOM;
+  s_img_drag_moved = TRUE; /* 拖动缩放条不算点图关闭 */
+  img_set_zoom(z, FALSE);
+  return RET_STOP;
+}
+
+static ret_t on_img_resize_down(void* ctx, event_t* e) {
+  pointer_event_t* evt = pointer_event_cast(e);
+  int32_t mode = (int32_t)(intptr_t)ctx;
+  if (s_imgDlg == NULL || evt == NULL) return RET_OK;
+  if (evt->button != 0 && evt->button != 1) return RET_OK;
+  s_img_drag = (img_drag_t)mode;
+  s_img_drag_x0 = (int32_t)evt->x;
+  s_img_drag_y0 = (int32_t)evt->y;
+  s_img_drag_dx0 = s_imgDlg->x;
+  s_img_drag_dy0 = s_imgDlg->y;
+  s_img_drag_w0 = s_imgDlg->w;
+  s_img_drag_h0 = s_imgDlg->h;
+  s_img_drag_moved = FALSE;
+  return RET_STOP;
+}
+
+static ret_t on_img_title_down(void* ctx, event_t* e) {
+  pointer_event_t* evt = pointer_event_cast(e);
+  (void)ctx;
+  if (s_imgDlg == NULL || evt == NULL) return RET_OK;
+  if (evt->button != 0 && evt->button != 1) return RET_OK;
+  s_img_drag = IMG_DRAG_MOVE;
+  s_img_drag_x0 = (int32_t)evt->x;
+  s_img_drag_y0 = (int32_t)evt->y;
+  s_img_drag_dx0 = s_imgDlg->x;
+  s_img_drag_dy0 = s_imgDlg->y;
+  s_img_drag_moved = FALSE;
+  return RET_STOP;
+}
+
+static ret_t on_img_dlg_pointer_move(void* ctx, event_t* e) {
+  pointer_event_t* evt = pointer_event_cast(e);
+  int32_t dx, dy;
+  (void)ctx;
+  if (s_imgDlg == NULL || evt == NULL || s_img_drag == IMG_DRAG_NONE) return RET_OK;
+  dx = (int32_t)evt->x - s_img_drag_x0;
+  dy = (int32_t)evt->y - s_img_drag_y0;
+  switch (s_img_drag) {
+    case IMG_DRAG_PAN: {
+      int32_t vw = 0, vh = 0;
+      if (tk_abs(dx) + tk_abs(dy) >= 3) s_img_drag_moved = TRUE;
+      if (!s_img_drag_moved) return RET_STOP;
+      s_img_pan_x = s_img_drag_panx0 + (float)dx;
+      s_img_pan_y = s_img_drag_pany0 + (float)dy;
+      img_area_size(&vw, &vh);
+      img_clamp_pan(vw, vh, img_effective_zoom(vw, vh));
+      img_update_ui();
+      return RET_STOP;
+    }
+    case IMG_DRAG_ZOOM: {
+      widget_t* bar = widget_lookup(s_imgDlg, "zoom_bar", TRUE);
+      int32_t ox = 0, oy = 0, lx = 0;
+      if (bar == NULL) return RET_STOP;
+      img_dlg_origin(s_imgDlg, &ox, &oy);
+      lx = (int32_t)evt->x - ox - bar->x;
+      img_set_zoom(img_t_to_zoom(bar->w > 0 ? (double)lx / (double)bar->w : 0.0), FALSE);
+      return RET_STOP;
+    }
+    case IMG_DRAG_MOVE: {
+      int32_t pw = s_imgDlg->parent == NULL ? 0 : s_imgDlg->parent->w;
+      int32_t ph = s_imgDlg->parent == NULL ? 0 : s_imgDlg->parent->h;
+      int32_t nx = s_img_drag_dx0 + dx;
+      int32_t ny = s_img_drag_dy0 + dy;
+      if (tk_abs(dx) + tk_abs(dy) >= 3) s_img_drag_moved = TRUE;
+      if (pw > 0) {
+        if (nx < 0) nx = 0;
+        if (nx + s_imgDlg->w > pw) nx = tk_max(0, pw - s_imgDlg->w);
+      }
+      if (ph > 0) {
+        if (ny < 0) ny = 0;
+        if (ny + s_imgDlg->h > ph) ny = tk_max(0, ph - s_imgDlg->h);
+      }
+      dlg_pin(s_imgDlg, nx, ny, s_imgDlg->w, s_imgDlg->h);
+      return RET_STOP;
+    }
+    case IMG_DRAG_RS_RIGHT:
+    case IMG_DRAG_RS_BOTTOM:
+    case IMG_DRAG_RS_CORNER: {
+      int32_t pw = s_imgDlg->parent == NULL ? 0 : s_imgDlg->parent->w;
+      int32_t ph = s_imgDlg->parent == NULL ? 0 : s_imgDlg->parent->h;
+      int32_t minw = SC(320), minh = SC(240);
+      int32_t nw = s_img_drag_w0, nh = s_img_drag_h0;
+      s_img_drag_moved = TRUE;
+      if (s_img_drag == IMG_DRAG_RS_RIGHT || s_img_drag == IMG_DRAG_RS_CORNER) {
+        nw = s_img_drag_w0 + dx;
+        if (pw > 0) nw = tk_min(nw, pw - s_img_drag_dx0 - SC(8));
+        nw = tk_max(nw, minw);
+      }
+      if (s_img_drag == IMG_DRAG_RS_BOTTOM || s_img_drag == IMG_DRAG_RS_CORNER) {
+        nh = s_img_drag_h0 + dy;
+        if (ph > 0) nh = tk_min(nh, ph - s_img_drag_dy0 - SC(8));
+        nh = tk_max(nh, minh);
+      }
+      dlg_pin(s_imgDlg, s_img_drag_dx0, s_img_drag_dy0, nw, nh);
+      img_dlg_layout(s_imgDlg);
+      widget_invalidate_force(s_imgDlg, NULL);
+      return RET_STOP;
+    }
+    default:
+      break;
+  }
+  return RET_OK;
+}
+
+static void img_toggle_max(void) {
+  widget_t* dlg = s_imgDlg;
+  int32_t pw = 0, ph = 0;
+  int32_t margin = SC(8);
+  if (dlg == NULL) return;
+  if (dlg->parent != NULL) {
+    pw = dlg->parent->w;
+    ph = dlg->parent->h;
+  }
+  if (!s_img_max) {
+    s_img_rest_x = dlg->x;
+    s_img_rest_y = dlg->y;
+    s_img_rest_w = dlg->w;
+    s_img_rest_h = dlg->h;
+    if (pw > margin * 2 + SC(200) && ph > margin * 2 + SC(160)) {
+      s_img_max = TRUE;
+      dlg_pin(dlg, margin, margin, pw - 2 * margin, ph - 2 * margin);
+    }
+  } else {
+    s_img_max = FALSE;
+    dlg_pin(dlg, s_img_rest_x, s_img_rest_y, s_img_rest_w, s_img_rest_h);
+  }
+  set_text_safe(widget_lookup(dlg, "btn_max", TRUE), s_img_max ? TR("Restore") : TR("Maximize"));
+  img_dlg_layout(dlg);
+  widget_invalidate_force(dlg, NULL);
+}
+
+static ret_t on_img_max_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  img_toggle_max();
+  return RET_OK;
+}
+
+/* 弹窗被其他路径销毁（关窗/切会话等）时把全局指针和位图收干净 */
+static ret_t on_img_dlg_destroy(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  (void)ctx;
+  if (s_imgDlg != NULL && w == s_imgDlg) {
+    s_imgDlg = NULL;
+    s_img_drag = IMG_DRAG_NONE;
+    if (s_imgBmp != NULL) {
+      bitmap_destroy(s_imgBmp);
+      s_imgBmp = NULL;
+    }
+  }
   return RET_OK;
 }
 
 static void image_viewer_close(void) {
+  if (s_imgBmp != NULL) {
+    bitmap_destroy(s_imgBmp);
+    s_imgBmp = NULL;
+  }
+  s_img_drag = IMG_DRAG_NONE;
+  s_img_close_pending = FALSE;
   if (s_imgDlg != NULL) {
     widget_t* dlg = s_imgDlg;
-    s_imgDlg = NULL;
+    s_imgDlg = NULL; /* 先置 NULL：下面 window_close 触发 EVT_DESTROY 时不会再动位图 */
     window_close(dlg);
   }
-  s_imgBmp = NULL;
+}
+
+static ret_t img_close_idle(const idle_info_t* info) {
+  (void)info;
+  if (s_img_close_pending) {
+    s_img_close_pending = FALSE;
+    image_viewer_close();
+  }
+  return RET_REMOVE;
+}
+
+static ret_t on_img_dlg_pointer_up(void* ctx, event_t* e) {
+  img_drag_t mode = s_img_drag;
+  bool_t moved = s_img_drag_moved;
+  pointer_event_t* evt = pointer_event_cast(e);
+  (void)ctx;
+  if (s_imgDlg == NULL) return RET_OK;
+  s_img_drag = IMG_DRAG_NONE;
+  if (mode == IMG_DRAG_PAN && !moved) {
+    /* 单击图片（没有拖动）= 关闭，保留原来的点一下关掉 */
+    s_img_close_pending = TRUE;
+    idle_add(img_close_idle, NULL);
+    return RET_STOP;
+  }
+  if (mode == IMG_DRAG_MOVE && !moved && evt != NULL) {
+    int64_t t = now_ms();
+    if (s_img_last_title_click > 0 && t - s_img_last_title_click < 350) {
+      s_img_last_title_click = 0;
+      img_toggle_max();
+    } else {
+      s_img_last_title_click = t;
+    }
+    return RET_STOP;
+  }
+  return mode == IMG_DRAG_NONE ? RET_OK : RET_STOP;
 }
 
 static ret_t on_img_close(void* ctx, event_t* e) {
@@ -7837,31 +8765,86 @@ static ret_t on_img_dlg_key(void* ctx, event_t* e) {
 static void open_image_viewer(const char* path) {
   widget_t* dlg;
   widget_t* area;
+  widget_t* bar;
   widget_t* btn;
+  widget_t* w;
   bitmap_t* bmp;
   int32_t bw = 0, bh = 0;
   char title[512];
   if (path == NULL || *path == '\0') return;
-  bmp = img_file_bitmap(path, &bw, &bh);
+  image_viewer_close();
+  /* 单独加载一份全分辨率位图（不借缩略图缓存）：看图器开着的时候聊天还在刷新，
+     缓存淘汰会把缓存的 bitmap_destroy 掉，攥着它的指针会悬空。 */
+  bmp = img_load_owned(path, &bw, &bh);
   if (bmp == NULL) {
     add_system_item_f(TR("Cannot open image: %s"), path);
     return;
   }
-  image_viewer_close();
   dlg = open_dialog("dlg_image");
-  if (dlg == NULL) return;
+  if (dlg == NULL) {
+    bitmap_destroy(bmp);
+    return;
+  }
   s_imgDlg = dlg;
   s_imgBmp = bmp;
+  s_img_bw = bw;
+  s_img_bh = bh;
+  s_img_zoom = 1.0f;
+  s_img_fit = TRUE;
+  s_img_pan_x = 0.0f;
+  s_img_pan_y = 0.0f;
+  s_img_max = FALSE;
+  s_img_drag = IMG_DRAG_NONE;
+  s_img_close_pending = FALSE;
+  s_img_last_title_click = 0;
+  widget_on(dlg, EVT_DESTROY, on_img_dlg_destroy, NULL);
+  widget_on(dlg, EVT_KEY_DOWN, on_img_dlg_key, NULL);
+  widget_on(dlg, EVT_POINTER_MOVE_BEFORE_CHILDREN, on_img_dlg_pointer_move, NULL);
+  widget_on(dlg, EVT_POINTER_UP_BEFORE_CHILDREN, on_img_dlg_pointer_up, NULL);
   tk_snprintf(title, sizeof(title), "%s  ·  %dx%d", dir_basename(path), bw, bh);
   set_text_safe(widget_lookup(dlg, "lb_title", TRUE), title);
   area = widget_lookup(dlg, "img_area", TRUE);
   if (area != NULL) {
     widget_on(area, EVT_PAINT, on_img_area_paint, NULL);
-    widget_on(area, EVT_POINTER_DOWN, on_img_close, NULL);
+    widget_on(area, EVT_POINTER_DOWN, on_img_area_down, NULL);
+  }
+  bar = widget_lookup(dlg, "zoom_bar", TRUE);
+  if (bar != NULL) {
+    widget_on(bar, EVT_PAINT, on_img_zoom_paint, NULL);
+    widget_on(bar, EVT_POINTER_DOWN, on_img_zoom_down, NULL);
   }
   btn = widget_lookup(dlg, "btn_ok", TRUE);
   if (btn != NULL) widget_on(btn, EVT_CLICK, on_img_close, NULL);
-  widget_on(dlg, EVT_KEY_DOWN, on_img_dlg_key, NULL);
+  btn = widget_lookup(dlg, "btn_max", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_img_max_click, NULL);
+  w = widget_lookup(dlg, "lb_title", TRUE);
+  if (w != NULL) widget_on(w, EVT_POINTER_DOWN, on_img_title_down, NULL);
+  w = widget_lookup(dlg, "img_rs_r", TRUE);
+  if (w != NULL) widget_on(w, EVT_POINTER_DOWN, on_img_resize_down, (void*)(intptr_t)IMG_DRAG_RS_RIGHT);
+  w = widget_lookup(dlg, "img_rs_b", TRUE);
+  if (w != NULL) widget_on(w, EVT_POINTER_DOWN, on_img_resize_down, (void*)(intptr_t)IMG_DRAG_RS_BOTTOM);
+  w = widget_lookup(dlg, "img_rs_br", TRUE);
+  if (w != NULL) {
+    widget_on(w, EVT_POINTER_DOWN, on_img_resize_down, (void*)(intptr_t)IMG_DRAG_RS_CORNER);
+    widget_on(w, EVT_AFTER_PAINT, on_img_grip_paint, NULL);
+  }
+  /* 初始尺寸收进主窗口里并居中（小屏/高缩放下 XML 的 920x660 可能放不下） */
+  {
+    int32_t pw = dlg->parent == NULL ? 0 : dlg->parent->w;
+    int32_t ph = dlg->parent == NULL ? 0 : dlg->parent->h;
+    int32_t margin = SC(16);
+    if (pw > 0 && ph > 0) {
+      int32_t nw = tk_min(dlg->w, tk_max(SC(300), pw - 2 * margin));
+      int32_t nh = tk_min(dlg->h, tk_max(SC(240), ph - 2 * margin));
+      int32_t nx = (pw - nw) / 2;
+      int32_t ny = (ph - nh) / 2;
+      if (nx < 0) nx = 0;
+      if (ny < 0) ny = 0;
+      if (nw != dlg->w || nh != dlg->h || dlg->x != nx || dlg->y != ny)
+        dlg_pin(dlg, nx, ny, nw, nh);
+    }
+  }
+  img_dlg_layout(dlg);
   widget_invalidate_force(dlg, NULL);
 }
 
@@ -7932,6 +8915,7 @@ ret_t app_open(int argc, char* argv[]) {
   chat_set_dirty_hook(app_mark_chat_dirty_hook);
   chat_set_question_hook(on_chat_question_click);
   chat_set_image_open_hook(open_image_viewer);
+  chat_set_fork_hook(on_chat_fork);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 
   widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
@@ -7993,6 +8977,25 @@ ret_t app_open(int argc, char* argv[]) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_about, NULL);
     b = widget_lookup(a.win, "btn_lang", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_lang, NULL);
+  }
+  /* 诊断用：PIGUI_FPS=1 打开 AWTK 自带 FPS 显示（右上角）；PIGUI_MAX_FPS=N 限制最大帧率 */
+  {
+    char* v = env_get("PIGUI_FPS");
+    if (v != NULL && v[0] != '\0' && atoi(v) != 0) {
+      window_manager_set_show_fps(window_manager(), TRUE);
+      if (a.win != NULL && a.win->w > 160) {
+        window_manager_set_show_fps_position(window_manager(), (xy_t)(a.win->w - 74), 6);
+      }
+      log_warn("piGui: FPS 显示已打开（PIGUI_FPS=1）\n");
+    }
+    TKMEM_FREE(v);
+    v = env_get("PIGUI_MAX_FPS");
+    if (v != NULL && atoi(v) > 0) {
+      uint32_t mf = (uint32_t)atoi(v);
+      window_manager_set_max_fps(window_manager(), mf);
+      log_warn("piGui: 最大帧率限制 = %u（PIGUI_MAX_FPS）\n", mf);
+    }
+    TKMEM_FREE(v);
   }
   widget_add_timer(a.win, pump_timer, PUMP_INTERVAL);
   widget_add_timer(a.win, undo_tick, 300); /* 撤销条的 10 秒（鼠标在上面会暂停） */
@@ -8299,6 +9302,11 @@ void app_close(void) {
   TKMEM_FREE(a.pending_send);
   TKMEM_FREE(a.thinking_level);
   TKMEM_FREE(a.msgs_json);
+  TKMEM_FREE(s_fork_user_text);
+  TKMEM_FREE(s_fork_name_pending);
+  queue_undo_free_snapshot();
   pick_ctxs_free();
+  image_viewer_close();
+  q_cleanup();
   memset(&a, 0, sizeof(a));
 }

@@ -130,7 +130,7 @@ git reset --hard 2ddaa824db2ed20874d426170e78397b604dbd83
    - `PIGUI_SCALE_DEBUG` 日志改为打印 `base_px × font_scale -> actual_px`。
 5. **`tools/test_font_pt.sh`**：
    - 更新断言逻辑为验证 `system_info()->font_scale`（100% / 150% / 200% 以及 `Ctrl+=/-` 下，实际渲染像素 = `基准像素 × s_scale`）。
-6. **文档同步**（可选）：更新 `README.md` / `README.zh-CN.md` 中“字号单位是磅”一节为“基准逻辑像素 + `system_info()->font_scale` 单点缩放”。
+6. **文档同步**（可选）：字号说明在 `docs/INTERNALS.md` / `docs/INTERNALS.zh-CN.md` 的「字号单位」，口径是基准逻辑像素 + `system_info()->font_scale` 单点缩放。
 
 ---
 

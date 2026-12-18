@@ -1,7 +1,15 @@
 <dialog name="dlg_image" x="c" y="m" w="920" h="660" title="Image" style="default" resize="false"
         highlight="default(alpha=90)">
-  <!-- 固定文案写英文（= i18n 的 key），打开时由 src/app.c 换成当前语言。 -->
-  <label name="lb_title" x="20" y="20" w="-40" h="30" style="t_head" text="Image"/>
-  <view name="img_area" x="20" y="56" w="-40" h="530" style="img_well"/>
-  <button name="btn_ok" x="-132" y="-58" w="112" h="38" style="send" text="Close"/>
+  <!-- 固定文案写英文（= i18n 的 key），打开时由 src/app.c 换成当前语言。
+       具体坐标/大小由 src/app.c 的 img_dlg_layout() 按窗口尺寸算（支持拖边/角缩放、最大化）。 -->
+  <label name="lb_title" x="20" y="12" w="-220" h="30" style="t_head" text="Image"/>
+  <button name="btn_max" x="-196" y="12" w="84" h="30" style="flat" text="Maximize"/>
+  <button name="btn_ok" x="-100" y="12" w="84" h="30" style="send" text="Close"/>
+  <view name="img_area" x="16" y="54" w="-32" h="-104" style="img_well"/>
+  <label name="lb_zoom" x="16" y="-40" w="56" h="28" style="t_meta" text="100%"/>
+  <view name="zoom_bar" x="76" y="-36" w="-92" h="18"/>
+  <!-- 拖动右边/下边/右下角改窗口大小（透明 view，右下角画几颗小点提示可拖） -->
+  <view name="img_rs_r" x="-8" y="0" w="8" h="100%"/>
+  <view name="img_rs_b" x="0" y="-8" w="100%" h="8"/>
+  <view name="img_rs_br" x="-16" y="-16" w="16" h="16"/>
 </dialog>

@@ -97,6 +97,45 @@ void chat_set_image_open_hook(chat_image_open_hook_t hook) {
   s_image_open_hook = hook;
 }
 
+static chat_fork_hook_t s_fork_hook = NULL;
+static transcript_t* s_tr = NULL;
+static bool_t is_blank_sb(const sb_t* s);
+
+void chat_set_fork_hook(chat_fork_hook_t hook) {
+  s_fork_hook = hook;
+}
+
+static ret_t on_fork_btn_click(void* ctx, event_t* e) {
+  item_t* it = (item_t*)ctx;
+  (void)e;
+  if (it != NULL && s_fork_hook != NULL) s_fork_hook(it);
+  return RET_STOP;
+}
+
+/* 这条助手回复是不是它那一轮的最后一条 LLM 文字回复？
+   判据：从它往后直到下一条用户消息/转录末尾，没有**另一条非空助手文字回复**。
+   中间阶段汇报后面还会再出一条最终回复 → 不是最后一条，不挂 Fork；
+   最终回复后面可能还跟着同一条消息里的思考项（Thinking process）或工具项，
+   但这些不代表还有后续回答，仍然算最后一条，要挂 Fork。 */
+static bool_t row_is_turn_final_assistant(const item_t* it) {
+  int32_t i, idx = -1;
+  if (it == NULL || s_tr == NULL) return FALSE;
+  for (i = 0; i < s_tr->n; i++) {
+    if (s_tr->v[i] == it) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return FALSE;
+  for (i = idx + 1; i < s_tr->n; i++) {
+    const item_t* nx = s_tr->v[i];
+    if (nx == NULL) continue;
+    if (nx->type == IT_USER) return TRUE;
+    if (nx->type == IT_ASSISTANT && !is_blank_sb(&(nx->text))) return FALSE;
+  }
+  return TRUE;
+}
+
 /* 缩略图：自绘控件（list_item 只负责可点和底色），按需从 imgview 的缓存拿 bitmap 画。 */
 static ret_t on_thumb_paint(void* ctx, event_t* e) {
   widget_t* w = WIDGET(e->target);
@@ -2040,6 +2079,10 @@ static bool_t button_at_walk(widget_t* w, int32_t svx, int32_t svy, int32_t acc_
   if (!w->visible) return FALSE;
   if (svx < cx || svx >= cx + w->w || svy < cy || svy >= cy + w->h) return FALSE;
   if (tk_str_eq(widget_get_type(w), WIDGET_TYPE_BUTTON)) return TRUE;
+  /* 图片缩略图（view，点开看图器）和提问卡片的选项条（list_item，点选答案）也是“可点的非文字
+     控件”：不挡住的话按下时会走下面的“吸附最近文字叶子”，把人带进拖选状态（点开图片后鼠标
+     一动就在选字了）。 */
+  if (w->name != NULL && (tk_str_eq(w->name, "imgthumb") || tk_str_eq(w->name, "qopt"))) return TRUE;
   if (w->children != NULL) {
     for (i = (int32_t)w->children->size - 1; i >= 0; i--) {
       if (button_at_walk(WIDGET(w->children->elms[i]), svx, svy, cx, cy)) return TRUE;
@@ -2057,6 +2100,8 @@ static bool_t button_at_sv(widget_t* sv, int32_t svx, int32_t svy) {
   return FALSE;
 }
 
+static bool_t chat_point_on_bar(int32_t wx, int32_t wy);
+
 static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   widget_t* sv = (widget_t*)ctx;
   pointer_event_t* evt = pointer_event_cast(e);
@@ -2066,6 +2111,7 @@ static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   int32_t svx = 0, svy = 0, vpx = 0, vpy = 0;
   bool_t exact = TRUE;
   if (sv == NULL || evt == NULL) return RET_OK;
+  if (chat_point_on_bar((int32_t)evt->x, (int32_t)evt->y)) return RET_OK; /* 滚动条：交给它自己拖 */
   sv_point_both(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy, &vpx, &vpy);
   if (vpx < 0 || vpy < 0 || vpx >= sv->w || vpy >= sv->h) {
     /* 点在聊天区外面（比如侧栏、输入框）：清掉选区 */
@@ -2189,11 +2235,30 @@ static ret_t on_chat_pointer_up(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* 聊天滚动条（bar_chat）是 scroll_view 的兄弟控件，但几何上盖在它右边 10px 内。
+   拖选监听的 BEFORE_CHILDREN 比滚动条自己的滑块更早看到按下/移动；不排除这块的话，
+   按下滚动条会被当成拖选文字：选区抢走 pointer move（RET_STOP），滑块收不到移动，
+   看起来就是滚动条按了不动、松手还选中一片文字。 */
+static widget_t* s_sel_bar = NULL;
+
+static bool_t chat_point_on_bar(int32_t wx, int32_t wy) {
+  point_t p;
+  if (s_sel_bar == NULL || !s_sel_bar->visible || s_sel_bar->w <= 0 || s_sel_bar->h <= 0)
+    return FALSE;
+  p.x = 0;
+  p.y = 0;
+  widget_to_screen(s_sel_bar, &p);
+  return (wx >= p.x && wx < p.x + s_sel_bar->w && wy >= p.y && wy < p.y + s_sel_bar->h) ? TRUE
+                                                                                       : FALSE;
+}
+
 void chat_wire_selection(widget_t* sv) {
   widget_t* win;
   s_sv = sv;
+  s_sel_bar = NULL;
   chat_clear_selection();
   if (sv == NULL) return;
+  if (sv->parent != NULL) s_sel_bar = widget_lookup(sv->parent, "bar_chat", FALSE);
   /* 桌面端靠滚轮和右侧滚动条滚屏，关掉 scroll_view 左键内容拖拽，否则跟左键拖选文字打架 */
   scroll_view_set_xslidable(sv, FALSE);
   scroll_view_set_yslidable(sv, FALSE);
@@ -3469,6 +3534,24 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 #endif
     }
     if (it->images.len > 0) y = row_render_images(it, row, y, inner_w);
+    /* 每条已完成的 LLM 回复末尾挂 Fork；但中间阶段回复（后面还跟着思考/工具过程、
+       还没回答完）不挂，只挂一轮最后那条最终回复。 */
+    if (it->settled && !it->streaming && it->status != ST_ERROR && !is_blank_sb(&(it->text)) &&
+        row_is_turn_final_assistant(it)) {
+      /* Fork 用图标表示（对比色按钮 + 分叉/切换图标），不占文字长度 */
+      int32_t bw = tk_max(30, (int32_t)(30 * s_chat_scale));
+      int32_t bh = tk_max(24, (int32_t)(24 * s_chat_scale));
+      widget_t* btn = button_create(row, PAD, y + (int32_t)(2 * s_chat_scale), bw, bh);
+      if (btn != NULL) {
+        widget_set_name(btn, "btn_fork");
+        widget_use_style(btn, "fork_btn");
+        style_scale_visit(btn);
+        widget_set_text_utf8(btn, "\xf0\x9f\x94\x80"); /* 🔀 分叉/换方向 */
+        widget_set_prop_str(btn, "tips", TR("Fork"));
+        widget_on(btn, EVT_CLICK, on_fork_btn_click, it);
+        y += bh + (int32_t)(2 * s_chat_scale);
+      }
+    }
   } else if (it->type == IT_THINKING) {
     sb_t line;
     widget_t* lb;
@@ -3669,6 +3752,7 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
 
 /* 重新发号：没重排的行也要走一遍，删过行之后行号才对得上（很便宜） */
 void chat_init(chat_view_t* cv, widget_t* scroll, transcript_t* tr) {
+  s_tr = tr;
   cv->scroll = scroll;
   cv->tr = tr;
   cv->width = scroll == NULL ? 600 : scroll->w;
@@ -3741,6 +3825,23 @@ static void render_group_row(item_t* first, widget_t* row, int32_t col_w, int32_
   } else {
     first->group_row_h = 32;
   }
+}
+
+/* 本轮（最后一条用户消息之后）已经出现过任何实际内容？
+   两步之间短暂没有 running 项时用它压住底部“Waiting for model response…”行，
+   否则这行会随着思考/工具切换反复冒出又消失，高度和滚动条也是一跳一跳。 */
+static bool_t chat_turn_has_content(const transcript_t* tr) {
+  int32_t i;
+  if (tr == NULL) return FALSE;
+  for (i = tr->n - 1; i >= 0; i--) {
+    const item_t* it = tr->v[i];
+    if (it == NULL) continue;
+    if (it->type == IT_USER) break;
+    if (it->type == IT_THINKING || it->type == IT_TOOL || it->type == IT_QUESTION) return TRUE;
+    if (it->type == IT_ASSISTANT && !is_blank_sb(&it->text)) return TRUE;
+    if (it->type == IT_SYSTEM) return TRUE;
+  }
+  return FALSE;
 }
 
 static bool_t chat_has_visible_running(const transcript_t* tr) {
@@ -3840,24 +3941,44 @@ void chat_layout(chat_view_t* cv) {
       /* 连续 >= 2 步思考/工具时折叠为 1 条摘要栏；单条工具（如一键安装日志）或单条思考直接展示 */
       if (n_think + n_tool >= 2) {
         item_t* first = cv->tr->v[start];
-        bool_t open = first->group_toggled ? first->group_open : proc_live;
+        bool_t turn_live = cv->waiting; /* 本轮还在跑（a.streaming） */
+        bool_t open;
+        bool_t live_hdr;
         int32_t sig;
         widget_t* grow;
+
+        /* 一轮运行中：自动展开过的过程组就保持展开，直到整轮结束。
+           以前是 open = proc_live，两步之间的空档（思考结束→工具开始、工具结束→下一次思考、
+           末尾文本开始流出）proc_live 会短暂变 FALSE，组就缩起来，下一步又张开，
+           内容高度和滚动条跟着一跳一跳。 */
+        if (first->group_toggled) {
+          open = first->group_open;
+        } else {
+          if (proc_live) first->group_auto_open = TRUE;
+          if (!turn_live && !proc_live) first->group_auto_open = FALSE;
+          open = proc_live || (first->group_auto_open && turn_live);
+        }
+        /* 只有整轮里最后那一段（后面没有非空文字/别的条目）才算 Working：
+           中间夹了阶段汇报拆出的前一个过程组已经结束了，不能继续转小点。 */
+        live_hdr = proc_live || (open && turn_live && end == cv->tr->n - 1);
 
         for (j = start + 1; j <= end; j++) cv->tr->v[j]->group_row = NULL;
         first->group_open = open;
         grow = ensure_group_row(first, cv->scroll);
         if (grow != NULL) {
+          /* 不要把耗时算进 sig：耗时每 100ms 都变，会不停销毁重建摘要栏（还会整页重画）。
+             运行中的耗时/小点由 chat_tick_live 原地刷，收尾时 open 一变自然会重建。 */
           sig = ((n_think & 0x3ff) << 20) ^ ((n_tool & 0x3ff) << 10) ^
-                ((int32_t)(total_ms / 100) << 2) ^ (proc_live ? 2 : 0) ^ (open ? 1 : 0);
+                (live_hdr ? 2 : 0) ^ (open ? 1 : 0);
           if (sig == 0) sig = 1;
           if (first->group_sig != sig) {
             s_seq_row = start;
             s_seq_n = 0;
             s_seq_key = (int64_t)first->uid * SEQ_ROW_STRIDE;
-            render_group_row(first, grow, col_w, n_think, n_tool, total_ms, open, proc_live);
+            render_group_row(first, grow, col_w, n_think, n_tool, total_ms, open, live_hdr);
             first->group_sig = sig;
             changed = TRUE;
+            widget_invalidate_force(grow, NULL);
           }
           widget_move_resize(grow, col_x, y, col_w, first->group_row_h);
           y += first->group_row_h + GAP;
@@ -3891,6 +4012,7 @@ void chat_layout(chat_view_t* cv) {
               row_render(it, row, col_w);
               it->dirty = FALSE;
               changed = TRUE;
+              widget_invalidate_force(row, NULL); /* 内容变了但高度没变时 move_resize 不会标脏 */
             }
             if (it->row_h <= 0) {
               widget_move_resize(row, col_x, y, 0, 0);
@@ -3927,6 +4049,7 @@ void chat_layout(chat_view_t* cv) {
           row_w = row_render(it, row, col_w);
           it->dirty = FALSE;
           changed = TRUE;
+          widget_invalidate_force(row, NULL); /* 同上：内容变了高度可能不变 */
         } else {
           /* 选区键按不变的 it->uid 编址，未脏行的 pi_seq 不会变，无需递归重标整棵控件树 */
           row_w = (it->type == IT_USER) ? it->row->w : col_w;
@@ -3946,7 +4069,7 @@ void chat_layout(chat_view_t* cv) {
   }
 
   /* 发出消息后、模型尚未返回首字/思考/工具前：底部显示动态等待提示行 */
-  if (cv->waiting && !chat_has_visible_running(cv->tr)) {
+  if (cv->waiting && !chat_has_visible_running(cv->tr) && !chat_turn_has_content(cv->tr)) {
     int64_t el = (cv->wait_start_ms > 0) ? (now_ms() - cv->wait_start_ms) : 0;
     char wbuf[256];
     int32_t wh = 32;
@@ -4006,6 +4129,7 @@ void chat_layout(chat_view_t* cv) {
         }
       }
       if (!found && !is_bar(child)) {
+        widget_invalidate_force(child, NULL);
         widget_destroy(child);
         changed = TRUE;
       }
@@ -4019,20 +4143,27 @@ void chat_layout(chat_view_t* cv) {
   if (cv->follow) chat_scroll_to_bottom(cv);
   log_debug("piGui: chat_layout n=%d total=%d h=%d yoff=%d\n", cv->tr->n, cv->total_h,
             cv->scroll->h, (int32_t)SCROLL_VIEW(cv->scroll)->yoffset);
-  if (changed) widget_invalidate_force(cv->scroll, NULL);
+  /* 不在这里把整个 scroll_view 标脏：行重排/移位时 widget_move_resize 已标脏旧/新位置，
+     上面每个重建过的行也单独标了脏。以前整块重画会让可见区域所有 label 每帧重新初始化
+     字形，流式输出时主线程全耗在这上面，输入框和输入法跟着卡。 */
+  (void)changed;
 }
 
 void chat_tick_live(chat_view_t* cv, bool_t streaming, int64_t turn_start_ms, int32_t frame) {
   int32_t i;
   bool_t need_wait;
   bool_t have_wait;
+  bool_t was_live;
   if (cv == NULL || cv->tr == NULL) return;
+  was_live = cv->waiting;
   cv->waiting = streaming;
   cv->wait_start_ms = turn_start_ms;
   cv->anim_frame = frame;
   s_anim_frame = frame;
+  /* 一轮刚结束：通知重排，把运行中自动展开的过程组收回去 */
+  if (was_live && !streaming) chat_notify_dirty();
 
-  need_wait = streaming && !chat_has_visible_running(cv->tr);
+  need_wait = streaming && !chat_has_visible_running(cv->tr) && !chat_turn_has_content(cv->tr);
   have_wait = (cv->wait_row != NULL);
   if (need_wait != have_wait) {
     chat_notify_dirty();
