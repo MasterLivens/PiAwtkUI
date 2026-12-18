@@ -22,7 +22,7 @@
   <view name="sidebar" x="56" y="0" w="300" h="100%" style="sidebar">
     <label name="lb_side_title" x="16" y="14" w="140" h="28" style="side_action" text="Sessions"/>
     <edit name="filter" x="14" y="50" w="-28" h="34" state="default"
-          text="" tips="Filter sessions…" open_im_when_focused="false"/>
+          text="" tips="Filter sessions…" open_im_when_focused="true"/>
     <scroll_view name="sessions" x="0" y="94" w="100%" h="-122"/>
     <!-- 滚动条必须挂在 scroll_view 外面。scroll_view 绘子控件时是“整块按 -yoffset 平移再裁”
          （awtk/src/ext_widgets/scroll_view/scroll_view.c:540-577），条子挂在里面就跟着内容
@@ -49,7 +49,7 @@
 
     <view name="composer" x="24" y="620" w="-48" h="132" style="composer">
       <mledit name="input" x="12" y="8" w="-24" h="70" style="default" focus="true"
-              tips="Type a message  ·  Enter sends  ·  Shift+Enter newline" open_im_when_focused="false"/>
+              tips="Type a message  ·  Enter sends  ·  Shift+Enter newline" open_im_when_focused="true"/>
       <button name="model" x="12" y="90" w="290" h="32" style="chip" text="Model" focusable="false"
               ellipses="true"/>
       <button name="thinking" x="310" y="90" w="112" h="32" style="chip" text="Thinking" focusable="false"

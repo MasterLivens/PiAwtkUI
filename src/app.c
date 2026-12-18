@@ -263,10 +263,13 @@ static void disable_im_recursive(widget_t* root);
 static void disable_im_recursive(widget_t* root) {
   int32_t i;
   if (root == NULL || root->children == NULL) return;
-  if (root->vt != NULL && root->vt->type != NULL &&
-      (tk_str_eq(root->vt->type, WIDGET_TYPE_EDIT) ||
-       tk_str_eq(root->vt->type, WIDGET_TYPE_MLEDIT))) {
-    edit_set_open_im_when_focused(root, FALSE);
+  if (root->vt != NULL && root->vt->type != NULL) {
+    if (tk_str_eq(root->vt->type, WIDGET_TYPE_EDIT)) {
+      edit_set_open_im_when_focused(root, FALSE);
+    } else if (tk_str_eq(root->vt->type, WIDGET_TYPE_MLEDIT)) {
+      /* mledit 和 edit 是两个不同的结构体，不能拿 edit 的 setter 去写 mledit。 */
+      mledit_set_open_im_when_focused(root, FALSE);
+    }
   }
   if (root->children == NULL) return; /* 懒建的 children：没子控件时是 NULL */
   for (i = 0; i < (int32_t)root->children->size; i++) {
@@ -8263,6 +8266,15 @@ static ret_t zoom_test_timer(const timer_info_t* timer) {
 }
 #endif /* PIGUI_ENABLE_TEST_HOOKS (zoom) */
 
+/* 主输入框获得焦点时主动把输入法目标指过来（Linux 的 SDL_TEXTINPUT / 中文输入法
+ * 依赖 SDL_StartTextInput；AWTK 的 open_im_when_focused 只会延迟到 idle 里请求）。 */
+static ret_t on_input_focus_im(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (a.input != NULL) input_method_request(input_method(), a.input);
+  return RET_OK;
+}
+
 ret_t app_open(int argc, char* argv[]) {
   const char* env_project = NULL;
   (void)argc;
@@ -8324,7 +8336,6 @@ ret_t app_open(int argc, char* argv[]) {
   style_scale_apply_tree(a.win); /* 把样式里的行距按比例盖好（字号已由 AWTK 按 DPI 换算） */
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
   relayout_window();
-  disable_im_recursive(a.win);
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
   chat_set_dirty_hook(app_mark_chat_dirty_hook);
@@ -8344,6 +8355,9 @@ ret_t app_open(int argc, char* argv[]) {
   if (s_btnClipX != NULL) widget_on(s_btnClipX, EVT_CLICK, on_btn_clip_clear, NULL);
   if (a.input != NULL) {
     widget_on(a.input, EVT_KEY_DOWN_BEFORE_CHILDREN, on_input_key, NULL);
+    widget_on(a.input, EVT_FOCUS, on_input_focus_im, NULL);
+    mledit_set_open_im_when_focused(a.input, TRUE);
+    if (a.input->focused) input_method_request(input_method(), a.input);
   }
   if (a.btn_send != NULL) widget_on(a.btn_send, EVT_CLICK, on_send_click, NULL);
   if (a.cb_model != NULL) widget_on(a.cb_model, EVT_CLICK, on_btn_model, NULL);
