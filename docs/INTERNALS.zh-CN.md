@@ -325,7 +325,7 @@ piGui: 链 default 整形出 11 个字模： U+4E2D 12x12 adv=14 有位图 U+271
 
 pi 的 RPC 是“一个进程 = 一个会话”：`switch_session` 内部 `teardownCurrent()` → `session.abort()`，
 所以在跑的时候发 `switch_session` **就是打断**。于是 `src/app.c` 改成
-**一个会话一个 pi 进程**（`static worker_t s_wk[WORKER_MAX]`，4 个位置）：
+**一个会话一个 pi 进程**（`static worker_t s_wk[WORKER_MAX]`，10 个位置）：
 
 - `open_session()` 三条路：
   - 目标会话**已经有进程**（在跑或空闲）→ `worker_promote()` 接回它：转录按它的历史重建，

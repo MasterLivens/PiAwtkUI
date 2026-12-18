@@ -392,7 +392,7 @@ a turn runs, must not break the current turn.
 
 pi's RPC is “one process = one session”: `switch_session` internally does `teardownCurrent()` → `session.abort()`,
 so sending `switch_session` while something runs **is an interruption**. Therefore `src/app.c` keeps
-**one pi process per session** (`static worker_t s_wk[WORKER_MAX]`, 4 slots):
+**one pi process per session** (`static worker_t s_wk[WORKER_MAX]`, 10 slots):
 
 - `open_session()` has three paths:
   - the target session **already has a process** (running or idle) → `worker_promote()` re-adopts it: the transcript

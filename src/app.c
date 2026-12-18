@@ -1644,7 +1644,7 @@ static void show_ext_ui(pi_t* pi, cJSON* rec);
  * 同一会话里上一轮没结束就发提示词 → 用 follow_up 排队（pi 会在当前轮结束后开始这一轮），
  * 不再用 steer 插话，也不再靠 switch_session。
  * 进程上限 WORKER_MAX；满了先收空闲的后台进程，正在跑的不收。 */
-#define WORKER_MAX 4
+#define WORKER_MAX 10
 
 typedef struct _worker {
   pi_t* pi;
@@ -2838,7 +2838,7 @@ static void open_session(session_info_t* s) {
       return;
     }
     if (nw == NULL && err == NULL) {
-      add_system_item(TR("Too many sessions running at once (max 4): stop one first"));
+      add_system_item(TR("Too many sessions running at once (max 10): stop one first"));
     } else {
       add_system_item(err == NULL ? TR("Failed to start the session process") : err);
     }
