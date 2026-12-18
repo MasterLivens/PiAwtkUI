@@ -103,6 +103,10 @@ jobs:
           cp README.md README.zh-CN.md THIRD-PARTY.md LICENSE "${STAGE}/"
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
+          # 验证包里的 libawtk 能找到同目录里的 libSDL2（不能依赖构建机绝对路径）
+          if ldd "${STAGE}/pigui" | grep 'not found'; then
+            echo "Linux 包缺少共享库依赖"; exit 1
+          fi
 
           # 构建 Ubuntu / Debian .deb 安装包（安装到 /opt/pigui，并注册 /usr/bin/pigui、应用菜单与图标）
           DEB_ROOT="dist/deb_stage"
@@ -143,7 +147,7 @@ jobs:
           Installed-Size: ${INSTALLED_KB}
           Maintainer: MasterLivens <masterlivens@gmail.com>
           Homepage: https://github.com/MasterLivens/PiAwtkUI
-          Depends: libc6, libgl1, libx11-6, libgtk-3-0 | libgtk-3-0t64
+          Depends: libc6, libstdc++6, libgcc-s1, libgl1, libx11-6, libglib2.0-0 | libglib2.0-0t64, libgtk-3-0 | libgtk-3-0t64
           Recommends: zenity | kdialog
           Description: Desktop GUI for the pi coding agent
            A lightweight cross-platform desktop client for the pi coding agent,
@@ -274,9 +278,24 @@ jobs:
           cp -P build_macos/libawtk*.dylib "${STAGE}/"
           cp -P build_macos/libSDL2*.dylib "${STAGE}/" 2>/dev/null || true
           install_name_tool -id "@executable_path/libawtk.dylib" "${STAGE}/libawtk.dylib" || true
+          install_name_tool -id "@executable_path/libSDL2-2.0.dylib" "${STAGE}/libSDL2-2.0.dylib" || true
           for ref in $(otool -L "${STAGE}/pigui" | awk '/libawtk/{print $1}'); do
             install_name_tool -change "$ref" "@executable_path/libawtk.dylib" "${STAGE}/pigui" || true
           done
+          for ref in $(otool -L "${STAGE}/libawtk.dylib" | awk '/libSDL2/{print $1}'); do
+            install_name_tool -change "$ref" "@executable_path/libSDL2-2.0.dylib" "${STAGE}/libawtk.dylib" || true
+          done
+          # 清掉构建机的绝对 rpath（如 /Users/runner/...）；否则到新机器上会找不到同级 dylib
+          for bin in "${STAGE}/pigui" "${STAGE}/libawtk.dylib"; do
+            for rp in $(otool -l "$bin" | awk '/LC_RPATH/{getline; getline; print $2}'); do
+              case "$rp" in
+                /Users/*|/home/*) install_name_tool -delete_rpath "$rp" "$bin" || true ;;
+              esac
+            done
+          done
+          if otool -L "${STAGE}/pigui" "${STAGE}/libawtk.dylib" "${STAGE}/libSDL2-2.0.dylib" | grep -E '/Users/|/home/|/build_macos/'; then
+            echo "macOS 包仍残留构建机绝对路径依赖"; exit 1
+          fi
           strip -x "${STAGE}/pigui" "${STAGE}"/*.dylib 2>/dev/null || true
           codesign --force --sign - "${STAGE}/pigui" "${STAGE}"/*.dylib 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
