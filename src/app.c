@@ -8980,7 +8980,7 @@ ret_t app_open(int argc, char* argv[]) {
   }
   /* 诊断用：PIGUI_FPS=1 打开 AWTK 自带 FPS 显示（右上角）；PIGUI_MAX_FPS=N 限制最大帧率 */
   {
-    char* v = env_get("PIGUI_FPS");
+    char* v = platform_get_env("PIGUI_FPS");
     if (v != NULL && v[0] != '\0' && atoi(v) != 0) {
       window_manager_set_show_fps(window_manager(), TRUE);
       if (a.win != NULL && a.win->w > 160) {
@@ -8989,7 +8989,7 @@ ret_t app_open(int argc, char* argv[]) {
       log_warn("piGui: FPS 显示已打开（PIGUI_FPS=1）\n");
     }
     TKMEM_FREE(v);
-    v = env_get("PIGUI_MAX_FPS");
+    v = platform_get_env("PIGUI_MAX_FPS");
     if (v != NULL && atoi(v) > 0) {
       uint32_t mf = (uint32_t)atoi(v);
       window_manager_set_max_fps(window_manager(), mf);
