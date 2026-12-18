@@ -6,7 +6,6 @@
 #include <cJSON.h>
 #include <string.h>
 #include <stdio.h>
-#include <time.h>
 
 #define HEAD_BYTES (96 * 1024)
 #define TAIL_BYTES (64 * 1024)
@@ -593,7 +592,7 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
   fname = dir_basename(path);
   {
     int32_t y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
-    platform_get_time_parts((int64_t)time(NULL), TRUE, &y, &mo, &d, &hh, &mi, &ss);
+    platform_get_time_parts((int64_t)(platform_get_epoch_ms() / 1000), TRUE, &y, &mo, &d, &hh, &mi, &ss);
     /* 一次删除一个时间戳目录：一批一堆不会互相盖，看时间就知道是哪次删的 */
     stamp = xstrdupf("%04d%02d%02d-%02d%02d%02d", y, mo, d, hh, mi, ss);
   }
@@ -713,7 +712,7 @@ bool_t sessions_rename_file(const char* path, const char* new_title) {
     tk_snprintf(id_buf, sizeof(id_buf), "rename-%lld", (long long)ms);
     {
       int32_t y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
-      platform_get_time_parts((int64_t)time(NULL), FALSE, &y, &mo, &d, &hh, &mi, &ss);
+      platform_get_time_parts((int64_t)(platform_get_epoch_ms() / 1000), FALSE, &y, &mo, &d, &hh, &mi, &ss);
       tk_snprintf(ts_buf, sizeof(ts_buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", y, mo, d, hh, mi, ss);
     }
   }

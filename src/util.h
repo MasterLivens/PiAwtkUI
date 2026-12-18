@@ -74,14 +74,6 @@ bool_t ascii_ieq(const char* a, const char* b);
 /** 应用状态目录：%LOCALAPPDATA%/piGui 或 ~/piGui。 */
 char* app_state_dir(void);
 
-/* 启动日志：每次都写一个文件（AWTK 的日志也钩进去），崩了记异常代码和模块偏移 */
-void app_log_open(const char* argv0);
-void app_log_install(void);
-void app_logf(const char* fmt, ...);
-const char* app_log_path(void);
-void app_log_flush(void);
-
-void platform_mem_probe(const char* tag);
 
 int64_t now_ms(void);      /* 单调时钟：只用来量时长（隔了多久） */
 int64_t now_epoch_ms(void); /* 墙钟（自 1970 的毫秒）：跟文件 mtime / 会话时间同一个基准 */

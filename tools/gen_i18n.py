@@ -14,6 +14,7 @@ en 不生成文件（key 本身就是英文）。
 格式：KEYS 里每条 = (英文key, zh, ja, ko, de, fr, es, ru, vi)。
 译文里的换行写 \n（生成时保持一行一条）。
 """
+import glob
 import io
 import os
 import re
@@ -22,8 +23,7 @@ from string import ascii_letters
 
 LANGS = ["zh", "ja", "ko", "de", "fr", "es", "ru", "vi"]
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = [os.path.join(ROOT, "src", f) for f in
-       ["app.c", "chat.c", "pi.c", "util.c", "sessions.c", "clip.c"]]
+SRC = sorted(glob.glob(os.path.join(ROOT, "src", "*.c")))
 
 # (key, zh, ja, ko, de, fr, es, ru)
 KEYS = [

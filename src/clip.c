@@ -6,11 +6,10 @@
 #include "util.h"
 
 #include <string.h>
-#include <time.h>
 
 static void clip_now_parts(int* y, int* mo, int* d, int* hh, int* mi, int* ss) {
   int32_t yy = 0, mm = 0, dd = 0, h = 0, m = 0, s = 0;
-  platform_get_time_parts((int64_t)time(NULL), TRUE, &yy, &mm, &dd, &h, &m, &s);
+  platform_get_time_parts((int64_t)(platform_get_epoch_ms() / 1000), TRUE, &yy, &mm, &dd, &h, &m, &s);
   *y = yy;
   *mo = mm;
   *d = dd;

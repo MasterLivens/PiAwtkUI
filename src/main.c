@@ -7,6 +7,7 @@
 #include "base/awtk_backend.h"
 #endif
 #include "app.h"
+#include "app_log.h"
 #include "i18n.h"
 #include "util.h"
 #include "ext_widgets/ext_widgets.h"

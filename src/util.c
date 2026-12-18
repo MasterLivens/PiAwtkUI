@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
-#include <time.h>
 
 void sb_init(sb_t* s) {
   if (s == NULL) return;
@@ -488,29 +487,4 @@ int64_t now_ms(void) {
 
 int64_t now_epoch_ms(void) {
   return (int64_t)platform_get_epoch_ms();
-}
-
-void app_log_open(const char* argv0) {
-  log_file_open("piGui", PIGUI_VERSION, argv0);
-}
-
-void app_log_install(void) {
-  log_file_install();
-}
-
-void app_logf(const char* fmt, ...) {
-  char msg[4096];
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(msg, sizeof(msg), fmt, ap);
-  va_end(ap);
-  log_file_printf("STEP", "%s", msg);
-}
-
-const char* app_log_path(void) {
-  return log_file_path();
-}
-
-void app_log_flush(void) {
-  log_file_flush();
 }
