@@ -100,8 +100,7 @@ jobs:
           strip --strip-unneeded "${STAGE}/pigui" "${STAGE}"/*.so* 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
           cp -r res/i18n/* "${STAGE}/res/i18n/"
-          cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
-          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          cp README.md README.zh-CN.md THIRD-PARTY.md LICENSE "${STAGE}/"
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 
@@ -282,8 +281,7 @@ jobs:
           codesign --force --sign - "${STAGE}/pigui" "${STAGE}"/*.dylib 2>/dev/null || true
           cp -r res/assets/default "${STAGE}/res/assets/"
           cp -r res/i18n/* "${STAGE}/res/i18n/"
-          cp README.md README.zh-CN.md THIRD-PARTY.md "${STAGE}/"
-          [ -f LICENSE ] && cp LICENSE "${STAGE}/" || true
+          cp README.md README.zh-CN.md THIRD-PARTY.md LICENSE "${STAGE}/"
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           ls -lh "dist/${NAME}.tar.gz"
 

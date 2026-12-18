@@ -1,7 +1,7 @@
 ﻿# 打 portable 包：dist\piGui-<版本>-win-x64\ 加同名 zip。
 #   powershell -File tools/pack.ps1                 # 版本从 CMakeLists 里读
 #   powershell -File tools/pack.ps1 -Version 0.0.2  # 指定版本
-# 包里只放：pigui.exe + awtk.dll + awtk_be_gl3.dll + awtk_be_soft.dll + SDL2.dll + res/assets/default + res/i18n + 说明文件。
+# 包里只放：pigui.exe + awtk.dll + awtk_be_gl3.dll + awtk_be_soft.dll + SDL2.dll + res/assets/default + res/i18n + 说明文件（README.md、README.zh-CN.md、THIRD-PARTY.md、LICENSE，以及脚本写的 README.txt）。
 # 微软字体一律不带（运行时从系统字体目录读），pi 本体也不带。
 # 注意：这个文件必须是带 BOM 的 UTF-8；而且普通字符串里别用弯引号（“ ”）——
 # PowerShell 5.1 把它们当引号 token，会解析错误（here-string 里没事）。
@@ -43,7 +43,7 @@ foreach ($f in @("awtk_be_gl3.dll", "awtk_be_soft.dll")) {
   if (Test-Path $src) { Copy-Item $src $stage }
   else {
     Write-Warning ("没有 " + $f + "：这一条渲染路没了。软渲染那份在「没 OpenGL 的机器」上是唯一的出路。")
-    Write-Warning "  AWTK 要用 -DAWTK_BACKEND_PLUGINS=ON 配，详见 README 里「自己编」那一节。"
+    Write-Warning "  AWTK 要用 -DAWTK_BACKEND_PLUGINS=ON 配，详见 docs/BUILDING.zh-CN.md 的「构建」。"
   }
 }
 
@@ -77,7 +77,8 @@ if (Test-Path "res\i18n") {
 Copy-Item README.md $stage
 if (Test-Path README.zh-CN.md) { Copy-Item README.zh-CN.md $stage } else { Write-Warning "没有 README.zh-CN.md（中文说明没进包）" }
 Copy-Item THIRD-PARTY.md $stage
-if (Test-Path LICENSE) { Copy-Item LICENSE $stage }
+if (-not (Test-Path LICENSE)) { throw "缺 LICENSE" }
+Copy-Item LICENSE $stage
 
 # 包里带一份简短说明（含日志位置）：出问题时知道把哪个文件发回来
 $readme = @"
