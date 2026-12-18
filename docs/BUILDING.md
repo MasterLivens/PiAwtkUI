@@ -92,11 +92,12 @@ Notes:
   → `dist\piGui-<version>-win-x64\` plus a zip of the same name (~6 MB). The script also verifies that the
   file version inside the exe matches the package name.
 - Binaries in the package: `pigui.exe` (md4c statically linked), `awtk.dll` (AWTK core + FreeType + HarfBuzz +
-  cJSON, all static), `awtk_be_gl3.dll` (GPU renderer), `awtk_be_soft.dll` (software renderer), `SDL2.dll`;
+  cJSON, all static), `awtk_be_gl3.dll` (GPU renderer), `awtk_be_soft.dll` (software renderer), `SDL2.dll`,
+  plus the MinGW runtime DLLs `libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`;
   plus `res\assets\default\raw\{ui,styles,fonts}`, **`res\i18n\*.txt`** (the translation tables — without them
   the build is English-only), `README.md`, `README.zh-CN.md`, `THIRD-PARTY.md`, `LICENSE`. The script also writes a short `README.txt` (how to launch, where the log is). A missing backend dll just
-  removes one rendering path (`tools/pack.ps1` warns). `objdump -p` was checked: apart from those dlls only
-  system dlls are imported (no libgcc / winpthread to carry).
+  removes one rendering path (`tools/pack.ps1` warns). `tools/pack.ps1` scans every exe/dll recursively with
+  `objdump -p`, copies non-system DLL dependencies into the package, and fails if any remain missing.
 - Portable: resources are looked up as “`res` next to the exe” (`setup_res_root()` tries `cwd/res` → exe dir →
   exe's parent …), so the folder can be moved anywhere (verified from a different cwd). Microsoft fonts are not
   shipped (they are read from the system at runtime), and pi is not bundled.

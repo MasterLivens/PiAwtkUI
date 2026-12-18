@@ -84,11 +84,13 @@ cmake --build build_ft
 - 打包：`powershell -File tools/pack.ps1`（版本从 CMakeLists 读，也可 `-Version 0.0.2`）
   → `dist\piGui-<版本>-win-x64\` 加同名 zip（约 6MB）。脚本会顺手核对 exe 里的文件版本跟包名对不对得上。
 - 包里的 Binary：`pigui.exe`（md4c 静态在里面）、`awtk.dll`（AWTK 内核 + FreeType + HarfBuzz + cJSON 全静态）、
-  `awtk_be_gl3.dll`（GPU 渲染后端）、`awtk_be_soft.dll`（软件渲染后端）、`SDL2.dll`；
+  `awtk_be_gl3.dll`（GPU 渲染后端）、`awtk_be_soft.dll`（软件渲染后端）、`SDL2.dll`，
+  以及 MinGW 运行库 `libstdc++-6.dll`、`libgcc_s_seh-1.dll`、`libwinpthread-1.dll`；
   加 `res\assets\default\raw\{ui,styles,fonts}`、**`res\i18n\*.txt`**（翻译表，缺了就只剩英文）、`README.md`、`README.zh-CN.md`、`THIRD-PARTY.md`、`LICENSE`。
   脚本还会写一份短的 `README.txt`（怎么启动、日志在哪）。
   少了哪个后端 dll 就少一条渲染路（`tools/pack.ps1` 会提）。
-  `objdump -p` 核对过：除了这些 dll 只剩系统 dll（没有 libgcc / winpthread 之类要塞）。
+  `tools/pack.ps1` 会用 `objdump -p` 递归扫描所有 exe/dll 的非系统依赖并自动补进包里，
+  最后再复扫一遍，发现还有缺的非系统 dll 会直接报错停止。
 - 便携：资源找的是“exe 旁边的 `res`”（`setup_res_root()` 依次试 cwd/res → exe 旁 res → exe 上一级 res → …），
   整个目录拨到哪都能跑（实测从别的 cwd 跑包里那份没问题）。不带微软字体（运行时读系统的），也不带 pi。
 - exe 属性里的版本号来自 `version.rc.in`（windres 编进 exe）。**别在里面写中文**，windres 的代码页会翻车；
