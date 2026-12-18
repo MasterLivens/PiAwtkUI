@@ -13,17 +13,17 @@
 #include <math.h>
 #include <string.h>
 
-static image_viewer_host_t s_host;
+static image_viewer_host_t s_viewer_host;
 
 void image_viewer_init(const image_viewer_host_t* host) {
   if (host != NULL) {
-    s_host = *host;
+    s_viewer_host = *host;
   } else {
-    memset(&s_host, 0, sizeof(s_host));
+    memset(&s_viewer_host, 0, sizeof(s_viewer_host));
   }
 }
 
-#define IV_SC(v) ((int32_t)((v) * (s_host.scale != NULL ? s_host.scale() : 1.0f)))
+#define IV_SC(v) ((int32_t)((v) * (s_viewer_host.scale != NULL ? s_viewer_host.scale() : 1.0f)))
 
 /* ------------------------------------------------------------ 图片查看器
  * 点聊天里的缩略图打开：弹窗支持拖边/角改大小、标题栏双击或按钮最大化；
@@ -162,31 +162,31 @@ static void img_dlg_layout(widget_t* dlg) {
   if (dlg == NULL) return;
 
   w = widget_lookup(dlg, "lb_title", TRUE);
-  if (w != NULL) s_host.pin(w, pad, top, tk_max(IV_SC(60), dlg->w - 2 * pad - 2 * btn_w - gap - IV_SC(8)), title_h);
+  if (w != NULL) s_viewer_host.pin(w, pad, top, tk_max(IV_SC(60), dlg->w - 2 * pad - 2 * btn_w - gap - IV_SC(8)), title_h);
   w = widget_lookup(dlg, "btn_ok", TRUE);
-  if (w != NULL) s_host.pin(w, dlg->w - pad - btn_w, top, btn_w, btn_h);
+  if (w != NULL) s_viewer_host.pin(w, dlg->w - pad - btn_w, top, btn_w, btn_h);
   w = widget_lookup(dlg, "btn_max", TRUE);
-  if (w != NULL) s_host.pin(w, dlg->w - pad - 2 * btn_w - gap, top, btn_w, btn_h);
+  if (w != NULL) s_viewer_host.pin(w, dlg->w - pad - 2 * btn_w - gap, top, btn_w, btn_h);
 
   img_y = top + title_h + IV_SC(10);
   img_bottom = dlg->h - pad - zrow_h - IV_SC(10);
   w = widget_lookup(dlg, "img_area", TRUE);
-  if (w != NULL) s_host.pin(w, pad, img_y, tk_max(IV_SC(80), dlg->w - 2 * pad),
+  if (w != NULL) s_viewer_host.pin(w, pad, img_y, tk_max(IV_SC(80), dlg->w - 2 * pad),
                          tk_max(IV_SC(80), img_bottom - img_y));
 
   zy = dlg->h - pad - zrow_h;
   w = widget_lookup(dlg, "lb_zoom", TRUE);
-  if (w != NULL) s_host.pin(w, pad, zy, IV_SC(56), zrow_h);
+  if (w != NULL) s_viewer_host.pin(w, pad, zy, IV_SC(56), zrow_h);
   w = widget_lookup(dlg, "zoom_bar", TRUE);
   if (w != NULL)
-    s_host.pin(w, pad + IV_SC(60), zy + IV_SC(5), tk_max(IV_SC(60), dlg->w - 2 * pad - IV_SC(60)), zrow_h - IV_SC(10));
+    s_viewer_host.pin(w, pad + IV_SC(60), zy + IV_SC(5), tk_max(IV_SC(60), dlg->w - 2 * pad - IV_SC(60)), zrow_h - IV_SC(10));
 
   w = widget_lookup(dlg, "img_rs_r", TRUE);
-  if (w != NULL) s_host.pin(w, dlg->w - hs, 0, hs, dlg->h);
+  if (w != NULL) s_viewer_host.pin(w, dlg->w - hs, 0, hs, dlg->h);
   w = widget_lookup(dlg, "img_rs_b", TRUE);
-  if (w != NULL) s_host.pin(w, 0, dlg->h - hs, tk_max(IV_SC(16), dlg->w - hs), hs);
+  if (w != NULL) s_viewer_host.pin(w, 0, dlg->h - hs, tk_max(IV_SC(16), dlg->w - hs), hs);
   w = widget_lookup(dlg, "img_rs_br", TRUE);
-  if (w != NULL) s_host.pin(w, dlg->w - hs * 2, dlg->h - hs * 2, hs * 2, hs * 2);
+  if (w != NULL) s_viewer_host.pin(w, dlg->w - hs * 2, dlg->h - hs * 2, hs * 2, hs * 2);
 
   img_update_ui();
 }
@@ -384,7 +384,7 @@ static ret_t on_img_dlg_pointer_move(void* ctx, event_t* e) {
         if (ny < 0) ny = 0;
         if (ny + s_imgDlg->h > ph) ny = tk_max(0, ph - s_imgDlg->h);
       }
-      s_host.pin(s_imgDlg, nx, ny, s_imgDlg->w, s_imgDlg->h);
+      s_viewer_host.pin(s_imgDlg, nx, ny, s_imgDlg->w, s_imgDlg->h);
       return RET_STOP;
     }
     case IMG_DRAG_RS_RIGHT:
@@ -405,7 +405,7 @@ static ret_t on_img_dlg_pointer_move(void* ctx, event_t* e) {
         if (ph > 0) nh = tk_min(nh, ph - s_img_drag_dy0 - IV_SC(8));
         nh = tk_max(nh, minh);
       }
-      s_host.pin(s_imgDlg, s_img_drag_dx0, s_img_drag_dy0, nw, nh);
+      s_viewer_host.pin(s_imgDlg, s_img_drag_dx0, s_img_drag_dy0, nw, nh);
       img_dlg_layout(s_imgDlg);
       widget_invalidate_force(s_imgDlg, NULL);
       return RET_STOP;
@@ -432,13 +432,13 @@ static void img_toggle_max(void) {
     s_img_rest_h = dlg->h;
     if (pw > margin * 2 + IV_SC(200) && ph > margin * 2 + IV_SC(160)) {
       s_img_max = TRUE;
-      s_host.pin(dlg, margin, margin, pw - 2 * margin, ph - 2 * margin);
+      s_viewer_host.pin(dlg, margin, margin, pw - 2 * margin, ph - 2 * margin);
     }
   } else {
     s_img_max = FALSE;
-    s_host.pin(dlg, s_img_rest_x, s_img_rest_y, s_img_rest_w, s_img_rest_h);
+    s_viewer_host.pin(dlg, s_img_rest_x, s_img_rest_y, s_img_rest_w, s_img_rest_h);
   }
-  s_host.set_text_safe(widget_lookup(dlg, "btn_max", TRUE), s_img_max ? TR("Restore") : TR("Maximize"));
+  s_viewer_host.set_text_safe(widget_lookup(dlg, "btn_max", TRUE), s_img_max ? TR("Restore") : TR("Maximize"));
   img_dlg_layout(dlg);
   widget_invalidate_force(dlg, NULL);
 }
@@ -547,10 +547,10 @@ void image_viewer_open(const char* path) {
      缓存淘汰会把缓存的 bitmap_destroy 掉，攥着它的指针会悬空。 */
   bmp = img_load_owned(path, &bw, &bh);
   if (bmp == NULL) {
-    if (s_host.report_error != NULL) s_host.report_error(path);
+    if (s_viewer_host.report_error != NULL) s_viewer_host.report_error(path);
     return;
   }
-  dlg = s_host.open_dialog("dlg_image");
+  dlg = s_viewer_host.open_dialog("dlg_image");
   if (dlg == NULL) {
     bitmap_destroy(bmp);
     return;
@@ -572,7 +572,7 @@ void image_viewer_open(const char* path) {
   widget_on(dlg, EVT_POINTER_MOVE_BEFORE_CHILDREN, on_img_dlg_pointer_move, NULL);
   widget_on(dlg, EVT_POINTER_UP_BEFORE_CHILDREN, on_img_dlg_pointer_up, NULL);
   tk_snprintf(title, sizeof(title), "%s  ·  %dx%d", dir_basename(path), bw, bh);
-  s_host.set_text_safe(widget_lookup(dlg, "lb_title", TRUE), title);
+  s_viewer_host.set_text_safe(widget_lookup(dlg, "lb_title", TRUE), title);
   area = widget_lookup(dlg, "img_area", TRUE);
   if (area != NULL) {
     widget_on(area, EVT_PAINT, on_img_area_paint, NULL);
@@ -611,7 +611,7 @@ void image_viewer_open(const char* path) {
       if (nx < 0) nx = 0;
       if (ny < 0) ny = 0;
       if (nw != dlg->w || nh != dlg->h || dlg->x != nx || dlg->y != ny)
-        s_host.pin(dlg, nx, ny, nw, nh);
+        s_viewer_host.pin(dlg, nx, ny, nw, nh);
     }
   }
   img_dlg_layout(dlg);
