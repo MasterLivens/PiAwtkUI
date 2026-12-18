@@ -118,6 +118,11 @@ if(NOT EXISTS "${FREETYPE_BUILD}/libfreetype.a")
 endif()
 
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
+# 无 GUI 单元测试（CTest）：cmake --build <dir> && ctest --test-dir <dir> --output-on-failure
+option(PIGUI_BUILD_TESTS "Build headless unit tests (CTest)" ON)
+if(PIGUI_BUILD_TESTS)
+  enable_testing()
+endif()
 
 # 自动点击/自动删除类测试钩子（PIGUI_DELTEST / PIGUI_SELTEST / PIGUI_CLICK* …）：
 # DELTEST 会跳过确认框直接删会话，绝不能随发布二进制分发。
@@ -293,3 +298,50 @@ foreach(_be_dll IN LISTS AWTK_BACKEND_DLLS)
   add_custom_command(TARGET pigui_runtime PRE_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_be_dll}" ${EXE_DIR})
 endforeach()
+
+
+# ---------------------------------------------------------------------------
+# 无 GUI 单元测试（CTest）
+# 覆盖 awtk 平台接口、util、app_log、pi_launch、installer、image_viewer。
+# ---------------------------------------------------------------------------
+if(PIGUI_BUILD_TESTS)
+  set(PIGUI_TEST_SRC
+    tests/test_main.c
+    tests/test_platform.c
+    tests/test_util.c
+    tests/test_app_log.c
+    tests/test_pi_launch.c
+    tests/test_installer.c
+    tests/test_image_viewer.c
+    src/util.c
+    src/i18n.c
+    src/app_log.c
+    src/pi_launch.c
+    src/installer.c
+    src/imgview.c
+    src/image_viewer.c
+    "${JSON_SRC}")
+  add_executable(pigui_tests ${PIGUI_TEST_SRC})
+  target_include_directories(pigui_tests PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${AWTK_DIR}/3rd/cjson"
+    "${FREETYPE_DIR}/include")
+  target_compile_definitions(pigui_tests PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
+  awtk_apply_common_compile_definitions(pigui_tests)
+  if(WIN32)
+    target_link_libraries(pigui_tests PRIVATE awtk "${FREETYPE_BUILD}/libfreetype.a")
+  elseif(APPLE)
+    set_target_properties(pigui_tests PROPERTIES
+      BUILD_RPATH "@executable_path"
+      INSTALL_RPATH "@executable_path")
+    target_link_libraries(pigui_tests PRIVATE awtk m "${FREETYPE_BUILD}/libfreetype.a")
+  else()
+    set_target_properties(pigui_tests PROPERTIES
+      BUILD_RPATH "$ORIGIN"
+      INSTALL_RPATH "$ORIGIN")
+    target_link_libraries(pigui_tests PRIVATE awtk m "${FREETYPE_BUILD}/libfreetype.a")
+  endif()
+  add_dependencies(pigui_tests pigui_runtime)
+  add_test(NAME pigui_tests COMMAND pigui_tests)
+endif()
