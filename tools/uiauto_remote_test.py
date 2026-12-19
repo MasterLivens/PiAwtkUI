@@ -145,6 +145,7 @@ def main():
     env["PIGUI_AGENT_SESSION_DIR"] = remote_sessions
     env["PIGUI_AGENT_LOG"] = agent_log
     env["PIGUI_AGENT_ADVERTISE_HOST"] = "127.0.0.1"
+    env["PIGUI_SHOW_LOCAL_DISCOVERY"] = "1"
     env["PIGUI_MDNS_PORT"] = str(15353 + (args.agent_port % 1000))
     env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
     env["FAKEPI_LOG"] = fake_log
@@ -302,6 +303,43 @@ def main():
             ok("选择保留后，本地 agent 服务仍在运行")
         else:
             bad("选择保留后，本地 agent 服务被一起结束了")
+
+        # 默认行为（正式版逻辑）：不再把本机 agent 放进局域网发现列表，只保留本机服务卡片
+        env2 = dict(env)
+        env2.pop("PIGUI_SHOW_LOCAL_DISCOVERY", None)
+        env2.pop("PIGUI_QUIT_TRIGGER", None)
+        port2 = args.port + 10
+        env2["PIGUI_UIAUTO_PORT"] = str(port2)
+        base2 = "http://127.0.0.1:%d" % port2
+        app2 = subprocess.Popen([args.bin], env=env2,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_until(lambda: _probe(base2), 15.0, 0.4, "过滤测试自动化代理应答")
+            http_json(base2, "/wd/hub/session", "POST", {"desiredCapabilities": {}})
+            time.sleep(0.8)
+            tap(base2, wait_until(lambda: node_center(source(base2), "btn_remote"),
+                                  5.0, 0.25, "远端主机按钮"))
+            wait_until(lambda: node_center(source(base2), "btn_local_start"),
+                       8.0, 0.3, "远端主机管理对话框")
+            status2 = str(http_json(
+                base2, "/wd/hub/session/8888/element/lb_local_status/text").get("value", ""))
+            if node_center(source(base2), "btn_disc_add") is not None:
+                bad("默认逻辑没有过滤发现的本机服务")
+            elif ("运行中" in status2) or ("Running" in status2):
+                ok("默认过滤发现的本机服务：本机服务卡片显示运行中，发现列表不重复显示它")
+            else:
+                bad("本机服务卡片没有识别到仍在运行的本机服务：%r" % (status2,))
+            tap(base2, wait_until(lambda: node_center(source(base2), "btn_remote_close"),
+                                  5.0, 0.25, "关闭管理对话框"))
+        finally:
+            try:
+                app2.terminate()
+                app2.wait(timeout=5)
+            except Exception:
+                try:
+                    app2.kill()
+                except Exception:
+                    pass
     except AssertionError as e:
         bad(str(e))
     except Exception as e:

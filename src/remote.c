@@ -1067,6 +1067,69 @@ void remote_disc_list_free(remote_disc_t* list, int32_t n) {
   TKMEM_FREE(list);
 }
 
+static bool_t remote_is_loopback_host(const char* host) {
+  if (host == NULL) return FALSE;
+  if (strncmp(host, "127.", 4) == 0) return TRUE;
+  if (tk_str_ieq(host, "localhost") || tk_str_eq(host, "::1")) return TRUE;
+  return FALSE;
+}
+
+static bool_t remote_local_hostname(char* out, int32_t cap) {
+  char buf[256];
+  if (out == NULL || cap <= 0) return FALSE;
+  out[0] = '\0';
+#ifdef _WIN32
+  if (gethostname(buf, (int)sizeof(buf)) != 0) return FALSE;
+#else
+  if (gethostname(buf, sizeof(buf)) != 0) return FALSE;
+#endif
+  buf[sizeof(buf) - 1] = '\0';
+  tk_strncpy(out, buf, (size_t)cap - 1);
+  return TRUE;
+}
+
+static bool_t remote_is_local_ip(const char* ip) {
+  char hn[256];
+  struct addrinfo hints;
+  struct addrinfo* res = NULL;
+  struct addrinfo* ai;
+  bool_t found = FALSE;
+  if (ip == NULL || ip[0] == '\0') return FALSE;
+  if (!remote_local_hostname(hn, sizeof(hn))) return FALSE;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(hn, NULL, &hints, &res) != 0 || res == NULL) return FALSE;
+  for (ai = res; ai != NULL; ai = ai->ai_next) {
+    char hostbuf[128];
+#ifdef _WIN32
+    if (getnameinfo(ai->ai_addr, (int)ai->ai_addrlen, hostbuf, sizeof(hostbuf), NULL, 0,
+                    NI_NUMERICHOST) == 0 &&
+        tk_str_eq(hostbuf, ip)) {
+#else
+    if (getnameinfo(ai->ai_addr, ai->ai_addrlen, hostbuf, sizeof(hostbuf), NULL, 0,
+                    NI_NUMERICHOST) == 0 &&
+        tk_str_eq(hostbuf, ip)) {
+#endif
+      found = TRUE;
+      break;
+    }
+  }
+  freeaddrinfo(res);
+  return found;
+}
+
+bool_t remote_disc_is_local(const remote_disc_t* d) {
+  char hn[256];
+  if (d == NULL) return FALSE;
+  if (remote_is_loopback_host(d->host)) return TRUE;
+  if (remote_local_hostname(hn, sizeof(hn))) {
+    if (d->name != NULL && d->name[0] != '\0' && tk_str_ieq(d->name, hn)) return TRUE;
+  }
+  if (remote_is_local_ip(d->host)) return TRUE;
+  return FALSE;
+}
+
 remote_conn_t* remote_connect_open(const remote_host_t* h, const char* cwd,
                                    const char* session_path, char** err_msg) {
   rsock_t fd;

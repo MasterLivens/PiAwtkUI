@@ -119,6 +119,8 @@ jobs:
             python3 tools/uiauto_mention_test.py --bin "$PWD/build_uiauto/pigui" --port 8002
           xvfb-run -a -s "-screen 0 1600x1000x24" \
             python3 tools/uiauto_remote_test.py --bin "$PWD/build_uiauto/pigui" --port 8003
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 tools/uiauto_update_test.py --bin "$PWD/build_uiauto/pigui" --port 8004
 
       - name: Package Linux artifact
         run: |
@@ -327,6 +329,7 @@ jobs:
           python3 tools/uiauto_switch_test.py --bin "$PWD/build_uiauto/pigui" --port 8001
           python3 tools/uiauto_mention_test.py --bin "$PWD/build_uiauto/pigui" --port 8002
           python3 tools/uiauto_remote_test.py --bin "$PWD/build_uiauto/pigui" --port 8003
+          python3 tools/uiauto_update_test.py --bin "$PWD/build_uiauto/pigui" --port 8004
 
       - name: Package macOS artifact
         run: |
@@ -514,6 +517,7 @@ jobs:
           python tools/uiauto_switch_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8001
           python tools/uiauto_mention_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8002
           python tools/uiauto_remote_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8003
+          python tools/uiauto_update_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8004
 
       - name: Package Windows artifact
         shell: pwsh

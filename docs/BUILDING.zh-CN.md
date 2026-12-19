@@ -193,8 +193,14 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   `tools/uiauto_switch_test.py` 配 `tools/fakepi_switch.js` 确定性测会话切换（空闲 `switch_session`、
   失败回滚、前台在跑时另起 `--session` 进程、点回后台会话接回原进程）；
   `tools/uiauto_mention_test.py` 测输入框 `@` 文件补全（弹层、过滤、Enter/Tab/鼠标、目录继续补全、带空格引号路径）；
-  `tools/uiauto_remote_test.py` 在「远端主机」界面点「启动服务」拉起内置 `pigui-agent.js`，验证 mDNS 发现、添加主机、远程会话打开/发 prompt，并验证退出时保留服务提示。
+  `tools/uiauto_remote_test.py` 在「远端主机」界面点「启动服务」拉起内置 `pigui-agent.js`，验证 mDNS 发现、添加主机、远程会话打开/发 prompt，并验证退出时保留服务提示；
+  `tools/uiauto_update_test.py` 用本地假 release 数据验证关于页「升级」按钮的检查/下载/解压/就绪状态和已是最新状态。
   Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这些 UI 自动化测试。
+- **关于页升级与局域网发现过滤**：关于页包含独立的「版本与更新」卡片，点「升级」会从 GitHub Releases 检查最新版本，
+  后台下载并解压当前平台安装包；准备完成后用户可点「重启并升级」由独立脚本替换安装目录并重启（不会打断下载前的使用，也不自动重启）。
+  `PIGUI_UPDATE_API_URL` 可覆盖 GitHub API（测试用 `file://` 假数据）；升级状态目录为应用数据目录下的 `updates/`。
+  局域网 mDNS 发现默认过滤本机自己的服务（回环地址 / 本机主机名 / 本机网卡 IP），本机服务只在右侧「本机服务」卡片显示；
+  测试构建可用 `PIGUI_SHOW_LOCAL_DISCOVERY=1` 临时放开。
 - **跨机器会话（MVP）**：本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面：
   - 顶部「本机服务」卡片：自动生成 Token，点「启动服务」直接用内置 `pigui-agent.js` 启动本机 agent（监听 `0.0.0.0`），
     启动后自动通过 **mDNS** 广播 `_pigui-agent._tcp.local`；支持停止服务、复制令牌。

@@ -206,8 +206,15 @@ current session and the two interfere. Use another directory, e.g.
   `switch_session`, failure rollback, spawn a `--session` process while the foreground is busy, re-adopt a background
   session); `tools/uiauto_mention_test.py` tests the composer `@` file completion popup (filtering, Enter/Tab/mouse,
   continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` starts the local service from the
-  Remote hosts dialog, verifies mDNS discovery -> add host -> remote session open/prompt, and checks the keep-service-on-quit prompt.
+  Remote hosts dialog, verifies mDNS discovery -> add host -> remote session open/prompt, checks the keep-service-on-quit prompt,
+  and verifies local services are filtered from LAN discovery by default; `tools/uiauto_update_test.py` uses a local fake release
+  feed to verify the About dialog Upgrade button (check/download/extract/ready and up-to-date states).
   Linux CI (Xvfb virtual display), macOS CI and Windows CI all run these UI automation tests automatically.
+- **About updates & local discovery filter**: the About dialog has a Version & updates card; clicking Upgrade checks GitHub Releases,
+  downloads and extracts the platform package in the background, then offers **Restart & upgrade** (a detached helper replaces the
+  install folder and relaunches after the app exits). `PIGUI_UPDATE_API_URL` can override the release API for tests; update state lives
+  in the app data `updates/` folder. LAN mDNS discovery filters out this machine (loopback / local hostname / local interface IP) by
+  default; test builds can set `PIGUI_SHOW_LOCAL_DISCOVERY=1` to show it for UI automation.
 - **Cross-machine sessions (MVP)**: click the 🖥 rail button to open the Remote hosts dialog:
   - **Local service** card: auto-generates a token; **Start service** launches the bundled `pigui-agent.js` bound to `0.0.0.0`
     and advertises `_pigui-agent._tcp.local` via mDNS; supports stop and copy-token.

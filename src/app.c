@@ -24,6 +24,7 @@
 #include "tkc/process.h"
 #include "tkc/thread.h"
 #include "style_scale.h"
+#include "updater.h"
 
 #include <cJSON.h>
 #include <math.h>
@@ -7376,8 +7377,23 @@ static void remote_disc_clear(void) {
 }
 
 static void remote_disc_rescan(void) {
+  int32_t i, keep = 0;
+  bool_t show_local = FALSE;
   remote_disc_clear();
   s_disc_n = remote_discover_lan(700, &s_disc_list);
+#ifdef PIGUI_ENABLE_TEST_HOOKS
+  show_local = platform_env_get_bool("PIGUI_SHOW_LOCAL_DISCOVERY");
+#else
+  (void)show_local;
+#endif
+  if (!show_local && s_disc_list != NULL) {
+    for (i = 0; i < s_disc_n; i++) {
+      if (remote_disc_is_local(&s_disc_list[i])) continue;
+      if (keep != i) s_disc_list[keep] = s_disc_list[i];
+      keep++;
+    }
+    s_disc_n = keep;
+  }
   app_logf("步骤：mDNS 局域网发现 %d 个服务", (int)s_disc_n);
 }
 
@@ -8281,16 +8297,139 @@ static void remote_edit_open(const remote_host_t* h) {
   remote_edit_open_ex(h, NULL, NULL, 0, NULL);
 }
 
+static widget_t* s_about_dlg = NULL;
+
+static void about_update_refresh(widget_t* dlg) {
+  updater_status_t st;
+  widget_t* w;
+  widget_t* btn;
+  widget_t* pb;
+  char buf[512];
+  if (dlg == NULL) return;
+  updater_get_status(&st);
+  w = widget_lookup(dlg, "lb_update_current", TRUE);
+  if (w != NULL) {
+    tk_snprintf(buf, sizeof(buf), TR("Current version v%s"),
+                st.current_version[0] != '\0' ? st.current_version : PIGUI_VERSION);
+    widget_set_text_utf8(w, buf);
+  }
+  w = widget_lookup(dlg, "lb_update_status", TRUE);
+  btn = widget_lookup(dlg, "btn_upgrade", TRUE);
+  pb = widget_lookup(dlg, "pb_update", TRUE);
+  {
+    const char* btn_text = TR("Upgrade");
+    bool_t enabled = TRUE;
+    switch (st.state) {
+      case UPDATER_IDLE:
+        set_text_safe(w, TR("Check GitHub Releases and download the latest version."));
+        btn_text = TR("Upgrade");
+        break;
+      case UPDATER_CHECKING:
+        set_text_safe(w, TR("Checking GitHub for the latest version…"));
+        btn_text = TR("Checking…");
+        enabled = FALSE;
+        break;
+      case UPDATER_UP_TO_DATE:
+        tk_snprintf(buf, sizeof(buf), TR("You're up to date (v%s)."),
+                    st.latest_version[0] != '\0' ? st.latest_version : st.current_version);
+        set_text_safe(w, buf);
+        btn_text = TR("Check again");
+        break;
+      case UPDATER_DOWNLOADING:
+        if (st.progress >= 0) {
+          tk_snprintf(buf, sizeof(buf), TR("New version v%s found. Downloading… %d%%"),
+                      st.latest_version, (int)st.progress);
+        } else {
+          tk_snprintf(buf, sizeof(buf), TR("New version v%s found. Downloading…"),
+                      st.latest_version);
+        }
+        set_text_safe(w, buf);
+        btn_text = TR("Downloading…");
+        enabled = FALSE;
+        break;
+      case UPDATER_PREPARING:
+        set_text_safe(w, TR("Preparing update package…"));
+        btn_text = TR("Preparing…");
+        enabled = FALSE;
+        break;
+      case UPDATER_READY:
+        tk_snprintf(buf, sizeof(buf), TR("New version v%s is ready. Restart to finish upgrading."),
+                    st.latest_version);
+        set_text_safe(w, buf);
+        btn_text = TR("Restart & upgrade");
+        break;
+      case UPDATER_APPLYING:
+        set_text_safe(w, TR("Restarting and applying update…"));
+        btn_text = TR("Applying…");
+        enabled = FALSE;
+        break;
+      case UPDATER_ERROR:
+      default:
+        tk_snprintf(buf, sizeof(buf), TR("Upgrade failed: %s"),
+                    st.message[0] != '\0' ? st.message : TR("Unknown error."));
+        set_text_safe(w, buf);
+        btn_text = TR("Retry");
+        break;
+    }
+    if (btn != NULL) {
+      widget_set_text_utf8(btn, btn_text);
+      widget_set_enable(btn, enabled);
+      widget_set_sensitive(btn, enabled);
+    }
+  }
+  if (pb != NULL) {
+    bool_t show = (st.state == UPDATER_DOWNLOADING) ? TRUE : FALSE;
+    widget_set_visible(pb, show);
+    if (show) {
+      progress_bar_set_value(pb, st.progress >= 0 ? (double)st.progress : 0);
+      progress_bar_set_show_text(pb, FALSE);
+    }
+  }
+}
+
+static ret_t about_update_tick(const timer_info_t* timer) {
+  (void)timer;
+  if (s_about_dlg == NULL) return RET_REMOVE;
+  about_update_refresh(s_about_dlg);
+  return RET_REPEAT;
+}
+
+static ret_t on_about_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_about_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_btn_upgrade(void* ctx, event_t* e) {
+  updater_status_t st;
+  (void)ctx;
+  (void)e;
+  updater_get_status(&st);
+  if (st.state == UPDATER_READY) {
+    if (updater_start_apply()) {
+      app_logf("步骤：升级包已就绪，启动升级助手并退出");
+      main_loop_quit(main_loop());
+      return RET_OK;
+    }
+  } else {
+    updater_start_check();
+  }
+  about_update_refresh(s_about_dlg);
+  return RET_OK;
+}
+
 static ret_t on_btn_about(void* ctx, event_t* e) {
-  widget_t* dlg = open_dialog("dlg_about");
+  widget_t* dlg = open_dialog_no_fit("dlg_about");
   (void)ctx;
   (void)e;
   if (dlg != NULL) {
     widget_t* w = widget_lookup(dlg, "lb_info", TRUE);
     sb_t s;
+    s_about_dlg = dlg;
+    widget_on(dlg, EVT_DESTROY, on_about_dlg_destroy, NULL);
     sb_init(&s);
-    sb_appendf(&s, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
-    sb_appendf(&s, "\n%s", TR("Contact: WeChat masterlivens  ·  Email masterlivens@gmail.com"));
+    sb_appendf(&s, "%s", TR("Contact: WeChat masterlivens  ·  Email masterlivens@gmail.com"));
     sb_appendf(&s, "\n\n%s: %s\n", TR("Sessions folder"), sessions_root_dir());
     sb_appendf(&s, "%s: %s\n", TR("Current project"), a.cwd == NULL ? TR("(none)") : a.cwd);
     sb_appendf(&s, "%s: %s\n", TR("How pi starts"),
@@ -8360,18 +8499,18 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     }
     sb_free(&s);
     {
-      widget_t* t = widget_lookup(dlg, "lb_title", TRUE);
-      if (t != NULL) {
-        sb_t tt;
-        sb_init(&tt);
-        sb_appendf(&tt, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
-        sb_appendf(&tt, "\n%s", TR("Language: %s (the 🌐 button on the left changes it)"),
-                   i18n_current_label());
-        widget_set_text_utf8(t, sb_str(&tt));
-        sb_free(&tt);
+      widget_t* sub = widget_lookup(dlg, "lb_about_sub", TRUE);
+      if (sub != NULL) {
+        char sbuf[256];
+        tk_snprintf(sbuf, sizeof(sbuf), TR("piGui %s · Language: %s"), PIGUI_VERSION,
+                    i18n_current_label());
+        widget_set_text_utf8(sub, sbuf);
       }
     }
     widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_close_dialog, NULL);
+    widget_on(widget_lookup(dlg, "btn_upgrade", TRUE), EVT_CLICK, on_btn_upgrade, NULL);
+    about_update_refresh(dlg);
+    widget_add_timer(dlg, about_update_tick, 150);
   }
   return RET_OK;
 }
@@ -10693,6 +10832,7 @@ ret_t app_open(int argc, char* argv[]) {
 #endif /* PIGUI_ENABLE_TEST_HOOKS (about/click/del/sel/send2/paste/key/plus/attach/top/zoom 注册) */
 
   remote_global_init();
+  updater_init();
   local_service_load();
   catalog_scan(&(a.catalog));
   remote_merge_catalog(&(a.catalog));
@@ -10789,6 +10929,7 @@ void app_close(void) {
   mention_shutdown();
   local_agent_stop_all();
   remote_disc_clear();
+  updater_shutdown();
   remote_global_shutdown();
   if (s_pi_inst != NULL) {
     installer_close(s_pi_inst);

@@ -50,6 +50,8 @@ bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg)
 /** mDNS（_pigui-agent._tcp.local）在局域网发现 agent；返回数量，列表由 *out_list 返回。 */
 int32_t remote_discover_lan(int32_t timeout_ms, remote_disc_t** out_list);
 void remote_disc_list_free(remote_disc_t* list, int32_t n);
+/** 判断发现的服务是否就是本机（回环地址 / 本机主机名 / 本机网卡 IP）。 */
+bool_t remote_disc_is_local(const remote_disc_t* d);
 bool_t remote_merge_catalog(catalog_t* c);
 
 /** 打开远程 pi 会话：握手成功后返回连接（后续读写就是 pi RPC JSONL）。 */

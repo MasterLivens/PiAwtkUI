@@ -582,6 +582,12 @@
     <focused bg_color="#00000000"/>
     <empty text_color="#6E6E6E"/>
   </style>
+  <style name="about_info" text_color="#AEB4BE" font_name="default" font_size="13" margin_left="4"
+         margin_top="2" line_gap="4" text_align_h="left" text_align_v="top">
+    <normal bg_color="#00000000"/>
+    <focused bg_color="#00000000"/>
+    <empty text_color="#6E6E6E"/>
+  </style>
 </mledit>
 
 <combo_box>
@@ -661,6 +667,14 @@
     <pressed bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
   </style>
 </list_item>
+
+<progress_bar>
+  <style name="default" bg_color="#23252A" fg_color="#E8E8E8" border_color="#23252A"
+         round_radius="4" text_color="#8A8F98" font_size="11" show_text="false">
+    <normal/>
+    <disable bg_color="#18191A" fg_color="#4A4A4A" border_color="#23252A"/>
+  </style>
+</progress_bar>
 
 <scroll_view>
   <style name="default">
