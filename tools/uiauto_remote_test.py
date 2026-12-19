@@ -135,10 +135,7 @@ def main():
                             "timestamp": "2026-01-01T00:00:01.000Z",
                             "message": {"role": "user",
                                         "content": [{"type": "text", "text": "Remote session"}]}}) + "\n")
-    hosts_file = os.path.join(wd, "hosts.json")
-    with open(hosts_file, "w", encoding="utf-8") as f:
-        json.dump([{"name": "remote", "host": "127.0.0.1", "port": args.agent_port,
-                    "token": "secret"}], f)
+    hosts_file = os.path.join(wd, "hosts.json")  # 不存在，稍后通过界面添加
     agent_log = os.path.join(wd, "agent.log")
     fake_log = os.path.join(wd, "fake.log")
     pigui_log = os.path.join(wd, "pigui.log")
@@ -175,11 +172,43 @@ def main():
         wait_until(lambda: _probe(base), 15.0, 0.4, "自动化代理应答")
         http_json(base, "/wd/hub/session", "POST", {"desiredCapabilities": {}})
         time.sleep(1.0)
-        src = source(base)
-        if "Remote session" in src and "[remote]" in src:
-            ok("侧栏出现远程项目 [remote] 和远程会话")
-        else:
-            bad("侧栏没合并到远程会话（源里找不到 Remote session / [remote]）")
+
+        # 通过左侧 🖥 按钮打开「远端主机」界面，添加一台主机
+        pos = wait_until(lambda: node_center(source(base), "btn_remote"),
+                         5.0, 0.25, "远端主机按钮")
+        tap(base, pos)
+        wait_until(lambda: node_center(source(base), "btn_remote_add"),
+                   5.0, 0.25, "远端主机管理对话框")
+        tap(base, node_center(source(base), "btn_remote_add"))
+        wait_until(lambda: node_center(source(base), "ed_remote_name"),
+                   5.0, 0.25, "添加主机表单")
+
+        def set_edit(name, text):
+            http_json(base, "/wd/hub/session/8888/element/%s/click" % name, "POST", {})
+            time.sleep(0.15)
+            http_json(base, "/wd/hub/session/8888/element/%s/clear" % name, "POST", {})
+            http_json(base, "/wd/hub/session/8888/element/%s/value" % name, "POST", {"text": text})
+
+        set_edit("ed_remote_name", "remote")
+        set_edit("ed_remote_host", "127.0.0.1")
+        set_edit("ed_remote_port", str(args.agent_port))
+        set_edit("ed_remote_token", "secret")
+        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_test"),
+                             5.0, 0.25, "测试连接按钮"))
+        wait_until(lambda: "agent v1" in str(http_json(
+            base, "/wd/hub/session/8888/element/lb_redit_test/text").get("value", "")),
+            5.0, 0.25, "测试连接结果显示 agent v1")
+        ok("远端主机界面：测试连接成功显示 agent 信息")
+        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_ok"),
+                             5.0, 0.25, "保存按钮"))
+        wait_until(lambda: os.path.exists(hosts_file), 5.0, 0.25, "hosts.json 写入")
+        # 关掉管理对话框回到主窗口，再看侧栏
+        close_pos = wait_until(lambda: node_center(source(base), "btn_remote_close"),
+                               5.0, 0.25, "关闭管理对话框")
+        tap(base, close_pos)
+        wait_until(lambda: "Remote session" in source(base) and "[remote]" in source(base),
+                   8.0, 0.3, "侧栏合并远程会话")
+        ok("通过界面保存主机后侧栏出现远程项目 [remote] 和远程会话")
 
         # 点远程会话
         pos = wait_until(lambda: srow_center(source(base), "Remote session"),

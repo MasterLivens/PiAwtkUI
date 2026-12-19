@@ -32,7 +32,6 @@ typedef int rsock_t;
 #define RSOCK_INVALID (-1)
 #endif
 
-#define REMOTE_DEFAULT_PORT 8765
 #define REMOTE_CONNECT_TIMEOUT_MS 3000
 #define REMOTE_LINE_TIMEOUT_MS 8000
 
@@ -58,6 +57,20 @@ static void host_free(remote_host_t* h) {
   memset(h, 0, sizeof(*h));
 }
 
+static char* remote_hosts_config_path(void) {
+  char* env = platform_get_env("PIGUI_REMOTE_HOSTS");
+  char* base = NULL;
+  char* path = NULL;
+  if (env != NULL && env[0] != '\0') return env;
+  TKMEM_FREE(env);
+  base = app_state_dir();
+  if (base != NULL) {
+    path = path_join(base, "hosts.json");
+    TKMEM_FREE(base);
+  }
+  return path;
+}
+
 void remote_hosts_reload(void) {
   int32_t i;
   for (i = 0; i < s_hosts_n; i++) host_free(&s_hosts[i]);
@@ -66,26 +79,12 @@ void remote_hosts_reload(void) {
   s_hosts_n = 0;
   s_hosts_loaded = TRUE;
   {
-    char* env = platform_get_env("PIGUI_REMOTE_HOSTS");
-    char* base = NULL;
-    char* path = NULL;
+    char* path = remote_hosts_config_path();
     char* text = NULL;
     cJSON* root = NULL;
     cJSON* arr = NULL;
-    bool_t owns_path = FALSE;
-    if (env != NULL && env[0] != '\0') {
-      path = env;
-    } else {
-      base = app_state_dir();
-      if (base != NULL) {
-        path = path_join(base, "hosts.json");
-        owns_path = path != NULL ? TRUE : FALSE;
-      }
-    }
     if (path != NULL) text = read_file_all(path, NULL);
-    if (owns_path) TKMEM_FREE(path);
-    TKMEM_FREE(env);
-    TKMEM_FREE(base);
+    TKMEM_FREE(path);
     if (text == NULL) return;
     root = cJSON_Parse(text);
     TKMEM_FREE(text);
@@ -457,15 +456,42 @@ static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJS
   return TRUE;
 }
 
-bool_t remote_ping(const remote_host_t* h, char** err_msg) {
+bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg) {
   char* line = NULL;
   bool_t ok = FALSE;
+  if (out_info != NULL) *out_info = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL) return FALSE;
   if (remote_request_obj(h, "ping", NULL, &line, err_msg)) {
     cJSON* resp = cJSON_Parse(line);
     if (resp != NULL) {
       cJSON* v = cJSON_GetObjectItemCaseSensitive(resp, "ok");
       ok = cJSON_IsTrue(v) ? TRUE : FALSE;
-      if (!ok && err_msg != NULL) {
+      if (ok) {
+        if (out_info != NULL) {
+          cJSON* vv;
+          cJSON* vo;
+          cJSON* vh;
+          cJSON* vu;
+          cJSON* vr;
+          const char* os = "?";
+          const char* hn = "?";
+          const char* un = "?";
+          const char* root = "";
+          int32_t ver = 0;
+          vv = cJSON_GetObjectItemCaseSensitive(resp, "version");
+          if (cJSON_IsNumber(vv)) ver = (int32_t)vv->valuedouble;
+          vo = cJSON_GetObjectItemCaseSensitive(resp, "os");
+          if (cJSON_IsString(vo)) os = vo->valuestring;
+          vh = cJSON_GetObjectItemCaseSensitive(resp, "hostname");
+          if (cJSON_IsString(vh)) hn = vh->valuestring;
+          vu = cJSON_GetObjectItemCaseSensitive(resp, "user");
+          if (cJSON_IsString(vu)) un = vu->valuestring;
+          vr = cJSON_GetObjectItemCaseSensitive(resp, "session_root");
+          if (cJSON_IsString(vr)) root = vr->valuestring;
+          *out_info = xstrdupf("agent v%d · %s · %s@%s\nsessions: %s", (int)ver, os, un, hn, root);
+        }
+      } else if (err_msg != NULL) {
         cJSON* e = cJSON_GetObjectItemCaseSensitive(resp, "error");
         *err_msg = xstrdup(cJSON_IsString(e) ? e->valuestring : "远程 ping 失败");
       }
@@ -476,6 +502,117 @@ bool_t remote_ping(const remote_host_t* h, char** err_msg) {
   }
   TKMEM_FREE(line);
   return ok;
+}
+
+bool_t remote_ping(const remote_host_t* h, char** err_msg) {
+  char* info = NULL;
+  bool_t ok = remote_ping_info(h, &info, err_msg);
+  TKMEM_FREE(info);
+  return ok;
+}
+
+bool_t remote_hosts_save(char** err_msg) {
+  char* path;
+  char* parent;
+  cJSON* arr;
+  char* text;
+  bool_t ok;
+  int32_t i;
+  if (err_msg != NULL) *err_msg = NULL;
+  path = remote_hosts_config_path();
+  if (path == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("无法确定 hosts.json 路径");
+    return FALSE;
+  }
+  parent = path_parent(path);
+  if (parent != NULL) {
+    path_ensure_dir(parent);
+    TKMEM_FREE(parent);
+  }
+  arr = cJSON_CreateArray();
+  if (arr == NULL) {
+    TKMEM_FREE(path);
+    return FALSE;
+  }
+  for (i = 0; i < s_hosts_n; i++) {
+    cJSON* o = cJSON_CreateObject();
+    if (o == NULL) continue;
+    cJSON_AddStringToObject(o, "name", s_hosts[i].name == NULL ? "" : s_hosts[i].name);
+    cJSON_AddStringToObject(o, "host", s_hosts[i].host == NULL ? "" : s_hosts[i].host);
+    cJSON_AddNumberToObject(o, "port", s_hosts[i].port > 0 ? s_hosts[i].port : REMOTE_DEFAULT_PORT);
+    if (s_hosts[i].token != NULL && s_hosts[i].token[0] != '\0')
+      cJSON_AddStringToObject(o, "token", s_hosts[i].token);
+    cJSON_AddItemToArray(arr, o);
+  }
+  text = cJSON_Print(arr);
+  cJSON_Delete(arr);
+  if (text == NULL) {
+    TKMEM_FREE(path);
+    return FALSE;
+  }
+  ok = write_file_all(path, text, strlen(text));
+  if (!ok && err_msg != NULL) *err_msg = xstrdupf("写入配置失败：%s", path);
+  cJSON_free(text);
+  TKMEM_FREE(path);
+  return ok;
+}
+
+bool_t remote_host_upsert(const char* old_name, const char* name, const char* host, int32_t port,
+                          const char* token, char** err_msg) {
+  int32_t i, found = -1;
+  remote_host_t* h = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (name == NULL || name[0] == '\0' || host == NULL || host[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("主机名和地址不能为空");
+    return FALSE;
+  }
+  remote_hosts_ensure();
+  for (i = 0; i < s_hosts_n; i++) {
+    if (old_name != NULL && old_name[0] != '\0' && tk_str_eq(s_hosts[i].name, old_name)) found = i;
+    if (!tk_str_eq(s_hosts[i].name, name)) continue;
+    if (found != i) {
+      if (err_msg != NULL) *err_msg = xstrdupf("主机名已存在：%s", name);
+      return FALSE;
+    }
+  }
+  if (found >= 0) {
+    h = &s_hosts[found];
+    TKMEM_FREE(h->name);
+    TKMEM_FREE(h->host);
+    TKMEM_FREE(h->token);
+  } else {
+    remote_host_t* nh = (remote_host_t*)TKMEM_REALLOC(
+        s_hosts, sizeof(remote_host_t) * (size_t)(s_hosts_n + 1));
+    if (nh == NULL) return FALSE;
+    s_hosts = nh;
+    h = &s_hosts[s_hosts_n++];
+    memset(h, 0, sizeof(*h));
+  }
+  h->name = xstrdup(name);
+  h->host = xstrdup(host);
+  h->port = port > 0 ? port : REMOTE_DEFAULT_PORT;
+  h->token = (token != NULL && token[0] != '\0') ? xstrdup(token) : NULL;
+  if (!remote_hosts_save(err_msg)) return FALSE;
+  return TRUE;
+}
+
+bool_t remote_host_remove(const char* name, char** err_msg) {
+  int32_t i, idx = -1;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (name == NULL) return FALSE;
+  remote_hosts_ensure();
+  for (i = 0; i < s_hosts_n; i++) {
+    if (tk_str_eq(s_hosts[i].name, name)) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return TRUE;
+  host_free(&s_hosts[idx]);
+  for (i = idx; i + 1 < s_hosts_n; i++) s_hosts[i] = s_hosts[i + 1];
+  s_hosts_n--;
+  memset(&s_hosts[s_hosts_n], 0, sizeof(remote_host_t));
+  return remote_hosts_save(err_msg);
 }
 
 bool_t remote_merge_catalog(catalog_t* c) {

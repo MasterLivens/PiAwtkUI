@@ -1,0 +1,15 @@
+<dialog name="dlg_remote" x="c" y="m" w="760" h="540" title="Remote hosts" style="default" resize="false"
+        highlight="default(alpha=90)">
+  <label name="lb_remote_title" x="24" y="18" w="-48" h="30" style="t_head" text="Remote hosts"/>
+  <label name="lb_remote_tip" x="24" y="48" w="-48" h="22" style="t_meta"
+         text="Manage remote pigui-agent hosts shown in the sidebar."/>
+  <scroll_view name="hosts" x="24" y="76" w="-48" h="290">
+    <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+  </scroll_view>
+  <label name="lb_remote_hint" x="24" y="374" w="-48" h="72" style="t_meta" line_wrap="true"
+         text=""/>
+  <button name="btn_remote_refresh" x="24" y="466" w="150" h="38" style="default" text="Refresh all"/>
+  <button name="btn_remote_add" x="186" y="466" w="130" h="38" style="default" text="Add host"/>
+  <button name="btn_remote_copy" x="328" y="466" w="150" h="38" style="default" text="Copy agent command"/>
+  <button name="btn_remote_close" x="636" y="466" w="100" h="38" style="send" text="Close"/>
+</dialog>

@@ -77,6 +77,7 @@ static void relayout_window(void);
 static void update_attach_ui(void);
 static void attach_add(const char* path);
 static widget_t* open_dialog(const char* name);
+static widget_t* open_dialog_no_fit(const char* name);
 static void refresh_sidebar_now(void);
 #define path_same(a, b) sessions_path_same((a), (b))
 static void catalog_rescan(void);
@@ -985,6 +986,7 @@ static const struct {
     {"btn_folder", "\xf0\x9f\x93\x82"}, /* 📂 选项目文件夹 */
     {"btn_refresh", "\xf0\x9f\x94\x84"}, /* 🔄 重扫会话 */
     {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
+    {"btn_remote", "\xf0\x9f\x96\xa5"}, /* 🖥 远端主机 */
     {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
 };
 #define RAIL_ICON_FONT 18 /* 图标比文字大一号才看得清（100% 基准像素，字身 EM） */
@@ -6862,6 +6864,428 @@ static ret_t on_btn_refresh(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+/* ==================== 远端主机管理界面 ==================== */
+
+static widget_t* s_remote_dlg = NULL;
+static widget_t* s_remote_edit_dlg = NULL;
+static char s_remote_edit_old[128] = "";
+static char s_remote_del_name[128] = "";
+
+static const char* remote_ev_host(event_t* e) {
+  widget_t* w = (e == NULL) ? NULL : WIDGET(e->target);
+  if (w == NULL) return NULL;
+  return widget_get_prop_str(w, "rhost", NULL);
+}
+
+static char* remote_dlg_field(widget_t* dlg, const char* name) {
+  char buf[1024] = {0};
+  widget_t* w = widget_lookup(dlg, name, TRUE);
+  if (w != NULL) widget_get_text_utf8(w, buf, sizeof(buf));
+  return xstrdup(buf);
+}
+
+static void remote_edit_set(widget_t* dlg, const char* name, const char* text) {
+  widget_t* w = widget_lookup(dlg, name, TRUE);
+  if (w != NULL) widget_set_text_utf8(w, text == NULL ? "" : text);
+}
+
+static void remote_dlg_populate(widget_t* dlg);
+static void remote_edit_open(const remote_host_t* h);
+
+static ret_t on_remote_reply_ok(void* ctx, event_t* e) {
+  char* err = NULL;
+  (void)ctx;
+  if (remote_host_remove(s_remote_del_name, &err)) {
+    char msg[256];
+    tk_snprintf(msg, sizeof(msg), TR("Removed remote host %s"), s_remote_del_name);
+    add_system_item(msg);
+    state_flash(TR("Remote host removed"));
+    catalog_rescan();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else {
+    add_system_item(err == NULL ? TR("Failed to remove remote host") : err);
+  }
+  TKMEM_FREE(err);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_remote_row_del(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  widget_t* dlg;
+  widget_t* ok;
+  char msg[300];
+  (void)ctx;
+  if (name == NULL) return RET_OK;
+  tk_strncpy(s_remote_del_name, name, sizeof(s_remote_del_name) - 1);
+  dlg = open_dialog("dlg_confirm");
+  if (dlg == NULL) return RET_OK;
+  set_dialog_text(dlg, "lb_title", TR("Delete remote host"));
+  tk_snprintf(msg, sizeof(msg), TR("Remove remote host \"%s\"? This only deletes the local configuration; remote files are untouched."), name);
+  set_dialog_text(dlg, "lb_msg", msg);
+  widget_set_text_utf8(dlg, TR("Delete remote host"));
+  ok = widget_lookup(dlg, "btn_ok", TRUE);
+  if (ok != NULL) {
+    widget_set_text_utf8(ok, TR("Delete"));
+    widget_on(ok, EVT_CLICK, on_remote_reply_ok, NULL);
+  }
+  {
+    widget_t* cancel = widget_lookup(dlg, "btn_cancel", TRUE);
+    if (cancel != NULL) widget_on(cancel, EVT_CLICK, on_close_dialog, NULL);
+  }
+  return RET_STOP;
+}
+
+static ret_t on_remote_row_test(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  const remote_host_t* h;
+  (void)ctx;
+  if (name == NULL) return RET_OK;
+  h = remote_host_find(name);
+  if (h != NULL) {
+    char* info = NULL;
+    char* err = NULL;
+    if (remote_ping_info(h, &info, &err)) {
+      char sbuf[512];
+      one_line(sbuf, sizeof(sbuf), info == NULL ? "OK" : info);
+      state_flash(sbuf);
+    } else {
+      state_flash(err == NULL ? TR("Connection failed") : err);
+    }
+    TKMEM_FREE(info);
+    TKMEM_FREE(err);
+  }
+  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  return RET_STOP;
+}
+
+static ret_t on_remote_row_edit(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  (void)ctx;
+  if (name != NULL) remote_edit_open(remote_host_find(name));
+  return RET_STOP;
+}
+
+static void remote_dlg_populate(widget_t* dlg) {
+  widget_t* sv = widget_lookup(dlg, "hosts", TRUE);
+  int32_t n = remote_hosts_count();
+  int32_t i, y = 0;
+  int32_t row_h = SC(72);
+  if (sv == NULL) return;
+  chat_destroy_rows(sv);
+  scroll_view_set_offset(sv, 0, 0);
+  for (i = 0; i < n; i++) {
+    const remote_host_t* h = remote_host_at(i);
+    widget_t* row;
+    widget_t* lb_name;
+    widget_t* lb_addr;
+    widget_t* lb_status;
+    widget_t* btn;
+    char addr[256];
+    char namebuf[160];
+    char* info = NULL;
+    char* err = NULL;
+    bool_t online;
+    if (h == NULL) continue;
+    row = view_create(sv, 0, y, sv->w, row_h);
+    if (row == NULL) continue;
+    widget_set_name(row, "rhost_row");
+    widget_use_style(row, "undo");
+    tk_snprintf(namebuf, sizeof(namebuf), "%s", h->name == NULL ? "?" : h->name);
+    tk_snprintf(addr, sizeof(addr), "%s:%d", h->host == NULL ? "?" : h->host, (int)h->port);
+    lb_name = label_create(row, SC(12), SC(6), sv->w - SC(260), SC(24));
+    widget_set_name(lb_name, "rname");
+    widget_use_style(lb_name, "t_head");
+    set_text_safe(lb_name, namebuf);
+    lb_addr = label_create(row, SC(12), SC(30), sv->w - SC(260), SC(20));
+    widget_set_name(lb_addr, "raddr");
+    widget_use_style(lb_addr, "t_dim");
+    set_text_safe(lb_addr, addr);
+    lb_status = label_create(row, SC(12), SC(50), sv->w - SC(260), SC(18));
+    widget_set_name(lb_status, "rstatus");
+    widget_use_style(lb_status, "t_meta");
+    widget_set_prop_bool(lb_status, WIDGET_PROP_ELLIPSES, TRUE);
+
+    online = remote_ping_info(h, &info, &err);
+    if (online) {
+      char sbuf[512];
+      one_line(sbuf, sizeof(sbuf), info == NULL ? "OK" : info);
+      {
+        char line[600];
+        tk_snprintf(line, sizeof(line), "%s · %s", TR("Online"), sbuf);
+        set_text_safe(lb_status, line);
+      }
+    } else {
+      char line[600];
+      tk_snprintf(line, sizeof(line), "%s · %s", TR("Offline"), err == NULL ? "?" : err);
+      set_text_safe(lb_status, line);
+    }
+    TKMEM_FREE(info);
+    TKMEM_FREE(err);
+
+    {
+      int32_t bw = SC(52), bh = SC(30), gap = SC(6);
+      int32_t bx = sv->w - (bw * 3 + gap * 2) - SC(10);
+      int32_t by = SC(20);
+      btn = button_create(row, bx, by, bw, bh);
+      if (btn != NULL) {
+        widget_set_name(btn, "redit");
+        widget_use_style(btn, "chip");
+        widget_set_text_utf8(btn, TR("Edit"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_on(btn, EVT_CLICK, on_remote_row_edit, NULL);
+      }
+      btn = button_create(row, bx + bw + gap, by, bw, bh);
+      if (btn != NULL) {
+        widget_set_name(btn, "rtest");
+        widget_use_style(btn, "chip");
+        widget_set_text_utf8(btn, TR("Test"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_on(btn, EVT_CLICK, on_remote_row_test, NULL);
+      }
+      btn = button_create(row, bx + (bw + gap) * 2, by, bw, bh);
+      if (btn != NULL) {
+        widget_set_name(btn, "rdel");
+        widget_use_style(btn, "stop");
+        widget_set_text_utf8(btn, TR("Delete"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_on(btn, EVT_CLICK, on_remote_row_del, NULL);
+      }
+    }
+    y += row_h + SC(6);
+  }
+  if (n == 0) {
+    widget_t* empty = label_create(sv, SC(12), SC(12), sv->w - SC(24), SC(40));
+    if (empty != NULL) {
+      widget_use_style(empty, "t_dim");
+      set_text_safe(empty, TR("No remote hosts yet. Click Add host to connect a pigui-agent."));
+    }
+    y = SC(60);
+  }
+  scroll_view_set_virtual_h(sv, y + SC(8));
+  {
+    widget_t* sb = widget_lookup(sv, "scroll_bar", FALSE);
+    if (sb != NULL) widget_set_visible(sb, y > sv->h);
+  }
+  style_scale_apply_tree(sv);
+  widget_invalidate_force(sv, NULL);
+}
+
+static ret_t on_remote_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_remote_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_remote_edit_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_remote_edit_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_btn_remote_close(void* ctx, event_t* e) {
+  (void)ctx;
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_remote_reply_refresh(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  catalog_rescan();
+  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  state_flash(TR("Remote sessions refreshed"));
+  return RET_OK;
+}
+
+static ret_t on_remote_reply_add(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  remote_edit_open(NULL);
+  return RET_OK;
+}
+
+static ret_t on_remote_reply_copy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (clip_set_text_utf8("node tools/pigui-agent.js --port 8765 --token <your-token>")) {
+    state_flash(TR("Copied agent command"));
+  }
+  return RET_OK;
+}
+
+static ret_t on_btn_remote(void* ctx, event_t* e) {
+  widget_t* dlg;
+  (void)ctx;
+  (void)e;
+  if (s_remote_dlg != NULL) return RET_OK;
+  dlg = open_dialog_no_fit("dlg_remote");
+  if (dlg == NULL) return RET_OK;
+  s_remote_dlg = dlg;
+  widget_on(dlg, EVT_DESTROY, on_remote_dlg_destroy, NULL);
+  {
+    widget_t* b = widget_lookup(dlg, "btn_remote_close", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_remote_close, NULL);
+    b = widget_lookup(dlg, "btn_remote_refresh", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_refresh, NULL);
+    b = widget_lookup(dlg, "btn_remote_add", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_add, NULL);
+    b = widget_lookup(dlg, "btn_remote_copy", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_copy, NULL);
+  }
+  {
+    widget_t* hint = widget_lookup(dlg, "lb_remote_hint", TRUE);
+    if (hint != NULL) {
+      set_text_safe(hint,
+                    TR("Remote machine: node tools/pigui-agent.js --port 8765 --token <token>\n"
+                       "SSH tunnel: ssh -L 8765:127.0.0.1:8765 user@host"));
+    }
+  }
+  {
+    widget_t* sv = widget_lookup(dlg, "hosts", TRUE);
+    if (sv != NULL) widget_on(sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, sv);
+  }
+  remote_dlg_populate(dlg);
+  return RET_OK;
+}
+
+static ret_t on_redit_cancel(void* ctx, event_t* e) {
+  (void)ctx;
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_redit_test(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_edit_dlg;
+  widget_t* out;
+  char* host = NULL;
+  char* port_s = NULL;
+  char* token = NULL;
+  char* name = NULL;
+  char* info = NULL;
+  char* err = NULL;
+  remote_host_t tmp;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  name = remote_dlg_field(dlg, "ed_remote_name");
+  host = remote_dlg_field(dlg, "ed_remote_host");
+  port_s = remote_dlg_field(dlg, "ed_remote_port");
+  token = remote_dlg_field(dlg, "ed_remote_token");
+  memset(&tmp, 0, sizeof(tmp));
+  tmp.name = (name[0] != '\0') ? name : host;
+  tmp.host = host;
+  tmp.port = atoi(port_s);
+  if (tmp.port <= 0) tmp.port = REMOTE_DEFAULT_PORT;
+  tmp.token = token;
+  out = widget_lookup(dlg, "lb_redit_test", TRUE);
+  if (out != NULL) {
+    if (tmp.host[0] == '\0') {
+      set_text_safe(out, TR("Host is required"));
+    } else if (remote_ping_info(&tmp, &info, &err)) {
+      set_text_safe(out, info == NULL ? TR("Connection OK") : info);
+    } else {
+      set_text_safe(out, err == NULL ? TR("Connection failed") : err);
+    }
+  }
+  TKMEM_FREE(info);
+  TKMEM_FREE(err);
+  TKMEM_FREE(name);
+  TKMEM_FREE(host);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static ret_t on_redit_ok(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_edit_dlg;
+  widget_t* out;
+  char* name;
+  char* host;
+  char* port_s;
+  char* token;
+  char* err = NULL;
+  int32_t port;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  name = remote_dlg_field(dlg, "ed_remote_name");
+  host = remote_dlg_field(dlg, "ed_remote_host");
+  port_s = remote_dlg_field(dlg, "ed_remote_port");
+  token = remote_dlg_field(dlg, "ed_remote_token");
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
+  if (name[0] == '\0') {
+    TKMEM_FREE(name);
+    name = xstrdup(host);
+  }
+  out = widget_lookup(dlg, "lb_redit_test", TRUE);
+  if (remote_host_upsert(s_remote_edit_old, name, host, port, token, &err)) {
+    char msg[256];
+    tk_snprintf(msg, sizeof(msg), TR("Saved remote host %s"), name);
+    add_system_item(msg);
+    state_flash(TR("Remote host saved"));
+    window_close(dlg);
+    catalog_rescan();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else if (out != NULL) {
+    set_text_safe(out, err == NULL ? TR("Failed to save remote host") : err);
+  }
+  TKMEM_FREE(err);
+  TKMEM_FREE(name);
+  TKMEM_FREE(host);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static void remote_edit_open(const remote_host_t* h) {
+  widget_t* dlg;
+  widget_t* ed;
+  if (s_remote_edit_dlg != NULL) return;
+  dlg = open_dialog_no_fit("dlg_remote_edit");
+  if (dlg == NULL) return;
+  s_remote_edit_dlg = dlg;
+  widget_on(dlg, EVT_DESTROY, on_remote_edit_destroy, NULL);
+  {
+    widget_t* b = widget_lookup(dlg, "btn_redit_cancel", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_cancel, NULL);
+    b = widget_lookup(dlg, "btn_redit_test", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_test, NULL);
+    b = widget_lookup(dlg, "btn_redit_ok", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_ok, NULL);
+  }
+  /* 普通输入框显示明文，令牌遮挡 */
+  ed = widget_lookup(dlg, "ed_remote_name", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_remote_host", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_remote_port", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_remote_token", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, FALSE);
+
+  if (h != NULL) {
+    char portbuf[24];
+    tk_strncpy(s_remote_edit_old, h->name == NULL ? "" : h->name, sizeof(s_remote_edit_old) - 1);
+    set_dialog_text(dlg, "lb_redit_title", TR("Edit remote host"));
+    widget_set_text_utf8(dlg, TR("Edit remote host"));
+    remote_edit_set(dlg, "ed_remote_name", h->name);
+    remote_edit_set(dlg, "ed_remote_host", h->host);
+    tk_snprintf(portbuf, sizeof(portbuf), "%d", (int)h->port);
+    remote_edit_set(dlg, "ed_remote_port", portbuf);
+    remote_edit_set(dlg, "ed_remote_token", h->token);
+  } else {
+    s_remote_edit_old[0] = '\0';
+    set_dialog_text(dlg, "lb_redit_title", TR("Add remote host"));
+    widget_set_text_utf8(dlg, TR("Add remote host"));
+    remote_edit_set(dlg, "ed_remote_port", "8765");
+  }
+  set_dialog_text(dlg, "lb_redit_test", "");
+}
+
 static ret_t on_btn_about(void* ctx, event_t* e) {
   widget_t* dlg = open_dialog("dlg_about");
   (void)ctx;
@@ -7285,6 +7709,7 @@ static widget_t* s_lbJump = NULL;
 static widget_t* s_btnFolder = NULL;
 static widget_t* s_btnRefresh = NULL;
 static widget_t* s_btnLang = NULL;
+static widget_t* s_btnRemote = NULL;
 static widget_t* s_lbSideTitle = NULL;
 
 static void cache_layout_widgets(void) {
@@ -7298,6 +7723,7 @@ static void cache_layout_widgets(void) {
   s_btnFolder = widget_lookup(a.win, "btn_folder", TRUE);
   s_btnRefresh = widget_lookup(a.win, "btn_refresh", TRUE);
   s_btnLang = widget_lookup(a.win, "btn_lang", TRUE);
+  s_btnRemote = widget_lookup(a.win, "btn_remote", TRUE);
   s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
   if (a.sv_sessions != NULL) {
@@ -7501,6 +7927,7 @@ static void relayout_window(void) {
     if (s_btnFolder != NULL) widget_move_resize(s_btnFolder, b_x, b_y, b_w, b_h);
     if (s_btnRefresh != NULL) widget_move_resize(s_btnRefresh, b_x, b_y + (b_h + gap), b_w, b_h);
     if (s_btnLang != NULL) widget_move_resize(s_btnLang, b_x, b_y + (b_h + gap) * 2, b_w, b_h);
+    if (s_btnRemote != NULL) widget_move_resize(s_btnRemote, b_x, b_y + (b_h + gap) * 3, b_w, b_h);
   }
   if (s_lbSideTitle != NULL)
     widget_move_resize(s_lbSideTitle, SC(16), SC(10), side_w - SC(32), SC(28));
@@ -9037,6 +9464,8 @@ ret_t app_open(int argc, char* argv[]) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_about, NULL);
     b = widget_lookup(a.win, "btn_lang", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_lang, NULL);
+    b = widget_lookup(a.win, "btn_remote", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_remote, NULL);
   }
   /* 诊断用：PIGUI_FPS=1 打开 AWTK 自带 FPS 显示（右上角）；PIGUI_MAX_FPS=N 限制最大帧率 */
   {

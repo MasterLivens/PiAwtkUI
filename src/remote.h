@@ -11,6 +11,8 @@
 #include "awtk.h"
 #include "sessions.h"
 
+#define REMOTE_DEFAULT_PORT 8765
+
 typedef struct _remote_host_t {
   char* name;  /* 主机标识（host_id），侧栏/session 用它区分 */
   char* host;  /* IP 或域名 */
@@ -26,9 +28,18 @@ void remote_hosts_reload(void);
 int32_t remote_hosts_count(void);
 const remote_host_t* remote_host_at(int32_t i);
 const remote_host_t* remote_host_find(const char* name);
+/** 保存 hosts 配置到磁盘。 */
+bool_t remote_hosts_save(char** err_msg);
+/** 新增或修改一台主机（old_name 为 NULL/空表示新增）。 */
+bool_t remote_host_upsert(const char* old_name, const char* name, const char* host, int32_t port,
+                          const char* token, char** err_msg);
+/** 删除一台主机配置。 */
+bool_t remote_host_remove(const char* name, char** err_msg);
 
 /** 测试连通性 / 拉取远程会话列表合并进 catalog。 */
 bool_t remote_ping(const remote_host_t* h, char** err_msg);
+/** 测试连通性，并填一段可读信息（agent 版本 / OS / 主机名等）。 */
+bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg);
 bool_t remote_merge_catalog(catalog_t* c);
 
 /** 打开远程 pi 会话：握手成功后返回连接（后续读写就是 pi RPC JSONL）。 */

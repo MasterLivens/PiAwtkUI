@@ -431,7 +431,22 @@ const server = net.createServer((socket) => {
     }
     const action = req.action;
     if (action === "ping") {
-      sendJson(socket, { type: "__agent_response", action: "ping", ok: true, version: 1 });
+      let user = "";
+      try {
+        user = os.userInfo().username;
+      } catch (e) {
+        /* ignore */
+      }
+      sendJson(socket, {
+        type: "__agent_response",
+        action: "ping",
+        ok: true,
+        version: 1,
+        os: process.platform,
+        hostname: os.hostname(),
+        user,
+        session_root: sessionsRoot(),
+      });
       socket.end();
       return;
     }

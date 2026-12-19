@@ -209,10 +209,9 @@ current session and the two interfere. Use another directory, e.g.
   `tools/pigui-agent.js` as a fake remote host and verifies remote session discovery/open/prompt. Linux CI (Xvfb virtual
   display), macOS CI and Windows CI all run these UI automation tests automatically.
 - **Cross-machine sessions (MVP)**: on the remote machine run `node tools/pigui-agent.js --port 8765 --token <token>`
-  (binds 127.0.0.1 by default; use SSH port forwarding across machines). On the local machine write `hosts.json` in the
-  app state dir (or set `PIGUI_REMOTE_HOSTS`):
-  `[{"name":"my-remote","host":"127.0.0.1","port":8765,"token":"<token>"}]`. Remote projects appear in the
-  sidebar with `[my-remote]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
+  (binds 127.0.0.1 by default; use SSH port forwarding across machines). On the local machine click the 🖥 rail button to open the Remote hosts dialog and add/edit/test/delete hosts
+  (saved to `hosts.json` in the app state dir, or `PIGUI_REMOTE_HOSTS` if set). Remote projects appear in the
+  sidebar with `[name]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
   The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.
 - `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual
   screen (needed while a native modal dialog is open, since it is a separate window).

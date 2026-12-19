@@ -196,9 +196,9 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   `tools/uiauto_remote_test.py` 本地起一个 `tools/pigui-agent.js` 当远程机，验证远程会话发现、打开、发 prompt。
   Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这些 UI 自动化测试。
 - **跨机器会话（MVP）**：远程机器跑 `node tools/pigui-agent.js --port 8765 --token <token>`（默认只绑 127.0.0.1，
-  跨机建议用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`），本机 piGui 状态目录写 `hosts.json`
-  （或 `PIGUI_REMOTE_HOSTS` 指定路径）：`[{"name":"my-remote","host":"127.0.0.1","port":8765,"token":"<token>"}]`。
-  启动后侧栏会合并远程项目（项目名后带 `[my-remote]`），点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
+  跨机建议用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`），本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面，点「添加主机」填名称/地址/端口/令牌，可测试连接、编辑、删除、刷新全部；
+  配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径）。保存后侧栏会合并远程项目（项目名后带 `[名称]`），
+  点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
   当前 MVP 暂不支持远程 `@` 补全、附件上传、远程删/改名/选文件夹。
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。`-Full` 截整块虚拟屏幕（原生模态框是另一个窗口，开着框时必须用它）。
 - `tools/enumwin.ps1`：列出某进程的全部顶层窗口和类名，用来确认“有没有多开别的窗口”（比如漏出来的 `ConsoleWindowClass`）。
