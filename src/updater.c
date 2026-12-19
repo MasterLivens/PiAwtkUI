@@ -492,13 +492,82 @@ static bool_t worker_extract(const char* archive, const char* staging, char** er
   return ok;
 }
 
-static void worker_error_cleanup(char* err) {
+/* 只负责把错误写进状态；err 由 worker 末尾统一释放（这里不能 free，否则 double free 崩溃） */
+static void worker_error_cleanup(const char* err) {
   if (s_cancel) {
     updater_set_state(UPDATER_IDLE);
   } else {
     updater_set_error("%s", err == NULL ? TR("Unknown error.") : err);
   }
-  TKMEM_FREE(err);
+}
+
+static bool_t worker_fetch_redirect_version(const char* curl, const char* updates_dir,
+                                             char* out_version, size_t cap, char** err) {
+  char* headers = path_join(updates_dir, "latest-headers.txt");
+  char* body = path_join(updates_dir, "latest-body.txt");
+  char* log_path = path_join(updates_dir, "curl-redirect.log");
+  char* htext = NULL;
+  int32_t code = -1;
+  bool_t ok = FALSE;
+  if (err != NULL) *err = NULL;
+  if (out_version != NULL && cap > 0) out_version[0] = '\0';
+  if (headers == NULL || body == NULL) goto done;
+  fs_remove_file(os_fs(), headers);
+  {
+    char* argv[] = {(char*)curl,
+                    (char*)"-fsSI",
+                    (char*)"-L",
+                    (char*)"--connect-timeout",
+                    (char*)"10",
+                    (char*)"--max-time",
+                    (char*)"20",
+                    (char*)"-H",
+                    (char*)"User-Agent: piGui-updater",
+                    (char*)"-D",
+                    headers,
+                    (char*)"-o",
+                    body,
+                    (char*)"https://github.com/MasterLivens/PiAwtkUI/releases/latest",
+                    NULL};
+    if (!updater_run_proc(argv, log_path, 30000, &code) || code != 0) {
+      if (err != NULL) {
+        *err = xstrdupf(TR("Failed to fetch GitHub release info (curl exit code %d)."),
+                        (int)code);
+      }
+      goto done;
+    }
+  }
+  htext = read_file_all(headers, NULL);
+  if (htext != NULL) {
+    const char* p = htext;
+    const char* last = NULL;
+    while ((p = strstr(p, "/releases/tag/")) != NULL) {
+      last = p + strlen("/releases/tag/");
+      p = last;
+    }
+    if (last != NULL) {
+      char tag[64];
+      size_t n = 0;
+      while (last[n] != '\0' && last[n] != '\r' && last[n] != '\n' && last[n] != ' ' &&
+             last[n] != '\t' && last[n] != '?' && last[n] != '#' && n + 1 < sizeof(tag)) {
+        tag[n] = last[n];
+        n++;
+      }
+      tag[n] = '\0';
+      if (tag[0] == 'v' || tag[0] == 'V') memmove(tag, tag + 1, strlen(tag));
+      if (tag[0] != '\0' && out_version != NULL && cap > 0) {
+        tk_strncpy(out_version, tag, cap - 1);
+        ok = TRUE;
+      }
+    }
+  }
+  if (!ok && err != NULL) *err = xstrdup(TR("Failed to fetch GitHub release info."));
+done:
+  TKMEM_FREE(htext);
+  TKMEM_FREE(headers);
+  TKMEM_FREE(body);
+  TKMEM_FREE(log_path);
+  return ok;
 }
 
 static void* updater_worker(void* args) {
@@ -513,9 +582,13 @@ static void* updater_worker(void* args) {
   char* dl_path = NULL;
   char* staging = NULL;
   char* payload = NULL;
+  char* env_api = NULL;
   cJSON* root = NULL;
   bool_t ok = FALSE;
+  bool_t fallback = FALSE;
+  char latest[64];
   (void)args;
+  latest[0] = '\0';
   state_dir = app_state_dir();
   updates_dir = path_join(state_dir, "updates");
   if (updates_dir == NULL) {
@@ -530,60 +603,80 @@ static void* updater_worker(void* args) {
     worker_error_cleanup(err);
     goto done;
   }
-  api_url = platform_get_env("PIGUI_UPDATE_API_URL");
-  if (api_url == NULL || api_url[0] == '\0') {
-    TKMEM_FREE(api_url);
+  env_api = platform_get_env("PIGUI_UPDATE_API_URL");
+  if (env_api != NULL && env_api[0] != '\0') {
+    api_url = xstrdup(env_api);
+  } else {
     api_url = xstrdup(UPDATER_DEFAULT_API);
   }
   if (!worker_fetch_release_json(curl, api_url, updates_dir, &text, &err)) {
-    worker_error_cleanup(err);
-    goto done;
-  }
-  root = cJSON_Parse(text);
-  if (root == NULL) {
-    err = xstrdup(TR("GitHub returned invalid release JSON."));
-    worker_error_cleanup(err);
-    goto done;
-  }
-  {
-    cJSON* vt = cJSON_GetObjectItemCaseSensitive(root, "tag_name");
-    const char* tag = cJSON_IsString(vt) ? vt->valuestring : NULL;
-    char latest[64];
-    if (tag == NULL || tag[0] == '\0') {
-      err = xstrdup(TR("Release has no version tag."));
+    if (env_api != NULL && env_api[0] != '\0') {
       worker_error_cleanup(err);
       goto done;
     }
-    while (*tag == ' ' || *tag == '\t' || *tag == 'v' || *tag == 'V') tag++;
-    tk_strncpy(latest, tag, sizeof(latest) - 1);
-    updater_lock();
-    tk_strncpy(s_status.latest_version, latest, sizeof(s_status.latest_version) - 1);
-    s_status.has_update = FALSE;
-    updater_unlock();
-    if (updater_compare_versions(latest, PIGUI_VERSION) <= 0) {
-      updater_lock();
-      s_status.state = UPDATER_UP_TO_DATE;
-      s_status.progress = 0;
-      s_status.message[0] = '\0';
-      updater_unlock();
+    /* api.github.com 可能被限流/连不上：回退到 github.com/releases/latest 的重定向拿版本号 */
+    TKMEM_FREE(err);
+    err = NULL;
+    app_logf("步骤：GitHub API 获取失败，尝试 releases/latest 跳转兜底");
+    if (!worker_fetch_redirect_version(curl, updates_dir, latest, sizeof(latest), &err)) {
+      worker_error_cleanup(err);
+      goto done;
+    }
+    fallback = TRUE;
+  } else {
+    root = cJSON_Parse(text);
+    if (root == NULL) {
+      err = xstrdup(TR("GitHub returned invalid release JSON."));
+      worker_error_cleanup(err);
       goto done;
     }
     {
-      int64_t asset_size = 0;
-      if (!worker_pick_asset(root, latest, &asset_name, &asset_url, &asset_size, &err)) {
+      cJSON* vt = cJSON_GetObjectItemCaseSensitive(root, "tag_name");
+      const char* tag = cJSON_IsString(vt) ? vt->valuestring : NULL;
+      if (tag == NULL || tag[0] == '\0') {
+        err = xstrdup(TR("Release has no version tag."));
         worker_error_cleanup(err);
         goto done;
       }
-      updater_lock();
-      s_status.has_update = TRUE;
-      s_status.state = UPDATER_DOWNLOADING;
-      s_status.progress = (asset_size > 0) ? 0 : -1;
-      s_status.downloaded = 0;
-      s_status.total_size = asset_size;
-      s_status.message[0] = '\0';
-      tk_strncpy(s_status.asset_name, asset_name, sizeof(s_status.asset_name) - 1);
-      updater_unlock();
+      while (*tag == ' ' || *tag == '\t' || *tag == 'v' || *tag == 'V') tag++;
+      tk_strncpy(latest, tag, sizeof(latest) - 1);
     }
+  }
+  updater_lock();
+  tk_strncpy(s_status.latest_version, latest, sizeof(s_status.latest_version) - 1);
+  s_status.has_update = FALSE;
+  updater_unlock();
+  if (updater_compare_versions(latest, PIGUI_VERSION) <= 0) {
+    updater_lock();
+    s_status.state = UPDATER_UP_TO_DATE;
+    s_status.progress = 0;
+    s_status.message[0] = '\0';
+    updater_unlock();
+    goto done;
+  }
+  {
+    int64_t asset_size = 0;
+    if (fallback) {
+      char exact[512];
+      tk_snprintf(exact, sizeof(exact), "piGui-%s-%s", latest,
+                  updater_platform_suffix(updater_platform()));
+      asset_name = xstrdup(exact);
+      asset_url = xstrdupf(
+          "https://github.com/MasterLivens/PiAwtkUI/releases/download/v%s/%s", latest, exact);
+      asset_size = 0;
+    } else if (!worker_pick_asset(root, latest, &asset_name, &asset_url, &asset_size, &err)) {
+      worker_error_cleanup(err);
+      goto done;
+    }
+    updater_lock();
+    s_status.has_update = TRUE;
+    s_status.state = UPDATER_DOWNLOADING;
+    s_status.progress = (asset_size > 0) ? 0 : -1;
+    s_status.downloaded = 0;
+    s_status.total_size = asset_size;
+    s_status.message[0] = '\0';
+    tk_strncpy(s_status.asset_name, asset_name, sizeof(s_status.asset_name) - 1);
+    updater_unlock();
   }
   dl_path = path_join(updates_dir, asset_name);
   updater_lock();
@@ -675,6 +768,7 @@ done:
   TKMEM_FREE(asset_name);
   TKMEM_FREE(err);
   TKMEM_FREE(text);
+  TKMEM_FREE(env_api);
   TKMEM_FREE(api_url);
   TKMEM_FREE(curl);
   TKMEM_FREE(updates_dir);

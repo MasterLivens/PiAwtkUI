@@ -379,3 +379,4 @@ Failed to launch upgrade helper.=无法启动升级助手。
 Update cancelled.=升级已取消。
 Unknown error.=未知错误。
 Update failed.=升级失败。
+Failed to fetch GitHub release info.=获取 GitHub 最新版本失败。

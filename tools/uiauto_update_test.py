@@ -209,6 +209,25 @@ def main():
             ok("旧版本不会下载，提示已是最新版本")
         else:
             bad("已是最新状态文案不符合预期：%r" % (status,))
+        stop_app(app)
+        app = None
+
+        # 3) 获取版本失败：显示错误并保留重试，进程不能崩溃
+        env["PIGUI_UPDATE_API_URL"] = Path(os.path.join(wd, "missing-release.json")).resolve().as_uri()
+        app = run_app(args, env, base)
+        tap(base, wait_until(lambda: node_center(source(base), "btn_about"),
+                             5.0, 0.25, "关于按钮"))
+        wait_until(lambda: node_center(source(base), "btn_upgrade"),
+                   5.0, 0.25, "关于页升级卡片")
+        tap(base, node_center(source(base), "btn_upgrade"))
+        wait_until(lambda: ("重试" in elem_text(base, "btn_upgrade") or
+                            "Retry" in elem_text(base, "btn_upgrade")),
+                   15.0, 0.3, "获取版本失败后的重试按钮")
+        status = elem_text(base, "lb_update_status")
+        if app.poll() is None and (("失败" in status) or ("failed" in status.lower())):
+            ok("获取新版本失败时只显示错误并保留重试，程序不会崩溃退出")
+        else:
+            bad("获取新版本失败处理异常：poll=%r status=%r" % (app.poll(), status))
     except AssertionError as e:
         bad(str(e))
     except Exception as e:
