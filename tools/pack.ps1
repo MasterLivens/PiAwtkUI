@@ -219,6 +219,11 @@ if (Test-Path "res\i18n") {
 } else {
   Write-Warning "没有 res\i18n：包里只有英文界面（跑一下 python tools/gen_i18n.py）"
 }
+# 远程会话 agent：应用内置在 res\assets\default\raw\agent\pigui-agent.js；
+# 另外在包根目录放一份，方便用户在另一台机器上直接 `node pigui-agent.js ...` 启动。
+$agentSrc = "res\assets\default\raw\agent\pigui-agent.js"
+if (-not (Test-Path $agentSrc)) { throw "找不到 $agentSrc（发布包必须包含远程会话代理）" }
+Copy-Item $agentSrc (Join-Path $stage "pigui-agent.js") -Force
 Copy-Item README.md $stage
 if (Test-Path README.zh-CN.md) { Copy-Item README.zh-CN.md $stage } else { Write-Warning "没有 README.zh-CN.md（中文说明没进包）" }
 Copy-Item THIRD-PARTY.md $stage

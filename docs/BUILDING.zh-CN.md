@@ -209,8 +209,9 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   - 「局域网发现（mDNS）」列表：启动/扫描局域网自动列出同网段的 `pigui-agent`，点「添加」自动填好名称/地址/端口，
     再填入对方显示的令牌即可。
   - 退出 piGui 时，如果有通过界面启动且仍在运行的本机服务，会提示「保留服务并退出 / 停止服务并退出 / 取消」。
-  - 也可以手动执行 `node tools/pigui-agent.js --port 8765 --token <token>`（默认只绑 127.0.0.1；监听局域网请加 `--bind 0.0.0.0`），
-    跨机也可用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`。
+  - 也可以手动执行 `node tools/pigui-agent.js --port 8765 --token <token>`（源码仓库；发布包根目录自带一份 `pigui-agent.js`，
+    解压后可直接 `node pigui-agent.js --port 8765 --token <token>`；默认只绑 127.0.0.1，监听局域网请加 `--bind 0.0.0.0`），
+    跨机也可用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`。发布包同时包含 `res/assets/default/raw/agent/pigui-agent.js` 供应用启动本机服务。
   - 主机配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径），本机服务配置写入 `local-service.json`。
     保存后侧栏会合并远程项目（项目名后带 `[名称]`），点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
   - mDNS 只广播服务名称、地址、端口、平台、协议版本，不广播 Token。测试可用 `PIGUI_MDNS_PORT` 指定非 5353 端口。

@@ -224,8 +224,10 @@ current session and the two interfere. Use another directory, e.g.
     prompts for the token. mDNS broadcasts name, address, port, platform and protocol version only — never the token.
   - On quit, if a locally started service is still running, piGui asks whether to **Keep service & quit**, **Stop service & quit**,
     or Cancel.
-  - You can still run `node tools/pigui-agent.js --port 8765 --token <token>` manually (binds 127.0.0.1 by default; add
-    `--bind 0.0.0.0` for LAN, or use `ssh -L 8765:127.0.0.1:8765 user@remote` for tunneling). Hosts are saved to `hosts.json`
+  - You can still run `node tools/pigui-agent.js --port 8765 --token <token>` manually from the source repo; release packages also
+    ship a root-level `pigui-agent.js` (run `node pigui-agent.js --port 8765 --token <token>` after extracting) plus the internal
+    copy at `res/assets/default/raw/agent/pigui-agent.js` used by the app. Binds 127.0.0.1 by default; add `--bind 0.0.0.0` for LAN,
+    or use `ssh -L 8765:127.0.0.1:8765 user@remote` for tunneling. Hosts are saved to `hosts.json`
     (or `PIGUI_REMOTE_HOSTS`), local service settings to `local-service.json`; tests can override the mDNS port with `PIGUI_MDNS_PORT`.
   - Remote projects appear in the sidebar with `[name]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
   - The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.

@@ -8090,7 +8090,7 @@ static ret_t on_remote_reply_add(void* ctx, event_t* e) {
 static ret_t on_remote_reply_copy(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
-  if (clip_set_text_utf8("node tools/pigui-agent.js --port 8765 --token <your-token>")) {
+  if (clip_set_text_utf8("node pigui-agent.js --port 8765 --token <your-token>")) {
     state_flash(TR("Copied agent command"));
   }
   return RET_OK;
