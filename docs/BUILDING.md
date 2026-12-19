@@ -205,12 +205,15 @@ current session and the two interfere. Use another directory, e.g.
   `tools/uiauto_switch_test.py` with `tools/fakepi_switch.js` deterministically tests session switching (idle
   `switch_session`, failure rollback, spawn a `--session` process while the foreground is busy, re-adopt a background
   session); `tools/uiauto_mention_test.py` tests the composer `@` file completion popup (filtering, Enter/Tab/mouse,
-  continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` starts a local
-  `tools/pigui-agent.js` as a fake remote host and verifies remote session discovery/open/prompt. Linux CI (Xvfb virtual
+  continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` adds a host through the UI and
+  clicks Start service to launch `tools/pigui-agent.js`, then verifies remote session discovery/open/prompt. Linux CI (Xvfb virtual
   display), macOS CI and Windows CI all run these UI automation tests automatically.
-- **Cross-machine sessions (MVP)**: on the remote machine run `node tools/pigui-agent.js --port 8765 --token <token>`
-  (binds 127.0.0.1 by default; use SSH port forwarding across machines). On the local machine click the 🖥 rail button to open the Remote hosts dialog and add/edit/test/delete hosts
-  (saved to `hosts.json` in the app state dir, or `PIGUI_REMOTE_HOSTS` if set). Remote projects appear in the
+- **Cross-machine sessions (MVP)**: click the 🖥 rail button to open the Remote hosts dialog and click Add host;
+  a token is generated automatically. Fill in name/host/port and click **Start service**: for a local host piGui starts the
+  bundled `pigui-agent.js` directly; for `user@host` it starts the agent remotely over SSH. The dialog shows the token and
+  connection info (you can also run `node tools/pigui-agent.js --port 8765 --token <token>` manually; it binds 127.0.0.1
+  by default, use `ssh -L 8765:127.0.0.1:8765 user@remote` for tunneling). Hosts can be edited/tested/deleted/refreshed and are
+  saved to `hosts.json` in the app state dir (or `PIGUI_REMOTE_HOSTS` if set). Remote projects appear in the
   sidebar with `[name]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
   The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.
 - `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual

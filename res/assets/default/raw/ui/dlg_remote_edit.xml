@@ -17,7 +17,8 @@
   <mledit name="lb_redit_test" x="24" y="252" w="-48" h="86" style="t_meta" readonly="true" focusable="false"
           open_im_when_focused="false" text=""/>
 
-  <button name="btn_redit_test" x="24" y="376" w="140" h="38" style="default" text="Test connection"/>
+  <button name="btn_redit_test" x="24" y="376" w="120" h="38" style="default" text="Test connection"/>
+  <button name="btn_redit_start" x="154" y="376" w="140" h="38" style="send" text="Start service"/>
   <button name="btn_redit_cancel" x="360" y="376" w="100" h="38" style="default" text="Cancel"/>
   <button name="btn_redit_ok" x="472" y="376" w="100" h="38" style="send" text="Save"/>
 </dialog>

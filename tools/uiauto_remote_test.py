@@ -114,7 +114,6 @@ def main():
         print("找不到可执行文件：%s" % args.bin)
         return 1
     node = shutil.which("node") or "node"
-    agent_js = os.path.join(ROOT, "tools", "pigui-agent.js")
     fake_js = os.path.join(ROOT, "tools", "fakepi_switch.js")
 
     wd = tempfile.mkdtemp(prefix="pigui_remote_")
@@ -140,18 +139,13 @@ def main():
     fake_log = os.path.join(wd, "fake.log")
     pigui_log = os.path.join(wd, "pigui.log")
 
-    agent_env = dict(os.environ)
-    agent_env["PI_CODING_AGENT_SESSION_DIR"] = remote_sessions
-    agent_env["PIGUI_AGENT_LOG"] = agent_log
-    agent_env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
-    agent_env["FAKEPI_LOG"] = fake_log
-    agent = subprocess.Popen(
-        [node, agent_js, "--port", str(args.agent_port), "--bind", "127.0.0.1", "--token", "secret"],
-        env=agent_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
     env = dict(os.environ)
     env.pop("PI_SESSION_FILE", None)
     env["PI_CODING_AGENT_SESSION_DIR"] = local_sessions
+    env["PIGUI_AGENT_SESSION_DIR"] = remote_sessions
+    env["PIGUI_AGENT_LOG"] = agent_log
+    env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
+    env["FAKEPI_LOG"] = fake_log
     env["PIGUI_REMOTE_HOSTS"] = hosts_file
     env["PIGUI_LOG"] = pigui_log
     env["PIGUI_NO_MSGBOX"] = "1"
@@ -192,16 +186,25 @@ def main():
         set_edit("ed_remote_name", "remote")
         set_edit("ed_remote_host", "127.0.0.1")
         set_edit("ed_remote_port", str(args.agent_port))
-        set_edit("ed_remote_token", "secret")
-        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_test"),
-                             5.0, 0.25, "测试连接按钮"))
-        wait_until(lambda: "agent v1" in str(http_json(
-            base, "/wd/hub/session/8888/element/lb_redit_test/text").get("value", "")),
-            5.0, 0.25, "测试连接结果显示 agent v1")
-        ok("远端主机界面：测试连接成功显示 agent 信息")
-        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_ok"),
-                             5.0, 0.25, "保存按钮"))
+        auto_token = str(http_json(
+            base, "/wd/hub/session/8888/element/ed_remote_token/text").get("value", ""))
+        if len(auto_token) >= 16:
+            ok("添加主机表单自动生成了 Token：%s…" % auto_token[:8])
+        else:
+            bad("添加主机表单没有自动生成 Token：%r" % (auto_token,))
+        # 点「启动服务」：本地用 node 起 agent（不用输任何命令）
+        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_start"),
+                             5.0, 0.25, "启动服务按钮"))
+        status = wait_until(lambda: (lambda v: v if v and ("Service started" in v or "服务已启动" in v) else None)(
+            str(http_json(base, "/wd/hub/session/8888/element/lb_redit_test/text").get("value", ""))),
+            10.0, 0.3, "启动服务结果显示")
+        if auto_token in status and "agent v1" in status:
+            ok("点击「启动服务」成功启动 agent 并在界面给出 Token/agent 信息")
+        else:
+            bad("启动服务结果不符合预期：%r" % (status,))
         wait_until(lambda: os.path.exists(hosts_file), 5.0, 0.25, "hosts.json 写入")
+        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_cancel"),
+                             5.0, 0.25, "取消/关闭编辑框"))
         # 关掉管理对话框回到主窗口，再看侧栏
         close_pos = wait_until(lambda: node_center(source(base), "btn_remote_close"),
                                5.0, 0.25, "关闭管理对话框")
@@ -240,18 +243,33 @@ def main():
     except Exception as e:
         bad("异常：%s" % e)
     finally:
-        for p in (app, agent):
+        try:
+            app.terminate()
+            app.wait(timeout=5)
+        except Exception:
             try:
-                p.terminate()
-                p.wait(timeout=5)
+                app.kill()
             except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
+                pass
+        # 停掉通过「启动服务」拉起的本地 agent（按端口找 PID）
+        try:
+            if os.name == "nt":
+                ps = ("Get-NetTCPConnection -LocalPort %d -State Listen -ErrorAction SilentlyContinue | "
+                      "ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"
+                      % args.agent_port)
+                subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+            else:
+                subprocess.run(["sh", "-c", "lsof -ti tcp:%d | xargs -r kill 2>/dev/null || true"
+                                % args.agent_port],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        except Exception:
+            pass
         if fails:
+            print("--- agent.log ---")
+            print(read_log(agent_log)[-800:])
             print("--- pigui.log ---")
-            print(read_log(pigui_log)[-1200:])
+            print(read_log(pigui_log)[-1600:])
         shutil.rmtree(wd, ignore_errors=True)
 
     if fails:

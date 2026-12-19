@@ -193,10 +193,12 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   `tools/uiauto_switch_test.py` 配 `tools/fakepi_switch.js` 确定性测会话切换（空闲 `switch_session`、
   失败回滚、前台在跑时另起 `--session` 进程、点回后台会话接回原进程）；
   `tools/uiauto_mention_test.py` 测输入框 `@` 文件补全（弹层、过滤、Enter/Tab/鼠标、目录继续补全、带空格引号路径）；
-  `tools/uiauto_remote_test.py` 本地起一个 `tools/pigui-agent.js` 当远程机，验证远程会话发现、打开、发 prompt。
+  `tools/uiauto_remote_test.py` 通过界面添加主机并点「启动服务」拉起 `tools/pigui-agent.js`，验证远程会话发现、打开、发 prompt。
   Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这些 UI 自动化测试。
-- **跨机器会话（MVP）**：远程机器跑 `node tools/pigui-agent.js --port 8765 --token <token>`（默认只绑 127.0.0.1，
-  跨机建议用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`），本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面，点「添加主机」填名称/地址/端口/令牌，可测试连接、编辑、删除、刷新全部；
+- **跨机器会话（MVP）**：本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面，点「添加主机」会**自动生成 Token**；
+  填好名称/地址/端口后点「启动服务」，本机会直接用内置的 `pigui-agent.js` 启动 agent（若填 `user@host` 则通过 SSH 在远端启动），
+  并在界面显示 Token 和连接信息。也可以手动在远端执行 `node tools/pigui-agent.js --port 8765 --token <token>`（默认只绑 127.0.0.1），
+  跨机建议用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`。界面支持测试连接、编辑、删除、刷新全部；
   配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径）。保存后侧栏会合并远程项目（项目名后带 `[名称]`），
   点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
   当前 MVP 暂不支持远程 `@` 补全、附件上传、远程删/改名/选文件夹。

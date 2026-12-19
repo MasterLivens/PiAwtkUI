@@ -14,12 +14,14 @@
 #include "fonts.h"
 #include "model.h"
 #include "pi.h"
+#include "pi_launch.h"
 #include "sessions.h"
 #include "session_route.h"
 #include "mention.h"
 #include "remote.h"
 #include "util.h"
 #include "tkc/mutex.h"
+#include "tkc/process.h"
 #include "tkc/thread.h"
 #include "style_scale.h"
 
@@ -6889,6 +6891,328 @@ static void remote_edit_set(widget_t* dlg, const char* name, const char* text) {
   if (w != NULL) widget_set_text_utf8(w, text == NULL ? "" : text);
 }
 
+static void remote_gen_token(char* out, size_t cap) {
+  static uint64_t seed = 0;
+  static const char* hex = "0123456789abcdef";
+  size_t i, n;
+  if (out == NULL || cap == 0) return;
+  if (seed == 0) seed = (uint64_t)now_epoch_ms() ^ (uint64_t)(uintptr_t)&seed;
+  n = cap - 1;
+  if (n > 24) n = 24;
+  for (i = 0; i < n; i++) {
+    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    out[i] = hex[(seed >> 33) & 0xF];
+  }
+  out[n] = '\0';
+}
+
+static const char* remote_net_host(const char* host) {
+  const char* at = host == NULL ? NULL : strrchr(host, '@');
+  return (at != NULL && at[1] != '\0') ? at + 1 : host;
+}
+
+static bool_t remote_is_local_host(const char* host) {
+  const char* h = remote_net_host(host);
+  return (ascii_ieq(h, "127.0.0.1") || ascii_ieq(h, "localhost") || tk_str_eq(h, "::1")) ? TRUE
+                                                                                       : FALSE;
+}
+
+/* token 会嵌入远端启动命令（node -e / PowerShell），限定安全字符避免注入 */
+static bool_t remote_token_safe(const char* token) {
+  size_t i, n;
+  if (token == NULL) return FALSE;
+  n = strlen(token);
+  if (n == 0 || n > 128) return FALSE;
+  for (i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)token[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          c == '.' || c == '_' || c == '-'))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static char* remote_agent_script_b64(void) {
+  const char* root = app_res_root();
+  char* path = (root != NULL && root[0] != '\0')
+                   ? path_join(root, "assets/default/raw/agent/pigui-agent.js")
+                   : xstrdup("res/assets/default/raw/agent/pigui-agent.js");
+  char* data;
+  char* b64 = NULL;
+  size_t len = 0;
+  if (path == NULL) return NULL;
+  data = read_file_all(path, &len);
+  TKMEM_FREE(path);
+  if (data == NULL || len <= 0) {
+    TKMEM_FREE(data);
+    return NULL;
+  }
+  b64 = base64_encode(data, (int32_t)len);
+  TKMEM_FREE(data);
+  return b64;
+}
+
+static char* remote_ps_encoded(const char* script) {
+  size_t i, n;
+  unsigned char* buf;
+  char* out;
+  if (script == NULL) return NULL;
+  n = strlen(script);
+  buf = (unsigned char*)TKMEM_ALLOC(n * 2 + 2);
+  if (buf == NULL) return NULL;
+  for (i = 0; i < n; i++) {
+    buf[i * 2] = (unsigned char)script[i];
+    buf[i * 2 + 1] = 0;
+  }
+  buf[n * 2] = 0;
+  buf[n * 2 + 1] = 0;
+  out = base64_encode(buf, (int32_t)(n * 2));
+  TKMEM_FREE(buf);
+  return out;
+}
+
+static bool_t remote_run_process(char* const* argv, const char* input, char** out_text) {
+  str_t out;
+  int32_t code = -1;
+  ret_t ret;
+  str_init(&out, 0);
+  ret = tk_process_run(NULL, argv, input, input == NULL ? 0 : (uint32_t)strlen(input), &out, 4000,
+                       &code);
+  if (out_text != NULL) *out_text = xstrdup(out.str == NULL ? "" : out.str);
+  str_reset(&out);
+  return (ret == RET_OK && code == 0) ? TRUE : FALSE;
+}
+
+#define LOCAL_AGENT_MAX 8
+static tk_process_t* s_local_agents[LOCAL_AGENT_MAX];
+
+static bool_t remote_start_local_agent(int32_t port, const char* token, char** err_msg) {
+  char* node = pi_find_node_bin();
+  char* script = NULL;
+  const char* root = app_res_root();
+  char port_s[24];
+  int32_t i;
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i] != NULL && !tk_process_is_alive(s_local_agents[i])) {
+      tk_process_destroy(s_local_agents[i]);
+      s_local_agents[i] = NULL;
+    }
+  }
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i] == NULL) break;
+  }
+  if (i >= LOCAL_AGENT_MAX) {
+    if (err_msg != NULL) *err_msg = xstrdup("本机 agent 数量已达上限");
+    TKMEM_FREE(node);
+    return FALSE;
+  }
+  script = (root != NULL && root[0] != '\0')
+               ? path_join(root, "assets/default/raw/agent/pigui-agent.js")
+               : xstrdup("res/assets/default/raw/agent/pigui-agent.js");
+  if (script == NULL) {
+    TKMEM_FREE(node);
+    return FALSE;
+  }
+  tk_snprintf(port_s, sizeof(port_s), "%d", (int)port);
+  {
+    char* argv[] = {node == NULL ? (char*)"node" : node,
+                    script,
+                    (char*)"--port",
+                    port_s,
+                    (char*)"--token",
+                    (char*)token,
+                    (char*)"--bind",
+                    (char*)"0.0.0.0",
+                    NULL};
+    tk_process_t* proc = tk_process_create();
+    char* perr = NULL;
+    char* adir = app_state_dir();
+    char* alog = adir == NULL ? NULL : path_join(adir, "local-agent.log");
+    if (proc == NULL || tk_process_start(proc, NULL, argv, NULL, alog, &perr) != RET_OK) {
+      if (err_msg != NULL)
+        *err_msg = xstrdupf("本机 agent 启动失败：%s", perr == NULL ? "?" : perr);
+      TKMEM_FREE(perr);
+      if (proc != NULL) tk_process_destroy(proc);
+      TKMEM_FREE(node);
+      TKMEM_FREE(script);
+      return FALSE;
+    }
+    TKMEM_FREE(alog);
+    TKMEM_FREE(adir);
+    sleep_ms(200);
+    {
+      int32_t acode = -1;
+      bool_t aalive = tk_process_is_alive(proc);
+      if (!aalive) tk_process_get_exit_code(proc, &acode);
+      app_logf("步骤：本机 agent 已启动 port=%d node=%s script=%s alive=%d code=%d", (int)port,
+               node == NULL ? "(null)" : node, script, (int)aalive, (int)acode);
+      if (!aalive) {
+        if (err_msg != NULL) {
+          *err_msg = xstrdupf("本机 agent 启动后立即退出（code=%d），端口 %d 可能已被占用",
+                              (int)acode, (int)port);
+        }
+        tk_process_destroy(proc);
+        TKMEM_FREE(node);
+        TKMEM_FREE(script);
+        return FALSE;
+      }
+    }
+    s_local_agents[i] = proc;
+  }
+  TKMEM_FREE(node);
+  TKMEM_FREE(script);
+  return TRUE;
+}
+
+static bool_t remote_start_agent(const char* host_input, int32_t port, const char* token,
+                                 char** out_info, char** err_msg) {
+  char* b64 = NULL;
+  char* bootstrap = NULL;
+  char* target = (char*)host_input;
+  char* output = NULL;
+  bool_t started = FALSE;
+  bool_t local = remote_is_local_host(host_input);
+  if (out_info != NULL) *out_info = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  app_logf("步骤：启动远端服务 host=%s port=%d local=%d", host_input, (int)port, (int)local);
+  if (local) {
+    remote_host_t pre;
+    char* info = NULL;
+    char* perr = NULL;
+    memset(&pre, 0, sizeof(pre));
+    pre.name = (char*)"tmp";
+    pre.host = (char*)"127.0.0.1";
+    pre.port = port;
+    pre.token = (char*)token;
+    if (remote_ping_info(&pre, &info, &perr)) {
+      if (out_info != NULL)
+        *out_info = info;
+      else
+        TKMEM_FREE(info);
+      TKMEM_FREE(perr);
+      return TRUE;
+    }
+    TKMEM_FREE(info);
+    TKMEM_FREE(perr);
+  }
+  b64 = remote_agent_script_b64();
+  if (b64 == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("找不到内置的 pigui-agent.js（资源缺失）");
+    return FALSE;
+  }
+  bootstrap = xstrdupf(
+      "const fs=require('fs'),os=require('os'),p=require('path'),cp=require('child_process');"
+      "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{"
+      "const f=p.join(os.homedir(),'.pi','agent','bin','pigui-agent.js');"
+      "fs.mkdirSync(p.dirname(f),{recursive:true});"
+      "fs.writeFileSync(f,Buffer.from(d.trim(),'base64'));"
+      "const c=cp.spawn(process.execPath,[f],{detached:true,stdio:'ignore',"
+      "env:{...process.env,PIGUI_AGENT_PORT:'%d',PIGUI_AGENT_TOKEN:'%s',PIGUI_AGENT_BIND:'0.0.0.0'}});"
+      "c.unref();console.log('PIGUI_AGENT_STARTED');process.exit(0);});",
+      (int)port, token == NULL ? "" : token);
+  if (bootstrap == NULL) {
+    TKMEM_FREE(b64);
+    return FALSE;
+  }
+  if (local) {
+    started = remote_start_local_agent(port, token, err_msg);
+  } else {
+    char* ssh = platform_find_in_path("ssh");
+    char* cmd = xstrdupf("node -e \"%s\"", bootstrap);
+    char* argv[] = {ssh == NULL ? (char*)"ssh" : ssh,
+                    (char*)"-o",
+                    (char*)"BatchMode=yes",
+                    (char*)"-o",
+                    (char*)"ConnectTimeout=6",
+                    (char*)"-o",
+                    (char*)"StrictHostKeyChecking=accept-new",
+                    target,
+                    cmd,
+                    NULL};
+    remote_run_process(argv, b64, &output);
+    started = (output != NULL && strstr(output, "PIGUI_AGENT_STARTED") != NULL) ? TRUE : FALSE;
+    TKMEM_FREE(cmd);
+    TKMEM_FREE(ssh);
+    if (!started) {
+      /* POSIX shell 不行就试 Windows 远端 PowerShell（-EncodedCommand 避开 cmd 引号问题） */
+      char* ps_script = xstrdupf(
+          "$ErrorActionPreference='Stop';$b=[Console]::In.ReadToEnd();"
+          "$f=Join-Path $env:USERPROFILE '.pi\\agent\\bin\\pigui-agent.js';"
+          "New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null;"
+          "[IO.File]::WriteAllBytes($f,[Convert]::FromBase64String($b.Trim()));"
+          "$env:PIGUI_AGENT_PORT='%d';$env:PIGUI_AGENT_TOKEN='%s';$env:PIGUI_AGENT_BIND='0.0.0.0';"
+          "Start-Process -FilePath 'node' -ArgumentList ('\"'+$f+'\"') -WindowStyle Hidden;"
+          "Write-Output 'PIGUI_AGENT_STARTED'",
+          (int)port, token == NULL ? "" : token);
+      char* enc = ps_script == NULL ? NULL : remote_ps_encoded(ps_script);
+      TKMEM_FREE(ps_script);
+      if (enc != NULL) {
+        char* ssh2 = platform_find_in_path("ssh");
+        char* cmd2 = xstrdupf("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand %s", enc);
+        char* argv2[] = {ssh2 == NULL ? (char*)"ssh" : ssh2,
+                         (char*)"-o",
+                         (char*)"BatchMode=yes",
+                         (char*)"-o",
+                         (char*)"ConnectTimeout=6",
+                         (char*)"-o",
+                         (char*)"StrictHostKeyChecking=accept-new",
+                         target,
+                         cmd2,
+                         NULL};
+        char* output2 = NULL;
+        TKMEM_FREE(output);
+        output = NULL;
+        remote_run_process(argv2, b64, &output2);
+        started = (output2 != NULL && strstr(output2, "PIGUI_AGENT_STARTED") != NULL) ? TRUE : FALSE;
+        if (!started) {
+          TKMEM_FREE(output);
+          output = output2;
+        } else {
+          TKMEM_FREE(output2);
+        }
+        TKMEM_FREE(cmd2);
+        TKMEM_FREE(ssh2);
+        TKMEM_FREE(enc);
+      }
+      if (!started && err_msg != NULL) {
+        *err_msg = xstrdupf("通过 SSH 启动远端服务失败（需要配置免密登录/密钥）：%s",
+                            output == NULL ? "?" : output);
+      }
+    }
+  }
+  TKMEM_FREE(output);
+  TKMEM_FREE(bootstrap);
+  TKMEM_FREE(b64);
+  if (started && out_info != NULL) {
+    remote_host_t tmp;
+    char* info = NULL;
+    char* err = NULL;
+    int32_t tries;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.name = (char*)"tmp";
+    tmp.host = (char*)host_input;
+    tmp.port = port;
+    tmp.token = (char*)token;
+    for (tries = 0; tries < 6; tries++) {
+      app_logf("步骤：等待远端服务可连（第 %d 次）", (int)(tries + 1));
+      if (remote_ping_info(&tmp, &info, &err)) break;
+      app_logf("步骤：远端 ping 失败: %s", err == NULL ? "?" : err);
+      TKMEM_FREE(err);
+      err = NULL;
+      sleep_ms(250);
+    }
+    if (info != NULL) {
+      *out_info = info;
+    } else {
+      *out_info = xstrdupf("Service started; waiting for %s:%d to be reachable%s%s",
+                           remote_net_host(host_input), (int)port, err == NULL ? "" : ": ",
+                           err == NULL ? "" : err);
+      TKMEM_FREE(err);
+    }
+  }
+  return started;
+}
+
 static void remote_dlg_populate(widget_t* dlg);
 static void remote_edit_open(const remote_host_t* h);
 
@@ -7140,8 +7464,8 @@ static ret_t on_btn_remote(void* ctx, event_t* e) {
     widget_t* hint = widget_lookup(dlg, "lb_remote_hint", TRUE);
     if (hint != NULL) {
       set_text_safe(hint,
-                    TR("Remote machine: node tools/pigui-agent.js --port 8765 --token <token>\n"
-                       "SSH tunnel: ssh -L 8765:127.0.0.1:8765 user@host"));
+                    TR("Add a host and click Start service to launch the agent with a generated token.\n"
+                       "For another machine use SSH (user@host) or run: node tools/pigui-agent.js --port 8765 --token <token>"));
     }
   }
   {
@@ -7189,6 +7513,88 @@ static ret_t on_redit_test(void* ctx, event_t* e) {
     } else {
       set_text_safe(out, err == NULL ? TR("Connection failed") : err);
     }
+  }
+  TKMEM_FREE(info);
+  TKMEM_FREE(err);
+  TKMEM_FREE(name);
+  TKMEM_FREE(host);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static ret_t on_redit_start(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_edit_dlg;
+  widget_t* out;
+  char* name;
+  char* host;
+  char* port_s;
+  char* token;
+  char* info = NULL;
+  char* err = NULL;
+  int32_t port;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  name = remote_dlg_field(dlg, "ed_remote_name");
+  host = remote_dlg_field(dlg, "ed_remote_host");
+  port_s = remote_dlg_field(dlg, "ed_remote_port");
+  token = remote_dlg_field(dlg, "ed_remote_token");
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
+  out = widget_lookup(dlg, "lb_redit_test", TRUE);
+  if (host[0] == '\0') {
+    if (out != NULL) set_text_safe(out, TR("Host is required"));
+    TKMEM_FREE(name);
+    TKMEM_FREE(host);
+    TKMEM_FREE(port_s);
+    TKMEM_FREE(token);
+    return RET_OK;
+  }
+  if (token[0] == '\0') {
+    char gen[32];
+    remote_gen_token(gen, sizeof(gen));
+    TKMEM_FREE(token);
+    token = xstrdup(gen);
+    remote_edit_set(dlg, "ed_remote_token", token);
+  }
+  if (name[0] == '\0') {
+    TKMEM_FREE(name);
+    name = xstrdup(host);
+    remote_edit_set(dlg, "ed_remote_name", name);
+  }
+  if (!remote_token_safe(token)) {
+    if (out != NULL) set_text_safe(out, TR("Token may contain only letters, digits, . _ -"));
+    TKMEM_FREE(name);
+    TKMEM_FREE(host);
+    TKMEM_FREE(port_s);
+    TKMEM_FREE(token);
+    return RET_OK;
+  }
+  if (!remote_host_upsert(s_remote_edit_old, name, host, port, token, &err)) {
+    if (out != NULL) set_text_safe(out, err == NULL ? TR("Failed to save remote host") : err);
+    TKMEM_FREE(err);
+    TKMEM_FREE(name);
+    TKMEM_FREE(host);
+    TKMEM_FREE(port_s);
+    TKMEM_FREE(token);
+    return RET_OK;
+  }
+  tk_strncpy(s_remote_edit_old, name, sizeof(s_remote_edit_old) - 1);
+  if (remote_start_agent(host, port, token, &info, &err)) {
+    char sbuf[1024];
+    tk_snprintf(sbuf, sizeof(sbuf), TR("Service started. Token: %s\n%s"), token,
+                info == NULL ? "" : info);
+    if (out != NULL) set_text_safe(out, sbuf);
+    state_flash(TR("Remote service started"));
+    add_system_item(sbuf);
+    catalog_rescan();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else {
+    char sbuf[768];
+    tk_snprintf(sbuf, sizeof(sbuf), TR("Start service failed: %s"), err == NULL ? "?" : err);
+    if (out != NULL) set_text_safe(out, sbuf);
+    state_flash(TR("Failed to start remote service"));
   }
   TKMEM_FREE(info);
   TKMEM_FREE(err);
@@ -7256,6 +7662,8 @@ static void remote_edit_open(const remote_host_t* h) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_redit_test, NULL);
     b = widget_lookup(dlg, "btn_redit_ok", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_redit_ok, NULL);
+    b = widget_lookup(dlg, "btn_redit_start", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_start, NULL);
   }
   /* 普通输入框显示明文，令牌遮挡 */
   ed = widget_lookup(dlg, "ed_remote_name", TRUE);
@@ -7265,7 +7673,7 @@ static void remote_edit_open(const remote_host_t* h) {
   ed = widget_lookup(dlg, "ed_remote_port", TRUE);
   if (ed != NULL) edit_set_password_visible(ed, TRUE);
   ed = widget_lookup(dlg, "ed_remote_token", TRUE);
-  if (ed != NULL) edit_set_password_visible(ed, FALSE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
 
   if (h != NULL) {
     char portbuf[24];
@@ -7276,12 +7684,21 @@ static void remote_edit_open(const remote_host_t* h) {
     remote_edit_set(dlg, "ed_remote_host", h->host);
     tk_snprintf(portbuf, sizeof(portbuf), "%d", (int)h->port);
     remote_edit_set(dlg, "ed_remote_port", portbuf);
-    remote_edit_set(dlg, "ed_remote_token", h->token);
+    if (h->token != NULL && h->token[0] != '\0') {
+      remote_edit_set(dlg, "ed_remote_token", h->token);
+    } else {
+      char gen[32];
+      remote_gen_token(gen, sizeof(gen));
+      remote_edit_set(dlg, "ed_remote_token", gen);
+    }
   } else {
+    char gen[32];
     s_remote_edit_old[0] = '\0';
     set_dialog_text(dlg, "lb_redit_title", TR("Add remote host"));
     widget_set_text_utf8(dlg, TR("Add remote host"));
     remote_edit_set(dlg, "ed_remote_port", "8765");
+    remote_gen_token(gen, sizeof(gen));
+    remote_edit_set(dlg, "ed_remote_token", gen);
   }
   set_dialog_text(dlg, "lb_redit_test", "");
 }
@@ -9760,6 +10177,17 @@ ret_t app_open(int argc, char* argv[]) {
 
 void app_close(void) {
   mention_shutdown();
+  {
+    int32_t li;
+    for (li = 0; li < LOCAL_AGENT_MAX; li++) {
+      if (s_local_agents[li] != NULL) {
+        tk_process_t* proc = s_local_agents[li];
+        s_local_agents[li] = NULL;
+        tk_process_terminate(proc);
+        tk_process_destroy(proc);
+      }
+    }
+  }
   remote_global_shutdown();
   if (s_pi_inst != NULL) {
     installer_close(s_pi_inst);

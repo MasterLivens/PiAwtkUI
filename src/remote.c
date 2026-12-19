@@ -170,6 +170,12 @@ const remote_host_t* remote_host_find(const char* name) {
 
 /* ==================== socket helpers ==================== */
 
+/* host 字段允许写成 user@host（给 SSH 启动服务用）；TCP/ping 连接用 @ 后面的地址 */
+static const char* host_net_addr(const char* host) {
+  const char* at = host == NULL ? NULL : strrchr(host, '@');
+  return (at != NULL && at[1] != '\0') ? at + 1 : host;
+}
+
 static void rsock_close(rsock_t fd) {
   if (fd == RSOCK_INVALID) return;
 #ifdef _WIN32
@@ -429,7 +435,7 @@ static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJS
   req = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
   if (req == NULL) return FALSE;
-  fd = rsock_connect(h->host, h->port, REMOTE_CONNECT_TIMEOUT_MS, err_msg);
+  fd = rsock_connect(host_net_addr(h->host), h->port, REMOTE_CONNECT_TIMEOUT_MS, err_msg);
   if (fd == RSOCK_INVALID) {
     TKMEM_FREE(req);
     return FALSE;
@@ -703,7 +709,7 @@ remote_conn_t* remote_connect_open(const remote_host_t* h, const char* cwd,
   cJSON* okv;
   if (err_msg != NULL) *err_msg = NULL;
   if (h == NULL) return NULL;
-  fd = rsock_connect(h->host, h->port, REMOTE_CONNECT_TIMEOUT_MS, err_msg);
+  fd = rsock_connect(host_net_addr(h->host), h->port, REMOTE_CONNECT_TIMEOUT_MS, err_msg);
   if (fd == RSOCK_INVALID) return NULL;
   c = conn_create(fd);
   if (c == NULL) return NULL;
