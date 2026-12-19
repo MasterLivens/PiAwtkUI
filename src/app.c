@@ -5725,7 +5725,7 @@ static void mention_popup_ensure(void) {
   s_wMention = view_create(a.win, 0, 0, SC(420), SC(210));
   if (s_wMention == NULL) return;
   widget_set_name(s_wMention, "mention_popup");
-  widget_use_style(s_wMention, "menu");
+  widget_use_style(s_wMention, "mention_menu");
   widget_set_prop_bool(s_wMention, WIDGET_PROP_FOCUSABLE, FALSE);
   s_mention_sv = scroll_view_create(s_wMention, SC(4), SC(4), SC(412), SC(202));
   if (s_mention_sv != NULL) {
@@ -5771,7 +5771,7 @@ static void mention_repaint_selection(void) {
   int32_t row_h = SC(28);
   for (i = 0; i < s_mention_rows_n; i++) {
     if (s_mention_rows[i] == NULL) continue;
-    widget_use_style(s_mention_rows[i], i == s_mention_sel ? "menuitem_hi" : "menuitem");
+    widget_use_style(s_mention_rows[i], i == s_mention_sel ? "menuitem_hl" : "menuitem");
     widget_invalidate_force(s_mention_rows[i], NULL);
   }
   if (s_mention_sv != NULL && s_mention_rows_n > 0) {
@@ -5814,7 +5814,7 @@ static void mention_popup_rebuild(void) {
     btn = button_create(s_mention_sv, 0, y, s_mention_sv->w, row_h);
     if (btn == NULL) continue;
     widget_set_name(btn, "mitem");
-    widget_use_style(btn, i == s_mention_sel ? "menuitem_hi" : "menuitem");
+    widget_use_style(btn, i == s_mention_sel ? "menuitem_hl" : "menuitem");
     widget_set_prop_bool(btn, WIDGET_PROP_ELLIPSES, TRUE);
     widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
     widget_set_text_utf8(btn, disp);

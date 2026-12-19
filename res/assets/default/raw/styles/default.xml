@@ -89,6 +89,11 @@
     <normal bg_color="#2A2A2A" round_radius="6"/>
   </style>
 
+  <!-- 输入框 @ 文件补全弹层：不透明深色底，盖住聊天内容；选中行用 button 的 menuitem_hl -->
+  <style name="mention_menu" border_color="#34343A">
+    <normal bg_color="#18191A" round_radius="8"/>
+  </style>
+
   <!-- 右键菜单的分隔线：1px hairline（Linear `hairline` #23252A）。
        菜单靠这种细线分区，不靠宽间距——间距一宽就又像对话框了。 -->
   <style name="msep">
