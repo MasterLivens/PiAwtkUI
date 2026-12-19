@@ -21,9 +21,11 @@
 typedef SOCKET rsock_t;
 #define RSOCK_INVALID INVALID_SOCKET
 #else
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -696,6 +698,373 @@ bool_t remote_merge_catalog(catalog_t* c) {
     c->total = total;
   }
   return any;
+}
+
+
+/* ==================== LAN discovery (mDNS) ==================== */
+
+#define REMOTE_MDNS_GROUP 0xE00000FBUL
+#define REMOTE_MDNS_PORT 5353
+#define REMOTE_MDNS_SERVICE "_pigui-agent._tcp.local"
+#define REMOTE_MDNS_MAX_RECS 32
+#define REMOTE_MDNS_MAX_ADDRS 64
+
+typedef struct _mdns_rec_t {
+  char instance[256];
+  char target[256];
+  char name[128];
+  char ip[64];
+  int32_t port;
+} mdns_rec_t;
+
+typedef struct _mdns_addr_t {
+  char target[256];
+  char ip[64];
+} mdns_addr_t;
+
+static bool_t mdns_str_endswith_ci(const char* s, const char* suffix) {
+  size_t ls, lf;
+  if (s == NULL || suffix == NULL) return FALSE;
+  ls = strlen(s);
+  lf = strlen(suffix);
+  if (ls < lf) return FALSE;
+  return tk_str_ieq(s + ls - lf, suffix) ? TRUE : FALSE;
+}
+
+static int32_t mdns_env_port(void) {
+  char* e = platform_get_env("PIGUI_MDNS_PORT");
+  int32_t p;
+  if (e == NULL) return REMOTE_MDNS_PORT;
+  p = atoi(e);
+  TKMEM_FREE(e);
+  return (p > 0 && p <= 65535) ? p : REMOTE_MDNS_PORT;
+}
+
+static int32_t mdns_put_name(unsigned char* buf, int32_t cap, int32_t off, const char* name) {
+  const char* p = name;
+  if (buf == NULL || name == NULL) return -1;
+  while (*p != '\0') {
+    const char* dot = strchr(p, '.');
+    int32_t n = dot == NULL ? (int32_t)strlen(p) : (int32_t)(dot - p);
+    if (n > 0) {
+      if (n > 63 || off + 1 + n >= cap) return -1;
+      buf[off++] = (unsigned char)n;
+      memcpy(buf + off, p, (size_t)n);
+      off += n;
+    }
+    if (dot == NULL) break;
+    p = dot + 1;
+  }
+  if (off + 1 > cap) return -1;
+  buf[off++] = 0;
+  return off;
+}
+
+static bool_t mdns_read_name(const unsigned char* buf, int32_t len, int32_t* off, char* out,
+                             int32_t cap) {
+  int32_t pos = off == NULL ? 0 : *off;
+  int32_t next = pos;
+  int32_t outlen = 0;
+  int32_t guard = 0;
+  bool_t jumped = FALSE;
+  if (buf == NULL || off == NULL) return FALSE;
+  while (pos < len && guard++ < 128) {
+    unsigned char c = buf[pos];
+    if (c == 0) {
+      if (!jumped) next = pos + 1;
+      if (out != NULL && cap > 0) out[outlen] = '\0';
+      *off = next;
+      return TRUE;
+    }
+    if ((c & 0xC0) == 0xC0) {
+      int32_t ptr;
+      if (pos + 1 >= len) return FALSE;
+      ptr = ((int32_t)(c & 0x3F) << 8) | (int32_t)buf[pos + 1];
+      if (ptr >= len) return FALSE;
+      if (!jumped) {
+        next = pos + 2;
+        jumped = TRUE;
+      }
+      pos = ptr;
+      continue;
+    }
+    if (c & 0xC0) return FALSE;
+    pos++;
+    if (pos + (int32_t)c > len) return FALSE;
+    if (out != NULL && cap > 0) {
+      int32_t add = outlen > 0 ? 1 : 0;
+      if (outlen + add + (int32_t)c + 1 < cap) {
+        if (add) out[outlen++] = '.';
+        memcpy(out + outlen, buf + pos, c);
+        outlen += (int32_t)c;
+      }
+    }
+    pos += (int32_t)c;
+  }
+  return FALSE;
+}
+
+static mdns_rec_t* mdns_find_or_add(mdns_rec_t* recs, int32_t* n, const char* instance) {
+  int32_t i;
+  if (instance == NULL || instance[0] == '\0') return NULL;
+  for (i = 0; i < *n; i++) {
+    if (tk_str_ieq(recs[i].instance, instance)) return &recs[i];
+  }
+  if (*n >= REMOTE_MDNS_MAX_RECS) return NULL;
+  memset(&recs[*n], 0, sizeof(recs[*n]));
+  tk_strncpy(recs[*n].instance, instance, sizeof(recs[*n].instance) - 1);
+  (*n)++;
+  return &recs[*n - 1];
+}
+
+static void mdns_add_addr(mdns_addr_t* addrs, int32_t* n, const char* target, const char* ip) {
+  int32_t i;
+  if (target == NULL || target[0] == '\0' || ip == NULL || ip[0] == '\0') return;
+  for (i = 0; i < *n; i++) {
+    if (tk_str_ieq(addrs[i].target, target) && tk_str_eq(addrs[i].ip, ip)) return;
+  }
+  if (*n >= REMOTE_MDNS_MAX_ADDRS) return;
+  memset(&addrs[*n], 0, sizeof(addrs[*n]));
+  tk_strncpy(addrs[*n].target, target, sizeof(addrs[*n].target) - 1);
+  tk_strncpy(addrs[*n].ip, ip, sizeof(addrs[*n].ip) - 1);
+  (*n)++;
+}
+
+static void mdns_parse_txt(mdns_rec_t* rec, const unsigned char* buf, int32_t len) {
+  int32_t off = 0;
+  while (off < len) {
+    int32_t slen = (int32_t)buf[off++];
+    const char* s;
+    if (slen <= 0 || off + slen > len) break;
+    s = (const char*)(buf + off);
+    if (slen > 5 && strncmp(s, "name=", 5) == 0) {
+      int32_t n = slen - 5;
+      if (n >= (int32_t)sizeof(rec->name)) n = (int32_t)sizeof(rec->name) - 1;
+      memcpy(rec->name, s + 5, (size_t)n);
+      rec->name[n] = '\0';
+    }
+    off += slen;
+  }
+}
+
+static void mdns_parse_packet(const unsigned char* buf, int32_t len, mdns_rec_t* recs,
+                              int32_t* rec_n, mdns_addr_t* addrs, int32_t* addr_n) {
+  int32_t qd, an, ns, ar, total, i, off = 12;
+  if (buf == NULL || len < 12) return;
+  qd = ((int32_t)buf[4] << 8) | buf[5];
+  an = ((int32_t)buf[6] << 8) | buf[7];
+  ns = ((int32_t)buf[8] << 8) | buf[9];
+  ar = ((int32_t)buf[10] << 8) | buf[11];
+  for (i = 0; i < qd; i++) {
+    if (!mdns_read_name(buf, len, &off, NULL, 0)) return;
+    if (off + 4 > len) return;
+    off += 4;
+  }
+  total = an + ns + ar;
+  for (i = 0; i < total; i++) {
+    char owner[256];
+    int32_t type, cls, rdlen, rd;
+    if (!mdns_read_name(buf, len, &off, owner, sizeof(owner))) return;
+    if (off + 10 > len) return;
+    type = ((int32_t)buf[off] << 8) | buf[off + 1];
+    cls = ((int32_t)buf[off + 2] << 8) | buf[off + 3];
+    rdlen = ((int32_t)buf[off + 8] << 8) | buf[off + 9];
+    (void)cls;
+    off += 10;
+    if (rdlen < 0 || off + rdlen > len) return;
+    rd = off;
+    if (type == 12) {
+      char instance[256];
+      int32_t p = rd;
+      if (mdns_read_name(buf, len, &p, instance, sizeof(instance)) &&
+          mdns_str_endswith_ci(instance, "." REMOTE_MDNS_SERVICE)) {
+        mdns_find_or_add(recs, rec_n, instance);
+      }
+    } else if (type == 33) {
+      mdns_rec_t* rec;
+      if (rdlen >= 6) {
+        int32_t port = ((int32_t)buf[rd + 4] << 8) | buf[rd + 5];
+        int32_t p = rd + 6;
+        char target[256];
+        if (mdns_read_name(buf, len, &p, target, sizeof(target))) {
+          rec = mdns_find_or_add(recs, rec_n, owner);
+          if (rec != NULL) {
+            rec->port = port;
+            tk_strncpy(rec->target, target, sizeof(rec->target) - 1);
+          }
+        }
+      }
+    } else if (type == 16) {
+      mdns_rec_t* rec = mdns_find_or_add(recs, rec_n, owner);
+      if (rec != NULL) mdns_parse_txt(rec, buf + rd, rdlen);
+    } else if (type == 1 && rdlen == 4) {
+      char ip[64];
+      tk_snprintf(ip, sizeof(ip), "%u.%u.%u.%u", (unsigned)buf[rd], (unsigned)buf[rd + 1],
+                  (unsigned)buf[rd + 2], (unsigned)buf[rd + 3]);
+      mdns_add_addr(addrs, addr_n, owner, ip);
+    }
+    off = rd + rdlen;
+  }
+}
+
+static int32_t mdns_query_packet(unsigned char* out, int32_t cap) {
+  int32_t off = 12;
+  if (out == NULL || cap < 64) return 0;
+  memset(out, 0, 12);
+  out[5] = 1; /* qdcount=1 */
+  off = mdns_put_name(out, cap, off, REMOTE_MDNS_SERVICE);
+  if (off < 0 || off + 4 > cap) return 0;
+  out[off++] = 0;
+  out[off++] = 12; /* PTR */
+  out[off++] = 0x80;
+  out[off++] = 0x01; /* class IN + QU */
+  return off;
+}
+
+int32_t remote_discover_lan(int32_t timeout_ms, remote_disc_t** out_list) {
+  rsock_t fd;
+  struct sockaddr_in dst;
+  struct sockaddr_in local;
+  unsigned char query[256];
+  int32_t qlen;
+  mdns_rec_t recs[REMOTE_MDNS_MAX_RECS];
+  mdns_addr_t addrs[REMOTE_MDNS_MAX_ADDRS];
+  int32_t rec_n = 0, addr_n = 0, out_n = 0, i;
+  int64_t start;
+  bool_t sent_again = FALSE;
+  int32_t port;
+  if (out_list != NULL) *out_list = NULL;
+  if (timeout_ms <= 0) timeout_ms = 800;
+  if (timeout_ms > 5000) timeout_ms = 5000;
+  port = mdns_env_port();
+  memset(recs, 0, sizeof(recs));
+  memset(addrs, 0, sizeof(addrs));
+  qlen = mdns_query_packet(query, sizeof(query));
+  if (qlen <= 0) return 0;
+  fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd == RSOCK_INVALID) return 0;
+  memset(&local, 0, sizeof(local));
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = htonl(INADDR_ANY);
+  local.sin_port = 0;
+  if (bind(fd, (struct sockaddr*)&local, sizeof(local)) != 0) {
+    rsock_close(fd);
+    return 0;
+  }
+  {
+    int ttl = 255;
+    int loop = 1;
+#ifdef _WIN32
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, (const char*)&ttl, sizeof(ttl));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, (const char*)&loop, sizeof(loop));
+#else
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+#endif
+  }
+  memset(&dst, 0, sizeof(dst));
+  dst.sin_family = AF_INET;
+  dst.sin_addr.s_addr = htonl(REMOTE_MDNS_GROUP);
+  dst.sin_port = htons((unsigned short)port);
+  sendto(fd, (const char*)query, qlen, 0, (struct sockaddr*)&dst, sizeof(dst));
+  /* 同机也能发现：额外给回环地址单播一份，避免某些环境禁多播时本机测试/自发现失败 */
+  {
+    struct sockaddr_in loop;
+    memset(&loop, 0, sizeof(loop));
+    loop.sin_family = AF_INET;
+    loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    loop.sin_port = htons((unsigned short)port);
+    sendto(fd, (const char*)query, qlen, 0, (struct sockaddr*)&loop, sizeof(loop));
+  }
+  start = now_ms();
+  while (now_ms() - start < timeout_ms) {
+    int32_t elapsed = (int32_t)(now_ms() - start);
+    int32_t wait_ms = timeout_ms - elapsed;
+    fd_set rfds;
+    struct timeval tv;
+    int r;
+    if (wait_ms > 100) wait_ms = 100;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    tv.tv_sec = wait_ms / 1000;
+    tv.tv_usec = (wait_ms % 1000) * 1000;
+    r = select((int)fd + 1, &rfds, NULL, NULL, &tv);
+    if (r > 0) {
+      unsigned char pkt[4096];
+      struct sockaddr_in from;
+#ifdef _WIN32
+      int fromlen = (int)sizeof(from);
+#else
+      socklen_t fromlen = sizeof(from);
+#endif
+      int n = (int)recvfrom(fd, (char*)pkt, (int)sizeof(pkt), 0, (struct sockaddr*)&from,
+                            &fromlen);
+      if (n > 0) mdns_parse_packet(pkt, (int32_t)n, recs, &rec_n, addrs, &addr_n);
+    }
+    if (!sent_again && now_ms() - start >= 250) {
+      struct sockaddr_in loop;
+      sendto(fd, (const char*)query, qlen, 0, (struct sockaddr*)&dst, sizeof(dst));
+      memset(&loop, 0, sizeof(loop));
+      loop.sin_family = AF_INET;
+      loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      loop.sin_port = htons((unsigned short)port);
+      sendto(fd, (const char*)query, qlen, 0, (struct sockaddr*)&loop, sizeof(loop));
+      sent_again = TRUE;
+    }
+  }
+  rsock_close(fd);
+  if (rec_n > 0) {
+    remote_disc_t* list = (remote_disc_t*)TKMEM_ZALLOCN(remote_disc_t, rec_n);
+    if (list != NULL) {
+      for (i = 0; i < rec_n; i++) {
+        const char* ip = NULL;
+        int32_t j;
+        if (recs[i].port <= 0 || recs[i].target[0] == '\0') continue;
+        for (j = 0; j < addr_n; j++) {
+          if (tk_str_ieq(addrs[j].target, recs[i].target)) {
+            if (ip == NULL) ip = addrs[j].ip;
+            if (strncmp(addrs[j].ip, "127.", 4) != 0) {
+              ip = addrs[j].ip;
+              break;
+            }
+          }
+        }
+        if (ip == NULL) continue;
+        {
+          const char* nm = recs[i].name[0] != '\0' ? recs[i].name : recs[i].instance;
+          char first[128];
+          const char* dot = strchr(nm, '.');
+          int32_t nlen = (int32_t)(dot == NULL ? strlen(nm) : (size_t)(dot - nm));
+          if (nlen >= (int32_t)sizeof(first)) nlen = (int32_t)sizeof(first) - 1;
+          memcpy(first, nm, (size_t)nlen);
+          first[nlen] = '\0';
+          list[out_n].name = xstrdup(first);
+          list[out_n].host = xstrdup(ip);
+          list[out_n].port = recs[i].port;
+          out_n++;
+        }
+      }
+      if (out_n == 0) {
+        TKMEM_FREE(list);
+        list = NULL;
+      } else if (out_list != NULL) {
+        *out_list = list;
+      } else {
+        remote_disc_list_free(list, out_n);
+      }
+    }
+  }
+  return out_n;
+}
+
+void remote_disc_list_free(remote_disc_t* list, int32_t n) {
+  int32_t i;
+  if (list == NULL) return;
+  for (i = 0; i < n; i++) {
+    TKMEM_FREE(list[i].name);
+    TKMEM_FREE(list[i].host);
+  }
+  TKMEM_FREE(list);
 }
 
 remote_conn_t* remote_connect_open(const remote_host_t* h, const char* cwd,

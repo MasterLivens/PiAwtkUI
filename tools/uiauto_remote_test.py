@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""跨机器会话 MVP 集成测试（本地起一个 pigui-agent 当“远端”）。
+"""跨机器会话 / mDNS 发现 / 本机服务生命周期集成测试（单机完成）。
 
 流程：
-  1) 启动 tools/pigui-agent.js（独立端口 + token，独立 sessions 目录，假 pi）；
-  2) 写 hosts.json 让 piGui 连 127.0.0.1 当远程主机；
-  3) 启动 piGui：本机会话目录为空，侧栏应出现远程项目（带 [host] 标记）和远程会话；
-  4) 点远程会话：应通过 agent 启动远程 pi 进程并切进去；
-  5) 输入一句话回车：prompt 应经 agent 到达远程假 pi，输入框清空。
+  1) 启动 piGui（独立 sessions / LOCALAPPDATA / hosts / mDNS 端口，假 pi）；
+  2) 打开「远端主机」管理界面，在本机服务卡片启动内置 agent（自动生成 token）；
+  3) 等 mDNS 发现本机服务，从发现结果添加主机（地址/端口预填、token 手填）；
+  4) 点远程会话、发 prompt，验证经 agent 到达远端假 pi；
+  5) 触发关闭界面：出现保留服务提示，选「保留服务并退出」，确认 agent 仍在运行。
 """
 import argparse
 import json
@@ -144,9 +144,13 @@ def main():
     env["PI_CODING_AGENT_SESSION_DIR"] = local_sessions
     env["PIGUI_AGENT_SESSION_DIR"] = remote_sessions
     env["PIGUI_AGENT_LOG"] = agent_log
+    env["PIGUI_AGENT_ADVERTISE_HOST"] = "127.0.0.1"
+    env["PIGUI_MDNS_PORT"] = str(15353 + (args.agent_port % 1000))
     env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
     env["FAKEPI_LOG"] = fake_log
     env["PIGUI_REMOTE_HOSTS"] = hosts_file
+    env["LOCALAPPDATA"] = os.path.join(wd, "localappdata")
+    env["PIGUI_QUIT_TRIGGER"] = os.path.join(wd, "quit.trigger")
     env["PIGUI_LOG"] = pigui_log
     env["PIGUI_NO_MSGBOX"] = "1"
     env["PIGUI_UIAUTO_PORT"] = str(args.port)
@@ -162,49 +166,83 @@ def main():
         fails.append(m)
         print("  失败：" + m)
 
+    def set_edit(name, text, delay=0.15):
+        http_json(base, "/wd/hub/session/8888/element/%s/click" % name, "POST", {})
+        time.sleep(delay)
+        http_json(base, "/wd/hub/session/8888/element/%s/clear" % name, "POST", {})
+        http_json(base, "/wd/hub/session/8888/element/%s/value" % name, "POST", {"text": text})
+
+    def elem_text(name):
+        return str(http_json(base, "/wd/hub/session/8888/element/%s/text" % name).get("value", ""))
+
     try:
         wait_until(lambda: _probe(base), 15.0, 0.4, "自动化代理应答")
         http_json(base, "/wd/hub/session", "POST", {"desiredCapabilities": {}})
         time.sleep(1.0)
 
-        # 通过左侧 🖥 按钮打开「远端主机」界面，添加一台主机
+        # 打开「远端主机」管理界面：本机服务卡片 + 已保存主机 + 局域网发现
         pos = wait_until(lambda: node_center(source(base), "btn_remote"),
                          5.0, 0.25, "远端主机按钮")
         tap(base, pos)
-        wait_until(lambda: node_center(source(base), "btn_remote_add"),
-                   5.0, 0.25, "远端主机管理对话框")
-        tap(base, node_center(source(base), "btn_remote_add"))
-        wait_until(lambda: node_center(source(base), "ed_remote_name"),
-                   5.0, 0.25, "添加主机表单")
+        wait_until(lambda: node_center(source(base), "btn_local_start"),
+                   8.0, 0.25, "远端主机管理对话框（本机服务卡片）")
+        ok("打开远端主机管理界面，看到本机服务卡片")
 
-        def set_edit(name, text):
-            http_json(base, "/wd/hub/session/8888/element/%s/click" % name, "POST", {})
-            time.sleep(0.15)
-            http_json(base, "/wd/hub/session/8888/element/%s/clear" % name, "POST", {})
-            http_json(base, "/wd/hub/session/8888/element/%s/value" % name, "POST", {"text": text})
+        # 本机服务卡片自动生成 token；设置独立端口后点「启动服务」
+        local_token = elem_text("ed_local_token")
+        if len(local_token) >= 16:
+            ok("本机服务卡片自动生成了 Token：%s…" % local_token[:8])
+        else:
+            bad("本机服务卡片没有自动生成 Token：%r" % (local_token,))
+        set_edit("ed_local_port", str(args.agent_port))
+        tap(base, wait_until(lambda: node_center(source(base), "btn_local_start"),
+                             5.0, 0.25, "本机启动服务按钮"))
+        wait_until(lambda: "agent v1" in elem_text("lb_local_info"),
+                   12.0, 0.3, "本机服务启动信息")
+        wait_until(lambda: "mdns listen" in read_log(agent_log),
+                   5.0, 0.25, "mDNS 广播启动")
+        if os.path.exists(hosts_file):
+            bad("启动本机服务不应自动写入 hosts.json")
+        else:
+            ok("在管理界面启动本机服务成功（显示 agent 信息，未写入 hosts.json）")
 
+        # 局域网发现：等 mDNS 发现结果出现，点「添加」
+        add_pos = wait_until(lambda: node_center(source(base), "btn_disc_add"),
+                             8.0, 0.3, "mDNS 发现的局域网服务")
+        disc_xml = source(base)
+        if "127.0.0.1:%d" % args.agent_port in disc_xml:
+            ok("mDNS 发现结果包含本机服务地址 127.0.0.1:%d" % args.agent_port)
+        else:
+            bad("mDNS 发现结果里没有地址 127.0.0.1:%d" % args.agent_port)
+        tap(base, add_pos)
+        wait_until(lambda: node_center(source(base), "ed_remote_host"),
+                   5.0, 0.25, "从发现结果打开添加主机表单")
+        edit_xml = source(base)
+        if node_center(edit_xml, "btn_redit_start") is not None:
+            bad("添加主机对话框不应再有启动服务按钮")
+        else:
+            ok("添加主机对话框只负责配置主机，不再包含启动服务按钮")
+        if (str(http_json(base, "/wd/hub/session/8888/element/ed_remote_host/text").get("value", ""))
+                == "127.0.0.1" and
+                str(http_json(base, "/wd/hub/session/8888/element/ed_remote_port/text").get("value", ""))
+                == str(args.agent_port)):
+            ok("从 mDNS 发现结果添加主机时自动填好地址和端口")
+        else:
+            bad("从 mDNS 发现结果添加主机时没有填好地址/端口")
+        if str(http_json(base, "/wd/hub/session/8888/element/ed_remote_token/text").get("value", "")) == "":
+            ok("发现结果添加主机时 Token 留空，等待用户填写")
+        else:
+            bad("发现结果添加主机时 Token 不应自动生成")
         set_edit("ed_remote_name", "remote")
-        set_edit("ed_remote_host", "127.0.0.1")
-        set_edit("ed_remote_port", str(args.agent_port))
-        auto_token = str(http_json(
-            base, "/wd/hub/session/8888/element/ed_remote_token/text").get("value", ""))
-        if len(auto_token) >= 16:
-            ok("添加主机表单自动生成了 Token：%s…" % auto_token[:8])
-        else:
-            bad("添加主机表单没有自动生成 Token：%r" % (auto_token,))
-        # 点「启动服务」：本地用 node 起 agent（不用输任何命令）
-        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_start"),
-                             5.0, 0.25, "启动服务按钮"))
-        status = wait_until(lambda: (lambda v: v if v and ("Service started" in v or "服务已启动" in v) else None)(
-            str(http_json(base, "/wd/hub/session/8888/element/lb_redit_test/text").get("value", ""))),
-            10.0, 0.3, "启动服务结果显示")
-        if auto_token in status and "agent v1" in status:
-            ok("点击「启动服务」成功启动 agent 并在界面给出 Token/agent 信息")
-        else:
-            bad("启动服务结果不符合预期：%r" % (status,))
+        set_edit("ed_remote_token", local_token)
+        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_test"),
+                             5.0, 0.25, "测试连接按钮"))
+        wait_until(lambda: "agent v1" in elem_text("lb_redit_test"),
+                   8.0, 0.3, "测试连接结果显示 agent v1")
+        ok("填写 Token 后测试连接显示 agent v1")
+        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_ok"),
+                             5.0, 0.25, "保存按钮"))
         wait_until(lambda: os.path.exists(hosts_file), 5.0, 0.25, "hosts.json 写入")
-        tap(base, wait_until(lambda: node_center(source(base), "btn_redit_cancel"),
-                             5.0, 0.25, "取消/关闭编辑框"))
         # 关掉管理对话框回到主窗口，再看侧栏
         close_pos = wait_until(lambda: node_center(source(base), "btn_remote_close"),
                                5.0, 0.25, "关闭管理对话框")
@@ -238,17 +276,45 @@ def main():
         wait_until(lambda: "prompt" in read_log(fake_log), 5.0, 0.25, "远程 prompt 到达")
         wait_until(lambda: input_text(base) == "", 5.0, 0.25, "发送后输入框清空")
         ok("输入并回车后 prompt 经远程 agent 到达远端 pi，输入框清空")
+
+        # 关闭应用时提示是否保留通过界面启动的服务；选「保留服务并退出」
+        with open(env["PIGUI_QUIT_TRIGGER"], "w", encoding="utf-8") as f:
+            f.write("quit")
+        wait_until(lambda: node_center(source(base), "btn_quit_keep"),
+                   8.0, 0.3, "退出保留服务提示")
+        ok("关闭界面时提示是否保留通过界面启动的服务")
+        tap(base, node_center(source(base), "btn_quit_keep"))
+        rc = app.wait(timeout=8)
+        app = None
+        if rc == 0:
+            ok("选择「保留服务并退出」后 piGui 正常退出")
+        else:
+            bad("piGui 退出码不符合预期：%r" % (rc,))
+        alive = False
+        try:
+            import socket as _socket
+            s = _socket.create_connection(("127.0.0.1", args.agent_port), timeout=2.0)
+            s.close()
+            alive = True
+        except Exception:
+            alive = False
+        if alive:
+            ok("选择保留后，本地 agent 服务仍在运行")
+        else:
+            bad("选择保留后，本地 agent 服务被一起结束了")
     except AssertionError as e:
         bad(str(e))
     except Exception as e:
         bad("异常：%s" % e)
     finally:
         try:
-            app.terminate()
-            app.wait(timeout=5)
+            if app is not None:
+                app.terminate()
+                app.wait(timeout=5)
         except Exception:
             try:
-                app.kill()
+                if app is not None:
+                    app.kill()
             except Exception:
                 pass
         # 停掉通过「启动服务」拉起的本地 agent（按端口找 PID）

@@ -193,15 +193,22 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   `tools/uiauto_switch_test.py` 配 `tools/fakepi_switch.js` 确定性测会话切换（空闲 `switch_session`、
   失败回滚、前台在跑时另起 `--session` 进程、点回后台会话接回原进程）；
   `tools/uiauto_mention_test.py` 测输入框 `@` 文件补全（弹层、过滤、Enter/Tab/鼠标、目录继续补全、带空格引号路径）；
-  `tools/uiauto_remote_test.py` 通过界面添加主机并点「启动服务」拉起 `tools/pigui-agent.js`，验证远程会话发现、打开、发 prompt。
+  `tools/uiauto_remote_test.py` 在「远端主机」界面点「启动服务」拉起内置 `pigui-agent.js`，验证 mDNS 发现、添加主机、远程会话打开/发 prompt，并验证退出时保留服务提示。
   Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这些 UI 自动化测试。
-- **跨机器会话（MVP）**：本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面，点「添加主机」会**自动生成 Token**；
-  填好名称/地址/端口后点「启动服务」，本机会直接用内置的 `pigui-agent.js` 启动 agent（若填 `user@host` 则通过 SSH 在远端启动），
-  并在界面显示 Token 和连接信息。也可以手动在远端执行 `node tools/pigui-agent.js --port 8765 --token <token>`（默认只绑 127.0.0.1），
-  跨机建议用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`。界面支持测试连接、编辑、删除、刷新全部；
-  配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径）。保存后侧栏会合并远程项目（项目名后带 `[名称]`），
-  点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
-  当前 MVP 暂不支持远程 `@` 补全、附件上传、远程删/改名/选文件夹。
+- **跨机器会话（MVP）**：本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面：
+  - 顶部「本机服务」卡片：自动生成 Token，点「启动服务」直接用内置 `pigui-agent.js` 启动本机 agent（监听 `0.0.0.0`），
+    启动后自动通过 **mDNS** 广播 `_pigui-agent._tcp.local`；支持停止服务、复制令牌。
+  - 「已保存主机」列表：可添加、编辑、测试连接、启动服务（本机地址会启动本机服务；`user@host` 则通过 SSH 在远端启动）、删除、刷新全部。
+    添加主机对话框只负责配置，不再包含启动按钮；Token 由远端机器显示，需手动填入。
+  - 「局域网发现（mDNS）」列表：启动/扫描局域网自动列出同网段的 `pigui-agent`，点「添加」自动填好名称/地址/端口，
+    再填入对方显示的令牌即可。
+  - 退出 piGui 时，如果有通过界面启动且仍在运行的本机服务，会提示「保留服务并退出 / 停止服务并退出 / 取消」。
+  - 也可以手动执行 `node tools/pigui-agent.js --port 8765 --token <token>`（默认只绑 127.0.0.1；监听局域网请加 `--bind 0.0.0.0`），
+    跨机也可用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`。
+  - 主机配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径），本机服务配置写入 `local-service.json`。
+    保存后侧栏会合并远程项目（项目名后带 `[名称]`），点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
+  - mDNS 只广播服务名称、地址、端口、平台、协议版本，不广播 Token。测试可用 `PIGUI_MDNS_PORT` 指定非 5353 端口。
+  - 当前 MVP 暂不支持远程 `@` 补全、附件上传、远程删/改名/选文件夹。
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。`-Full` 截整块虚拟屏幕（原生模态框是另一个窗口，开着框时必须用它）。
 - `tools/enumwin.ps1`：列出某进程的全部顶层窗口和类名，用来确认“有没有多开别的窗口”（比如漏出来的 `ConsoleWindowClass`）。
 - `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。

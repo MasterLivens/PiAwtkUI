@@ -1,15 +1,37 @@
-<dialog name="dlg_remote" x="c" y="m" w="760" h="540" title="Remote hosts" style="default" resize="false"
+<dialog name="dlg_remote" x="c" y="m" w="820" h="640" title="Remote hosts" style="default" resize="false"
         highlight="default(alpha=90)">
-  <label name="lb_remote_title" x="24" y="18" w="-48" h="30" style="t_head" text="Remote hosts"/>
-  <label name="lb_remote_tip" x="24" y="48" w="-48" h="22" style="t_meta"
+  <label name="lb_remote_title" x="24" y="16" w="-48" h="28" style="t_head" text="Remote hosts"/>
+  <label name="lb_remote_tip" x="24" y="44" w="-48" h="22" style="t_meta"
          text="Manage remote pigui-agent hosts shown in the sidebar."/>
-  <scroll_view name="hosts" x="24" y="76" w="-48" h="290">
+
+  <!-- 本机服务：给“这台机器”提供 agent，启动后自动通过 mDNS 在局域网广播 -->
+  <view name="local_service" x="24" y="74" w="-48" h="132" style="undo">
+    <label name="lb_local_title" x="16" y="10" w="220" h="24" style="t_head" text="Local service"/>
+    <label name="lb_local_status" x="236" y="10" w="-252" h="24" style="t_meta" text=""/>
+    <label name="lb_local_port" x="16" y="50" w="40" h="24" style="t_dim" text="Port"/>
+    <edit name="ed_local_port" x="58" y="44" w="80" h="36" style="default" open_im_when_focused="false"/>
+    <label name="lb_local_token" x="150" y="50" w="46" h="24" style="t_dim" text="Token"/>
+    <edit name="ed_local_token" x="200" y="44" w="214" h="36" style="default" open_im_when_focused="false"/>
+    <button name="btn_local_start" x="424" y="44" w="104" h="36" style="send" text="Start service"/>
+    <button name="btn_local_stop" x="536" y="44" w="80" h="36" style="default" text="Stop"/>
+    <button name="btn_local_copy" x="624" y="44" w="132" h="36" style="default" text="Copy token"/>
+    <label name="lb_local_info" x="16" y="88" w="-32" h="38" style="t_meta" line_wrap="true" text=""/>
+  </view>
+
+  <label name="lb_hosts_title" x="24" y="216" w="-48" h="22" style="t_dim" text="Saved hosts"/>
+  <scroll_view name="hosts" x="24" y="242" w="-48" h="140">
     <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
   </scroll_view>
-  <label name="lb_remote_hint" x="24" y="374" w="-48" h="72" style="t_meta" line_wrap="true"
-         text=""/>
-  <button name="btn_remote_refresh" x="24" y="466" w="150" h="38" style="default" text="Refresh all"/>
-  <button name="btn_remote_add" x="186" y="466" w="130" h="38" style="default" text="Add host"/>
-  <button name="btn_remote_copy" x="328" y="466" w="150" h="38" style="default" text="Copy agent command"/>
-  <button name="btn_remote_close" x="636" y="466" w="100" h="38" style="send" text="Close"/>
+
+  <label name="lb_disc_title" x="24" y="390" w="-48" h="22" style="t_dim" text="LAN discovery (mDNS)"/>
+  <scroll_view name="disc" x="24" y="416" w="-48" h="130">
+    <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+  </scroll_view>
+
+  <label name="lb_remote_hint" x="24" y="550" w="-48" h="24" style="t_meta" text=""/>
+  <button name="btn_remote_scan" x="24" y="584" w="140" h="38" style="default" text="Scan LAN"/>
+  <button name="btn_remote_refresh" x="176" y="584" w="110" h="38" style="default" text="Refresh all"/>
+  <button name="btn_remote_add" x="298" y="584" w="100" h="38" style="default" text="Add host"/>
+  <button name="btn_remote_copy" x="410" y="584" w="160" h="38" style="default" text="Copy agent command"/>
+  <button name="btn_remote_close" x="696" y="584" w="100" h="38" style="send" text="Close"/>
 </dialog>

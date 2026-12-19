@@ -21,6 +21,7 @@ const net = require("net");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const dgram = require("dgram");
 const { spawn } = require("child_process");
 
 function argVal(name, dflt) {
@@ -31,6 +32,10 @@ const PORT = parseInt(argVal("--port", process.env.PIGUI_AGENT_PORT || "8765"), 
 const BIND = argVal("--bind", process.env.PIGUI_AGENT_BIND || "127.0.0.1");
 const TOKEN = argVal("--token", process.env.PIGUI_AGENT_TOKEN || "");
 const LOG_FILE = process.env.PIGUI_AGENT_LOG || "";
+const MDNS_ENABLED = process.env.PIGUI_AGENT_MDNS !== "0" && !process.argv.includes("--no-mdns");
+const MDNS_PORT = parseInt(argVal("--mdns-port", process.env.PIGUI_MDNS_PORT || "5353"), 10) || 5353;
+const MDNS_GROUP = "224.0.0.251";
+const MDNS_SERVICE = "_pigui-agent._tcp.local";
 const MAX_SESSIONS_PER_PROJECT = 40;
 const HEAD_BYTES = 96 * 1024;
 const TAIL_BYTES = 64 * 1024;
@@ -406,6 +411,256 @@ function handleOpen(socket, req, leftover) {
   });
 }
 
+
+/* ==================== mDNS / DNS-SD 广播 ====================
+ * 广播 _pigui-agent._tcp.local，供局域网里的 piGui 发现。TXT 里只放名称/平台/协议版本，
+ * 不放 token（mDNS 是明文多播，token 得让用户当面/通过安全通道填）。 */
+let mdnsSocket = null;
+let mdnsStarted = false;
+
+function mdnsSanitizeLabel(s) {
+  let out = String(s || "").replace(/[^A-Za-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+  if (!out) out = "host";
+  if (out.length > 40) out = out.slice(0, 40);
+  return out;
+}
+
+function mdnsHostLabel() {
+  return "pigui-" + mdnsSanitizeLabel(os.hostname());
+}
+
+function mdnsInstanceName() {
+  let label = "piGui Agent (" + mdnsSanitizeLabel(os.hostname()) + "-" + PORT + ")";
+  if (Buffer.byteLength(label, "utf8") > 63) label = label.slice(0, 63);
+  return label + "." + MDNS_SERVICE;
+}
+
+function mdnsTargetHost() {
+  return mdnsHostLabel() + ".local";
+}
+
+function mdnsAddresses() {
+  const forced = process.env.PIGUI_AGENT_ADVERTISE_HOST || "";
+  if (forced) return [forced];
+  const out = [];
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      for (const info of ifs[name] || []) {
+        const isV4 = info.family === "IPv4" || info.family === 4;
+        if (!isV4 || info.internal) continue;
+        const addr = info.address;
+        if (!addr || addr.startsWith("169.254.")) continue;
+        if (!out.includes(addr)) out.push(addr);
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  if (out.length === 0) out.push("127.0.0.1");
+  return out;
+}
+
+function dnsEncodeName(name) {
+  const parts = String(name || "").replace(/\.+$/, "").split(".").filter(Boolean);
+  const chunks = [];
+  for (const part of parts) {
+    const b = Buffer.from(part, "utf8");
+    const n = Math.min(b.length, 63);
+    chunks.push(Buffer.from([n]));
+    chunks.push(b.subarray(0, n));
+  }
+  chunks.push(Buffer.from([0]));
+  return Buffer.concat(chunks);
+}
+
+function dnsReadName(buf, start) {
+  let off = start;
+  let next = start;
+  let jumped = false;
+  let guard = 0;
+  const labels = [];
+  while (off < buf.length && guard++ < 64) {
+    const c = buf[off];
+    if (c === 0) {
+      if (!jumped) next = off + 1;
+      return { name: labels.join("."), next };
+    }
+    if ((c & 0xc0) === 0xc0) {
+      if (off + 1 >= buf.length) return null;
+      const ptr = ((c & 0x3f) << 8) | buf[off + 1];
+      if (!jumped) next = off + 2;
+      jumped = true;
+      off = ptr;
+      continue;
+    }
+    if (c & 0xc0) return null;
+    off++;
+    if (off + c > buf.length) return null;
+    labels.push(buf.slice(off, off + c).toString("utf8"));
+    off += c;
+  }
+  return null;
+}
+
+function dnsRR(name, type, cls, ttl, rdata) {
+  const nb = dnsEncodeName(name);
+  const head = Buffer.alloc(10);
+  head.writeUInt16BE(type, 0);
+  head.writeUInt16BE(cls, 2);
+  head.writeUInt32BE(ttl, 4);
+  head.writeUInt16BE(rdata.length, 8);
+  return Buffer.concat([nb, head, rdata]);
+}
+
+function mdnsDnsRecords() {
+  const instance = mdnsInstanceName();
+  const target = mdnsTargetHost();
+  const ptr = dnsRR(MDNS_SERVICE, 12, 1, 120, dnsEncodeName(instance));
+  const targetBuf = dnsEncodeName(target);
+  const srvData = Buffer.alloc(6 + targetBuf.length);
+  srvData.writeUInt16BE(0, 0);
+  srvData.writeUInt16BE(0, 2);
+  srvData.writeUInt16BE(PORT, 4);
+  targetBuf.copy(srvData, 6);
+  const srv = dnsRR(instance, 33, 0x8001, 120, srvData);
+  let hostname = "";
+  try {
+    hostname = os.hostname();
+  } catch (e) {
+    /* ignore */
+  }
+  const txtItems = ["ver=1", "os=" + process.platform, "name=" + hostname, "port=" + PORT];
+  const txtData = Buffer.concat(
+    txtItems.map((x) => {
+      const b = Buffer.from(x, "utf8");
+      return Buffer.concat([Buffer.from([Math.min(b.length, 255)]), b.subarray(0, 255)]);
+    })
+  );
+  const txt = dnsRR(instance, 16, 0x8001, 120, txtData);
+  const aRecords = mdnsAddresses()
+    .map((addr) => {
+      const parts = String(addr).split(".").map((x) => parseInt(x, 10));
+      if (parts.length !== 4 || parts.some((n) => !(n >= 0 && n <= 255))) return null;
+      return dnsRR(target, 1, 0x8001, 120, Buffer.from(parts));
+    })
+    .filter(Boolean);
+  return { ptr, srv, txt, aRecords, all: [ptr, srv, txt, ...aRecords] };
+}
+
+function mdnsMakeResponse(id, question, records) {
+  const head = Buffer.alloc(12);
+  head.writeUInt16BE(id & 0xffff, 0);
+  head.writeUInt16BE(0x8400, 2); /* QR=1, AA=1 */
+  head.writeUInt16BE(question ? 1 : 0, 4);
+  head.writeUInt16BE(records.length, 6);
+  head.writeUInt16BE(0, 8);
+  head.writeUInt16BE(0, 10);
+  return Buffer.concat(question ? [head, question, ...records] : [head, ...records]);
+}
+
+function mdnsHandleQuery(buf, rinfo) {
+  if (!buf || buf.length < 12) return;
+  const flags = buf.readUInt16BE(2);
+  if (flags & 0x8000) return; /* 只响应查询 */
+  const qd = buf.readUInt16BE(4);
+  if (qd < 1) return;
+  let off = 12;
+  let qname = "";
+  let qEnd = 0;
+  for (let i = 0; i < qd; i++) {
+    const r = dnsReadName(buf, off);
+    if (!r) return;
+    if (i === 0) {
+      if (r.next + 4 > buf.length) return;
+      qname = r.name;
+      qEnd = r.next + 4;
+    }
+    off = r.next + 4;
+    if (off > buf.length) return;
+  }
+  const lower = qname.toLowerCase();
+  const instance = mdnsInstanceName().toLowerCase();
+  const target = mdnsTargetHost().toLowerCase();
+  const isService = lower === MDNS_SERVICE;
+  const isServicesList = lower === "_services._dns-sd._udp.local";
+  const isInstance = lower === instance;
+  const isTarget = lower === target;
+  if (!isService && !isServicesList && !isInstance && !isTarget) return;
+  const recs = mdnsDnsRecords();
+  let answers;
+  if (isServicesList) answers = [recs.ptr];
+  else if (isTarget && !isService && !isInstance) answers = recs.aRecords;
+  else if (isInstance && !isService) answers = [recs.srv, recs.txt, ...recs.aRecords];
+  else answers = recs.all;
+  if (answers.length === 0) return;
+  const question = buf.subarray(12, qEnd);
+  const resp = mdnsMakeResponse(buf.readUInt16BE(0), question, answers);
+  if (!mdnsSocket) return;
+  const unicast = rinfo && rinfo.port && rinfo.port !== MDNS_PORT;
+  if (unicast) {
+    mdnsSocket.send(resp, 0, resp.length, rinfo.port, rinfo.address, () => {});
+  } else {
+    mdnsSocket.send(resp, 0, resp.length, MDNS_PORT, MDNS_GROUP, () => {});
+  }
+}
+
+function startMdns() {
+  if (!MDNS_ENABLED || mdnsStarted) return;
+  mdnsStarted = true;
+  try {
+    const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
+    mdnsSocket = sock;
+    sock.on("error", (err) => {
+      logLine("mdns error " + (err && err.message ? err.message : String(err)));
+      if (mdnsSocket === sock) mdnsSocket = null;
+      try {
+        sock.close();
+      } catch (e) {
+        /* ignore */
+      }
+    });
+    sock.on("message", (msg, rinfo) => {
+      try {
+        mdnsHandleQuery(msg, rinfo);
+      } catch (e) {
+        logLine("mdns handle error " + (e && e.message ? e.message : String(e)));
+      }
+    });
+    sock.bind(MDNS_PORT, () => {
+      try {
+        sock.addMembership(MDNS_GROUP);
+      } catch (e) {
+        logLine("mdns join error " + (e && e.message ? e.message : String(e)));
+      }
+      try {
+        sock.setMulticastTTL(255);
+        sock.setMulticastLoopback(true);
+      } catch (e) {
+        /* ignore */
+      }
+      logLine("mdns listen " + MDNS_GROUP + ":" + MDNS_PORT + " " + mdnsInstanceName());
+      const sendAnnounce = () => {
+        if (!mdnsSocket) return;
+        try {
+          const recs = mdnsDnsRecords();
+          const ann = mdnsMakeResponse(0, null, recs.all);
+          mdnsSocket.send(ann, 0, ann.length, MDNS_PORT, MDNS_GROUP, () => {});
+        } catch (e) {
+          /* ignore */
+        }
+      };
+      sendAnnounce();
+      setTimeout(sendAnnounce, 1200).unref();
+      setTimeout(sendAnnounce, 3500).unref();
+      setInterval(sendAnnounce, 60000).unref();
+    });
+  } catch (e) {
+    logLine("mdns start error " + (e && e.message ? e.message : String(e)));
+    mdnsSocket = null;
+  }
+}
+
 const server = net.createServer((socket) => {
   socket.setNoDelay && socket.setNoDelay(true);
   readFirstLine(socket, 4 * 1024 * 1024, (err, line, leftover) => {
@@ -488,4 +743,5 @@ const server = net.createServer((socket) => {
 server.listen(PORT, BIND, () => {
   logLine(`listen ${BIND}:${PORT} sessions=${sessionsRoot()}`);
   console.log(`piGui agent listening on ${BIND}:${PORT}`);
+  startMdns();
 });

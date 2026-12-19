@@ -22,6 +22,12 @@ typedef struct _remote_host_t {
 
 typedef struct _remote_conn_t remote_conn_t;
 
+typedef struct _remote_disc_t {
+  char* name;
+  char* host;
+  int32_t port;
+} remote_disc_t;
+
 void remote_global_init(void);
 void remote_global_shutdown(void);
 void remote_hosts_reload(void);
@@ -40,6 +46,10 @@ bool_t remote_host_remove(const char* name, char** err_msg);
 bool_t remote_ping(const remote_host_t* h, char** err_msg);
 /** 测试连通性，并填一段可读信息（agent 版本 / OS / 主机名等）。 */
 bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg);
+
+/** mDNS（_pigui-agent._tcp.local）在局域网发现 agent；返回数量，列表由 *out_list 返回。 */
+int32_t remote_discover_lan(int32_t timeout_ms, remote_disc_t** out_list);
+void remote_disc_list_free(remote_disc_t* list, int32_t n);
 bool_t remote_merge_catalog(catalog_t* c);
 
 /** 打开远程 pi 会话：握手成功后返回连接（后续读写就是 pi RPC JSONL）。 */

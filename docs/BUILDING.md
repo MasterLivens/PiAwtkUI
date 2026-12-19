@@ -205,17 +205,23 @@ current session and the two interfere. Use another directory, e.g.
   `tools/uiauto_switch_test.py` with `tools/fakepi_switch.js` deterministically tests session switching (idle
   `switch_session`, failure rollback, spawn a `--session` process while the foreground is busy, re-adopt a background
   session); `tools/uiauto_mention_test.py` tests the composer `@` file completion popup (filtering, Enter/Tab/mouse,
-  continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` adds a host through the UI and
-  clicks Start service to launch `tools/pigui-agent.js`, then verifies remote session discovery/open/prompt. Linux CI (Xvfb virtual
-  display), macOS CI and Windows CI all run these UI automation tests automatically.
-- **Cross-machine sessions (MVP)**: click the 🖥 rail button to open the Remote hosts dialog and click Add host;
-  a token is generated automatically. Fill in name/host/port and click **Start service**: for a local host piGui starts the
-  bundled `pigui-agent.js` directly; for `user@host` it starts the agent remotely over SSH. The dialog shows the token and
-  connection info (you can also run `node tools/pigui-agent.js --port 8765 --token <token>` manually; it binds 127.0.0.1
-  by default, use `ssh -L 8765:127.0.0.1:8765 user@remote` for tunneling). Hosts can be edited/tested/deleted/refreshed and are
-  saved to `hosts.json` in the app state dir (or `PIGUI_REMOTE_HOSTS` if set). Remote projects appear in the
-  sidebar with `[name]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
-  The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.
+  continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` starts the local service from the
+  Remote hosts dialog, verifies mDNS discovery -> add host -> remote session open/prompt, and checks the keep-service-on-quit prompt.
+  Linux CI (Xvfb virtual display), macOS CI and Windows CI all run these UI automation tests automatically.
+- **Cross-machine sessions (MVP)**: click the 🖥 rail button to open the Remote hosts dialog:
+  - **Local service** card: auto-generates a token; **Start service** launches the bundled `pigui-agent.js` bound to `0.0.0.0`
+    and advertises `_pigui-agent._tcp.local` via mDNS; supports stop and copy-token.
+  - **Saved hosts**: add/edit/test/start/delete/refresh. The Add host dialog only configures a host (no start button); the token is
+    shown by the remote agent and entered manually. Starting a local host runs the local service; `user@host` starts over SSH.
+  - **LAN discovery (mDNS)**: lists nearby `pigui-agent` services found on the LAN; clicking **Add** prefills name/host/port and
+    prompts for the token. mDNS broadcasts name, address, port, platform and protocol version only — never the token.
+  - On quit, if a locally started service is still running, piGui asks whether to **Keep service & quit**, **Stop service & quit**,
+    or Cancel.
+  - You can still run `node tools/pigui-agent.js --port 8765 --token <token>` manually (binds 127.0.0.1 by default; add
+    `--bind 0.0.0.0` for LAN, or use `ssh -L 8765:127.0.0.1:8765 user@remote` for tunneling). Hosts are saved to `hosts.json`
+    (or `PIGUI_REMOTE_HOSTS`), local service settings to `local-service.json`; tests can override the mDNS port with `PIGUI_MDNS_PORT`.
+  - Remote projects appear in the sidebar with `[name]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
+  - The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.
 - `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual
   screen (needed while a native modal dialog is open, since it is a separate window).
 - `tools/enumwin.ps1`: list all top-level windows of a process with their class names — used to check “did anything else
