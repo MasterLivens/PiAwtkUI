@@ -16,7 +16,10 @@
 #include "pi.h"
 #include "sessions.h"
 #include "session_route.h"
+#include "mention.h"
 #include "util.h"
+#include "tkc/mutex.h"
+#include "tkc/thread.h"
 #include "style_scale.h"
 
 #include <cJSON.h>
@@ -132,6 +135,8 @@ static void scale_init(void);
 static void scale_compute(void);
 static void scale_apply(void);
 static ret_t on_scroll_view_wheel(void* ctx, event_t* e);
+static void mention_relayout(void);
+static void mention_shutdown(void);
 static ret_t dpi_timer(const timer_info_t* info);
 static widget_t* sv_bar_of(widget_t* sv);
 static void sv_sync_bar(widget_t* sv, int32_t virtual_h);
@@ -5574,6 +5579,416 @@ static void clear_input(void) {
   if (a.input != NULL) widget_set_text_utf8(a.input, "");
 }
 
+/* ------------------------------------------------------------ 输入框 @文件补全 */
+
+#define MENTION_SHOW_MAX 60
+#define MENTION_VISIBLE_ROWS 7
+
+typedef struct _mention_job_t {
+  char* cwd;
+  mention_index_t idx;
+  tk_mutex_t* mu;
+  tk_thread_t* th;
+  volatile int32_t cancel;
+  bool_t done;
+} mention_job_t;
+
+static widget_t* s_wMention = NULL;
+static widget_t* s_mention_sv = NULL;
+static widget_t* s_mention_rows[MENTION_SHOW_MAX];
+static int32_t s_mention_rows_n = 0;
+static mention_token_t s_mention_tok;
+static bool_t s_mention_active = FALSE;
+static bool_t s_mention_suppress = FALSE;
+static bool_t s_mention_updating = FALSE;
+static int32_t s_mention_sel = 0;
+static mention_suggestion_t s_mention_sugs[MENTION_SHOW_MAX];
+static int32_t s_mention_sugs_n = 0;
+static char s_mention_last_query[MENTION_QUERY_MAX] = "";
+static mention_index_t s_mention_cache;
+static char* s_mention_cache_cwd = NULL;
+static bool_t s_mention_cache_ready = FALSE;
+static mention_job_t* s_mention_job = NULL;
+
+static void mention_sync(void);
+static void mention_accept(void);
+
+static void* mention_scan_thread(void* ctx) {
+  mention_job_t* j = (mention_job_t*)ctx;
+  mention_scan(&j->idx, j->cwd, MENTION_SCAN_MAX, &j->cancel);
+  tk_mutex_lock(j->mu);
+  j->done = TRUE;
+  tk_mutex_unlock(j->mu);
+  return NULL;
+}
+
+static void mention_job_free(mention_job_t* j, bool_t cancel) {
+  if (j == NULL) return;
+  if (j->th != NULL) {
+    if (cancel) j->cancel = 1;
+    tk_thread_join(j->th);
+    tk_thread_destroy(j->th);
+    j->th = NULL;
+  }
+  mention_index_free(&j->idx);
+  TKMEM_FREE(j->cwd);
+  if (j->mu != NULL) tk_mutex_destroy(j->mu);
+  TKMEM_FREE(j);
+}
+
+static void mention_scan_cancel(void) {
+  if (s_mention_job != NULL) {
+    mention_job_t* j = s_mention_job;
+    s_mention_job = NULL;
+    mention_job_free(j, TRUE);
+  }
+}
+
+static void mention_start_scan(const char* cwd) {
+  mention_job_t* j;
+  if (cwd == NULL || cwd[0] == '\0') return;
+  mention_scan_cancel();
+  j = TKMEM_ZALLOC(mention_job_t);
+  if (j == NULL) return;
+  mention_index_init(&j->idx);
+  j->cwd = xstrdup(cwd);
+  j->mu = tk_mutex_create();
+  if (j->cwd == NULL || j->mu == NULL) {
+    mention_job_free(j, FALSE);
+    return;
+  }
+  j->th = tk_thread_create(mention_scan_thread, j);
+  if (j->th == NULL || tk_thread_start(j->th) != RET_OK) {
+    mention_job_free(j, FALSE);
+    return;
+  }
+  s_mention_job = j;
+}
+
+static void mention_ensure_cache(void) {
+  const char* cwd = a.cwd;
+  if (cwd == NULL || cwd[0] == '\0') return;
+  if (s_mention_cache_ready && s_mention_cache_cwd != NULL &&
+      path_same(cwd, s_mention_cache_cwd))
+    return;
+  if (s_mention_job != NULL && s_mention_job->cwd != NULL &&
+      path_same(cwd, s_mention_job->cwd))
+    return;
+  mention_index_free(&s_mention_cache);
+  TKMEM_FREE(s_mention_cache_cwd);
+  s_mention_cache_cwd = NULL;
+  s_mention_cache_ready = FALSE;
+  mention_start_scan(cwd);
+}
+
+static void mention_poll_scan(void) {
+  bool_t done = FALSE;
+  mention_job_t* j;
+  if (s_mention_job == NULL) return;
+  j = s_mention_job;
+  tk_mutex_lock(j->mu);
+  done = j->done;
+  tk_mutex_unlock(j->mu);
+  if (!done) return;
+  s_mention_job = NULL;
+  if (j->th != NULL) {
+    tk_thread_join(j->th);
+    tk_thread_destroy(j->th);
+    j->th = NULL;
+  }
+  if (!j->cancel && a.cwd != NULL && j->cwd != NULL && path_same(a.cwd, j->cwd)) {
+    mention_index_free(&s_mention_cache);
+    s_mention_cache = j->idx;
+    mention_index_init(&j->idx);
+    TKMEM_FREE(s_mention_cache_cwd);
+    s_mention_cache_cwd = xstrdup(j->cwd);
+    s_mention_cache_ready = TRUE;
+    if (s_mention_active) mention_sync();
+  }
+  mention_job_free(j, FALSE);
+}
+
+static void widget_origin_in_win(widget_t* w, widget_t* root, int32_t* ox, int32_t* oy) {
+  int32_t x = 0, y = 0;
+  widget_t* p = w;
+  while (p != NULL && p != root) {
+    x += p->x;
+    y += p->y;
+    p = p->parent;
+  }
+  if (ox != NULL) *ox = x;
+  if (oy != NULL) *oy = y;
+}
+
+static void mention_popup_ensure(void) {
+  if (s_wMention != NULL || a.win == NULL) return;
+  s_wMention = view_create(a.win, 0, 0, SC(420), SC(210));
+  if (s_wMention == NULL) return;
+  widget_set_name(s_wMention, "mention_popup");
+  widget_use_style(s_wMention, "menu");
+  widget_set_prop_bool(s_wMention, WIDGET_PROP_FOCUSABLE, FALSE);
+  s_mention_sv = scroll_view_create(s_wMention, SC(4), SC(4), SC(412), SC(202));
+  if (s_mention_sv != NULL) {
+    widget_set_name(s_mention_sv, "mention_list");
+    widget_on(s_mention_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_mention_sv);
+  }
+  widget_set_visible(s_wMention, FALSE);
+  style_scale_apply_tree(s_wMention);
+}
+
+static void mention_popup_hide(void) {
+  if (s_wMention != NULL) widget_set_visible(s_wMention, FALSE);
+  s_mention_sugs_n = 0;
+  s_mention_rows_n = 0;
+}
+
+static void mention_relayout(void) {
+  int32_t ix = 0, iy = 0;
+  int32_t pw, ph, x, y, row_h, rows;
+  if (s_wMention == NULL || a.win == NULL || a.input == NULL || !s_wMention->visible) return;
+  widget_origin_in_win(a.input, a.win, &ix, &iy);
+  row_h = SC(28);
+  rows = s_mention_sugs_n > MENTION_VISIBLE_ROWS ? MENTION_VISIBLE_ROWS : s_mention_sugs_n;
+  if (rows < 1) rows = 1;
+  pw = a.input->w + SC(24);
+  if (pw < SC(260)) pw = SC(260);
+  if (pw > SC(560)) pw = SC(560);
+  if (pw > a.win->w - SC(16)) pw = a.win->w - SC(16);
+  ph = rows * row_h + SC(8);
+  x = ix - SC(12);
+  if (x < SC(8)) x = SC(8);
+  if (x + pw > a.win->w - SC(8)) x = a.win->w - pw - SC(8);
+  y = iy - ph - SC(6);
+  if (y < SC(8)) y = iy + a.input->h + SC(6);
+  if (y + ph > a.win->h - SC(8)) y = a.win->h - ph - SC(8);
+  if (y < SC(8)) y = SC(8);
+  widget_move_resize(s_wMention, x, y, pw, ph);
+  if (s_mention_sv != NULL) widget_move_resize(s_mention_sv, SC(4), SC(4), pw - SC(8), ph - SC(8));
+}
+
+static void mention_repaint_selection(void) {
+  int32_t i;
+  int32_t row_h = SC(28);
+  for (i = 0; i < s_mention_rows_n; i++) {
+    if (s_mention_rows[i] == NULL) continue;
+    widget_use_style(s_mention_rows[i], i == s_mention_sel ? "menuitem_hi" : "menuitem");
+    widget_invalidate_force(s_mention_rows[i], NULL);
+  }
+  if (s_mention_sv != NULL && s_mention_rows_n > 0) {
+    int32_t off = (int32_t)SCROLL_VIEW(s_mention_sv)->yoffset;
+    int32_t top = s_mention_sel * row_h;
+    int32_t bottom = top + row_h;
+    if (top < off) {
+      scroll_view_set_offset(s_mention_sv, 0, top);
+    } else if (bottom > off + s_mention_sv->h) {
+      scroll_view_set_offset(s_mention_sv, 0, bottom - s_mention_sv->h);
+    }
+  }
+}
+
+static ret_t on_mention_item_click(void* ctx, event_t* e) {
+  int32_t idx = (int32_t)(intptr_t)ctx;
+  (void)e;
+  if (idx >= 0 && idx < s_mention_sugs_n) {
+    s_mention_sel = idx;
+    mention_accept();
+  }
+  return RET_STOP;
+}
+
+static void mention_popup_rebuild(void) {
+  int32_t i, y = 0;
+  int32_t row_h = SC(28);
+  mention_popup_ensure();
+  if (s_wMention == NULL || s_mention_sv == NULL) return;
+  if (s_mention_sel >= s_mention_sugs_n) s_mention_sel = 0;
+  if (s_mention_sel < 0) s_mention_sel = 0;
+  chat_destroy_rows(s_mention_sv);
+  s_mention_rows_n = 0;
+  memset(s_mention_rows, 0, sizeof(s_mention_rows));
+  for (i = 0; i < s_mention_sugs_n && i < MENTION_SHOW_MAX; i++) {
+    char disp[1024];
+    widget_t* btn;
+    tk_snprintf(disp, sizeof(disp), "%s%s", s_mention_sugs[i].path,
+                s_mention_sugs[i].is_dir ? "/" : "");
+    btn = button_create(s_mention_sv, 0, y, s_mention_sv->w, row_h);
+    if (btn == NULL) continue;
+    widget_set_name(btn, "mitem");
+    widget_use_style(btn, i == s_mention_sel ? "menuitem_hi" : "menuitem");
+    widget_set_prop_bool(btn, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+    widget_set_text_utf8(btn, disp);
+    widget_on(btn, EVT_CLICK, on_mention_item_click, (void*)(intptr_t)i);
+    s_mention_rows[s_mention_rows_n++] = btn;
+    y += row_h;
+  }
+  scroll_view_set_virtual_h(s_mention_sv, y + SC(4));
+  widget_set_visible(s_wMention, TRUE);
+  mention_relayout();
+  mention_repaint_selection();
+  style_scale_apply_tree(s_wMention);
+  widget_invalidate_force(s_wMention, NULL);
+}
+
+static void mention_sync(void) {
+  sb_t text;
+  uint32_t cursor_w;
+  uint32_t cursor_byte = 0;
+  mention_token_t tok;
+  int32_t n;
+  if (a.input == NULL || s_mention_updating) return;
+  if (s_mention_suppress) {
+    mention_popup_hide();
+    return;
+  }
+  sb_init(&text);
+  get_input_text(&text);
+  cursor_w = mledit_get_cursor(a.input);
+  if (cursor_w > a.input->text.size) cursor_w = a.input->text.size;
+  if (cursor_w > 0) {
+    char* pref = tk_utf8_dup_utf16(a.input->text.str, (int32_t)cursor_w);
+    if (pref != NULL) {
+      cursor_byte = (uint32_t)strlen(pref);
+      TKMEM_FREE(pref);
+    }
+  }
+  if (cursor_byte > text.len) cursor_byte = (uint32_t)text.len;
+  if (!mention_token_parse(sb_str(&text), cursor_byte, &tok)) {
+    sb_free(&text);
+    s_mention_active = FALSE;
+    s_mention_last_query[0] = '\0';
+    mention_popup_hide();
+    return;
+  }
+  s_mention_tok = tok;
+  s_mention_active = TRUE;
+  if (!tk_str_eq(s_mention_last_query, tok.query)) {
+    tk_strncpy(s_mention_last_query, tok.query, sizeof(s_mention_last_query) - 1);
+    s_mention_sel = 0;
+  }
+  sb_free(&text);
+  mention_ensure_cache();
+  if (!s_mention_cache_ready || s_mention_cache_cwd == NULL || a.cwd == NULL ||
+      !path_same(a.cwd, s_mention_cache_cwd)) {
+    mention_popup_hide();
+    return;
+  }
+  n = mention_filter(&s_mention_cache, s_mention_tok.query, s_mention_sugs, MENTION_SHOW_MAX);
+  if (n <= 0) {
+    mention_popup_hide();
+    return;
+  }
+  s_mention_sugs_n = n;
+  if (s_mention_sel >= n) s_mention_sel = 0;
+  mention_popup_rebuild();
+}
+
+static void mention_accept(void) {
+  mention_suggestion_t sug;
+  char comp[1024];
+  sb_t old;
+  sb_t neu;
+  uint32_t at, end, new_cursor_byte;
+  uint32_t new_cursor_w;
+  int32_t comp_len;
+  wstr_t ws;
+  if (!s_mention_active || s_mention_sugs_n <= 0 || s_mention_sel < 0 ||
+      s_mention_sel >= s_mention_sugs_n || a.input == NULL)
+    return;
+  sug = s_mention_sugs[s_mention_sel];
+  comp_len = mention_build_completion(sug.path, sug.is_dir, s_mention_tok.quoted, comp,
+                                      (int32_t)sizeof(comp));
+  if (comp_len <= 0) return;
+  sb_init(&old);
+  get_input_text(&old);
+  at = s_mention_tok.at_byte;
+  end = s_mention_tok.cursor_byte;
+  if (at > old.len) at = (uint32_t)old.len;
+  if (end > old.len) end = (uint32_t)old.len;
+  if (end < at) end = at;
+  if (s_mention_tok.quoted && end < old.len && old.p[end] == '"') end++;
+  sb_init(&neu);
+  sb_append_n(&neu, sb_str(&old), at);
+  sb_append(&neu, comp);
+  if (end < old.len) sb_append(&neu, sb_str(&old) + end);
+  new_cursor_byte = at + (uint32_t)comp_len;
+  wstr_init(&ws, 0);
+  wstr_set_utf8_with_len(&ws, sb_str(&neu), new_cursor_byte);
+  new_cursor_w = ws.size;
+  wstr_reset(&ws);
+  s_mention_updating = TRUE;
+  widget_set_text_utf8(a.input, sb_str(&neu));
+  mledit_set_cursor(a.input, new_cursor_w);
+  s_mention_updating = FALSE;
+  sb_free(&neu);
+  sb_free(&old);
+  s_mention_suppress = FALSE;
+  s_mention_sel = 0;
+  widget_set_focused(a.input, TRUE);
+  mention_sync();
+}
+
+static bool_t mention_handle_key(key_event_t* evt) {
+  if (evt == NULL || !s_mention_active || s_wMention == NULL || !s_wMention->visible ||
+      s_mention_sugs_n <= 0)
+    return FALSE;
+  if (evt->key == TK_KEY_UP || evt->key == TK_KEY_DOWN) {
+    if (s_mention_sugs_n > 1) {
+      if (evt->key == TK_KEY_UP)
+        s_mention_sel = s_mention_sel <= 0 ? s_mention_sugs_n - 1 : s_mention_sel - 1;
+      else
+        s_mention_sel = s_mention_sel + 1 >= s_mention_sugs_n ? 0 : s_mention_sel + 1;
+      mention_repaint_selection();
+    }
+    return TRUE;
+  }
+  if (evt->key == TK_KEY_TAB) {
+    mention_accept();
+    return TRUE;
+  }
+  if (evt->key == TK_KEY_RETURN && !evt->shift) {
+    mention_accept();
+    return TRUE;
+  }
+  if (evt->key == TK_KEY_ESCAPE) {
+    s_mention_suppress = TRUE;
+    s_mention_active = FALSE;
+    mention_popup_hide();
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static ret_t on_input_value_changed(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_mention_updating) return RET_OK;
+  s_mention_suppress = FALSE;
+  mention_sync();
+  return RET_OK;
+}
+
+static ret_t on_input_key_up_mention(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_mention_updating) return RET_OK;
+  if (!s_mention_suppress) mention_sync();
+  return RET_OK;
+}
+
+static void mention_shutdown(void) {
+  mention_scan_cancel();
+  mention_index_free(&s_mention_cache);
+  TKMEM_FREE(s_mention_cache_cwd);
+  s_mention_cache_cwd = NULL;
+  s_mention_cache_ready = FALSE;
+  s_mention_active = FALSE;
+  s_mention_sugs_n = 0;
+  s_mention_rows_n = 0;
+  s_wMention = NULL;
+  s_mention_sv = NULL;
+}
+
 /* ------------------------------------------------------------ 附件 */
 
 static bool_t ext_is_image(const char* path) {
@@ -6250,6 +6665,7 @@ static ret_t on_input_key(void* ctx, event_t* e) {
   if (platform_env_get_bool("PIGUI_KEYDEBUG"))
     log_debug("piGui: 按键(输入框) key=%d ctrl=%d shift=%d alt=%d\n", evt->key, evt->ctrl,
               evt->shift, evt->alt);
+  if (mention_handle_key(evt)) return RET_STOP;
 
   if (evt->key == TK_KEY_RETURN) {
     if (evt->shift) return RET_OK; /* 插入换行 */
@@ -7236,6 +7652,7 @@ static void relayout_window(void) {
   if (s_lbJump != NULL)
     widget_move_resize(s_lbJump, tk_max(0, cw - 174),
                        tk_max(HEADER_H + 8, comp_y - PAD_X - 44), 150, 30);
+  mention_relayout();
 }
 
 static ret_t on_window_resize(void* ctx, event_t* e) {
@@ -7341,6 +7758,7 @@ static ret_t pump_timer(const timer_info_t* timer) {
     return RET_REMOVE;
   }
   install_poll_step();
+  mention_poll_scan();
   if (a.pi != NULL) pi_pump(a.pi, 400);
   pump_bg_processes();
   {
@@ -8461,6 +8879,9 @@ ret_t app_open(int argc, char* argv[]) {
   if (s_btnClipX != NULL) widget_on(s_btnClipX, EVT_CLICK, on_btn_clip_clear, NULL);
   if (a.input != NULL) {
     widget_on(a.input, EVT_KEY_DOWN_BEFORE_CHILDREN, on_input_key, NULL);
+    widget_on(a.input, EVT_VALUE_CHANGED, on_input_value_changed, NULL);
+    widget_on(a.input, EVT_VALUE_CHANGING, on_input_value_changed, NULL);
+    widget_on(a.input, EVT_KEY_UP, on_input_key_up_mention, NULL);
     widget_on(a.input, EVT_FOCUS, on_input_focus_im, NULL);
     mledit_set_open_im_when_focused(a.input, TRUE);
     if (a.input->focused) input_method_request(input_method(), a.input);
@@ -8804,6 +9225,7 @@ ret_t app_open(int argc, char* argv[]) {
 }
 
 void app_close(void) {
+  mention_shutdown();
   if (s_pi_inst != NULL) {
     installer_close(s_pi_inst);
     s_pi_inst = NULL;

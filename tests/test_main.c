@@ -102,6 +102,7 @@ int main(void) {
   test_run("installer", test_installer);
   test_run("image_viewer", test_image_viewer);
   test_run("session_route", test_session_route);
+  test_run("mention", test_mention);
 
   printf("\n合计：断言 %d 个，失败 %d 个\n", g_tests_run, g_tests_failed);
   test_temp_cleanup();

@@ -159,6 +159,7 @@ set(PIGUI_SRC
   src/chat.c
   src/sessions.c
   src/session_route.c
+  src/mention.c
   src/util.c
   src/i18n.c
   src/clip.c
@@ -315,6 +316,7 @@ if(PIGUI_BUILD_TESTS)
     tests/test_installer.c
     tests/test_image_viewer.c
     tests/test_session_route.c
+    tests/test_mention.c
     src/util.c
     src/i18n.c
     src/app_log.c
@@ -323,6 +325,7 @@ if(PIGUI_BUILD_TESTS)
     src/imgview.c
     src/image_viewer.c
     src/session_route.c
+    src/mention.c
     "${JSON_SRC}")
   add_executable(pigui_tests ${PIGUI_TEST_SRC})
   target_include_directories(pigui_tests PRIVATE
