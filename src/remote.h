@@ -64,6 +64,8 @@ remote_conn_t* remote_connect_open(const remote_host_t* h, const char* cwd,
 int32_t remote_conn_read(remote_conn_t* c, char* buf, int32_t cap);
 /** 写一行（自动补 \n）。 */
 bool_t remote_conn_write_line(remote_conn_t* c, const char* line, int32_t len);
+/** 中断连接等待（shutdown socket，但不释放内存；用于另一个线程阻塞读时先唤醒）。 */
+void remote_conn_shutdown(remote_conn_t* c);
 /** 关闭连接（会让远端 agent 收掉对应 pi 子进程）。 */
 void remote_conn_close(remote_conn_t* c);
 

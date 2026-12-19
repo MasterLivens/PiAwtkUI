@@ -550,9 +550,19 @@ static char* conn_read_line(remote_conn_t* c, int32_t timeout_ms, char** err_msg
   }
 }
 
+void remote_conn_shutdown(remote_conn_t* c) {
+  if (c == NULL || c->fd == RSOCK_INVALID) return;
+#ifdef _WIN32
+  shutdown(c->fd, SD_BOTH);
+#else
+  shutdown(c->fd, SHUT_RDWR);
+#endif
+}
+
 void remote_conn_close(remote_conn_t* c) {
   if (c == NULL) return;
   if (c->fd != RSOCK_INVALID) {
+    remote_conn_shutdown(c);
     rsock_close(c->fd);
     c->fd = RSOCK_INVALID;
   }

@@ -154,6 +154,7 @@ def main():
     env["FAKEPI_LOG"] = fake_log
     env["PIGUI_REMOTE_HOSTS"] = hosts_file
     env["LOCALAPPDATA"] = os.path.join(wd, "localappdata")
+    env["XDG_DATA_HOME"] = os.path.join(wd, "localappdata")
     env["PIGUI_QUIT_TRIGGER"] = os.path.join(wd, "quit.trigger")
     env["PIGUI_LOG"] = pigui_log
     env["PIGUI_NO_MSGBOX"] = "1"

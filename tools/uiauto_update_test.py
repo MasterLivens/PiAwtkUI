@@ -146,7 +146,12 @@ def main():
 
     env = dict(os.environ)
     env.pop("PI_SESSION_FILE", None)
-    env["LOCALAPPDATA"] = appdata
+    if IS_WIN:
+        env["LOCALAPPDATA"] = appdata
+        state_dir = os.path.join(appdata, "piGui")
+    else:
+        env["XDG_DATA_HOME"] = appdata
+        state_dir = os.path.join(appdata, "piGui")
     env["PIGUI_LOG"] = log
     env["PIGUI_NO_MSGBOX"] = "1"
     env["PIGUI_UIAUTO_PORT"] = str(args.port)
@@ -176,7 +181,7 @@ def main():
             ok("点击升级后检查/下载/解压成功，状态显示新版本 v9.9.9")
         else:
             bad("升级准备完成但状态没有显示 9.9.9：%r" % (status,))
-        if os.path.exists(os.path.join(appdata, "piGui", "updates", "staging")):
+        if os.path.exists(os.path.join(state_dir, "updates", "staging")):
             ok("升级包已下载并解压到状态目录 updates/staging")
         else:
             bad("没有找到下载并解压的升级包目录")

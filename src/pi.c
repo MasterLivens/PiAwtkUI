@@ -519,10 +519,7 @@ bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const cha
 void pi_stop(pi_t* pi) {
   if (pi == NULL) return;
   if (pi->remote) {
-    if (pi->rconn != NULL) {
-      remote_conn_close(pi->rconn);
-      pi->rconn = NULL;
-    }
+    if (pi->rconn != NULL) remote_conn_shutdown(pi->rconn);
   }
   if (pi->proc != NULL) {
     tk_process_close_stdin(pi->proc);
@@ -534,6 +531,12 @@ void pi_stop(pi_t* pi) {
     tk_thread_join(pi->thread);
     tk_thread_destroy(pi->thread);
     pi->thread = NULL;
+  }
+  if (pi->remote) {
+    if (pi->rconn != NULL) {
+      remote_conn_close(pi->rconn);
+      pi->rconn = NULL;
+    }
   }
   if (pi->proc != NULL) {
     int32_t code = 0;
