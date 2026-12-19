@@ -6885,6 +6885,35 @@ static const char* remote_ev_host(event_t* e) {
   return widget_get_prop_str(w, "rhost", NULL);
 }
 
+/* ping 信息第一行（agent v1 · os · user@host）；后面的 sessions 路径不往紧凑状态行里塞 */
+static void remote_info_head(const char* info, char* out, size_t cap) {
+  size_t n;
+  if (out == NULL || cap == 0) return;
+  out[0] = '\0';
+  if (info == NULL) return;
+  {
+    const char* nl = strchr(info, '\n');
+    n = nl == NULL ? strlen(info) : (size_t)(nl - info);
+  }
+  if (n >= cap) n = cap - 1;
+  memcpy(out, info, n);
+  out[n] = '\0';
+}
+
+/* 列表里的状态行更短：只要 agent v1 · os（user@host 留给详情/发现列表） */
+static void remote_info_brief(const char* info, char* out, size_t cap) {
+  const char* sep1;
+  const char* sep2;
+  size_t n;
+  remote_info_head(info, out, cap);
+  sep1 = strstr(out, " · ");
+  sep2 = sep1 == NULL ? NULL : strstr(sep1 + 3, " · ");
+  if (sep2 != NULL) {
+    n = (size_t)(sep2 - out);
+    if (n < cap) out[n] = '\0';
+  }
+}
+
 static char* remote_dlg_field(widget_t* dlg, const char* name) {
   char buf[1024] = {0};
   widget_t* w = widget_lookup(dlg, name, TRUE);
@@ -7414,31 +7443,46 @@ static void local_service_refresh_ui(widget_t* dlg) {
   }
   if (tracked) {
     tk_snprintf(status, sizeof(status), "%s · %d", TR("Running"), (int)port);
+    if (st != NULL) widget_use_style(st, "remote_status_on");
   } else if (online) {
-    tk_snprintf(status, sizeof(status), "%s · %d", TR("Running (started elsewhere)"), (int)port);
+    tk_snprintf(status, sizeof(status), "%s · %d", TR("Running (external)"), (int)port);
+    if (st != NULL) widget_use_style(st, "remote_status_warn");
   } else {
     tk_snprintf(status, sizeof(status), "%s", TR("Stopped"));
+    if (st != NULL) widget_use_style(st, "remote_status_off");
   }
   if (st != NULL) set_text_safe(st, status);
   if (online && pinfo != NULL) {
     char first[256];
-    const char* nl = strchr(pinfo, '\n');
-    size_t n = nl == NULL ? strlen(pinfo) : (size_t)(nl - pinfo);
-    if (n >= sizeof(first)) n = sizeof(first) - 1;
-    memcpy(first, pinfo, n);
-    first[n] = '\0';
-    tk_snprintf(infobuf, sizeof(infobuf), "%s\nmDNS: _pigui-agent._tcp.local", first);
+    const char* sep1;
+    const char* sep2;
+    remote_info_head(pinfo, first, sizeof(first));
+    sep1 = strstr(first, " · ");
+    sep2 = sep1 == NULL ? NULL : strstr(sep1 + 3, " · ");
+    if (sep2 != NULL) {
+      tk_snprintf(infobuf, sizeof(infobuf), "%.*s\n%s", (int)(sep2 - first), first, sep2 + 3);
+    } else {
+      tk_snprintf(infobuf, sizeof(infobuf), "%s", first);
+    }
     if (info_w != NULL) set_text_safe(info_w, infobuf);
   } else if (tracked) {
-    tk_snprintf(infobuf, sizeof(infobuf), "agent 127.0.0.1:%d\nmDNS: _pigui-agent._tcp.local",
-                (int)port);
+    tk_snprintf(infobuf, sizeof(infobuf), "agent 127.0.0.1:%d", (int)port);
     if (info_w != NULL) set_text_safe(info_w, infobuf);
   } else {
     if (info_w != NULL) set_text_safe(info_w, TR("Local service will be advertised on the LAN via mDNS."));
   }
-  if (b_start != NULL) widget_set_sensitive(b_start, (tracked || online) ? FALSE : TRUE);
-  if (b_stop != NULL) widget_set_sensitive(b_stop, tracked ? TRUE : FALSE);
-  if (b_copy != NULL) widget_set_sensitive(b_copy, token[0] != '\0' ? TRUE : FALSE);
+  if (b_start != NULL) {
+    widget_set_sensitive(b_start, (tracked || online) ? FALSE : TRUE);
+    widget_set_enable(b_start, (tracked || online) ? FALSE : TRUE);
+  }
+  if (b_stop != NULL) {
+    widget_set_sensitive(b_stop, tracked ? TRUE : FALSE);
+    widget_set_enable(b_stop, tracked ? TRUE : FALSE);
+  }
+  if (b_copy != NULL) {
+    widget_set_sensitive(b_copy, token[0] != '\0' ? TRUE : FALSE);
+    widget_set_enable(b_copy, token[0] != '\0' ? TRUE : FALSE);
+  }
   TKMEM_FREE(pinfo);
   TKMEM_FREE(perr);
   TKMEM_FREE(port_s);
@@ -7687,7 +7731,7 @@ static ret_t on_remote_row_test(void* ctx, event_t* e) {
     char* err = NULL;
     if (remote_ping_info(h, &info, &err)) {
       char sbuf[512];
-      one_line(sbuf, sizeof(sbuf), info == NULL ? "OK" : info);
+      remote_info_head(info, sbuf, sizeof(sbuf));
       state_flash(sbuf);
     } else {
       state_flash(err == NULL ? TR("Connection failed") : err);
@@ -7726,11 +7770,7 @@ static ret_t on_remote_row_start(void* ctx, event_t* e) {
   if (remote_start_agent(h->host, h->port, h->token, &info, &err)) {
     char msg[512];
     char first[256];
-    const char* nl = info == NULL ? NULL : strchr(info, '\n');
-    size_t n = info == NULL ? 0 : (nl == NULL ? strlen(info) : (size_t)(nl - info));
-    if (n >= sizeof(first)) n = sizeof(first) - 1;
-    if (n > 0) memcpy(first, info, n);
-    first[n] = '\0';
+    remote_info_head(info, first, sizeof(first));
     tk_snprintf(msg, sizeof(msg), TR("Service started. Token: %s\n%s"), h->token, first);
     add_system_item(msg);
     state_flash(TR("Remote service started"));
@@ -7768,10 +7808,25 @@ static ret_t on_disc_add(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+static void remote_dlg_empty_state(widget_t* sv, const char* title, const char* sub) {
+  widget_t* lb;
+  int32_t cy = sv->h / 2;
+  lb = label_create(sv, SC(12), cy - SC(24), sv->w - SC(24), SC(22));
+  if (lb != NULL) {
+    widget_use_style(lb, "remote_empty_title");
+    set_text_safe(lb, title);
+  }
+  lb = label_create(sv, SC(12), cy + SC(2), sv->w - SC(24), SC(20));
+  if (lb != NULL) {
+    widget_use_style(lb, "remote_empty_sub");
+    set_text_safe(lb, sub);
+  }
+}
+
 static void remote_dlg_populate_disc(widget_t* dlg) {
   widget_t* sv = widget_lookup(dlg, "disc", TRUE);
   int32_t i, y = 0;
-  int32_t row_h = SC(54);
+  int32_t row_h = SC(58);
   if (sv == NULL) return;
   chat_destroy_rows(sv);
   scroll_view_set_offset(sv, 0, 0);
@@ -7796,43 +7851,42 @@ static void remote_dlg_populate_disc(widget_t* dlg) {
     row = view_create(sv, 0, y, sv->w, row_h);
     if (row == NULL) continue;
     widget_set_name(row, "disc_row");
-    widget_use_style(row, "undo");
+    widget_use_style(row, "remote_row");
     tk_snprintf(namebuf, sizeof(namebuf), "%s", d->name == NULL ? "?" : d->name);
     tk_snprintf(addr, sizeof(addr), "%s:%d", d->host == NULL ? "?" : d->host, (int)d->port);
-    lb_name = label_create(row, SC(12), SC(4), sv->w - SC(110), SC(22));
+    lb_name = label_create(row, SC(12), SC(7), sv->w - SC(96), SC(22));
     widget_set_name(lb_name, "dname");
-    widget_use_style(lb_name, "t_head");
+    widget_use_style(lb_name, "remote_row_name");
     set_text_safe(lb_name, namebuf);
-    lb_addr = label_create(row, SC(12), SC(26), sv->w - SC(110), SC(20));
+    lb_addr = label_create(row, SC(12), SC(29), sv->w - SC(96), SC(18));
     widget_set_name(lb_addr, "daddr");
-    widget_use_style(lb_addr, "t_dim");
+    widget_use_style(lb_addr, "remote_row_addr");
     set_text_safe(lb_addr, addr);
-    btn = button_create(row, sv->w - SC(86), SC(11), SC(76), SC(30));
+    btn = button_create(row, sv->w - SC(74), SC(14), SC(64), SC(30));
     if (btn != NULL) {
       widget_set_name(btn, "btn_disc_add");
-      widget_use_style(btn, "chip");
+      widget_use_style(btn, "remote_btn");
       widget_set_text_utf8(btn, TR(exists ? "Added" : "Add"));
       widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
       widget_set_sensitive(btn, exists ? FALSE : TRUE);
+      widget_set_enable(btn, exists ? FALSE : TRUE);
       if (!exists) {
         widget_set_prop_int(btn, "didx", i);
         widget_on(btn, EVT_CLICK, on_disc_add, NULL);
       }
     }
-    y += row_h + SC(4);
+    y += row_h + SC(6);
   }
   if (s_disc_n == 0) {
-    widget_t* empty = label_create(sv, SC(12), SC(10), sv->w - SC(24), SC(36));
-    if (empty != NULL) {
-      widget_use_style(empty, "t_dim");
-      set_text_safe(empty, TR("No service discovered yet. Click Scan LAN."));
-    }
-    y = SC(50);
+    remote_dlg_empty_state(sv, TR("No services discovered"),
+                           TR("Click Scan LAN to refresh"));
+    scroll_view_set_virtual_h(sv, sv->h);
+  } else {
+    scroll_view_set_virtual_h(sv, y + SC(2));
   }
-  scroll_view_set_virtual_h(sv, y + SC(6));
   {
     widget_t* sb = widget_lookup(sv, "scroll_bar", FALSE);
-    if (sb != NULL) widget_set_visible(sb, y > sv->h);
+    if (sb != NULL) widget_set_visible(sb, s_disc_n > 0 && y > sv->h);
   }
   style_scale_apply_tree(sv);
   widget_invalidate_force(sv, NULL);
@@ -7842,7 +7896,7 @@ static void remote_dlg_populate(widget_t* dlg) {
   widget_t* sv = widget_lookup(dlg, "hosts", TRUE);
   int32_t n = remote_hosts_count();
   int32_t i, y = 0;
-  int32_t row_h = SC(72);
+  int32_t row_h = SC(76);
   if (sv == NULL) return;
   chat_destroy_rows(sv);
   scroll_view_set_offset(sv, 0, 0);
@@ -7858,30 +7912,35 @@ static void remote_dlg_populate(widget_t* dlg) {
     char* info = NULL;
     char* err = NULL;
     bool_t online;
+    int32_t bw = SC(44), bws = SC(52), gap = SC(6);
+    int32_t total = bw * 3 + bws + gap * 3;
+    int32_t bx = sv->w - total - SC(8);
+    int32_t text_w = bx - SC(22);
     if (h == NULL) continue;
+    if (text_w < SC(80)) text_w = SC(80);
     row = view_create(sv, 0, y, sv->w, row_h);
     if (row == NULL) continue;
     widget_set_name(row, "rhost_row");
-    widget_use_style(row, "undo");
+    widget_use_style(row, "remote_row");
     tk_snprintf(namebuf, sizeof(namebuf), "%s", h->name == NULL ? "?" : h->name);
     tk_snprintf(addr, sizeof(addr), "%s:%d", h->host == NULL ? "?" : h->host, (int)h->port);
-    lb_name = label_create(row, SC(12), SC(6), sv->w - SC(260), SC(24));
+    lb_name = label_create(row, SC(12), SC(7), text_w, SC(22));
     widget_set_name(lb_name, "rname");
-    widget_use_style(lb_name, "t_head");
+    widget_use_style(lb_name, "remote_row_name");
     set_text_safe(lb_name, namebuf);
-    lb_addr = label_create(row, SC(12), SC(30), sv->w - SC(260), SC(20));
+    lb_addr = label_create(row, SC(12), SC(29), text_w, SC(18));
     widget_set_name(lb_addr, "raddr");
-    widget_use_style(lb_addr, "t_dim");
+    widget_use_style(lb_addr, "remote_row_addr");
     set_text_safe(lb_addr, addr);
-    lb_status = label_create(row, SC(12), SC(50), sv->w - SC(260), SC(18));
+    lb_status = label_create(row, SC(12), SC(50), text_w, SC(18));
     widget_set_name(lb_status, "rstatus");
-    widget_use_style(lb_status, "t_meta");
+    widget_use_style(lb_status, "remote_row_status");
     widget_set_prop_bool(lb_status, WIDGET_PROP_ELLIPSES, TRUE);
 
     online = remote_ping_info(h, &info, &err);
     if (online) {
       char sbuf[512];
-      one_line(sbuf, sizeof(sbuf), info == NULL ? "OK" : info);
+      remote_info_brief(info, sbuf, sizeof(sbuf));
       {
         char line[600];
         tk_snprintf(line, sizeof(line), "%s · %s", TR("Online"), sbuf);
@@ -7896,14 +7955,11 @@ static void remote_dlg_populate(widget_t* dlg) {
     TKMEM_FREE(err);
 
     {
-      int32_t bw = SC(48), bws = SC(56), gap = SC(6);
-      int32_t total = bw * 3 + bws + gap * 3;
-      int32_t bx = sv->w - total - SC(10);
-      int32_t by = SC(20);
+      int32_t by = (row_h - SC(30)) / 2;
       btn = button_create(row, bx, by, bw, SC(30));
       if (btn != NULL) {
         widget_set_name(btn, "redit");
-        widget_use_style(btn, "chip");
+        widget_use_style(btn, "remote_btn");
         widget_set_text_utf8(btn, TR("Edit"));
         widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
         widget_set_prop_str(btn, "rhost", h->name);
@@ -7912,7 +7968,7 @@ static void remote_dlg_populate(widget_t* dlg) {
       btn = button_create(row, bx + bw + gap, by, bw, SC(30));
       if (btn != NULL) {
         widget_set_name(btn, "rtest");
-        widget_use_style(btn, "chip");
+        widget_use_style(btn, "remote_btn");
         widget_set_text_utf8(btn, TR("Test"));
         widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
         widget_set_prop_str(btn, "rhost", h->name);
@@ -7921,7 +7977,7 @@ static void remote_dlg_populate(widget_t* dlg) {
       btn = button_create(row, bx + (bw + gap) * 2, by, bws, SC(30));
       if (btn != NULL) {
         widget_set_name(btn, "rstart");
-        widget_use_style(btn, "chip");
+        widget_use_style(btn, "remote_btn");
         widget_set_text_utf8(btn, TR("Start"));
         widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
         widget_set_prop_str(btn, "rhost", h->name);
@@ -7930,7 +7986,7 @@ static void remote_dlg_populate(widget_t* dlg) {
       btn = button_create(row, bx + (bw + gap) * 2 + bws + gap, by, bw, SC(30));
       if (btn != NULL) {
         widget_set_name(btn, "rdel");
-        widget_use_style(btn, "stop");
+        widget_use_style(btn, "remote_btn_danger");
         widget_set_text_utf8(btn, TR("Delete"));
         widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
         widget_set_prop_str(btn, "rhost", h->name);
@@ -7940,17 +7996,15 @@ static void remote_dlg_populate(widget_t* dlg) {
     y += row_h + SC(6);
   }
   if (n == 0) {
-    widget_t* empty = label_create(sv, SC(12), SC(12), sv->w - SC(24), SC(40));
-    if (empty != NULL) {
-      widget_use_style(empty, "t_dim");
-      set_text_safe(empty, TR("No saved hosts yet. Add a host or pick a discovered service."));
-    }
-    y = SC(60);
+    remote_dlg_empty_state(sv, TR("No saved hosts yet"),
+                           TR("Click Add host, or pick a discovered service"));
+    scroll_view_set_virtual_h(sv, sv->h);
+  } else {
+    scroll_view_set_virtual_h(sv, y + SC(2));
   }
-  scroll_view_set_virtual_h(sv, y + SC(8));
   {
     widget_t* sb = widget_lookup(sv, "scroll_bar", FALSE);
-    if (sb != NULL) widget_set_visible(sb, y > sv->h);
+    if (sb != NULL) widget_set_visible(sb, n > 0 && y > sv->h);
   }
   style_scale_apply_tree(sv);
   widget_invalidate_force(sv, NULL);
@@ -7960,11 +8014,11 @@ static void remote_dlg_populate(widget_t* dlg) {
     widget_t* hint = widget_lookup(dlg, "lb_remote_hint", TRUE);
     if (hint != NULL) {
       if (s_disc_n > 0) {
-        char hb[128];
-        tk_snprintf(hb, sizeof(hb), TR("Discovered %d service(s)"), (int)s_disc_n);
+        char hb[160];
+        tk_snprintf(hb, sizeof(hb), "mDNS · %d", (int)s_disc_n);
         set_text_safe(hint, hb);
       } else {
-        set_text_safe(hint, TR("No service discovered yet. Click Scan LAN."));
+        set_text_safe(hint, "mDNS · _pigui-agent._tcp.local");
       }
     }
   }

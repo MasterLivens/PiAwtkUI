@@ -89,6 +89,22 @@
     <normal bg_color="#2A2A2A" round_radius="6"/>
   </style>
 
+  <!-- 远端主机管理对话框：Linear 风格深色卡片 / 行 / 分隔线 -->
+  <style name="remote_card" border_color="#23252A">
+    <normal bg_color="#141516" round_radius="10"/>
+  </style>
+  <style name="remote_well" border_color="#23252A">
+    <normal bg_color="#0F1011" round_radius="8"/>
+  </style>
+  <style name="remote_row" border_color="#23252A">
+    <normal bg_color="#18191A" round_radius="8"/>
+    <over bg_color="#1F2124" round_radius="8" border_color="#34343A"/>
+    <pressed bg_color="#23252A" round_radius="8"/>
+  </style>
+  <style name="remote_rule">
+    <normal bg_color="#23252A"/>
+  </style>
+
   <!-- 输入框 @ 文件补全弹层：不透明深色底，盖住聊天内容；选中行用 button 的 menuitem_hl -->
   <style name="mention_menu" border_color="#34343A">
     <normal bg_color="#18191A" round_radius="8"/>
@@ -353,6 +369,56 @@
     <normal text_color="#6E6E6E" font_name="default" font_size="12" text_align_h="left"
             text_align_v="middle"/>
   </style>
+
+  <!-- 远端主机管理对话框：Linear 风格信息层级 -->
+  <style name="remote_section">
+    <normal text_color="#8A8F98" font_name="default" font_size="13" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="remote_label">
+    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="remote_sub">
+    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+            text_align_v="top" line_gap="3"/>
+  </style>
+  <style name="remote_card_title">
+    <normal text_color="#F7F8F8" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="remote_status_off">
+    <normal text_color="#8A8F98" font_name="default" font_size="13" text_align_h="right"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="remote_status_on">
+    <normal text_color="#5FB27A" font_name="default" font_size="13" text_align_h="right"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="remote_status_warn">
+    <normal text_color="#D9A05B" font_name="default" font_size="13" text_align_h="right"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="remote_row_name">
+    <normal text_color="#EAECEF" font_name="default" font_size="15" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="remote_row_addr">
+    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="remote_row_status">
+    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="remote_empty_title">
+    <normal text_color="#B4BAC4" font_name="default" font_size="14" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+  <style name="remote_empty_sub">
+    <normal text_color="#62666D" font_name="default" font_size="12" text_align_h="center"
+            text_align_v="top"/>
+  </style>
 </label>
 
 <button>
@@ -414,6 +480,21 @@
     <normal bg_color="#242424" round_radius="6"/>
     <pressed bg_color="#3A3A3A" round_radius="6"/>
     <over bg_color="#333333" round_radius="6"/>
+  </style>
+
+  <style name="remote_btn" border_color="#2E3036" text_color="#D0D6E0" font_name="default"
+         font_size="12" text_align_h="center" margin_left="6" margin_right="6" ellipses="true">
+    <normal bg_color="#18191A" round_radius="6"/>
+    <pressed bg_color="#23252A" round_radius="6"/>
+    <over bg_color="#1F2124" round_radius="6"/>
+    <disable bg_color="#141516" text_color="#62666D"/>
+  </style>
+  <style name="remote_btn_danger" border_color="#3A2626" text_color="#E8B4B4" font_name="default"
+         font_size="12" text_align_h="center" margin_left="6" margin_right="6" ellipses="true">
+    <normal bg_color="#241B1B" round_radius="6"/>
+    <pressed bg_color="#3A2626" round_radius="6"/>
+    <over bg_color="#2E2020" round_radius="6"/>
+    <disable bg_color="#141516" text_color="#62666D"/>
   </style>
 
 
