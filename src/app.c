@@ -7080,6 +7080,7 @@ static bool_t s_local_probe_online = FALSE;
 static char s_local_probe_detail[512] = "";
 typedef struct _remote_probe_job_t {
   bool_t for_edit;
+  bool_t is_start;
   uint64_t gen;
   char name[128];
   remote_host_t host;
@@ -8116,7 +8117,12 @@ static void* remote_probe_worker(void* args) {
   remote_probe_job_t* job = (remote_probe_job_t*)args;
   char* info = NULL;
   char* err = NULL;
-  bool_t ok = remote_ping_info(&job->host, &info, &err);
+  bool_t ok;
+  if (job->is_start) {
+    ok = remote_start_agent(job->host.host, job->host.port, job->host.token, &info, &err);
+  } else {
+    ok = remote_ping_info(&job->host, &info, &err);
+  }
   if (job->lock != NULL) tk_mutex_lock(job->lock);
   job->ok = ok;
   job->info = info;
@@ -8126,13 +8132,14 @@ static void* remote_probe_worker(void* args) {
   return NULL;
 }
 
-static bool_t remote_probe_start(bool_t for_edit, uint64_t gen, const char* name, const char* host,
-                                 int32_t port, const char* token) {
+static bool_t remote_probe_start(bool_t for_edit, bool_t is_start, uint64_t gen, const char* name,
+                                 const char* host, int32_t port, const char* token) {
   remote_probe_job_t* job;
   if (s_probe_job != NULL) return FALSE;
   job = (remote_probe_job_t*)TKMEM_ZALLOC(remote_probe_job_t);
   if (job == NULL) return FALSE;
   job->for_edit = for_edit;
+  job->is_start = is_start;
   job->gen = gen;
   tk_strncpy(job->name, name == NULL ? "" : name, sizeof(job->name) - 1);
   job->host.name = xstrdup(name == NULL ? "" : name);
@@ -8172,7 +8179,23 @@ static ret_t remote_probe_tick(const timer_info_t* timer) {
     s_probe_thread = NULL;
   }
   s_probe_job = NULL;
-  if (job->for_edit) {
+  if (job->is_start) {
+    char head[512];
+    remote_info_head(job->info, head, sizeof(head));
+    if (job->ok) {
+      remote_status_set(job->name, TRUE, head[0] != '\0' ? head : "OK");
+      add_system_item(head[0] != '\0' ? head : TR("Remote service started"));
+      state_flash(TR("Remote service started"));
+      remote_catalog_refresh_async();
+      catalog_rescan();
+    } else {
+      remote_status_set(job->name, FALSE,
+                        job->err == NULL ? TR("Failed to start remote service") : job->err);
+      state_flash(TR("Failed to start remote service"));
+      if (job->err != NULL) add_system_item(job->err);
+    }
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else if (job->for_edit) {
     if (s_remote_edit_dlg != NULL && job->gen == s_redit_gen) {
       widget_t* out = widget_lookup(s_remote_edit_dlg, "lb_redit_test", TRUE);
       widget_t* btn = widget_lookup(s_remote_edit_dlg, "btn_redit_test", TRUE);
@@ -8239,7 +8262,7 @@ static ret_t on_remote_row_test(void* ctx, event_t* e) {
   h = remote_host_find(name);
   if (h != NULL) {
     state_flash(TR("Testing connection…"));
-    remote_probe_start(FALSE, 0, h->name, h->host, h->port, h->token);
+    remote_probe_start(FALSE, FALSE, 0, h->name, h->host, h->port, h->token);
   }
   return RET_STOP;
 }
@@ -8254,18 +8277,35 @@ static ret_t on_remote_row_edit(void* ctx, event_t* e) {
 static ret_t on_remote_row_start(void* ctx, event_t* e) {
   const char* name = remote_ev_host(e);
   const remote_host_t* h;
+  remote_status_t* rstat;
+  bool_t local;
   char* info = NULL;
   char* err = NULL;
   (void)ctx;
   if (name == NULL) return RET_OK;
   h = remote_host_find(name);
   if (h == NULL) return RET_STOP;
+  rstat = remote_status_find(h->name, FALSE);
+  if (rstat != NULL && rstat->valid && rstat->online) {
+    state_flash(TR("Service is already online"));
+    return RET_STOP;
+  }
   if (h->token == NULL || h->token[0] == '\0') {
     state_flash(TR("Token is required"));
     return RET_STOP;
   }
   if (!remote_token_safe(h->token)) {
     state_flash(TR("Token may contain only letters, digits, . _ -"));
+    return RET_STOP;
+  }
+  local = remote_is_local_host(h->host);
+  if (!local && strchr(h->host, '@') == NULL) {
+    state_flash(TR("To start a service on a remote machine, use SSH format user@host, or run pigui-agent on that machine."));
+    return RET_STOP;
+  }
+  if (!local) {
+    state_flash(TR("Starting service…"));
+    remote_probe_start(FALSE, TRUE, 0, h->name, h->host, h->port, h->token);
     return RET_STOP;
   }
   if (remote_start_agent(h->host, h->port, h->token, &info, &err)) {
@@ -8276,7 +8316,7 @@ static ret_t on_remote_row_start(void* ctx, event_t* e) {
     tk_snprintf(msg, sizeof(msg), TR("Service started. Token: %s\n%s"), h->token, first);
     add_system_item(msg);
     state_flash(TR("Remote service started"));
-    if (remote_is_local_host(h->host)) {
+    {
       char portbuf[24];
       tk_snprintf(portbuf, sizeof(portbuf), "%d", (int)h->port);
       local_service_save_cfg(portbuf, h->token);
@@ -8414,7 +8454,7 @@ static void remote_dlg_populate(widget_t* dlg) {
     char addr[256];
     char namebuf[160];
     remote_status_t* rstat;
-    int32_t bw = SC(44), bws = SC(52), gap = SC(6);
+    int32_t bw = SC(44), bws = SC(84), gap = SC(6);
     int32_t total = bw * 3 + bws + gap * 3;
     int32_t bx = sv->w - total - SC(8);
     int32_t text_w = bx - SC(22);
@@ -8472,11 +8512,14 @@ static void remote_dlg_populate(widget_t* dlg) {
       }
       btn = button_create(row, bx + (bw + gap) * 2, by, bws, SC(30));
       if (btn != NULL) {
+        bool_t online_now = (rstat != NULL && rstat->valid && rstat->online) ? TRUE : FALSE;
         widget_set_name(btn, "rstart");
         widget_use_style(btn, "remote_btn");
-        widget_set_text_utf8(btn, TR("Start"));
+        widget_set_text_utf8(btn, TR("Start service"));
         widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
         widget_set_prop_str(btn, "rhost", h->name);
+        widget_set_enable(btn, online_now ? FALSE : TRUE);
+        widget_set_sensitive(btn, online_now ? FALSE : TRUE);
         widget_on(btn, EVT_CLICK, on_remote_row_start, NULL);
       }
       btn = button_create(row, bx + (bw + gap) * 2 + bws + gap, by, bw, SC(30));
@@ -8657,7 +8700,7 @@ static ret_t on_redit_test(void* ctx, event_t* e) {
   if (host[0] == '\0') {
     if (out != NULL) set_text_safe(out, TR("Host is required"));
   } else if (s_probe_job == NULL) {
-    if (remote_probe_start(TRUE, s_redit_gen, name[0] != '\0' ? name : host, host, port,
+    if (remote_probe_start(TRUE, FALSE, s_redit_gen, name[0] != '\0' ? name : host, host, port,
                            token)) {
       if (out != NULL) set_text_safe(out, TR("Testing connection…"));
       if (btn != NULL) {
