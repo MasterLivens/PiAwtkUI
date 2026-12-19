@@ -248,9 +248,12 @@ def main():
         close_pos = wait_until(lambda: node_center(source(base), "btn_remote_close"),
                                5.0, 0.25, "关闭管理对话框")
         tap(base, close_pos)
-        wait_until(lambda: "Remote session" in source(base) and "[remote]" in source(base),
-                   8.0, 0.3, "侧栏合并远程会话")
-        ok("通过界面保存主机后侧栏出现远程项目 [remote] 和远程会话")
+        def remote_sidebar_ready():
+            xml = source(base)
+            return ("Remote session" in xml and 'name="phost_name"' in xml and
+                    'text="remote"' in xml)
+        wait_until(remote_sidebar_ready, 8.0, 0.3, "侧栏合并远程会话")
+        ok("通过界面保存主机后侧栏出现醒目的远程主机分组和远程会话")
 
         # 点远程会话
         pos = wait_until(lambda: srow_center(source(base), "Remote session"),

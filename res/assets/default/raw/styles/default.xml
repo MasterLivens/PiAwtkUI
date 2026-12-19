@@ -84,6 +84,14 @@
     <normal/>
   </style>
 
+  <!-- 侧栏远程主机分组：深蓝卡片 + 左侧强调条，和本机项目/会话明显区分 -->
+  <style name="side_remote_head" border_color="#2D3D52">
+    <normal bg_color="#1E2A3A" round_radius="8"/>
+  </style>
+  <style name="side_remote_accent">
+    <normal bg_color="#5E6AD2" round_radius="2"/>
+  </style>
+
   <!-- 刚删完飘那条「撤销」（F02）：浮在输入框上方，比会话流亮一档 -->
   <style name="undo" border_color="#4A4A4A">
     <normal bg_color="#2A2A2A" round_radius="6"/>
@@ -365,6 +373,31 @@
             text_align_v="middle"/>
   </style>
 
+  <style name="side_remote_icon">
+    <normal text_color="#8FB4FF" font_name="default" font_size="14" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+  <style name="side_remote_host_name">
+    <normal text_color="#F1F5FF" font_name="default" font_size="15" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="side_remote_badge">
+    <normal text_color="#8FB4FF" font_name="default" font_size="11" text_align_h="right"
+            text_align_v="middle"/>
+  </style>
+  <style name="side_remote_project">
+    <normal text_color="#DCE8F8" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="side_remote_session">
+    <normal text_color="#E8EFFA" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="side_remote_time">
+    <normal text_color="#8EA7C7" font_name="default" font_size="12" text_align_h="right"
+            text_align_v="middle"/>
+  </style>
+
   <style name="foot">
     <normal text_color="#6E6E6E" font_name="default" font_size="12" text_align_h="left"
             text_align_v="middle"/>
@@ -626,6 +659,14 @@
     <pressed bg_color="#3A3A3A" round_radius="6"/>
     <checked bg_color="#3C3C3C" round_radius="6"/>
     <checked_with bg_color="#3C3C3C" round_radius="6"/>
+  </style>
+  <!-- 侧栏远程会话行：淡蓝底卡片，和本机会话行区分 -->
+  <style name="side_remote_item">
+    <normal bg_color="#1B2533" round_radius="6"/>
+    <over bg_color="#253246" round_radius="6"/>
+    <pressed bg_color="#2C3A52" round_radius="6"/>
+    <checked bg_color="#2C3A52" round_radius="6"/>
+    <checked_with bg_color="#2C3A52" round_radius="6"/>
   </style>
   <!-- 聊天区消息行（list_item）：悬停/按下时不要画灰底，保持纯黑底以免干扰选字 -->
   <style name="row_plain">
