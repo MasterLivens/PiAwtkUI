@@ -244,6 +244,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Setup Node.js (fake pi for UI automation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install build tools
         run: brew install ninja
 
@@ -295,6 +300,27 @@ jobs:
             -DAWTK_TEXT_SHAPING=harfbuzz \
             -DPIGUI_TEST_HOOKS=OFF
           cmake --build build_macos
+
+      - name: Unit tests (macOS)
+        run: ctest --test-dir build_macos --output-on-failure
+
+      - name: Build & run UI automation (macOS, fake pi)
+        # macOS runner 有图形会话，不需要 Xvfb；假 pi 不连模型。
+        run: |
+          git clone --depth 1 https://github.com/zlgopen/awtk-restful-httpd.git ../awtk-restful-httpd
+          git clone --depth 1 https://github.com/zlgopen/awtk-ui-automation.git ../awtk-ui-automation
+          cmake -S . -B build_uiauto -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_DIR="$PWD/third_party/awtk" \
+            -DAWTK_BUILD="$PWD/third_party/awtk/build_macos" \
+            -DAWTK_BACKEND_PLUGINS=OFF \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DPIGUI_TEST_HOOKS=ON \
+            -DPIGUI_UIAUTOMATION=ON \
+            -DPIGUI_BUILD_TESTS=OFF
+          cmake --build build_uiauto
+          python3 tools/uiauto_switch_test.py --bin "$PWD/build_uiauto/pigui" --port 8001
 
       - name: Package macOS artifact
         run: |
