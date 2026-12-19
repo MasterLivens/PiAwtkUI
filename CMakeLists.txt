@@ -160,6 +160,7 @@ set(PIGUI_SRC
   src/sessions.c
   src/session_route.c
   src/mention.c
+  src/remote.c
   src/util.c
   src/i18n.c
   src/clip.c
@@ -218,7 +219,7 @@ function(pigui_target name awtk_lib out_name)
   if(WIN32)
     target_sources(${name} PRIVATE "${PIGUI_RC}")
     # 平台调用（对话框、剪贴板、进程、DPI、OpenGL 等）全部经 awtk 导出，目标本身不再直链系统库。
-    target_link_libraries(${name} PRIVATE ${awtk_lib} "${FREETYPE_BUILD}/libfreetype.a")
+    target_link_libraries(${name} PRIVATE ${awtk_lib} "${FREETYPE_BUILD}/libfreetype.a" ws2_32)
   elseif(APPLE)
     set_target_properties(${name} PROPERTIES
       BUILD_RPATH "@executable_path"
@@ -336,7 +337,7 @@ if(PIGUI_BUILD_TESTS)
   target_compile_definitions(pigui_tests PRIVATE WITH_MD4C=1 PIGUI_VERSION="${PIGUI_VERSION}")
   awtk_apply_common_compile_definitions(pigui_tests)
   if(WIN32)
-    target_link_libraries(pigui_tests PRIVATE awtk "${FREETYPE_BUILD}/libfreetype.a")
+    target_link_libraries(pigui_tests PRIVATE awtk "${FREETYPE_BUILD}/libfreetype.a" ws2_32)
   elseif(APPLE)
     set_target_properties(pigui_tests PROPERTIES
       BUILD_RPATH "@executable_path"

@@ -17,6 +17,7 @@
 #include "sessions.h"
 #include "session_route.h"
 #include "mention.h"
+#include "remote.h"
 #include "util.h"
 #include "tkc/mutex.h"
 #include "tkc/thread.h"
@@ -204,6 +205,7 @@ typedef struct _app {
 
   char* cwd;
   char* session_path;
+  char* session_host;
   char* session_name;
   char* last_dir;
   char* state_text;
@@ -1659,9 +1661,16 @@ typedef struct _worker {
   pi_t* pi;
   char* cwd;
   char* session_path; /* 这个进程绑定的会话文件（get_state 会校准） */
+  char* host_id;      /* NULL/空 = 本机；否则是 remote_host_t.name */
   bool_t fg;          /* 前台：界面显示它的转录 */
   bool_t streaming;   /* 它那一轮还没结束 */
 } worker_t;
+
+static bool_t host_same_id(const char* a, const char* b) {
+  const char* x = (a != NULL && a[0] != '\0') ? a : "";
+  const char* y = (b != NULL && b[0] != '\0') ? b : "";
+  return tk_str_eq(x, y);
+}
 
 static worker_t s_wk[WORKER_MAX];
 static int32_t s_wk_n = 0; /* 高位水位，槽位回收后置空不搬动 */
@@ -1676,11 +1685,23 @@ static worker_t* fg_worker(void) {
   return NULL;
 }
 
-static worker_t* worker_find(const char* session_path) {
+static worker_t* worker_find_host(const char* session_path, const char* host_id) {
   int32_t i;
   if (session_path == NULL) return NULL;
   for (i = 0; i < s_wk_n; i++) {
     /* 已经退出的进程不能算“这个会话已经有进程”，否则点它会接到一个死管道上 */
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) &&
+        host_same_id(s_wk[i].host_id, host_id) &&
+        path_same(s_wk[i].session_path, session_path))
+      return s_wk + i;
+  }
+  return NULL;
+}
+
+static worker_t* worker_find(const char* session_path) {
+  int32_t i;
+  if (session_path == NULL) return NULL;
+  for (i = 0; i < s_wk_n; i++) {
     if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) &&
         path_same(s_wk[i].session_path, session_path))
       return s_wk + i;
@@ -1689,16 +1710,20 @@ static worker_t* worker_find(const char* session_path) {
 }
 
 /* 这个目录下有没有还活着的进程（前台后台都算）——「在这个文件夹下新建会话」要用 */
-static worker_t* worker_for_cwd(const char* dir) {
+static worker_t* worker_for_cwd_host(const char* dir, const char* host_id) {
   int32_t i;
   if (dir == NULL) return NULL;
   for (i = 0; i < s_wk_n; i++) {
-    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) && s_wk[i].cwd != NULL &&
-        path_same(s_wk[i].cwd, dir)) {
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) && host_same_id(s_wk[i].host_id, host_id) &&
+        s_wk[i].cwd != NULL && path_same(s_wk[i].cwd, dir)) {
       return s_wk + i;
     }
   }
   return NULL;
+}
+
+static worker_t* worker_for_cwd(const char* dir) {
+  return worker_for_cwd_host(dir, NULL);
 }
 
 /* 侧栏/状态栏用：后台里有几个还在跑 */
@@ -1727,15 +1752,19 @@ static bool_t fg_turn_active(void) {
 }
 
 /* 注意前台那个 pi 不在后台 worker 数组里，得单独查 a.pi，否则“当前打开的会话”会被读成没开。 */
-static session_state_t session_state(const char* path) {
+static session_state_t session_state_host(const char* path, const char* host_id) {
   worker_t* w = NULL;
   if (path == NULL) return SS_IDLE;
-  if (a.pi != NULL && a.session_path != NULL && a.session_path[0] != '\0' &&
-      path_same(a.session_path, path))
+  if (a.pi != NULL && host_same_id(a.session_host, host_id) && a.session_path != NULL &&
+      a.session_path[0] != '\0' && path_same(a.session_path, path))
     return session_state_classify(pi_is_alive(a.pi), fg_turn_active());
-  w = worker_find(path);
+  w = worker_find_host(path, host_id);
   if (w == NULL) return SS_IDLE;
   return session_state_classify(TRUE, w->streaming);
+}
+
+static session_state_t session_state(const char* path) {
+  return session_state_host(path, NULL);
 }
 
 static const char* session_state_word(session_state_t st) {
@@ -1787,6 +1816,24 @@ static void worker_set_session_here(worker_t* w, const char* path) {
 
 /* 目录里有没有这个会话文件；found 带出条目（标题可能为空：刚建的会话
    第一条消息还没落盘，要等下一次扫描才有标题） */
+static bool_t catalog_find_session_host(const char* path, const char* host_id,
+                                        session_info_t** found) {
+  int32_t i, j;
+  if (path == NULL) return FALSE;
+  if (found != NULL) *found = NULL;
+  for (i = 0; i < a.catalog.n; i++) {
+    project_t* pr = a.catalog.v[i];
+    for (j = 0; j < pr->n; j++) {
+      if (pr->items[j] != NULL && path_same(pr->items[j]->path, path) &&
+          host_same_id(pr->items[j]->host_id, host_id)) {
+        if (found != NULL) *found = pr->items[j];
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
 static bool_t catalog_find_session(const char* path, session_info_t** found) {
   int32_t i, j;
   if (path == NULL) return FALSE;
@@ -1844,6 +1891,11 @@ static void worker_fg_sync(void) {
     w->session_path = a.session_path == NULL ? NULL : xstrdup(a.session_path);
     a.sidebar_dirty = TRUE; /* 侧栏「当前/运行中」标记要重画 */
   }
+  if (!host_same_id(a.session_host, w->host_id)) {
+    TKMEM_FREE(w->host_id);
+    w->host_id = (a.session_host != NULL && a.session_host[0] != '\0') ? xstrdup(a.session_host) : NULL;
+    a.sidebar_dirty = TRUE;
+  }
 }
 
 /* 关掉一个进程。槽位就地清空（不搬动）：pi_start 里存的回调 ctx 是指向本数组的指针，
@@ -1864,8 +1916,10 @@ static void worker_close(worker_t* w) {
   }
   TKMEM_FREE(w->cwd);
   TKMEM_FREE(w->session_path);
+  TKMEM_FREE(w->host_id);
   w->cwd = NULL;
   w->session_path = NULL;
+  w->host_id = NULL;
   w->streaming = FALSE;
 }
 
@@ -1878,7 +1932,7 @@ static int32_t worker_alive_count(void) {
 }
 
 /* 腾一个槽出来：先捡空槽；没有就收掉一个空闲的后台进程（正在跑的不收），再没有就失败 */
-static worker_t* worker_slot(const char* cwd, const char* session_path) {
+static worker_t* worker_slot(const char* cwd, const char* session_path, const char* host_id) {
   int32_t i;
   for (i = 0; i < s_wk_n; i++) {
     if (s_wk[i].pi == NULL) break;
@@ -1911,6 +1965,7 @@ static worker_t* worker_slot(const char* cwd, const char* session_path) {
     w->pi = pi_create();
     w->cwd = cwd == NULL ? NULL : xstrdup(cwd);
     w->session_path = session_path == NULL ? NULL : xstrdup(session_path);
+    w->host_id = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
     w->fg = FALSE;
     w->streaming = FALSE;
     return w;
@@ -1922,9 +1977,13 @@ static bool_t worker_launch(worker_t* w, char** err) {
   char* args = NULL;
   bool_t ok;
   if (w == NULL || w->pi == NULL) return FALSE;
-  if (w->session_path != NULL) args = xstrdupf("--session \"%s\"", w->session_path);
-  ok = pi_start(w->pi, w->cwd, args, on_record, w, err);
-  TKMEM_FREE(args);
+  if (w->host_id != NULL) {
+    ok = pi_start_remote(w->pi, w->host_id, w->cwd, w->session_path, on_record, w, err);
+  } else {
+    if (w->session_path != NULL) args = xstrdupf("--session \"%s\"", w->session_path);
+    ok = pi_start(w->pi, w->cwd, args, on_record, w, err);
+    TKMEM_FREE(args);
+  }
   if (ok) {
     TKMEM_FREE(a.cwd);
     a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
@@ -1937,7 +1996,8 @@ static const char* bg_session_label(worker_t* w) {
   session_info_t* got = NULL;
   static char buf[160];
   if (w == NULL) return "?";
-  if (catalog_find_session(w->session_path, &got) && got != NULL && got->title != NULL &&
+  if (catalog_find_session_host(w->session_path, w->host_id, &got) && got != NULL &&
+      got->title != NULL &&
       got->title[0] != '\0') {
     one_line(buf, sizeof(buf), got->title);
     return buf;
@@ -2038,6 +2098,8 @@ static void worker_promote(worker_t* w) {
   a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
   TKMEM_FREE(a.session_path);
   a.session_path = w->session_path == NULL ? NULL : xstrdup(w->session_path);
+  TKMEM_FREE(a.session_host);
+  a.session_host = w->host_id == NULL ? NULL : xstrdup(w->host_id);
   a.streaming = w->streaming;
   a.hint_new_session = FALSE; /* 切到一个已有的会话，不该带“新会话”提示 */
   tr_clear(&(a.tr));
@@ -2198,7 +2260,7 @@ static void fork_handle_response(cJSON* data) {
     const char* base = a.session_name;
     session_info_t* s = NULL;
     if ((base == NULL || *base == '\0') && a.session_path != NULL &&
-        catalog_find_session(a.session_path, &s) && s != NULL)
+        catalog_find_session_host(a.session_path, a.session_host, &s) && s != NULL)
       base = s->title;
     if (base == NULL || *base == '\0') base = "session";
     {
@@ -2297,7 +2359,7 @@ static void on_record(void* ctx, cJSON* rec) {
           catalog_ensure_session(a.session_path);
           if (s_fork_name_pending != NULL) {
             session_info_t* fs = NULL;
-            if (catalog_find_session(a.session_path, &fs) && fs != NULL) {
+            if (catalog_find_session_host(a.session_path, a.session_host, &fs) && fs != NULL) {
               TKMEM_FREE(fs->title);
               fs->title = xstrdup(s_fork_name_pending);
             }
@@ -2314,8 +2376,8 @@ static void on_record(void* ctx, cJSON* rec) {
           session_info_t* fs = NULL;
           TKMEM_FREE(a.session_name);
           a.session_name = NULL;
-          if (catalog_find_session(a.session_path, &fs) && fs != NULL && fs->title != NULL &&
-              fs->title[0] != '\0')
+          if (catalog_find_session_host(a.session_path, a.session_host, &fs) && fs != NULL &&
+              fs->title != NULL && fs->title[0] != '\0')
             a.session_name = xstrdup(fs->title);
         }
       }
@@ -2761,7 +2823,7 @@ static void show_ext_ui(pi_t* pi, cJSON* rec) {
 
 static void refresh_sidebar_now(void);
 
-static bool_t start_process(const char* dir) {
+static bool_t start_process_host(const char* dir, const char* host_id) {
   char* err = NULL;
   worker_t* w;
   worker_t* old = fg_worker();
@@ -2773,7 +2835,7 @@ static bool_t start_process(const char* dir) {
     else
       worker_close(old);
   }
-  w = worker_slot(dir, NULL);
+  w = worker_slot(dir, NULL, host_id);
   if (w == NULL) {
     app_logf("步骤：启动 pi 失败：进程位已满（%d 个）", (int)worker_alive_count());
     add_system_item_f(TR("Already %d sessions running; stop one before starting another"), (int)worker_alive_count());
@@ -2787,6 +2849,8 @@ static bool_t start_process(const char* dir) {
     a.last_dir = xstrdup(dir);
     TKMEM_FREE(a.session_path);
     a.session_path = NULL;
+    TKMEM_FREE(a.session_host);
+    a.session_host = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
     tr_clear(&(a.tr));
     a.cur_assistant = NULL;
     a.streaming = FALSE;
@@ -2813,6 +2877,10 @@ static bool_t start_process(const char* dir) {
   return FALSE;
 }
 
+static bool_t start_process(const char* dir) {
+  return start_process_host(dir, NULL);
+}
+
 /* 点会话：**绝不打断正在跑的**。
  * 已有该会话的进程 → 切过去看（那边继续跑）；前台进程闲着 → 复用它的进程 switch_session；
  * 前台正忙 → 前台转后台，另起一个进程绑到这个会话文件。 */
@@ -2824,10 +2892,11 @@ static void open_session(session_info_t* s) {
   if (s == NULL || s->path == NULL) return;
   a.side_focus_row = TRUE; /* 人主动切会话才滚到那一行（刷新时别老自动滚，见 refresh_sidebar_now） */
   a.hint_new_session = FALSE; /* 这是打开已有会话，不该带“新会话”提示 */
-  log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd);
+  log_debug("piGui: 打开会话 path=%s cwd=%s host=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd,
+            s->host_id == NULL ? "local" : s->host_id);
   worker_fg_sync();
 
-  w = worker_find(s->path);
+  w = worker_find_host(s->path, s->host_id);
   fg = fg_worker();
   memset(&ri, 0, sizeof(ri));
   ri.has_target = TRUE;
@@ -2836,7 +2905,10 @@ static void open_session(session_info_t* s) {
   ri.fg_exists = fg != NULL ? TRUE : FALSE;
   ri.fg_alive = (fg != NULL && pi_is_alive(fg->pi)) ? TRUE : FALSE;
   ri.fg_busy = (fg_turn_active() || (fg != NULL && fg->streaming)) ? TRUE : FALSE;
-  ri.fg_same_project = (s->cwd != NULL && a.cwd != NULL && path_same(a.cwd, s->cwd)) ? TRUE : FALSE;
+  ri.fg_same_project = (host_same_id(s->host_id, a.session_host) && s->cwd != NULL &&
+                        a.cwd != NULL && path_same(a.cwd, s->cwd))
+                           ? TRUE
+                           : FALSE;
   route = session_route_decide(&ri);
   if (route == SESSION_ROUTE_IGNORE || route == SESSION_ROUTE_NOOP) return;
   if (route == SESSION_ROUTE_PROMOTE) {
@@ -2859,6 +2931,8 @@ static void open_session(session_info_t* s) {
     TKMEM_FREE(id);
     TKMEM_FREE(a.session_path);
     a.session_path = xstrdup(s->path);
+    TKMEM_FREE(a.session_host);
+    a.session_host = (s->host_id != NULL && s->host_id[0] != '\0') ? xstrdup(s->host_id) : NULL;
     worker_set_session_here(fg, s->path);
     TKMEM_FREE(a.session_name);
     a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
@@ -2868,25 +2942,32 @@ static void open_session(session_info_t* s) {
     return;
   }
 
+  if (route == SESSION_ROUTE_START_SWITCH && s->host_id != NULL && s->host_id[0] != '\0') {
+    /* 远程会话没有活着的本地进程：直接起远程进程绑定会话，不走本地 start_process */
+    route = SESSION_ROUTE_SPAWN_BOUND;
+  }
+
   if (route == SESSION_ROUTE_SPAWN_BOUND) {
     /* 前台正在跑（或跨项目）：转后台继续，另起进程绑目标会话 */
     char* err = NULL;
     worker_t* nw;
-    log_debug("piGui: 前台还在跑 → 转后台（不打断），另起进程绑 %s\n", s->path);
+    log_debug("piGui: 前台还在跑/跨项目 → 转后台（不打断），另起进程绑 %s\n", s->path);
     worker_demote();
-    w = worker_find(s->path);
+    w = worker_find_host(s->path, s->host_id);
     if (w != NULL && pi_is_alive(w->pi)) {
       /* 降下来之后才发现这个会话本来就有一个进程在跑：直接接回它，不再起第二个 */
       worker_promote(w);
       return;
     }
-    nw = worker_slot(s->cwd == NULL ? a.cwd : s->cwd, s->path);
+    nw = worker_slot(s->cwd == NULL ? a.cwd : s->cwd, s->path, s->host_id);
     if (nw != NULL && worker_launch(nw, &err)) {
       nw->fg = TRUE;
       a.pi = nw->pi;
       log_debug("piGui: 新进程已起（会话 %s），前台进程数=%d\n", s->path, (int)worker_alive_count());
       TKMEM_FREE(a.session_path);
       a.session_path = xstrdup(s->path);
+      TKMEM_FREE(a.session_host);
+      a.session_host = (s->host_id != NULL && s->host_id[0] != '\0') ? xstrdup(s->host_id) : NULL;
       TKMEM_FREE(a.session_name);
       a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
       a.streaming = FALSE;
@@ -2936,6 +3017,8 @@ static void open_session(session_info_t* s) {
   }
   TKMEM_FREE(a.session_path);
   a.session_path = xstrdup(s->path);
+  TKMEM_FREE(a.session_host);
+  a.session_host = NULL;
   worker_fg_sync();
   TKMEM_FREE(a.session_name);
   a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
@@ -2952,12 +3035,12 @@ static void new_chat(void) {
       add_system_item(TR("Pick a project folder first"));
       return;
     }
-    if (!start_process(a.cwd)) return;
+    if (!start_process_host(a.cwd, a.session_host)) return;
     return;
   }
   if (fg_turn_active() && fg != NULL) {
     char* err = NULL;
-    worker_t* nw = worker_slot(fg->cwd, NULL); /* 不带 --session：pi 自己新建会话文件 */
+    worker_t* nw = worker_slot(fg->cwd, NULL, fg->host_id); /* pi 自己新建会话文件 */
     worker_demote();
     if (nw != NULL && worker_launch(nw, &err)) {
       nw->fg = TRUE;
@@ -2965,6 +3048,8 @@ static void new_chat(void) {
       a.streaming = FALSE;
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
+      TKMEM_FREE(a.session_host);
+      a.session_host = fg->host_id == NULL ? NULL : xstrdup(fg->host_id);
       TKMEM_FREE(a.session_name);
       a.session_name = NULL;
       tr_clear(&(a.tr));
@@ -3011,22 +3096,23 @@ static void new_chat(void) {
  * 1) 就是当前项目 → 在当前进程上发 new_session；
  * 2) 这个文件夹已经有活着的进程 → 先升前台，再在它上面 new_session；
  * 3) 还没有 → 起一个不绑会话文件的进程（pi 自己新建会话文件），前台照旧转后台继续跑。 */
-static void new_chat_in_folder(const char* dir) {
+static void new_chat_in_folder(const char* dir, const char* host_id) {
   worker_t* w;
   if (dir == NULL) return;
-  catalog_add_project(&(a.catalog), dir); /* 手动添加的项目/刚打开的项目都要保证侧栏里有这一组 */
+  catalog_add_project_host(&(a.catalog), dir, host_id); /* 手动添加的项目/刚打开的项目都要保证侧栏里有这一组 */
   a.sidebar_dirty = TRUE;
-  if (a.cwd != NULL && path_same(a.cwd, dir) && pi_is_alive(a.pi)) {
+  if (a.cwd != NULL && host_same_id(a.session_host, host_id) && path_same(a.cwd, dir) &&
+      pi_is_alive(a.pi)) {
     new_chat();
     return;
   }
-  w = worker_for_cwd(dir);
+  w = worker_for_cwd_host(dir, host_id);
   if (w != NULL) {
     worker_promote(w);
     new_chat();
     return;
   }
-  start_process(dir);
+  start_process_host(dir, host_id);
 }
 
 /* 「打开」：弹一个系统“选文件夹”对话框，选了就在里面起 pi + 开新会话。
@@ -3068,12 +3154,15 @@ static const char* row_prop_path(widget_t* w, const char* prop) {
 
 static session_info_t* ev_session(event_t* e) {
   session_info_t* s = NULL;
-  catalog_find_session(row_prop_path(e == NULL ? NULL : WIDGET(e->target), "spath"), &s);
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  const char* host = row_prop_path(w, "shost");
+  catalog_find_session_host(row_prop_path(w, "spath"), host, &s);
   return s;
 }
 static project_t* ev_project(event_t* e) {
-  return catalog_find_project(&(a.catalog),
-                              row_prop_path(e == NULL ? NULL : WIDGET(e->target), "pdir"));
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  return catalog_find_project_host(&(a.catalog), row_prop_path(w, "pdir"),
+                                   row_prop_path(w, "phost"));
 }
 
 static ret_t on_project_row_click(void* ctx, event_t* e) {
@@ -3094,7 +3183,7 @@ static ret_t on_project_row_new(void* ctx, event_t* e) {
   (void)ctx;
   if (p == NULL) return RET_OK;
   log_debug("piGui: 项目行「+」：%s 下新建会话\n", p->dir == NULL ? "?" : p->dir);
-  new_chat_in_folder(p->dir);
+  new_chat_in_folder(p->dir, p->host_id);
   return RET_STOP;
 }
 
@@ -3467,7 +3556,7 @@ static ret_t on_row_enter(void* ctx, event_t* e) {
   widget_t* lb2 = row == NULL ? NULL : widget_lookup(row, "time", TRUE);
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   if (s == NULL || lb2 == NULL) return RET_OK;
-  set_text_safe(lb2, session_state_word(session_state(s->path)));
+  set_text_safe(lb2, session_state_word(session_state_host(s->path, s->host_id)));
   widget_invalidate_force(lb2, NULL);
   if (cbx != NULL && !s_sel_mode) {
     set_text_safe(cbx, sel_mark(FALSE));
@@ -3486,7 +3575,8 @@ static ret_t on_row_leave(void* ctx, event_t* e) {
   char when[64];
   marquee_stop();
   if (s == NULL || lb2 == NULL) return RET_OK;
-  if (session_state(s->path) == SS_BUSY) tk_snprintf(when, sizeof(when), "%s", TR("running"));
+  if (session_state_host(s->path, s->host_id) == SS_BUSY)
+    tk_snprintf(when, sizeof(when), "%s", TR("running"));
   else format_relative_time(s->mtime_ms, when, sizeof(when));
   set_text_safe(lb2, when);
   widget_invalidate_force(lb2, NULL);
@@ -3594,11 +3684,17 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
   char head[256];
 
   if (row == NULL) return;
-  tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed), p->name,
-              p->n == 0 ? TR("(no sessions)") : "");
+  if (p->host_id != NULL && p->host_id[0] != '\0') {
+    tk_snprintf(head, sizeof(head), "%s %s [%s]%s", project_mark(p->collapsed), p->name,
+                p->host_id, p->n == 0 ? TR("(no sessions)") : "");
+  } else {
+    tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed), p->name,
+                p->n == 0 ? TR("(no sessions)") : "");
+  }
   lb = label_create(row, 4, 0, row_w - btn - 14, SIDEBAR_HEAD_H);
   widget_set_name(row, "prow");
   if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
+  if (p->host_id != NULL && p->host_id[0] != '\0') widget_set_prop_str(row, "phost", p->host_id);
   widget_use_style(row, "default");
   widget_use_style(lb, "side_project");
   widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
@@ -4188,6 +4284,7 @@ static int32_t undo_last_delete(void) {
   undo_clear();
   undo_bar_hide();
   catalog_scan(&(a.catalog));
+  remote_merge_catalog(&(a.catalog));
   refresh_sidebar_now(); /* 会话回来了：行要重建（sel_refresh 只重画勾） */
   sel_refresh();         /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
   update_side_foot();
@@ -4401,6 +4498,7 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   catalog_scan(&(a.catalog));
+  remote_merge_catalog(&(a.catalog));
   /* 不管勾不勾都要重建行：上面 catalog_scan 把老的 session_info_t 全 free 了，
      旧行上的 ctx 是废指针（勾选状态存的是路径，重建后照样在）。 */
   (void)keep_sel;
@@ -4519,6 +4617,8 @@ static void do_delete(char** paths, int32_t n) {
       /* 正打开的就是被删的这个：界面回到“没有会话”的样子 */
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
+      TKMEM_FREE(a.session_host);
+      a.session_host = NULL;
       TKMEM_FREE(a.session_name);
       a.session_name = NULL;
       tr_clear(&(a.tr));
@@ -4549,6 +4649,7 @@ static void do_delete(char** paths, int32_t n) {
   sel_clear();
   s_sel_mode = FALSE;
   catalog_scan(&(a.catalog));
+  remote_merge_catalog(&(a.catalog));
   refresh_sidebar_now(); /* 删掉的会话要从列表里消失：得重建行 */
   sel_refresh();         /* 隐藏多选条、回收它占的 34px、还原「Sessions」标题 */
   if (a.pi == NULL) set_state(TR("· disconnected"));
@@ -5437,7 +5538,7 @@ static void refresh_sidebar_now(void) {
       const char* title = (s->title != NULL && *s->title != '\0') ? s->title : TR("(untitled session)");
       /* 这个会话现在什么状态（没进程 / 开着闲着 / 真在跑）。行里靠状态点形状+颜色表示，
          时间那一列在“真在跑”时直接写“运行中”；鼠标进来时那一列改成状态词（见 on_row_enter）。 */
-      session_state_t st = session_state(s->path);
+      session_state_t st = session_state_host(s->path, s->host_id);
       if (st == SS_BUSY) {
         tk_snprintf(when, sizeof(when), "%s", TR("running"));
       } else {
@@ -5471,6 +5572,7 @@ static void refresh_sidebar_now(void) {
         }
         /* 行属于哪条会话记在控件身上：勾/去勾只要按行重画那个槽就行，不必重建整列 */
         if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
+        if (s->host_id != NULL && s->host_id[0] != '\0') widget_set_prop_str(row, "shost", s->host_id);
         widget_use_style(row, "default");
         widget_use_style(lbcb, "side_cbox");
         widget_use_style(lbdot, session_dot_style(st));
@@ -5558,6 +5660,7 @@ static void catalog_rescan(void) {
   catalog_free(&(a.catalog));
   catalog_init(&(a.catalog));
   catalog_scan(&(a.catalog));
+  remote_merge_catalog(&(a.catalog));
   for (i = 0; i < n_kept; i++) {
     catalog_add_project(&(a.catalog), kept[i]);
     TKMEM_FREE(kept[i]);
@@ -9134,7 +9237,9 @@ ret_t app_open(int argc, char* argv[]) {
   }
 #endif /* PIGUI_ENABLE_TEST_HOOKS (about/click/del/sel/send2/paste/key/plus/attach/top/zoom 注册) */
 
+  remote_global_init();
   catalog_scan(&(a.catalog));
+  remote_merge_catalog(&(a.catalog));
   app_logf("步骤：会话目录 %s，找到 %d 个项目 / %d 个会话",
            a.catalog.root == NULL ? "(读不到用户目录)" : a.catalog.root, (int)a.catalog.n,
            (int)a.catalog.total);
@@ -9226,6 +9331,7 @@ ret_t app_open(int argc, char* argv[]) {
 
 void app_close(void) {
   mention_shutdown();
+  remote_global_shutdown();
   if (s_pi_inst != NULL) {
     installer_close(s_pi_inst);
     s_pi_inst = NULL;
@@ -9251,6 +9357,7 @@ void app_close(void) {
   }
   TKMEM_FREE(a.cwd);
   TKMEM_FREE(a.session_path);
+  TKMEM_FREE(a.session_host);
   TKMEM_FREE(a.session_name);
   TKMEM_FREE(a.last_dir);
   TKMEM_FREE(a.state_text);

@@ -13,12 +13,14 @@ typedef struct _session_info {
   char* id;
   char* cwd;
   char* title;
+  char* host_id; /* NULL/空 = 本机；否则为 remote_host_t.name */
   int64_t mtime_ms;
 } session_info_t;
 
 typedef struct _project {
   char* dir;
   char* name;
+  char* host_id; /* NULL/空 = 本机 */
   session_info_t** items;
   int32_t n;
   int32_t cap;
@@ -40,6 +42,11 @@ void catalog_free(catalog_t* c);
 /** 扫描会话目录（快速：只读每个会话文件开头）。 */
 void catalog_scan(catalog_t* c);
 project_t* catalog_find_project(catalog_t* c, const char* dir);
+project_t* catalog_find_project_host(catalog_t* c, const char* dir, const char* host_id);
+project_t* catalog_add_project_host(catalog_t* c, const char* dir, const char* host_id);
+/** 把远程扫描到的一条会话加进项目（host_id 取自 project->host_id）。 */
+void catalog_add_remote_session(project_t* p, const char* path, const char* id, const char* cwd,
+                                const char* title, int64_t mtime_ms);
 
 /**
  * @method sessions_path_same

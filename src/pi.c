@@ -7,6 +7,7 @@
 #include "util.h"
 #include "tkc/log.h"
 #include "pi_launch.h"
+#include "remote.h"
 #include "app_log.h"
 #include "tkc/process.h"
 #include "tkc/thread.h"
@@ -30,6 +31,8 @@ typedef struct _line_node {
 
 struct _pi_t {
   tk_process_t* proc;
+  remote_conn_t* rconn;
+  bool_t remote;
   tk_thread_t* thread;
   tk_mutex_t* cs_queue;
   line_node_t* q_head;
@@ -102,6 +105,10 @@ static char* queue_pop(pi_t* pi) {
 
 /* 从 pi 的 stdout 读一块：>0 字节数，0 管道已关（EOF），<0 读错。 */
 static int32_t pi_read_stdout(pi_t* pi, char* buf, int32_t cap) {
+  if (pi->remote) {
+    if (pi->rconn == NULL) return 0;
+    return remote_conn_read(pi->rconn, buf, cap);
+  }
   if (pi->proc == NULL) return 0;
   return tk_process_read(pi->proc, buf, cap);
 }
@@ -375,7 +382,9 @@ static bool_t pi_send_impl(pi_t* pi, cJSON* command, const char* id_prefix, char
   }
 
   len = strlen(text);
-  if (pi->proc != NULL) {
+  if (pi->remote) {
+    if (pi->rconn != NULL) ok = remote_conn_write_line(pi->rconn, text, (int32_t)len);
+  } else if (pi->proc != NULL) {
     size_t total = len + 1;
     char* buf = (char*)TKMEM_ALLOC(len + 1);
     if (buf != NULL) {
@@ -466,8 +475,55 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
   return n;
 }
 
+bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const char* session_path,
+                       pi_record_cb_t cb, void* cb_ctx, char** err_msg) {
+  const remote_host_t* h = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (pi == NULL || cwd == NULL) return FALSE;
+  pi_stop(pi);
+  h = remote_host_find(host_id);
+  if (h == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdupf("未配置远程主机：%s", host_id == NULL ? "?" : host_id);
+    return FALSE;
+  }
+  pi->started_ms = time_now_ms();
+  pi->rconn = remote_connect_open(h, cwd, session_path, err_msg);
+  if (pi->rconn == NULL) return FALSE;
+  pi->remote = TRUE;
+  pi->proc = NULL;
+  pi->req_seq = 0;
+  pi->record_count = 0;
+  TKMEM_FREE(pi->cwd);
+  pi->cwd = xstrdup(cwd);
+  TKMEM_FREE(pi->last_error);
+  pi->last_error = xstrdupf("remote %s", h->name);
+  pi->cb = cb;
+  pi->cb_ctx = cb_ctx;
+  pi_alive_set(pi, TRUE);
+  pi->exit_reported = FALSE;
+  pi->exit_code = 0;
+  pi->thread = tk_thread_create(reader_thread, pi);
+  if (pi->thread == NULL || tk_thread_start(pi->thread) != RET_OK) {
+    if (err_msg != NULL) *err_msg = xstrdup("Can't start the reader thread.");
+    if (pi->thread != NULL) tk_thread_destroy(pi->thread);
+    pi->thread = NULL;
+    remote_conn_close(pi->rconn);
+    pi->rconn = NULL;
+    pi->remote = FALSE;
+    pi_alive_set(pi, FALSE);
+    return FALSE;
+  }
+  return TRUE;
+}
+
 void pi_stop(pi_t* pi) {
   if (pi == NULL) return;
+  if (pi->remote) {
+    if (pi->rconn != NULL) {
+      remote_conn_close(pi->rconn);
+      pi->rconn = NULL;
+    }
+  }
   if (pi->proc != NULL) {
     tk_process_close_stdin(pi->proc);
     if (!tk_process_wait_exit(pi->proc, 3000)) {
@@ -485,6 +541,7 @@ void pi_stop(pi_t* pi) {
     tk_process_destroy(pi->proc);
     pi->proc = NULL;
   }
+  pi->remote = FALSE;
   pi_alive_set(pi, FALSE);
 }
 

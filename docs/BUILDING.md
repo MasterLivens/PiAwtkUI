@@ -205,8 +205,15 @@ current session and the two interfere. Use another directory, e.g.
   `tools/uiauto_switch_test.py` with `tools/fakepi_switch.js` deterministically tests session switching (idle
   `switch_session`, failure rollback, spawn a `--session` process while the foreground is busy, re-adopt a background
   session); `tools/uiauto_mention_test.py` tests the composer `@` file completion popup (filtering, Enter/Tab/mouse,
-  continuing into directories, quoted paths with spaces). Linux CI (Xvfb virtual display), macOS CI and Windows CI all
-  run both UI automation tests automatically.
+  continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` starts a local
+  `tools/pigui-agent.js` as a fake remote host and verifies remote session discovery/open/prompt. Linux CI (Xvfb virtual
+  display), macOS CI and Windows CI all run these UI automation tests automatically.
+- **Cross-machine sessions (MVP)**: on the remote machine run `node tools/pigui-agent.js --port 8765 --token <token>`
+  (binds 127.0.0.1 by default; use SSH port forwarding across machines). On the local machine write `hosts.json` in the
+  app state dir (or set `PIGUI_REMOTE_HOSTS`):
+  `[{"name":"my-remote","host":"127.0.0.1","port":8765,"token":"<token>"}]`. Remote projects appear in the
+  sidebar with `[my-remote]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
+  The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.
 - `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual
   screen (needed while a native modal dialog is open, since it is a separate window).
 - `tools/enumwin.ps1`: list all top-level windows of a process with their class names — used to check “did anything else

@@ -1,0 +1,621 @@
+/**
+ * \file remote.c
+ * \brief 跨机器会话：远程 pigui-agent TCP 客户端与 hosts.json 配置加载。
+ */
+#include "remote.h"
+#include "util.h"
+#include "app_log.h"
+#include <cJSON.h>
+#include "tkc/log.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET rsock_t;
+#define RSOCK_INVALID INVALID_SOCKET
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+typedef int rsock_t;
+#define RSOCK_INVALID (-1)
+#endif
+
+#define REMOTE_DEFAULT_PORT 8765
+#define REMOTE_CONNECT_TIMEOUT_MS 3000
+#define REMOTE_LINE_TIMEOUT_MS 8000
+
+struct _remote_conn_t {
+  rsock_t fd;
+  char* buf;
+  size_t len;
+  size_t cap;
+  bool_t closed;
+};
+
+/* ==================== hosts.json ==================== */
+
+static remote_host_t* s_hosts = NULL;
+static int32_t s_hosts_n = 0;
+static bool_t s_hosts_loaded = FALSE;
+
+static void host_free(remote_host_t* h) {
+  if (h == NULL) return;
+  TKMEM_FREE(h->name);
+  TKMEM_FREE(h->host);
+  TKMEM_FREE(h->token);
+  memset(h, 0, sizeof(*h));
+}
+
+void remote_hosts_reload(void) {
+  int32_t i;
+  for (i = 0; i < s_hosts_n; i++) host_free(&s_hosts[i]);
+  TKMEM_FREE(s_hosts);
+  s_hosts = NULL;
+  s_hosts_n = 0;
+  s_hosts_loaded = TRUE;
+  {
+    char* env = platform_get_env("PIGUI_REMOTE_HOSTS");
+    char* base = NULL;
+    char* path = NULL;
+    char* text = NULL;
+    cJSON* root = NULL;
+    cJSON* arr = NULL;
+    bool_t owns_path = FALSE;
+    if (env != NULL && env[0] != '\0') {
+      path = env;
+    } else {
+      base = app_state_dir();
+      if (base != NULL) {
+        path = path_join(base, "hosts.json");
+        owns_path = path != NULL ? TRUE : FALSE;
+      }
+    }
+    if (path != NULL) text = read_file_all(path, NULL);
+    if (owns_path) TKMEM_FREE(path);
+    TKMEM_FREE(env);
+    TKMEM_FREE(base);
+    if (text == NULL) return;
+    root = cJSON_Parse(text);
+    TKMEM_FREE(text);
+    if (root == NULL) return;
+    arr = cJSON_IsArray(root) ? root : cJSON_GetObjectItemCaseSensitive(root, "hosts");
+    if (cJSON_IsArray(arr)) {
+      cJSON* it = NULL;
+      int32_t n = cJSON_GetArraySize(arr);
+      s_hosts = (remote_host_t*)TKMEM_ZALLOCN(remote_host_t, n > 0 ? n : 1);
+      cJSON_ArrayForEach(it, arr) {
+        cJSON* v;
+        const char* host;
+        if (s_hosts == NULL) break;
+        if (!cJSON_IsObject(it)) continue;
+        v = cJSON_GetObjectItemCaseSensitive(it, "host");
+        host = cJSON_IsString(v) ? v->valuestring : NULL;
+        if (host == NULL || host[0] == '\0') continue;
+        {
+          remote_host_t* h = &s_hosts[s_hosts_n];
+          const char* name;
+          double port;
+          v = cJSON_GetObjectItemCaseSensitive(it, "name");
+          name = cJSON_IsString(v) ? v->valuestring : NULL;
+          h->name = xstrdup((name != NULL && name[0] != '\0') ? name : host);
+          h->host = xstrdup(host);
+          v = cJSON_GetObjectItemCaseSensitive(it, "port");
+          port = cJSON_IsNumber(v) ? v->valuedouble : REMOTE_DEFAULT_PORT;
+          h->port = (int32_t)port > 0 ? (int32_t)port : REMOTE_DEFAULT_PORT;
+          v = cJSON_GetObjectItemCaseSensitive(it, "token");
+          h->token = cJSON_IsString(v) ? xstrdup(v->valuestring) : NULL;
+          s_hosts_n++;
+        }
+      }
+    }
+    cJSON_Delete(root);
+  }
+}
+
+static void remote_hosts_ensure(void) {
+  if (!s_hosts_loaded) remote_hosts_reload();
+}
+
+void remote_global_init(void) {
+#ifdef _WIN32
+  WSADATA wd;
+  WSAStartup(MAKEWORD(2, 2), &wd);
+#endif
+  remote_hosts_reload();
+}
+
+void remote_global_shutdown(void) {
+  int32_t i;
+  for (i = 0; i < s_hosts_n; i++) host_free(&s_hosts[i]);
+  TKMEM_FREE(s_hosts);
+  s_hosts = NULL;
+  s_hosts_n = 0;
+  s_hosts_loaded = FALSE;
+#ifdef _WIN32
+  WSACleanup();
+#endif
+}
+
+int32_t remote_hosts_count(void) {
+  remote_hosts_ensure();
+  return s_hosts_n;
+}
+
+const remote_host_t* remote_host_at(int32_t i) {
+  remote_hosts_ensure();
+  if (i < 0 || i >= s_hosts_n) return NULL;
+  return &s_hosts[i];
+}
+
+const remote_host_t* remote_host_find(const char* name) {
+  int32_t i;
+  if (name == NULL || name[0] == '\0') return NULL;
+  remote_hosts_ensure();
+  for (i = 0; i < s_hosts_n; i++) {
+    if (tk_str_eq(s_hosts[i].name, name)) return &s_hosts[i];
+  }
+  return NULL;
+}
+
+/* ==================== socket helpers ==================== */
+
+static void rsock_close(rsock_t fd) {
+  if (fd == RSOCK_INVALID) return;
+#ifdef _WIN32
+  closesocket(fd);
+#else
+  close(fd);
+#endif
+}
+
+static bool_t rsock_set_nonblock(rsock_t fd, bool_t on) {
+#ifdef _WIN32
+  u_long v = on ? 1 : 0;
+  return ioctlsocket(fd, FIONBIO, &v) == 0 ? TRUE : FALSE;
+#else
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0) return FALSE;
+  if (on)
+    flags |= O_NONBLOCK;
+  else
+    flags &= ~O_NONBLOCK;
+  return fcntl(fd, F_SETFL, flags) == 0 ? TRUE : FALSE;
+#endif
+}
+
+static bool_t rsock_wait(rsock_t fd, bool_t for_write, int32_t timeout_ms) {
+  fd_set fds;
+  struct timeval tv;
+  int r;
+  FD_ZERO(&fds);
+  FD_SET(fd, &fds);
+  tv.tv_sec = timeout_ms / 1000;
+  tv.tv_usec = (timeout_ms % 1000) * 1000;
+  r = select((int)fd + 1, for_write ? NULL : &fds, for_write ? &fds : NULL, NULL, &tv);
+  return r > 0 ? TRUE : FALSE;
+}
+
+static rsock_t rsock_connect(const char* host, int32_t port, int32_t timeout_ms, char** err_msg) {
+  struct addrinfo hints;
+  struct addrinfo* res = NULL;
+  char portstr[16];
+  rsock_t out = RSOCK_INVALID;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (host == NULL || host[0] == '\0') return RSOCK_INVALID;
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  tk_snprintf(portstr, sizeof(portstr), "%d", (int)port);
+  if (getaddrinfo(host, portstr, &hints, &res) != 0 || res == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdupf("无法解析远程主机 %s", host);
+    return RSOCK_INVALID;
+  }
+  {
+    struct addrinfo* ai = res;
+    for (; ai != NULL; ai = ai->ai_next) {
+      rsock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+      int soerr = 0;
+      if (fd == RSOCK_INVALID) continue;
+#ifdef _WIN32
+      int slen = (int)sizeof(soerr);
+#else
+      socklen_t slen = sizeof(soerr);
+#endif
+      rsock_set_nonblock(fd, TRUE);
+      if (connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+        rsock_set_nonblock(fd, FALSE);
+        out = fd;
+        break;
+      }
+      if (rsock_wait(fd, TRUE, timeout_ms)) {
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&soerr, &slen) == 0 && soerr == 0) {
+          rsock_set_nonblock(fd, FALSE);
+          out = fd;
+          break;
+        }
+      }
+      rsock_close(fd);
+    }
+  }
+  freeaddrinfo(res);
+  if (out == RSOCK_INVALID && err_msg != NULL) {
+    *err_msg = xstrdupf("连不上远程 agent %s:%d", host, (int)port);
+  }
+  return out;
+}
+
+static remote_conn_t* conn_create(rsock_t fd) {
+  remote_conn_t* c = TKMEM_ZALLOC(remote_conn_t);
+  if (c == NULL) {
+    rsock_close(fd);
+    return NULL;
+  }
+  c->fd = fd;
+  c->cap = 4096;
+  c->buf = (char*)TKMEM_ALLOC(c->cap);
+  if (c->buf == NULL) {
+    rsock_close(fd);
+    TKMEM_FREE(c);
+    return NULL;
+  }
+  return c;
+}
+
+static bool_t conn_buf_append(remote_conn_t* c, const char* data, size_t n) {
+  if (c->len + n > c->cap) {
+    size_t ncap = c->cap == 0 ? 4096 : c->cap;
+    char* nb;
+    while (ncap < c->len + n) ncap *= 2;
+    nb = (char*)TKMEM_REALLOC(c->buf, ncap);
+    if (nb == NULL) return FALSE;
+    c->buf = nb;
+    c->cap = ncap;
+  }
+  memcpy(c->buf + c->len, data, n);
+  c->len += n;
+  return TRUE;
+}
+
+int32_t remote_conn_read(remote_conn_t* c, char* buf, int32_t cap) {
+  if (c == NULL || buf == NULL || cap <= 0) return -1;
+  if (c->len > 0) {
+    size_t n = c->len < (size_t)cap ? c->len : (size_t)cap;
+    memcpy(buf, c->buf, n);
+    if (n < c->len) memmove(c->buf, c->buf + n, c->len - n);
+    c->len -= n;
+    return (int32_t)n;
+  }
+  if (c->closed) return 0;
+  {
+    int r = (int)recv(c->fd, buf, cap, 0);
+    if (r > 0) return (int32_t)r;
+    if (r == 0) {
+      c->closed = TRUE;
+      return 0;
+    }
+#ifdef _WIN32
+    {
+      int e = WSAGetLastError();
+      if (e == WSAEINTR || e == WSAEWOULDBLOCK) return 0;
+    }
+#else
+    if (errno == EINTR) return 0;
+#endif
+    c->closed = TRUE;
+    return -1;
+  }
+}
+
+bool_t remote_conn_write_line(remote_conn_t* c, const char* line, int32_t len) {
+  size_t total, off = 0;
+  char* buf;
+  if (c == NULL || line == NULL || len < 0 || c->closed) return FALSE;
+  total = (size_t)len + 1;
+  buf = (char*)TKMEM_ALLOC(total + 1);
+  if (buf == NULL) return FALSE;
+  memcpy(buf, line, (size_t)len);
+  buf[len] = '\n';
+  buf[len + 1] = '\0';
+  while (off < total) {
+    int n = (int)send(c->fd, buf + off, (int)(total - off), 0);
+    if (n <= 0) {
+#ifdef _WIN32
+      int e = WSAGetLastError();
+      if (e == WSAEWOULDBLOCK) {
+        rsock_wait(c->fd, TRUE, 2000);
+        continue;
+      }
+#else
+      if (errno == EINTR) continue;
+#endif
+      TKMEM_FREE(buf);
+      return FALSE;
+    }
+    off += (size_t)n;
+  }
+  TKMEM_FREE(buf);
+  return TRUE;
+}
+
+static char* conn_read_line(remote_conn_t* c, int32_t timeout_ms, char** err_msg) {
+  char* line = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  for (;;) {
+    size_t i;
+    for (i = 0; i < c->len; i++) {
+      if (c->buf[i] == '\n') {
+        size_t l = i;
+        if (l > 0 && c->buf[l - 1] == '\r') l--;
+        line = xstrndup(c->buf, l);
+        {
+          size_t rest = c->len - (i + 1);
+          if (rest > 0) memmove(c->buf, c->buf + i + 1, rest);
+          c->len = rest;
+        }
+        return line;
+      }
+    }
+    if (timeout_ms >= 0 && !rsock_wait(c->fd, FALSE, timeout_ms)) {
+      if (err_msg != NULL) *err_msg = xstrdup("等待远程 agent 响应超时");
+      return NULL;
+    }
+    {
+      char chunk[4096];
+      int n = (int)recv(c->fd, chunk, (int)sizeof(chunk), 0);
+      if (n <= 0) {
+        if (err_msg != NULL) *err_msg = xstrdup("远程 agent 连接已断开");
+        c->closed = TRUE;
+        return NULL;
+      }
+      if (!conn_buf_append(c, chunk, (size_t)n)) {
+        if (err_msg != NULL) *err_msg = xstrdup("内存不足");
+        return NULL;
+      }
+    }
+    if (timeout_ms >= 0) timeout_ms = timeout_ms; /* 总超时已由单次 wait 控制，简单处理 */
+  }
+}
+
+void remote_conn_close(remote_conn_t* c) {
+  if (c == NULL) return;
+  if (c->fd != RSOCK_INVALID) {
+    rsock_close(c->fd);
+    c->fd = RSOCK_INVALID;
+  }
+  TKMEM_FREE(c->buf);
+  c->buf = NULL;
+  TKMEM_FREE(c);
+}
+
+static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJSON* extra,
+                                 char** out_line, char** err_msg) {
+  char* line = NULL;
+  rsock_t fd;
+  remote_conn_t* c;
+  char* req = NULL;
+  cJSON* root = cJSON_CreateObject();
+  if (err_msg != NULL) *err_msg = NULL;
+  if (out_line != NULL) *out_line = NULL;
+  if (root == NULL) return FALSE;
+  cJSON_AddStringToObject(root, "type", "__agent");
+  cJSON_AddStringToObject(root, "action", action);
+  if (h->token != NULL && h->token[0] != '\0') cJSON_AddStringToObject(root, "token", h->token);
+  if (extra != NULL) {
+    cJSON* it = NULL;
+    cJSON_ArrayForEach(it, extra) {
+      char* key = it->string;
+      if (key != NULL) {
+        char* dup = cJSON_PrintUnformatted(it);
+        cJSON* copy = dup != NULL ? cJSON_Parse(dup) : NULL;
+        TKMEM_FREE(dup);
+        if (copy != NULL) {
+          cJSON_DeleteItemFromObjectCaseSensitive(root, key);
+          cJSON_AddItemToObject(root, key, copy);
+        }
+      }
+    }
+  }
+  req = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  if (req == NULL) return FALSE;
+  fd = rsock_connect(h->host, h->port, REMOTE_CONNECT_TIMEOUT_MS, err_msg);
+  if (fd == RSOCK_INVALID) {
+    TKMEM_FREE(req);
+    return FALSE;
+  }
+  c = conn_create(fd);
+  if (c == NULL) {
+    TKMEM_FREE(req);
+    return FALSE;
+  }
+  if (!remote_conn_write_line(c, req, (int32_t)strlen(req))) {
+    if (err_msg != NULL) *err_msg = xstrdup("发送远程请求失败");
+    TKMEM_FREE(req);
+    remote_conn_close(c);
+    return FALSE;
+  }
+  TKMEM_FREE(req);
+  line = conn_read_line(c, REMOTE_LINE_TIMEOUT_MS, err_msg);
+  remote_conn_close(c);
+  if (line == NULL) return FALSE;
+  if (out_line != NULL)
+    *out_line = line;
+  else
+    TKMEM_FREE(line);
+  return TRUE;
+}
+
+bool_t remote_ping(const remote_host_t* h, char** err_msg) {
+  char* line = NULL;
+  bool_t ok = FALSE;
+  if (remote_request_obj(h, "ping", NULL, &line, err_msg)) {
+    cJSON* resp = cJSON_Parse(line);
+    if (resp != NULL) {
+      cJSON* v = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+      ok = cJSON_IsTrue(v) ? TRUE : FALSE;
+      if (!ok && err_msg != NULL) {
+        cJSON* e = cJSON_GetObjectItemCaseSensitive(resp, "error");
+        *err_msg = xstrdup(cJSON_IsString(e) ? e->valuestring : "远程 ping 失败");
+      }
+      cJSON_Delete(resp);
+    } else if (err_msg != NULL) {
+      *err_msg = xstrdup("远程返回的不是 JSON");
+    }
+  }
+  TKMEM_FREE(line);
+  return ok;
+}
+
+bool_t remote_merge_catalog(catalog_t* c) {
+  int32_t hi, nhosts;
+  bool_t any = FALSE;
+  if (c == NULL) return FALSE;
+  remote_hosts_ensure();
+  nhosts = s_hosts_n;
+  for (hi = 0; hi < nhosts; hi++) {
+    const remote_host_t* h = &s_hosts[hi];
+    char* line = NULL;
+    char* err = NULL;
+    cJSON* resp;
+    cJSON* okv;
+    cJSON* projects;
+    if (!remote_request_obj(h, "list_sessions", NULL, &line, &err)) {
+      log_warn("piGui: 远程主机 %s 不可用：%s\n", h->name, err == NULL ? "?" : err);
+      TKMEM_FREE(err);
+      TKMEM_FREE(line);
+      continue;
+    }
+    resp = cJSON_Parse(line);
+    TKMEM_FREE(line);
+    if (resp == NULL) continue;
+    okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+    projects = cJSON_GetObjectItemCaseSensitive(resp, "projects");
+    if (!cJSON_IsTrue(okv) || !cJSON_IsArray(projects)) {
+      cJSON_Delete(resp);
+      continue;
+    }
+    any = TRUE;
+    {
+      cJSON* pj = NULL;
+      cJSON_ArrayForEach(pj, projects) {
+        const char* dir = NULL;
+        cJSON* v = cJSON_GetObjectItemCaseSensitive(pj, "dir");
+        if (cJSON_IsString(v)) dir = v->valuestring;
+        if (dir == NULL || dir[0] == '\0') continue;
+        {
+          project_t* proj = catalog_add_project_host(c, dir, h->name);
+          cJSON* ss = cJSON_GetObjectItemCaseSensitive(pj, "sessions");
+          cJSON* si = NULL;
+          if (proj == NULL) continue;
+          cJSON_ArrayForEach(si, ss) {
+            const char* p = NULL;
+            const char* id = NULL;
+            const char* cwd = NULL;
+            const char* title = NULL;
+            int64_t mtime = 0;
+            if (!cJSON_IsObject(si)) continue;
+            v = cJSON_GetObjectItemCaseSensitive(si, "path");
+            if (cJSON_IsString(v)) p = v->valuestring;
+            v = cJSON_GetObjectItemCaseSensitive(si, "id");
+            if (cJSON_IsString(v)) id = v->valuestring;
+            v = cJSON_GetObjectItemCaseSensitive(si, "cwd");
+            if (cJSON_IsString(v)) cwd = v->valuestring;
+            v = cJSON_GetObjectItemCaseSensitive(si, "title");
+            if (cJSON_IsString(v)) title = v->valuestring;
+            v = cJSON_GetObjectItemCaseSensitive(si, "mtime_ms");
+            if (cJSON_IsNumber(v)) mtime = (int64_t)v->valuedouble;
+            if (p != NULL && p[0] != '\0') {
+              catalog_add_remote_session(proj, p, id, cwd == NULL ? dir : cwd, title, mtime);
+            }
+          }
+        }
+      }
+    }
+    cJSON_Delete(resp);
+  }
+  if (any) {
+    int32_t i, j, total = 0;
+    for (i = 0; i < c->n; i++) {
+      for (j = 0; j < c->v[i]->n; j++) total++;
+    }
+    c->total = total;
+  }
+  return any;
+}
+
+remote_conn_t* remote_connect_open(const remote_host_t* h, const char* cwd,
+                                   const char* session_path, char** err_msg) {
+  rsock_t fd;
+  remote_conn_t* c;
+  cJSON* root;
+  char* req;
+  char* line;
+  cJSON* resp;
+  cJSON* okv;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL) return NULL;
+  fd = rsock_connect(h->host, h->port, REMOTE_CONNECT_TIMEOUT_MS, err_msg);
+  if (fd == RSOCK_INVALID) return NULL;
+  c = conn_create(fd);
+  if (c == NULL) return NULL;
+  root = cJSON_CreateObject();
+  if (root == NULL) {
+    remote_conn_close(c);
+    return NULL;
+  }
+  cJSON_AddStringToObject(root, "type", "__agent");
+  cJSON_AddStringToObject(root, "action", "open");
+  if (h->token != NULL && h->token[0] != '\0') cJSON_AddStringToObject(root, "token", h->token);
+  cJSON_AddStringToObject(root, "cwd", cwd == NULL ? "" : cwd);
+  if (session_path != NULL && session_path[0] != '\0')
+    cJSON_AddStringToObject(root, "sessionPath", session_path);
+  req = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  if (req == NULL) {
+    remote_conn_close(c);
+    return NULL;
+  }
+  if (!remote_conn_write_line(c, req, (int32_t)strlen(req))) {
+    if (err_msg != NULL) *err_msg = xstrdup("发送远程 open 请求失败");
+    TKMEM_FREE(req);
+    remote_conn_close(c);
+    return NULL;
+  }
+  TKMEM_FREE(req);
+  line = conn_read_line(c, REMOTE_LINE_TIMEOUT_MS, err_msg);
+  if (line == NULL) {
+    remote_conn_close(c);
+    return NULL;
+  }
+  resp = cJSON_Parse(line);
+  TKMEM_FREE(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("远程 agent 返回的不是 JSON");
+    remote_conn_close(c);
+    return NULL;
+  }
+  okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+  if (!cJSON_IsTrue(okv)) {
+    cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+    if (err_msg != NULL)
+      *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                       : "远程 open 失败");
+    cJSON_Delete(resp);
+    remote_conn_close(c);
+    return NULL;
+  }
+  cJSON_Delete(resp);
+  return c;
+}

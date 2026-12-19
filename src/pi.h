@@ -30,6 +30,10 @@ void pi_destroy(pi_t* pi);
 bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_t cb, void* cb_ctx,
                 char** err_msg);
 
+/** 连接远程 pigui-agent 并在远端启动 pi --mode rpc（可选绑定 session_path）。 */
+bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const char* session_path,
+                       pi_record_cb_t cb, void* cb_ctx, char** err_msg);
+
 bool_t pi_is_alive(pi_t* pi);
 
 /**

@@ -65,8 +65,11 @@ static void session_info_free(session_info_t* s) {
   TKMEM_FREE(s->id);
   TKMEM_FREE(s->cwd);
   TKMEM_FREE(s->title);
+  TKMEM_FREE(s->host_id);
   TKMEM_FREE(s);
 }
+
+static bool_t project_push(project_t* p, session_info_t* s);
 
 static void project_free(project_t* p) {
   int32_t i;
@@ -75,6 +78,7 @@ static void project_free(project_t* p) {
   TKMEM_FREE(p->items);
   TKMEM_FREE(p->dir);
   TKMEM_FREE(p->name);
+  TKMEM_FREE(p->host_id);
   TKMEM_FREE(p);
 }
 
@@ -118,13 +122,24 @@ bool_t sessions_path_same(const char* a, const char* b) {
   return tk_str_icmp(x, y) == 0;
 }
 
-project_t* catalog_find_project(catalog_t* c, const char* dir) {
+static bool_t host_id_same(const char* a, const char* b) {
+  const char* x = (a != NULL && a[0] != '\0') ? a : "";
+  const char* y = (b != NULL && b[0] != '\0') ? b : "";
+  return tk_str_eq(x, y);
+}
+
+project_t* catalog_find_project_host(catalog_t* c, const char* dir, const char* host_id) {
   int32_t i;
   if (dir == NULL) return NULL;
   for (i = 0; i < c->n; i++) {
+    if (!host_id_same(c->v[i]->host_id, host_id)) continue;
     if (sessions_path_same(c->v[i]->dir, dir)) return c->v[i];
   }
   return NULL;
+}
+
+project_t* catalog_find_project(catalog_t* c, const char* dir) {
+  return catalog_find_project_host(c, dir, NULL);
 }
 
 static bool_t catalog_push(catalog_t* c, project_t* p) {
@@ -145,19 +160,46 @@ static bool_t catalog_push(catalog_t* c, project_t* p) {
   return TRUE;
 }
 
-project_t* catalog_add_project(catalog_t* c, const char* dir) {
+project_t* catalog_add_project_host(catalog_t* c, const char* dir, const char* host_id) {
   project_t* p;
   if (dir == NULL) return NULL;
-  p = catalog_find_project(c, dir);
+  p = catalog_find_project_host(c, dir, host_id);
   if (p != NULL) return p;
   p = TKMEM_ZALLOC(project_t);
   if (p == NULL) return NULL;
   p->dir = xstrdup(dir);
   p->name = xstrdup(dir_basename(dir));
+  if (host_id != NULL && host_id[0] != '\0') p->host_id = xstrdup(host_id);
   p->added = TRUE;
   p->mtime_ms = 0;
   if (!catalog_push(c, p)) return NULL; /* p 已被释放，不能递回去 */
   return p;
+}
+
+project_t* catalog_add_project(catalog_t* c, const char* dir) {
+  return catalog_add_project_host(c, dir, NULL);
+}
+
+void catalog_add_remote_session(project_t* p, const char* path, const char* id, const char* cwd,
+                               const char* title, int64_t mtime_ms) {
+  session_info_t* s;
+  if (p == NULL || path == NULL) return;
+  {
+    int32_t i;
+    for (i = 0; i < p->n; i++) {
+      if (sessions_path_same(p->items[i]->path, path)) return;
+    }
+  }
+  s = TKMEM_ZALLOC(session_info_t);
+  if (s == NULL) return;
+  s->path = xstrdup(path);
+  s->id = (id != NULL && id[0] != '\0') ? xstrdup(id) : NULL;
+  s->cwd = xstrdup((cwd != NULL && cwd[0] != '\0') ? cwd : p->dir);
+  s->title = (title != NULL && title[0] != '\0') ? xstrdup(title) : NULL;
+  s->host_id = (p->host_id != NULL && p->host_id[0] != '\0') ? xstrdup(p->host_id) : NULL;
+  s->mtime_ms = mtime_ms;
+  if (!project_push(p, s)) return;
+  if (mtime_ms > p->mtime_ms) p->mtime_ms = mtime_ms;
 }
 
 static bool_t project_push(project_t* p, session_info_t* s) {
