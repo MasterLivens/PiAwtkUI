@@ -39,6 +39,8 @@ bool_t updater_start_check(void);
 /** 启动独立升级脚本替换安装目录并重启新版本；成功后调用方应退出主循环。 */
 bool_t updater_start_apply(void);
 bool_t updater_is_busy(void);
+/** 统计同一安装目录下除了当前进程以外还在运行的 piGui 实例数量。 */
+int32_t updater_count_other_instances(void);
 
 /* 纯函数，供单元测试直接覆盖 */
 int32_t updater_compare_versions(const char* a, const char* b);

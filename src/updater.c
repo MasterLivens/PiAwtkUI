@@ -873,6 +873,74 @@ bool_t updater_start_check(void) {
   return TRUE;
 }
 
+int32_t updater_count_other_instances(void) {
+  char exe_path[MAX_PATH + 1] = {0};
+  char* out_text = NULL;
+  int32_t count = 0;
+  if (path_exe(exe_path) != RET_OK) return 0;
+#ifdef _WIN32
+  {
+    char* ps = platform_find_in_path("pwsh");
+    char* qpath;
+    char* cmd;
+    char* argv[8];
+    str_t out;
+    int32_t code = -1;
+    if (ps == NULL) ps = platform_find_in_path("powershell");
+    if (ps == NULL) {
+      TKMEM_FREE(ps);
+      return 0;
+    }
+    qpath = ps_single_quote(exe_path);
+    cmd = xstrdupf(
+        "$p='%s';$n=[IO.Path]::GetFileNameWithoutExtension($p);"
+        "@(Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $p -and $_.Id -ne %d }).Count",
+        qpath, (int)_getpid());
+    TKMEM_FREE(qpath);
+    argv[0] = ps;
+    argv[1] = (char*)"-NoProfile";
+    argv[2] = (char*)"-Command";
+    argv[3] = cmd;
+    argv[4] = NULL;
+    str_init(&out, 32);
+    if (tk_process_run(NULL, argv, NULL, 0, &out, 5000, &code) == RET_OK && code == 0 &&
+        out.str != NULL) {
+      count = atoi(out.str);
+    }
+    str_reset(&out);
+    TKMEM_FREE(cmd);
+    TKMEM_FREE(ps);
+    return count > 0 ? count : 0;
+  }
+#else
+  {
+    char* argv[] = {(char*)"ps", (char*)"-axo", (char*)"pid=,args=", NULL};
+    str_t out;
+    int32_t code = -1;
+    char* line;
+    char* save = NULL;
+    int32_t self = (int32_t)getpid();
+    str_init(&out, 256);
+    if (tk_process_run(NULL, argv, NULL, 0, &out, 5000, &code) != RET_OK || code != 0 ||
+        out.str == NULL) {
+      str_reset(&out);
+      return 0;
+    }
+    for (line = strtok_r(out.str, "\n", &save); line != NULL;
+         line = strtok_r(NULL, "\n", &save)) {
+      int32_t pid;
+      char* p = line;
+      while (*p == ' ' || *p == '\t') p++;
+      pid = atoi(p);
+      if (pid <= 0 || pid == self) continue;
+      if (strstr(line, exe_path) != NULL) count++;
+    }
+    str_reset(&out);
+    return count;
+  }
+#endif
+}
+
 static bool_t updater_launch_apply_helper(void) {
   char* script_path = path_join(s_updates_dir, "apply-update.ps1");
 #ifndef _WIN32
@@ -887,6 +955,8 @@ static bool_t updater_launch_apply_helper(void) {
         "param([int]$ParentPid,[string]$Src,[string]$Dst,[string]$ExeName)\r\n"
         "$ErrorActionPreference = 'Stop'\r\n"
         "$log = Join-Path $PSScriptRoot 'apply.log'\r\n"
+        "$exePath = Join-Path $Dst $ExeName\r\n"
+        "$procName = [IO.Path]::GetFileNameWithoutExtension($ExeName)\r\n"
         "function Copy-Tree([string]$From,[string]$To) {\r\n"
         "  $item = Get-Item -LiteralPath $From -Force\r\n"
         "  if ($item.PSIsContainer) {\r\n"
@@ -902,18 +972,33 @@ static bool_t updater_launch_apply_helper(void) {
         "    Start-Sleep -Milliseconds 200\r\n"
         "  }\r\n"
         "  Start-Sleep -Milliseconds 300\r\n"
+        "  # 同一目录还有其他 piGui 实例时等它们退出（最多 20 秒），避免 exe/dll 仍被占用\r\n"
+        "  for ($w = 0; $w -lt 100; $w++) {\r\n"
+        "    $others = @(Get-Process -Name $procName -ErrorAction SilentlyContinue | Where-Object { $_.Path -ieq $exePath -and $_.Id -ne $PID })\r\n"
+        "    if ($others.Count -eq 0) { break }\r\n"
+        "    Start-Sleep -Milliseconds 200\r\n"
+        "  }\r\n"
+        "  $copied = $false\r\n"
         "  for ($i = 0; $i -lt 25; $i++) {\r\n"
         "    try {\r\n"
-        "      Copy-Tree $Src $Dst\r\n"
+        "      Get-ChildItem -LiteralPath $Src -Force | Where-Object { $_.Name -ne $ExeName } | ForEach-Object { Copy-Tree $_.FullName (Join-Path $Dst $_.Name) }\r\n"
+        "      Copy-Item -LiteralPath (Join-Path $Src $ExeName) -Destination $exePath -Force\r\n"
+        "      $copied = $true\r\n"
         "      break\r\n"
         "    } catch {\r\n"
         "      if ($i -eq 24) { throw }\r\n"
         "      Start-Sleep -Milliseconds 350\r\n"
         "    }\r\n"
         "  }\r\n"
-        "  Start-Process -FilePath (Join-Path $Dst $ExeName) -WorkingDirectory $Dst\r\n"
+        "  if (-not $copied) { throw 'copy failed' }\r\n"
+        "  Start-Process -FilePath $exePath -WorkingDirectory $Dst\r\n"
         "} catch {\r\n"
         "  $_ | Out-File -FilePath $log -Append -Encoding utf8\r\n"
+        "  try { Start-Process -FilePath $exePath -WorkingDirectory $Dst } catch {}\r\n"
+        "  try {\r\n"
+        "    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue\r\n"
+        "    [System.Windows.Forms.MessageBox]::Show(\"piGui upgrade failed. The old version was restarted.`nLog: $log\", \"piGui Upgrade\") | Out-Null\r\n"
+        "  } catch {}\r\n"
         "  exit 1\r\n"
         "}\r\n";
     char* ps;
@@ -964,13 +1049,25 @@ static bool_t updater_launch_apply_helper(void) {
         "PARENT=\"$1\"; SRC=\"$2\"; DST=\"$3\"; EXE=\"$4\"\n"
         "while kill -0 \"$PARENT\" 2>/dev/null; do sleep 0.2; done\n"
         "sleep 0.3\n"
-        "i=0\n"
+        "i=0; copied=0\n"
         "while [ $i -lt 20 ]; do\n"
-        "  if cp -R \"$SRC\"/. \"$DST\"/ 2>>\"$0.log\"; then break; fi\n"
+        "  ok=1\n"
+        "  for f in \"$SRC\"/*; do\n"
+        "    bn=$(basename \"$f\")\n"
+        "    [ \"$bn\" = \"$EXE\" ] && continue\n"
+        "    cp -R \"$f\" \"$DST\"/ 2>>\"$0.log\" || { ok=0; break; }\n"
+        "  done\n"
+        "  if [ $ok -eq 1 ]; then\n"
+        "    if cp \"$SRC/$EXE\" \"$DST/$EXE\" 2>>\"$0.log\"; then copied=1; break; fi\n"
+        "  fi\n"
         "  i=$((i+1))\n"
         "  sleep 0.35\n"
         "done\n"
-        "[ $i -lt 20 ] || exit 1\n"
+        "if [ $copied -ne 1 ]; then\n"
+        "  echo 'upgrade failed; restarting old version' >> \"$0.log\"\n"
+        "  cd \"$DST\" && \"./$EXE\" >/dev/null 2>&1 </dev/null &\n"
+        "  exit 1\n"
+        "fi\n"
         "chmod +x \"$DST/$EXE\" 2>/dev/null\n"
         "cd \"$DST\" && \"./$EXE\" >/dev/null 2>&1 </dev/null &\n";
     char* argv[8];

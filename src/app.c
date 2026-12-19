@@ -8401,12 +8401,55 @@ static ret_t on_about_dlg_destroy(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+static ret_t on_update_anyway_ok(void* ctx, event_t* e) {
+  widget_t* btn = e == NULL ? NULL : WIDGET(e->target);
+  widget_t* dlg = btn == NULL ? NULL : widget_get_window(btn);
+  (void)ctx;
+  if (dlg != NULL) window_close(dlg);
+  if (updater_start_apply()) {
+    app_logf("步骤：升级包已就绪，启动升级助手并退出");
+    main_loop_quit(main_loop());
+  } else if (s_about_dlg != NULL) {
+    about_update_refresh(s_about_dlg);
+  }
+  return RET_OK;
+}
+
+static void ask_upgrade_with_others(int32_t others) {
+  widget_t* dlg = open_dialog("dlg_confirm");
+  widget_t* ok;
+  char msg[512];
+  if (dlg == NULL) return;
+  set_dialog_text(dlg, "lb_title", TR("Other piGui instances are running"));
+  tk_snprintf(msg, sizeof(msg),
+              TR("%d other piGui instance(s) are using the same install folder. Close them first; "
+                 "if you choose Upgrade anyway and they stay open, the upgrade will fail and restart "
+                 "the old version."),
+              (int)others);
+  set_dialog_text(dlg, "lb_msg", msg);
+  widget_set_text_utf8(dlg, TR("Other piGui instances are running"));
+  ok = widget_lookup(dlg, "btn_ok", TRUE);
+  if (ok != NULL) {
+    widget_set_text_utf8(ok, TR("Upgrade anyway"));
+    widget_on(ok, EVT_CLICK, on_update_anyway_ok, NULL);
+  }
+  {
+    widget_t* cancel = widget_lookup(dlg, "btn_cancel", TRUE);
+    if (cancel != NULL) widget_on(cancel, EVT_CLICK, on_close_dialog, NULL);
+  }
+}
+
 static ret_t on_btn_upgrade(void* ctx, event_t* e) {
   updater_status_t st;
   (void)ctx;
   (void)e;
   updater_get_status(&st);
   if (st.state == UPDATER_READY) {
+    int32_t others = updater_count_other_instances();
+    if (others > 0) {
+      ask_upgrade_with_others(others);
+      return RET_STOP;
+    }
     if (updater_start_apply()) {
       app_logf("步骤：升级包已就绪，启动升级助手并退出");
       main_loop_quit(main_loop());
