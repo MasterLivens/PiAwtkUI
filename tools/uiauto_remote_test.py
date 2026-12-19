@@ -339,14 +339,15 @@ def main():
                                   5.0, 0.25, "远端主机按钮"))
             wait_until(lambda: node_center(source(base2), "btn_local_start"),
                        8.0, 0.3, "远端主机管理对话框")
-            status2 = str(http_json(
-                base2, "/wd/hub/session/8888/element/lb_local_status/text").get("value", ""))
+            def local_running():
+                v = str(http_json(
+                    base2, "/wd/hub/session/8888/element/lb_local_status/text").get("value", ""))
+                return v if (("运行中" in v) or ("Running" in v)) else None
+            status2 = wait_until(local_running, 6.0, 0.25, "本机服务异步探测结果")
             if node_center(source(base2), "btn_disc_add") is not None:
                 bad("默认逻辑没有过滤发现的本机服务")
-            elif ("运行中" in status2) or ("Running" in status2):
-                ok("默认过滤发现的本机服务：本机服务卡片显示运行中，发现列表不重复显示它")
             else:
-                bad("本机服务卡片没有识别到仍在运行的本机服务：%r" % (status2,))
+                ok("默认过滤发现的本机服务：本机服务卡片显示运行中，发现列表不重复显示它")
             tap(base2, wait_until(lambda: node_center(source(base2), "btn_remote_close"),
                                   5.0, 0.25, "关闭管理对话框"))
         finally:

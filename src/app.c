@@ -7073,6 +7073,25 @@ static bool_t s_disc_pending = FALSE;
 static bool_t s_disc_new_ready = FALSE;
 static remote_disc_t* s_disc_new_list = NULL;
 static int32_t s_disc_new_n = 0;
+static bool_t s_local_probe_valid = FALSE;
+static int32_t s_local_probe_port = 0;
+static char s_local_probe_token[192] = "";
+static bool_t s_local_probe_online = FALSE;
+static char s_local_probe_detail[512] = "";
+typedef struct _remote_probe_job_t {
+  bool_t for_edit;
+  uint64_t gen;
+  char name[128];
+  remote_host_t host;
+  bool_t done;
+  bool_t ok;
+  char* info;
+  char* err;
+  tk_mutex_t* lock;
+} remote_probe_job_t;
+static remote_probe_job_t* s_probe_job = NULL;
+static tk_thread_t* s_probe_thread = NULL;
+static uint64_t s_redit_gen = 0;
 #define REMOTE_STATUS_MAX 64
 typedef struct _remote_status_t {
   char name[128];
@@ -7377,6 +7396,10 @@ static bool_t remote_start_local_agent(int32_t port, const char* token, char** e
   const char* root = app_res_root();
   char port_s[24];
   int32_t i;
+  if (local_agent_find_port(port) != NULL) {
+    TKMEM_FREE(node);
+    return TRUE;
+  }
   local_agent_cleanup_dead();
   for (i = 0; i < LOCAL_AGENT_MAX; i++) {
     if (s_local_agents[i].proc == NULL) break;
@@ -7460,26 +7483,6 @@ static bool_t remote_start_agent(const char* host_input, int32_t port, const cha
   if (out_info != NULL) *out_info = NULL;
   if (err_msg != NULL) *err_msg = NULL;
   app_logf("步骤：启动远端服务 host=%s port=%d local=%d", host_input, (int)port, (int)local);
-  if (local) {
-    remote_host_t pre;
-    char* info = NULL;
-    char* perr = NULL;
-    memset(&pre, 0, sizeof(pre));
-    pre.name = (char*)"tmp";
-    pre.host = (char*)"127.0.0.1";
-    pre.port = port;
-    pre.token = (char*)token;
-    if (remote_ping_info(&pre, &info, &perr)) {
-      if (out_info != NULL)
-        *out_info = info;
-      else
-        TKMEM_FREE(info);
-      TKMEM_FREE(perr);
-      return TRUE;
-    }
-    TKMEM_FREE(info);
-    TKMEM_FREE(perr);
-  }
   b64 = remote_agent_script_b64();
   if (b64 == NULL) {
     if (err_msg != NULL) *err_msg = xstrdup("找不到内置的 pigui-agent.js（资源缺失）");
@@ -7501,6 +7504,25 @@ static bool_t remote_start_agent(const char* host_input, int32_t port, const cha
   }
   if (local) {
     started = remote_start_local_agent(port, token, err_msg);
+    if (!started) {
+      remote_host_t pre;
+      char* info = NULL;
+      char* perr = NULL;
+      memset(&pre, 0, sizeof(pre));
+      pre.name = (char*)"tmp";
+      pre.host = (char*)"127.0.0.1";
+      pre.port = port;
+      pre.token = (char*)token;
+      if (remote_ping_info(&pre, &info, &perr)) {
+        started = TRUE;
+        if (err_msg != NULL && *err_msg != NULL) {
+          TKMEM_FREE(*err_msg);
+          *err_msg = NULL;
+        }
+      }
+      TKMEM_FREE(info);
+      TKMEM_FREE(perr);
+    }
   } else {
     char* ssh = platform_find_in_path("ssh");
     char* cmd = xstrdupf("node -e \"%s\"", bootstrap);
@@ -7609,11 +7631,36 @@ static void remote_disc_clear(void) {
   s_disc_n = 0;
 }
 
+typedef struct _remote_disc_job_t {
+  int32_t probe_port;
+  char probe_token[192];
+} remote_disc_job_t;
+
 static void* remote_disc_worker(void* args) {
   remote_disc_t* list = NULL;
   int32_t n = 0, i, keep = 0;
   bool_t show_local = FALSE;
-  (void)args;
+  bool_t probe_valid = FALSE, probe_online = FALSE;
+  char probe_detail[512];
+  remote_disc_job_t* job = (remote_disc_job_t*)args;
+  probe_detail[0] = '\0';
+  if (job != NULL && job->probe_port > 0 && job->probe_token[0] != '\0') {
+    remote_host_t tmp;
+    char* info = NULL;
+    char* perr = NULL;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.name = (char*)"devprobe";
+    tmp.host = (char*)"127.0.0.1";
+    tmp.port = job->probe_port;
+    tmp.token = job->probe_token;
+    probe_valid = TRUE;
+    probe_online = remote_ping_info(&tmp, &info, &perr);
+    if (probe_online && info != NULL) {
+      remote_info_head(info, probe_detail, sizeof(probe_detail));
+    }
+    TKMEM_FREE(info);
+    TKMEM_FREE(perr);
+  }
   n = remote_discover_lan(700, &list);
 #ifdef PIGUI_ENABLE_TEST_HOOKS
   show_local = platform_env_get_bool("PIGUI_SHOW_LOCAL_DISCOVERY");
@@ -7633,7 +7680,18 @@ static void* remote_disc_worker(void* args) {
   s_disc_new_list = list;
   s_disc_new_n = n;
   s_disc_new_ready = TRUE;
+  if (probe_valid) {
+    s_local_probe_valid = TRUE;
+    s_local_probe_port = job == NULL ? 0 : job->probe_port;
+    tk_strncpy(s_local_probe_token, job == NULL ? "" : job->probe_token,
+               sizeof(s_local_probe_token) - 1);
+    s_local_probe_online = probe_online;
+    tk_strncpy(s_local_probe_detail, probe_detail, sizeof(s_local_probe_detail) - 1);
+  }
   if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  if (job != NULL) {
+    TKMEM_FREE(job);
+  }
   return NULL;
 }
 
@@ -7650,12 +7708,21 @@ static void remote_disc_rescan_async(void) {
   }
   s_disc_pending = FALSE;
   s_disc_scanning = TRUE;
-  s_disc_thread = tk_thread_create(remote_disc_worker, NULL);
-  if (s_disc_thread == NULL || tk_thread_start(s_disc_thread) != RET_OK) {
-    if (s_disc_thread != NULL) tk_thread_destroy(s_disc_thread);
-    s_disc_thread = NULL;
-    s_disc_scanning = FALSE;
-    s_disc_pending = TRUE;
+  {
+    remote_disc_job_t* job = (remote_disc_job_t*)TKMEM_ZALLOC(remote_disc_job_t);
+    if (job != NULL) {
+      job->probe_port = atoi(s_local_port);
+      if (job->probe_port <= 0 || job->probe_port > 65535) job->probe_port = REMOTE_DEFAULT_PORT;
+      tk_strncpy(job->probe_token, s_local_token, sizeof(job->probe_token) - 1);
+    }
+    s_disc_thread = tk_thread_create(remote_disc_worker, job);
+    if (s_disc_thread == NULL || tk_thread_start(s_disc_thread) != RET_OK) {
+      if (s_disc_thread != NULL) tk_thread_destroy(s_disc_thread);
+      s_disc_thread = NULL;
+      s_disc_scanning = FALSE;
+      s_disc_pending = TRUE;
+      TKMEM_FREE(job);
+    }
   }
 }
 
@@ -7727,7 +7794,6 @@ static void local_service_refresh_ui(widget_t* dlg) {
   char* token;
   int32_t port;
   local_agent_t* la;
-  remote_host_t tmp;
   char* pinfo = NULL;
   char* perr = NULL;
   bool_t tracked = FALSE;
@@ -7757,20 +7823,13 @@ static void local_service_refresh_ui(widget_t* dlg) {
     }
   }
   tracked = (la != NULL && la->proc != NULL) ? TRUE : FALSE;
-  memset(&tmp, 0, sizeof(tmp));
-  tmp.name = (char*)"tmp";
-  tmp.host = (char*)"127.0.0.1";
-  tmp.port = port;
-  tmp.token = token;
-  if (token[0] != '\0') online = remote_ping_info(&tmp, &pinfo, &perr);
-  if (!online && tracked && la->token[0] != '\0') {
-    TKMEM_FREE(pinfo);
-    TKMEM_FREE(perr);
-    pinfo = NULL;
-    perr = NULL;
-    tmp.token = la->token;
-    online = remote_ping_info(&tmp, &pinfo, &perr);
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  if (s_local_probe_valid && s_local_probe_port == port &&
+      tk_str_eq(s_local_probe_token, token)) {
+    online = s_local_probe_online;
+    if (online && s_local_probe_detail[0] != '\0') pinfo = xstrdup(s_local_probe_detail);
   }
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
   if (tracked) {
     tk_snprintf(status, sizeof(status), "%s · %d", TR("Running"), (int)port);
     if (st != NULL) widget_use_style(st, "remote_status_on");
@@ -8053,6 +8112,125 @@ static ret_t on_remote_row_del(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+static void* remote_probe_worker(void* args) {
+  remote_probe_job_t* job = (remote_probe_job_t*)args;
+  char* info = NULL;
+  char* err = NULL;
+  bool_t ok = remote_ping_info(&job->host, &info, &err);
+  if (job->lock != NULL) tk_mutex_lock(job->lock);
+  job->ok = ok;
+  job->info = info;
+  job->err = err;
+  job->done = TRUE;
+  if (job->lock != NULL) tk_mutex_unlock(job->lock);
+  return NULL;
+}
+
+static bool_t remote_probe_start(bool_t for_edit, uint64_t gen, const char* name, const char* host,
+                                 int32_t port, const char* token) {
+  remote_probe_job_t* job;
+  if (s_probe_job != NULL) return FALSE;
+  job = (remote_probe_job_t*)TKMEM_ZALLOC(remote_probe_job_t);
+  if (job == NULL) return FALSE;
+  job->for_edit = for_edit;
+  job->gen = gen;
+  tk_strncpy(job->name, name == NULL ? "" : name, sizeof(job->name) - 1);
+  job->host.name = xstrdup(name == NULL ? "" : name);
+  job->host.host = xstrdup(host == NULL ? "" : host);
+  job->host.port = port;
+  job->host.token = xstrdup(token == NULL ? "" : token);
+  job->lock = tk_mutex_create();
+  s_probe_job = job;
+  s_probe_thread = tk_thread_create(remote_probe_worker, job);
+  if (s_probe_thread == NULL || tk_thread_start(s_probe_thread) != RET_OK) {
+    if (s_probe_thread != NULL) tk_thread_destroy(s_probe_thread);
+    s_probe_thread = NULL;
+    TKMEM_FREE(job->host.name);
+    TKMEM_FREE(job->host.host);
+    TKMEM_FREE(job->host.token);
+    if (job->lock != NULL) tk_mutex_destroy(job->lock);
+    TKMEM_FREE(job);
+    s_probe_job = NULL;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static ret_t remote_probe_tick(const timer_info_t* timer) {
+  remote_probe_job_t* job;
+  bool_t done = FALSE;
+  (void)timer;
+  job = s_probe_job;
+  if (job == NULL) return RET_REPEAT;
+  if (job->lock != NULL) tk_mutex_lock(job->lock);
+  done = job->done;
+  if (job->lock != NULL) tk_mutex_unlock(job->lock);
+  if (!done) return RET_REPEAT;
+  if (s_probe_thread != NULL) {
+    tk_thread_join(s_probe_thread);
+    tk_thread_destroy(s_probe_thread);
+    s_probe_thread = NULL;
+  }
+  s_probe_job = NULL;
+  if (job->for_edit) {
+    if (s_remote_edit_dlg != NULL && job->gen == s_redit_gen) {
+      widget_t* out = widget_lookup(s_remote_edit_dlg, "lb_redit_test", TRUE);
+      widget_t* btn = widget_lookup(s_remote_edit_dlg, "btn_redit_test", TRUE);
+      if (out != NULL) {
+        if (job->ok) set_text_safe(out, job->info == NULL ? TR("Connection OK") : job->info);
+        else set_text_safe(out, job->err == NULL ? TR("Connection failed") : job->err);
+      }
+      if (btn != NULL) {
+        widget_set_enable(btn, TRUE);
+        widget_set_sensitive(btn, TRUE);
+      }
+    }
+  } else {
+    if (job->name[0] != '\0') {
+      if (job->ok) {
+        char head[512];
+        char brief[512];
+        remote_info_head(job->info, head, sizeof(head));
+        remote_info_brief(job->info, brief, sizeof(brief));
+        remote_status_set(job->name, TRUE, brief);
+        state_flash(head[0] != '\0' ? head : TR("Connection OK"));
+      } else {
+        remote_status_set(job->name, FALSE,
+                          job->err == NULL ? TR("Connection failed") : job->err);
+        state_flash(job->err == NULL ? TR("Connection failed") : job->err);
+      }
+    }
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  }
+  TKMEM_FREE(job->host.name);
+  TKMEM_FREE(job->host.host);
+  TKMEM_FREE(job->host.token);
+  TKMEM_FREE(job->info);
+  TKMEM_FREE(job->err);
+  if (job->lock != NULL) tk_mutex_destroy(job->lock);
+  TKMEM_FREE(job);
+  return RET_REPEAT;
+}
+
+static void remote_probe_shutdown(void) {
+  remote_probe_job_t* job = s_probe_job;
+  if (s_probe_thread != NULL) {
+    tk_thread_join(s_probe_thread);
+    tk_thread_destroy(s_probe_thread);
+    s_probe_thread = NULL;
+  }
+  if (job != NULL) {
+    TKMEM_FREE(job->host.name);
+    TKMEM_FREE(job->host.host);
+    TKMEM_FREE(job->host.token);
+    TKMEM_FREE(job->info);
+    TKMEM_FREE(job->err);
+    if (job->lock != NULL) tk_mutex_destroy(job->lock);
+    TKMEM_FREE(job);
+    s_probe_job = NULL;
+  }
+}
+
 static ret_t on_remote_row_test(void* ctx, event_t* e) {
   const char* name = remote_ev_host(e);
   const remote_host_t* h;
@@ -8060,23 +8238,9 @@ static ret_t on_remote_row_test(void* ctx, event_t* e) {
   if (name == NULL) return RET_OK;
   h = remote_host_find(name);
   if (h != NULL) {
-    char* info = NULL;
-    char* err = NULL;
-    if (remote_ping_info(h, &info, &err)) {
-      char sbuf[512];
-      char brief[512];
-      remote_info_head(info, sbuf, sizeof(sbuf));
-      remote_info_brief(info, brief, sizeof(brief));
-      remote_status_set(h->name, TRUE, brief);
-      state_flash(sbuf);
-    } else {
-      remote_status_set(h->name, FALSE, err == NULL ? TR("Connection failed") : err);
-      state_flash(err == NULL ? TR("Connection failed") : err);
-    }
-    TKMEM_FREE(info);
-    TKMEM_FREE(err);
+    state_flash(TR("Testing connection…"));
+    remote_probe_start(FALSE, 0, h->name, h->host, h->port, h->token);
   }
-  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   return RET_STOP;
 }
 
@@ -8473,13 +8637,12 @@ static ret_t on_redit_cancel(void* ctx, event_t* e) {
 static ret_t on_redit_test(void* ctx, event_t* e) {
   widget_t* dlg = s_remote_edit_dlg;
   widget_t* out;
+  widget_t* btn;
   char* host = NULL;
   char* port_s = NULL;
   char* token = NULL;
   char* name = NULL;
-  char* info = NULL;
-  char* err = NULL;
-  remote_host_t tmp;
+  int32_t port;
   (void)ctx;
   (void)e;
   if (dlg == NULL) return RET_OK;
@@ -8487,24 +8650,26 @@ static ret_t on_redit_test(void* ctx, event_t* e) {
   host = remote_dlg_field(dlg, "ed_remote_host");
   port_s = remote_dlg_field(dlg, "ed_remote_port");
   token = remote_dlg_field(dlg, "ed_remote_token");
-  memset(&tmp, 0, sizeof(tmp));
-  tmp.name = (name[0] != '\0') ? name : host;
-  tmp.host = host;
-  tmp.port = atoi(port_s);
-  if (tmp.port <= 0) tmp.port = REMOTE_DEFAULT_PORT;
-  tmp.token = token;
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
   out = widget_lookup(dlg, "lb_redit_test", TRUE);
-  if (out != NULL) {
-    if (tmp.host[0] == '\0') {
-      set_text_safe(out, TR("Host is required"));
-    } else if (remote_ping_info(&tmp, &info, &err)) {
-      set_text_safe(out, info == NULL ? TR("Connection OK") : info);
-    } else {
-      set_text_safe(out, err == NULL ? TR("Connection failed") : err);
+  btn = widget_lookup(dlg, "btn_redit_test", TRUE);
+  if (host[0] == '\0') {
+    if (out != NULL) set_text_safe(out, TR("Host is required"));
+  } else if (s_probe_job == NULL) {
+    if (remote_probe_start(TRUE, s_redit_gen, name[0] != '\0' ? name : host, host, port,
+                           token)) {
+      if (out != NULL) set_text_safe(out, TR("Testing connection…"));
+      if (btn != NULL) {
+        widget_set_enable(btn, FALSE);
+        widget_set_sensitive(btn, FALSE);
+      }
+    } else if (out != NULL) {
+      set_text_safe(out, TR("Testing connection…"));
     }
+  } else if (out != NULL) {
+    set_text_safe(out, TR("Testing connection…"));
   }
-  TKMEM_FREE(info);
-  TKMEM_FREE(err);
   TKMEM_FREE(name);
   TKMEM_FREE(host);
   TKMEM_FREE(port_s);
@@ -8572,6 +8737,7 @@ static void remote_edit_open_ex(const remote_host_t* h, const char* pf_name, con
   dlg = open_dialog_no_fit("dlg_remote_edit");
   if (dlg == NULL) return;
   s_remote_edit_dlg = dlg;
+  s_redit_gen++;
   widget_on(dlg, EVT_DESTROY, on_remote_edit_destroy, NULL);
   {
     widget_t* b = widget_lookup(dlg, "btn_redit_cancel", TRUE);
@@ -10917,6 +11083,7 @@ ret_t app_open(int argc, char* argv[]) {
   style_scale_apply_tree(a.win); /* 把样式里的行距按比例盖好（字号已由 AWTK 按 DPI 换算） */
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
   widget_add_timer(a.win, remote_catalog_tick, 150);
+  widget_add_timer(a.win, remote_probe_tick, 100);
   relayout_window();
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
@@ -11298,6 +11465,7 @@ ret_t app_open(int argc, char* argv[]) {
 void app_close(void) {
   mention_shutdown();
   local_agent_stop_all();
+  remote_probe_shutdown();
   remote_catalog_shutdown();
   remote_disc_shutdown();
   updater_shutdown();

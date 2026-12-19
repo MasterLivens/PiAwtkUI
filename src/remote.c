@@ -630,7 +630,13 @@ static bool_t conn_secure_handshake(remote_conn_t* c, const char* token, char** 
     return FALSE;
   }
   resp = conn_read_line(c, REMOTE_LINE_TIMEOUT_MS, err_msg);
-  if (resp == NULL) return FALSE;
+  if (resp == NULL) {
+    if (err_msg != NULL) {
+      TKMEM_FREE(*err_msg);
+      *err_msg = xstrdup("远程 agent 未完成加密握手（请确认远端运行新版 pigui-agent.js、端口可达）");
+    }
+    return FALSE;
+  }
   if (strncmp(resp, "PIGUI2-OK ", 10) != 0) {
     if (err_msg != NULL)
       *err_msg = xstrdup("远程 agent 不支持加密连接（版本过旧？）");
