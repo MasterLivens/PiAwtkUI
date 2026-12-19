@@ -409,10 +409,21 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Setup Node.js (fake pi for UI automation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Setup MSYS2 MinGW64
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
+          path-type: inherit
           update: true
           install: >-
             mingw-w64-x86_64-gcc
@@ -470,6 +481,31 @@ jobs:
             -DAWTK_TEXT_SHAPING=harfbuzz \
             -DPIGUI_TEST_HOOKS=OFF
           cmake --build build_ft
+
+      - name: Unit tests (Windows)
+        run: ctest --test-dir build_ft --output-on-failure
+
+      - name: Build & run UI automation (Windows, fake pi)
+        run: |
+          ROOTW=$(cygpath -m "$PWD")
+          git clone --depth 1 https://github.com/zlgopen/awtk-restful-httpd.git ../awtk-restful-httpd
+          git clone --depth 1 https://github.com/zlgopen/awtk-ui-automation.git ../awtk-ui-automation
+          cmake -S . -B build_uiauto -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_DIR="${ROOTW}/third_party/awtk" \
+            -DAWTK_BUILD="${ROOTW}/third_party/awtk/build_be" \
+            -DAWTK_BACKEND_PLUGINS=ON \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DFREETYPE_DIR="${ROOTW}/third_party/freetype" \
+            -DPIGUI_TEST_HOOKS=ON \
+            -DPIGUI_UIAUTOMATION=ON \
+            -DPIGUI_BUILD_TESTS=OFF
+          cmake --build build_uiauto
+          export PYTHONUTF8=1
+          export PYTHONIOENCODING=utf-8
+          export PIGUI_SOFT=1
+          python tools/uiauto_switch_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8001
 
       - name: Package Windows artifact
         shell: pwsh
