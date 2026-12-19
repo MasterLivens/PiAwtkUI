@@ -4,14 +4,17 @@
 // 用法：
 //   node tools/pigui-agent.js --port 8765 --token <token> [--bind 127.0.0.1]
 //
-// 协议（每条一个 JSON 对象 + \n）：
-//   连接第一行必须是 {"type":"__agent","action":...}
+// 传输安全：连接建立后先做基于 token 的 HMAC 握手（token 本身不在网络上传输），
+// 随后所有 JSONL / pi RPC 数据都用 AES-256-GCM 帧加密（每方向独立密钥 + 递增 nonce）。
+// 明文旧协议会被拒绝。
+//
+// 加密握手后的应用协议（每条一个 JSON 对象 + \n，均在密文帧内）：
 //   - ping            -> {"type":"__agent_response","ok":true,...}
 //   - list_sessions   -> 扫描会话目录，返回 projects + sessions
 //   - open            -> {"cwd":..., "sessionPath":...} 启动远端 pi --mode rpc，
-//                        回 ok 后这条 TCP 连接变成纯 pi RPC JSONL 双向转发
+//                        回 ok 后这条加密 TCP 连接变成 pi RPC JSONL 双向转发
 //
-// 安全：默认只监听 127.0.0.1，跨机建议通过 SSH 隧道（ssh -L）连接；token 可在 hosts.json 配。
+// 默认只监听 127.0.0.1；界面启动本机服务时可绑定 0.0.0.0，靠 token 鉴权和加密通道保护。
 // 环境变量：
 //   PIGUI_AGENT_TOKEN       未给 --token 时用
 //   PI_CODING_AGENT_SESSION_DIR  会话目录（与 piGui/pi 一致）
@@ -22,6 +25,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const dgram = require("dgram");
+const crypto = require("crypto");
 const { spawn } = require("child_process");
 
 function argVal(name, dflt) {
@@ -260,70 +264,251 @@ function buildPiSpawnArgs(cwd, sessionPath) {
   return { cmd: process.platform === "win32" ? "pi.cmd" : "pi", args: extra, shell: process.platform === "win32" };
 }
 
-function sendJson(socket, obj) {
-  if (socket.destroyed) return;
-  socket.write(JSON.stringify(obj) + "\n");
+const SECURE_MASTER_LABEL = "piGui-agent-v2";
+const SECURE_MAX_FRAME = 16 * 1024 * 1024;
+
+function secureMasterKey() {
+  return crypto
+    .createHmac("sha256", SECURE_MASTER_LABEL)
+    .update(String(TOKEN || ""), "utf8")
+    .digest();
 }
 
-function readFirstLine(socket, maxLen, cb) {
-  let buf = Buffer.alloc(0);
-  let done = false;
-  const onData = (chunk) => {
-    if (done) return;
-    buf = Buffer.concat([buf, chunk]);
-    if (buf.length > maxLen) {
-      done = true;
-      cleanup();
-      cb(new Error("request too large"), null);
-      return;
-    }
-    const idx = buf.indexOf(10);
-    if (idx >= 0) {
-      done = true;
-      const line = buf.slice(0, idx).toString("utf8").trim();
-      const rest = buf.slice(idx + 1);
-      cleanup();
-      cb(null, line, rest);
-    }
-  };
-  const onErr = (err) => {
-    if (done) return;
-    done = true;
-    cleanup();
-    cb(err, null);
-  };
-  const onClose = () => {
-    if (done) return;
-    done = true;
-    cleanup();
-    cb(new Error("closed"), null);
-  };
-  function cleanup() {
-    socket.removeListener("data", onData);
-    socket.removeListener("error", onErr);
-    socket.removeListener("close", onClose);
+function secureHmacHex(master, label, cnonceHex, snonceHex) {
+  return crypto
+    .createHmac("sha256", master)
+    .update(label + "|" + cnonceHex + "|" + snonceHex, "utf8")
+    .digest("hex");
+}
+
+function secureSessionKey(master, label, cnonceHex, snonceHex) {
+  return crypto
+    .createHmac("sha256", master)
+    .update(label + "|" + cnonceHex + "|" + snonceHex, "utf8")
+    .digest();
+}
+
+function secureNonce(seq) {
+  const b = Buffer.alloc(12);
+  b.writeUInt32BE(0, 0);
+  b.writeBigUInt64BE(BigInt(seq), 4);
+  return b;
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  } catch (e) {
+    return false;
   }
-  socket.on("data", onData);
-  socket.on("error", onErr);
-  socket.on("close", onClose);
 }
 
-function authOk(req) {
-  if (!TOKEN) return true;
-  return req && req.token === TOKEN;
+/* 加密连接：握手用 HMAC 证明双方持有同一个 token（token 本身不传输），
+ * 握手后所有 JSONL / pi RPC 数据都走 AES-256-GCM 帧。 */
+function createSecureConn(socket) {
+  const state = {
+    socket,
+    established: false,
+    closed: false,
+    rawBuf: Buffer.alloc(0),
+    sendKey: null,
+    recvKey: null,
+    sendSeq: 0,
+    recvSeq: 0,
+    onData: null,
+    onReady: null,
+    onClose: null,
+  };
+  const master = secureMasterKey();
+  let phase = 0;
+  let cnonce = "";
+  let snonce = "";
+  let handshakeTimer = setTimeout(() => fail("handshake timeout"), 15000);
+
+  function fail(reason) {
+    if (state.closed) return;
+    state.closed = true;
+    if (handshakeTimer) {
+      clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+    logLine("secure error " + reason);
+    try {
+      socket.destroy();
+    } catch (e) {
+      /* ignore */
+    }
+    if (state.onClose) {
+      const cb = state.onClose;
+      state.onClose = null;
+      try {
+        cb();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  function sendPlain(plainBuf) {
+    if (state.closed || !state.established) return false;
+    const data = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(String(plainBuf), "utf8");
+    if (data.length > SECURE_MAX_FRAME - 16) {
+      fail("frame too large");
+      return false;
+    }
+    try {
+      const clen = data.length + 16;
+      const hdr = Buffer.alloc(4);
+      hdr.writeUInt32BE(clen, 0);
+      const nonce = secureNonce(state.sendSeq++);
+      const cipher = crypto.createCipheriv("aes-256-gcm", state.sendKey, nonce, {
+        authTagLength: 16,
+      });
+      cipher.setAAD(hdr);
+      const ct = Buffer.concat([cipher.update(data), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      socket.write(Buffer.concat([hdr, ct, tag]));
+      return true;
+    } catch (e) {
+      fail("encrypt failed: " + (e && e.message ? e.message : String(e)));
+      return false;
+    }
+  }
+
+  function sendJson(obj) {
+    return sendPlain(JSON.stringify(obj) + "\n");
+  }
+
+  function end() {
+    try {
+      socket.end();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function processRaw() {
+    while (!state.closed && state.established) {
+      if (state.rawBuf.length < 4) return;
+      const clen = state.rawBuf.readUInt32BE(0);
+      if (clen < 16 || clen > SECURE_MAX_FRAME) {
+        fail("invalid frame length");
+        return;
+      }
+      if (state.rawBuf.length < 4 + clen) return;
+      const hdr = state.rawBuf.subarray(0, 4);
+      const body = state.rawBuf.subarray(4, 4 + clen);
+      state.rawBuf = state.rawBuf.subarray(4 + clen);
+      const nonce = secureNonce(state.recvSeq++);
+      let plain;
+      try {
+        const decipher = crypto.createDecipheriv("aes-256-gcm", state.recvKey, nonce, {
+          authTagLength: 16,
+        });
+        decipher.setAAD(hdr);
+        decipher.setAuthTag(body.subarray(clen - 16));
+        plain = Buffer.concat([decipher.update(body.subarray(0, clen - 16)), decipher.final()]);
+      } catch (e) {
+        fail("decrypt/verify failed");
+        return;
+      }
+      if (state.onData) state.onData(plain);
+    }
+  }
+
+  function processBuffer() {
+    while (!state.closed && !state.established) {
+      const idx = state.rawBuf.indexOf(10);
+      if (idx < 0) {
+        if (state.rawBuf.length > 1024) fail("handshake too long");
+        return;
+      }
+      if (idx > 1024) {
+        fail("handshake too long");
+        return;
+      }
+      const line = state.rawBuf.subarray(0, idx).toString("utf8").trim();
+      state.rawBuf = state.rawBuf.subarray(idx + 1);
+      if (phase === 0) {
+        const m = /^PIGUI2 ([0-9a-f]{32})$/.exec(line);
+        if (!m) {
+          try {
+            socket.write("PIGUI2-ERR protocol\n");
+          } catch (e) {
+            /* ignore */
+          }
+          fail("bad hello");
+          return;
+        }
+        cnonce = m[1];
+        snonce = crypto.randomBytes(16).toString("hex");
+        const proof = secureHmacHex(master, "piGui-v2-server", cnonce, snonce);
+        try {
+          socket.write("PIGUI2-OK " + snonce + " " + proof + "\n");
+        } catch (e) {
+          fail("write hello failed");
+          return;
+        }
+        phase = 1;
+      } else if (phase === 1) {
+        const m = /^PIGUI2-AUTH ([0-9a-f]{64})$/.exec(line);
+        const expected = secureHmacHex(master, "piGui-v2-client", cnonce, snonce);
+        if (!m || !timingSafeHexEqual(m[1], expected)) {
+          try {
+            socket.write("PIGUI2-ERR unauthorized\n");
+          } catch (e) {
+            /* ignore */
+          }
+          fail("bad auth");
+          return;
+        }
+        state.sendKey = secureSessionKey(master, "piGui-v2-s", cnonce, snonce);
+        state.recvKey = secureSessionKey(master, "piGui-v2-c", cnonce, snonce);
+        state.sendSeq = 0;
+        state.recvSeq = 0;
+        state.established = true;
+        phase = 2;
+        if (handshakeTimer) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = null;
+        }
+        if (state.onReady) {
+          const cb = state.onReady;
+          state.onReady = null;
+          cb();
+        }
+      }
+    }
+    if (state.established) processRaw();
+  }
+
+  socket.on("data", (chunk) => {
+    if (state.closed) return;
+    state.rawBuf = Buffer.concat([state.rawBuf, chunk]);
+    processBuffer();
+  });
+  socket.on("error", (err) => fail("socket error: " + (err && err.message ? err.message : String(err))));
+  socket.on("close", () => fail("closed"));
+
+  state.send = sendPlain;
+  state.sendJson = sendJson;
+  state.end = end;
+  state.fail = fail;
+  return state;
 }
 
-function handleOpen(socket, req, leftover) {
+function handleOpen(conn, req, leftover) {
   const cwd = req.cwd;
   const sessionPath = req.sessionPath || null;
   if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-    sendJson(socket, {
+    conn.sendJson({
       type: "__agent_response",
       action: "open",
       ok: false,
       error: "remote cwd does not exist: " + (cwd || ""),
     });
-    socket.end();
+    conn.end();
     return;
   }
   const spec = buildPiSpawnArgs(cwd, sessionPath);
@@ -348,23 +533,19 @@ function handleOpen(socket, req, leftover) {
     } catch (e) {
       /* ignore */
     }
-    try {
-      socket.end();
-    } catch (e) {
-      /* ignore */
-    }
   };
+  conn.onClose = closeAll;
   child.on("error", (err) => {
-    sendJson(socket, {
+    conn.sendJson({
       type: "__agent_response",
       action: "open",
       ok: false,
       error: "failed to start pi: " + err.message,
     });
-    socket.end();
+    conn.end();
   });
   child.on("spawn", () => {
-    sendJson(socket, { type: "__agent_response", action: "open", ok: true, cwd, sessionPath });
+    conn.sendJson({ type: "__agent_response", action: "open", ok: true, cwd, sessionPath });
     if (leftover && leftover.length > 0) {
       try {
         child.stdin.write(leftover);
@@ -372,45 +553,29 @@ function handleOpen(socket, req, leftover) {
         /* ignore */
       }
     }
-    // 握手完成后变成纯 JSONL 双向管道
-    let inBuf = "";
-    socket.on("data", (chunk) => {
-      inBuf += chunk.toString("utf8");
-      let idx;
-      while ((idx = inBuf.indexOf("\n")) >= 0) {
-        const line = inBuf.slice(0, idx);
-        inBuf = inBuf.slice(idx + 1);
-        if (child.stdin.writable) child.stdin.write(line + "\n");
+    conn.onData = (chunk) => {
+      if (child.stdin.writable) {
+        try {
+          child.stdin.write(chunk);
+        } catch (e) {
+          /* ignore */
+        }
       }
-    });
-    let outBuf = "";
+    };
     child.stdout.on("data", (chunk) => {
-      if (socket.destroyed) return;
-      outBuf += chunk.toString("utf8");
-      let idx;
-      while ((idx = outBuf.indexOf("\n")) >= 0) {
-        const line = outBuf.slice(0, idx);
-        outBuf = outBuf.slice(idx + 1);
-        if (!socket.destroyed) socket.write(line + "\n");
-      }
+      if (!conn.closed) conn.send(chunk);
     });
     child.stderr.on("data", (chunk) => {
       logLine(`stderr ${chunk.toString("utf8").trim()}`);
     });
     child.on("exit", (code, signal) => {
       logLine(`exit code=${code} signal=${signal || ""}`);
-      if (outBuf.trim() && !socket.destroyed) socket.write(outBuf.endsWith("\n") ? outBuf : outBuf + "\n");
-      try {
-        socket.end();
-      } catch (e) {
-        /* ignore */
-      }
     });
-    socket.on("close", closeAll);
-    socket.on("error", closeAll);
+    child.on("close", () => {
+      conn.end();
+    });
   });
 }
-
 
 /* ==================== mDNS / DNS-SD 广播 ====================
  * 广播 _pigui-agent._tcp.local，供局域网里的 piGui 发现。TXT 里只放名称/平台/协议版本，
@@ -663,81 +828,89 @@ function startMdns() {
 
 const server = net.createServer((socket) => {
   socket.setNoDelay && socket.setNoDelay(true);
-  readFirstLine(socket, 4 * 1024 * 1024, (err, line, leftover) => {
-    if (err) {
+  const conn = createSecureConn(socket);
+  let opened = false;
+  let plainText = "";
+
+  function processLines() {
+    let idx;
+    while (!opened && !conn.closed && (idx = plainText.indexOf("\n")) >= 0) {
+      const line = plainText.slice(0, idx);
+      plainText = plainText.slice(idx + 1);
+      let req;
       try {
-        socket.destroy();
+        req = JSON.parse(line);
       } catch (e) {
-        /* ignore */
-      }
-      return;
-    }
-    let req;
-    try {
-      req = JSON.parse(line);
-    } catch (e) {
-      sendJson(socket, { type: "__agent_response", ok: false, error: "invalid json" });
-      socket.end();
-      return;
-    }
-    if (!req || req.type !== "__agent" || !authOk(req)) {
-      sendJson(socket, { type: "__agent_response", ok: false, error: "unauthorized" });
-      socket.end();
-      return;
-    }
-    const action = req.action;
-    if (action === "ping") {
-      let user = "";
-      try {
-        user = os.userInfo().username;
-      } catch (e) {
-        /* ignore */
-      }
-      sendJson(socket, {
-        type: "__agent_response",
-        action: "ping",
-        ok: true,
-        version: 1,
-        os: process.platform,
-        hostname: os.hostname(),
-        user,
-        session_root: sessionsRoot(),
-      });
-      socket.end();
-      return;
-    }
-    if (action === "list_sessions") {
-      let projects = [];
-      try {
-        projects = scanSessions();
-      } catch (e) {
-        sendJson(socket, {
-          type: "__agent_response",
-          action: "list_sessions",
-          ok: false,
-          error: String(e && e.message ? e.message : e),
-        });
-        socket.end();
+        conn.sendJson({ type: "__agent_response", ok: false, error: "invalid json" });
+        conn.end();
         return;
       }
-      sendJson(socket, {
-        type: "__agent_response",
-        action: "list_sessions",
-        ok: true,
-        session_root: sessionsRoot(),
-        projects,
-      });
-      socket.end();
+      if (!req || req.type !== "__agent") {
+        conn.sendJson({ type: "__agent_response", ok: false, error: "unauthorized" });
+        conn.end();
+        return;
+      }
+      const action = req.action;
+      if (action === "ping") {
+        let user = "";
+        try {
+          user = os.userInfo().username;
+        } catch (e) {
+          /* ignore */
+        }
+        conn.sendJson({
+          type: "__agent_response",
+          action: "ping",
+          ok: true,
+          version: 1,
+          os: process.platform,
+          hostname: os.hostname(),
+          user,
+          session_root: sessionsRoot(),
+        });
+        conn.end();
+        return;
+      }
+      if (action === "list_sessions") {
+        let projects = [];
+        try {
+          projects = scanSessions();
+        } catch (e) {
+          conn.sendJson({
+            type: "__agent_response",
+            action: "list_sessions",
+            ok: false,
+            error: String(e && e.message ? e.message : e),
+          });
+          conn.end();
+          return;
+        }
+        conn.sendJson({
+          type: "__agent_response",
+          action: "list_sessions",
+          ok: true,
+          session_root: sessionsRoot(),
+          projects,
+        });
+        conn.end();
+        return;
+      }
+      if (action === "open") {
+        opened = true;
+        handleOpen(conn, req, plainText);
+        plainText = "";
+        return;
+      }
+      conn.sendJson({ type: "__agent_response", action, ok: false, error: "unknown action" });
+      conn.end();
       return;
     }
-    if (action === "open") {
-      // 后续数据转给子进程；先摘掉 readFirstLine 的监听（它已在回调里 cleanup）
-      handleOpen(socket, req, leftover);
-      return;
-    }
-    sendJson(socket, { type: "__agent_response", action, ok: false, error: "unknown action" });
-    socket.end();
-  });
+  }
+
+  conn.onData = (chunk) => {
+    plainText += chunk.toString("utf8");
+    if (!opened) processLines();
+  };
 });
 
 server.listen(PORT, BIND, () => {

@@ -85,5 +85,6 @@ void test_platform(void);
 void test_session_route(void);
 void test_mention(void);
 void test_updater(void);
+void test_crypto(void);
 
 #endif /*PIGUI_TEST_H*/

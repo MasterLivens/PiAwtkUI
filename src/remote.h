@@ -2,8 +2,8 @@
  * \file remote.h
  * \brief 跨机器会话：远程 pigui-agent 的 TCP 客户端（JSONL）与主机配置。
  *
- * 协议见 tools/pigui-agent.js：首行 __agent 请求，open 之后连接变成
- * 纯 pi RPC JSONL 双向流（pi.c 用它当远程 pi_t 的底层传输）。
+ * 协议见 tools/pigui-agent.js：先做基于 token 的 HMAC 握手，之后全部 JSONL 数据
+ * 使用 AES-256-GCM 加密帧；open 之后连接继续作为 pi RPC 双向流（pi.c 用它当远程 pi_t）。
  */
 #ifndef PIGUI_REMOTE_H
 #define PIGUI_REMOTE_H

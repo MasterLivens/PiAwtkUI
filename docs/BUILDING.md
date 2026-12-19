@@ -222,6 +222,8 @@ current session and the two interfere. Use another directory, e.g.
     shown by the remote agent and entered manually. Starting a local host runs the local service; `user@host` starts over SSH.
   - **LAN discovery (mDNS)**: lists nearby `pigui-agent` services found on the LAN; clicking **Add** prefills name/host/port and
     prompts for the token. mDNS broadcasts name, address, port, platform and protocol version only — never the token.
+  - Remote sessions are encrypted: a token-based HMAC handshake (the token itself is never sent) followed by AES-256-GCM
+    frames for all JSONL / pi RPC traffic; the legacy plaintext protocol is rejected.
   - On quit, if a locally started service is still running, piGui asks whether to **Keep service & quit**, **Stop service & quit**,
     or Cancel.
   - You can still run `node tools/pigui-agent.js --port 8765 --token <token>` manually from the source repo; release packages also

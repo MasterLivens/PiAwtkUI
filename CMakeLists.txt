@@ -320,6 +320,7 @@ if(PIGUI_BUILD_TESTS)
     tests/test_session_route.c
     tests/test_mention.c
     tests/test_updater.c
+    tests/test_crypto.c
     src/util.c
     src/i18n.c
     src/app_log.c

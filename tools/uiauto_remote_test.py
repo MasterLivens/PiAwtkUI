@@ -304,6 +304,24 @@ def main():
         else:
             bad("选择保留后，本地 agent 服务被一起结束了")
 
+        # 远程 agent 必须拒绝明文旧协议（token/action 不能裸奔）
+        try:
+            import socket as _socket
+            raw = _socket.create_connection(("127.0.0.1", args.agent_port), timeout=2.0)
+            raw.settimeout(2.0)
+            raw.sendall(('{"type":"__agent","action":"ping","token":"%s"}\n' % local_token).encode())
+            try:
+                reply = raw.recv(2048)
+            except Exception:
+                reply = b""
+            raw.close()
+            if b'"ok":true' not in reply and (b'PIGUI2-ERR' in reply or reply == b""):
+                ok("远程 agent 拒绝明文协议，要求加密握手")
+            else:
+                bad("远程 agent 仍接受明文协议：%r" % (reply[:120],))
+        except Exception as e:
+            bad("测试明文拒绝异常：%s" % e)
+
         # 默认行为（正式版逻辑）：不再把本机 agent 放进局域网发现列表，只保留本机服务卡片
         env2 = dict(env)
         env2.pop("PIGUI_SHOW_LOCAL_DISCOVERY", None)

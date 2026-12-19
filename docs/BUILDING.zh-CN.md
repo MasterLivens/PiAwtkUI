@@ -216,6 +216,7 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   - 主机配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径），本机服务配置写入 `local-service.json`。
     保存后侧栏会合并远程项目（项目名后带 `[名称]`），点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
   - mDNS 只广播服务名称、地址、端口、平台、协议版本，不广播 Token。测试可用 `PIGUI_MDNS_PORT` 指定非 5353 端口。
+  - 远程会话传输已加密：先做基于 Token 的 HMAC 握手（Token 不在网络上传输），之后所有 JSONL / pi RPC 数据走 AES-256-GCM 密文帧；旧的明文协议会被拒绝。
   - 当前 MVP 暂不支持远程 `@` 补全、附件上传、远程删/改名/选文件夹。
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。`-Full` 截整块虚拟屏幕（原生模态框是另一个窗口，开着框时必须用它）。
 - `tools/enumwin.ps1`：列出某进程的全部顶层窗口和类名，用来确认“有没有多开别的窗口”（比如漏出来的 `ConsoleWindowClass`）。
