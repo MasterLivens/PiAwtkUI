@@ -163,9 +163,18 @@ def srow_count(root, project):
 
 
 # ---------------------------------------------------------------- 会话文件
+def sessions_root():
+    """跟 piGui/src/sessions.c 一样：PI_CODING_AGENT_SESSION_DIR 优先，否则 ~/.pi/agent/sessions。"""
+    env = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+    if env:
+        return env
+    return os.path.join(os.path.expanduser("~"), ".pi", "agent", "sessions")
+
+
 def sessions_dir(project):
-    return os.path.join(os.path.expanduser("~/.pi/agent/sessions"),
-                        "--%s--" % project.replace("/", "-").strip("-").replace(".", "-"))
+    # Windows 路径带反斜杠和盘符冒号：D:\Work\x -> --D--Work-x--
+    key = project.replace("\\", "/").replace(":", "-").replace("/", "-").strip("-").replace(".", "-")
+    return os.path.join(sessions_root(), "--%s--" % key)
 
 
 def snapshot(project):
@@ -173,7 +182,7 @@ def snapshot(project):
     d = sessions_dir(project)
     cands = [d] if os.path.isdir(d) else []
     if not cands:
-        base = os.path.join(os.path.expanduser("~/.pi/agent/sessions"))
+        base = sessions_root()
         key = os.path.basename(project)
         if os.path.isdir(base):
             cands = [os.path.join(base, x) for x in os.listdir(base)

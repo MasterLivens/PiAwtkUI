@@ -15,6 +15,7 @@
 #include "model.h"
 #include "pi.h"
 #include "sessions.h"
+#include "session_route.h"
 #include "util.h"
 #include "style_scale.h"
 
@@ -1674,7 +1675,10 @@ static worker_t* worker_find(const char* session_path) {
   int32_t i;
   if (session_path == NULL) return NULL;
   for (i = 0; i < s_wk_n; i++) {
-    if (s_wk[i].pi != NULL && path_same(s_wk[i].session_path, session_path)) return s_wk + i;
+    /* 已经退出的进程不能算“这个会话已经有进程”，否则点它会接到一个死管道上 */
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) &&
+        path_same(s_wk[i].session_path, session_path))
+      return s_wk + i;
   }
   return NULL;
 }
@@ -1707,26 +1711,26 @@ static bool_t worker_busy_session(const char* path) {
   return (w != NULL && pi_is_alive(w->pi) && w->streaming) ? TRUE : FALSE;
 }
 
-/* 会话的三种状态。以前到处拿 pi_is_alive() 当“在跑”，于是“只是点开过”也被说成在跑
+/* 会话的三种状态（枚举在 session_route.h，纯逻辑有单元测试）。
+   以前到处拿 pi_is_alive() 当“在跑”，于是“只是点开过”也被说成在跑
    （用户原话：“我明明只是打开过，凭什么说它还在跑”）——这是那次交互重做的根因。
    见 docs/ixd/phase1-context.md + phase9-implementation-map.md §9.1。 */
-typedef enum _session_state {
-  SS_IDLE = 0, /* 没进程 */
-  SS_OPEN,     /* 进程在，闲着 */
-  SS_BUSY      /* 这一轮真在跑（streaming） */
-} session_state_t;
+/* 前台这一轮真的有事：除了 agent_start 之后的 streaming，还包括刚发出去、
+   agent_start 还没回来的等待期（run_started_ms / chat.waiting）。 */
+static bool_t fg_turn_active(void) {
+  return session_turn_active(a.streaming, a.chat.waiting, a.run_started_ms > 0);
+}
 
-/* 会话的三态：没进程 / 进程在但闲着 / 这一轮真在跑。
-   注意前台那个 pi 不在后台 worker 数组里，得单独查 a.pi，否则“当前打开的会话”会被读成没开。 */
+/* 注意前台那个 pi 不在后台 worker 数组里，得单独查 a.pi，否则“当前打开的会话”会被读成没开。 */
 static session_state_t session_state(const char* path) {
   worker_t* w = NULL;
   if (path == NULL) return SS_IDLE;
   if (a.pi != NULL && a.session_path != NULL && a.session_path[0] != '\0' &&
       path_same(a.session_path, path))
-    return a.streaming ? SS_BUSY : SS_OPEN;
+    return session_state_classify(pi_is_alive(a.pi), fg_turn_active());
   w = worker_find(path);
-  if (w == NULL || w->pi == NULL || !pi_is_alive(w->pi)) return SS_IDLE;
-  return w->streaming ? SS_BUSY : SS_OPEN;
+  if (w == NULL) return SS_IDLE;
+  return session_state_classify(TRUE, w->streaming);
 }
 
 static const char* session_state_word(session_state_t st) {
@@ -1816,13 +1820,17 @@ static void catalog_ensure_session(const char* path) {
 /* 界面状态变了就同步回前台进程（会话文件、跑没跑） */
 static void worker_fg_sync(void) {
   worker_t* w = fg_worker();
+  bool_t active;
   if (w == NULL) return;
-  if (w->streaming != a.streaming) {
+  /* 刚发出消息、agent_start 还没回来时 fg_turn_active() 也是真：
+     这样降后台后不会被当成空闲进程回收掉，也不会显示成“已打开” */
+  active = fg_turn_active();
+  if (w->streaming != active) {
     /* 跑没跑变了就得重画侧栏：状态点（运行中/已打开）不能等到下次有别的原因才更新 */
-    w->streaming = a.streaming;
+    w->streaming = active;
     a.sidebar_dirty = TRUE;
   } else {
-    w->streaming = a.streaming;
+    w->streaming = active;
   }
   if ((a.session_path == NULL && w->session_path != NULL) ||
       (a.session_path != NULL && w->session_path == NULL) ||
@@ -1869,6 +1877,11 @@ static worker_t* worker_slot(const char* cwd, const char* session_path) {
   int32_t i;
   for (i = 0; i < s_wk_n; i++) {
     if (s_wk[i].pi == NULL) break;
+    /* 死掉的后台进程直接回收，别占着槽位 */
+    if (!s_wk[i].fg && !pi_is_alive(s_wk[i].pi)) {
+      worker_close(s_wk + i);
+      break;
+    }
   }
   if (i >= s_wk_n && s_wk_n < WORKER_MAX) i = s_wk_n++;
   if (i >= s_wk_n) {
@@ -1933,6 +1946,8 @@ static const char* bg_session_label(worker_t* w) {
 /* 后台进程的记录：只更新它自己的运行状态，界面（转录是前台的）一概不动 */
 static void on_record_bg(worker_t* w, cJSON* rec) {
   const char* type = jstr(rec, "type");
+  bool_t dirty = FALSE;
+  bool_t was_streaming = w->streaming;
   if (type == NULL) return;
   log_debug("piGui: 后台记录 %s 会话=%s\n", type,
             w->session_path == NULL ? "?" : dir_basename(w->session_path));
@@ -1962,6 +1977,7 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
       dialog_toast(tip, 3000);
     }
     w->streaming = FALSE;
+    dirty = TRUE; /* 退出了状态点要从“已打开”变回“未打开” */
     q_cancel_for_pi(w->pi);
     log_debug("piGui: 后台 pi 退出 会话=%s\n", w->session_path == NULL ? "?" : w->session_path);
   } else if (tk_str_eq(type, "response")) {
@@ -1970,7 +1986,10 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
       cJSON* data = JGET(rec, "data");
       if (data != NULL) {
         const char* file = jstr(data, "sessionFile");
-        if (file != NULL && w->session_path == NULL) w->session_path = xstrdup(file);
+        if (file != NULL && w->session_path == NULL) {
+          w->session_path = xstrdup(file);
+          dirty = TRUE;
+        }
         /* 新建的会话文件刚出生时磁盘上还没有，侧栏就看不到这一行（也就点不回去）；
            这里反复检查，函数自己限流（3 秒最多一次全量重扫） */
         catalog_ensure_session(w->session_path);
@@ -1978,7 +1997,10 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
       }
     }
   }
-  a.sidebar_dirty = TRUE; /* 「运行中」标记跟着变 */
+  /* 流式过程中每条 message_update 都会走到这里：只有状态/会话真变了才重建侧栏，
+     否则后台一说话侧栏就每 30ms 重建一次，正好在点击时把行销毁 → 点击丢失 */
+  if (w->streaming != was_streaming) dirty = TRUE;
+  if (dirty) a.sidebar_dirty = TRUE;
 }
 
 /* 后台进程也要读管道，不然它的输出堆在管道里、事件全卡住 */
@@ -2002,7 +2024,8 @@ static void worker_demote(void) {
 /* 某个后台进程升前台：界面换成显示它，转录按它的历史重建 */
 static void worker_promote(worker_t* w) {
   worker_t* old = fg_worker();
-  if (w == NULL || w->pi == NULL || old == w) return;
+  if (w == NULL || w->pi == NULL || !pi_is_alive(w->pi) || old == w) return;
+  worker_fg_sync(); /* 降之前把旧前台的会话/运行状态记到它自己身上 */
   if (old != NULL) old->fg = FALSE;
   w->fg = TRUE;
   a.pi = w->pi;
@@ -2024,7 +2047,7 @@ static void worker_promote(worker_t* w) {
   cmd_get_models();
   cmd_get_stats();
   cmd_get_commands();
-  refresh_sidebar_now();
+  mark_sidebar_dirty(); /* 别在侧栏行的点击事件里当场重建行 */
 }
 
 
@@ -2232,7 +2255,17 @@ static void on_record(void* ctx, cJSON* rec) {
     if (!ok) {
       const char* err = jstr(rec, "error");
       if (err != NULL) add_system_item(err);
-      if (command != NULL && tk_str_eq(command, "set_model")) cmd_get_state();
+      if (command != NULL) {
+        if (tk_str_eq(command, "set_model")) {
+          cmd_get_state();
+        } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
+          /* 切换失败时 open_session 已经乐观地改过当前会话；必须按 pi 的真实状态拉回来，
+             否则界面以为自己已经在这个会话上，再点同一行会被“本来就在看”直接忽略 */
+          if (err == NULL) add_system_item(TR("Failed to start the session process"));
+          cmd_get_state();
+          cmd_get_messages();
+        }
+      }
       return;
     }
     if (command == NULL) return;
@@ -2250,23 +2283,36 @@ static void on_record(void* ctx, cJSON* rec) {
         a.thinking_level = xstrdup(level);
         update_thinking_button();
       }
-      if (file != NULL) {
-        TKMEM_FREE(a.session_path);
-        a.session_path = xstrdup(file);
-        catalog_ensure_session(a.session_path);
-        if (s_fork_name_pending != NULL) {
-          session_info_t* fs = NULL;
-          if (catalog_find_session(a.session_path, &fs) && fs != NULL) {
-            TKMEM_FREE(fs->title);
-            fs->title = xstrdup(s_fork_name_pending);
+      {
+        bool_t file_changed =
+            (file != NULL && (a.session_path == NULL || !path_same(a.session_path, file))) ? TRUE : FALSE;
+        if (file != NULL) {
+          TKMEM_FREE(a.session_path);
+          a.session_path = xstrdup(file);
+          catalog_ensure_session(a.session_path);
+          if (s_fork_name_pending != NULL) {
+            session_info_t* fs = NULL;
+            if (catalog_find_session(a.session_path, &fs) && fs != NULL) {
+              TKMEM_FREE(fs->title);
+              fs->title = xstrdup(s_fork_name_pending);
+            }
+            TKMEM_FREE(s_fork_name_pending);
+            a.sidebar_dirty = TRUE;
           }
-          TKMEM_FREE(s_fork_name_pending);
-          a.sidebar_dirty = TRUE;
         }
-      }
-      if (name != NULL) {
-        TKMEM_FREE(a.session_name);
-        a.session_name = xstrdup(name);
+        if (name != NULL) {
+          TKMEM_FREE(a.session_name);
+          a.session_name = xstrdup(name);
+        } else if (file_changed) {
+          /* pi 没给 sessionName（普通旧会话）：按真实会话文件重新对齐标题，
+             避免切换失败回滚后头部还显示着刚才那个没切过去的会话名 */
+          session_info_t* fs = NULL;
+          TKMEM_FREE(a.session_name);
+          a.session_name = NULL;
+          if (catalog_find_session(a.session_path, &fs) && fs != NULL && fs->title != NULL &&
+              fs->title[0] != '\0')
+            a.session_name = xstrdup(fs->title);
+        }
       }
       a.streaming = streaming;
       if (!streaming) {
@@ -2768,6 +2814,8 @@ static bool_t start_process(const char* dir) {
 static void open_session(session_info_t* s) {
   worker_t* w;
   worker_t* fg;
+  session_route_input_t ri;
+  session_route_t route;
   if (s == NULL || s->path == NULL) return;
   a.side_focus_row = TRUE; /* 人主动切会话才滚到那一行（刷新时别老自动滚，见 refresh_sidebar_now） */
   a.hint_new_session = FALSE; /* 这是打开已有会话，不该带“新会话”提示 */
@@ -2775,24 +2823,35 @@ static void open_session(session_info_t* s) {
   worker_fg_sync();
 
   w = worker_find(s->path);
-  if (w != NULL && !w->fg) {
-    worker_promote(w);
-    return;
-  }
-  if (w != NULL && w->fg) {
-    /* 就是当前这个进程，本来就在看 */
+  fg = fg_worker();
+  memset(&ri, 0, sizeof(ri));
+  ri.has_target = TRUE;
+  ri.target_is_fg = (w != NULL && w->fg) ? TRUE : FALSE;
+  ri.target_has_bg_alive = (w != NULL && !w->fg) ? TRUE : FALSE;
+  ri.fg_exists = fg != NULL ? TRUE : FALSE;
+  ri.fg_alive = (fg != NULL && pi_is_alive(fg->pi)) ? TRUE : FALSE;
+  ri.fg_busy = (fg_turn_active() || (fg != NULL && fg->streaming)) ? TRUE : FALSE;
+  ri.fg_same_project = (s->cwd != NULL && a.cwd != NULL && path_same(a.cwd, s->cwd)) ? TRUE : FALSE;
+  route = session_route_decide(&ri);
+  if (route == SESSION_ROUTE_IGNORE || route == SESSION_ROUTE_NOOP) return;
+  if (route == SESSION_ROUTE_PROMOTE) {
+    if (w != NULL) worker_promote(w);
     return;
   }
 
-  fg = fg_worker();
-  if (fg != NULL && pi_is_alive(fg->pi) && !a.streaming && !fg->streaming && s->cwd != NULL &&
-      a.cwd != NULL && path_same(a.cwd, s->cwd)) {
+  if (route == SESSION_ROUTE_REUSE_SWITCH && fg != NULL) {
     /* 前台空闲、同一个项目：复用它的进程（没有东西在跑，不会打断什么） */
     cJSON* cmd = cJSON_CreateObject();
     if (cmd == NULL) return;
+    char* id = NULL;
     cJSON_AddStringToObject(cmd, "type", "switch_session");
     cJSON_AddStringToObject(cmd, "sessionPath", s->path);
-    pi_send(a.pi, cmd, "switch");
+    id = pi_send(a.pi, cmd, "switch");
+    if (id == NULL) {
+      add_system_item(TR("Failed to start the session process"));
+      return;
+    }
+    TKMEM_FREE(id);
     TKMEM_FREE(a.session_path);
     a.session_path = xstrdup(s->path);
     worker_set_session_here(fg, s->path);
@@ -2800,11 +2859,11 @@ static void open_session(session_info_t* s) {
     a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
     update_header();
     set_state(TR("· opening session…"));
-    refresh_sidebar_now();
+    mark_sidebar_dirty();
     return;
   }
 
-  if (fg != NULL && pi_is_alive(fg->pi)) {
+  if (route == SESSION_ROUTE_SPAWN_BOUND) {
     /* 前台正在跑（或跨项目）：转后台继续，另起进程绑目标会话 */
     char* err = NULL;
     worker_t* nw;
@@ -2836,7 +2895,7 @@ static void open_session(session_info_t* s) {
       cmd_get_commands();
       cmd_get_stats();
       cmd_get_messages();
-      refresh_sidebar_now();
+      mark_sidebar_dirty();
       TKMEM_FREE(err);
       return;
     }
@@ -2859,10 +2918,16 @@ static void open_session(session_info_t* s) {
   if (!pi_is_alive(a.pi)) return;
   {
     cJSON* cmd = cJSON_CreateObject();
+    char* id = NULL;
     if (cmd == NULL) return;
     cJSON_AddStringToObject(cmd, "type", "switch_session");
     cJSON_AddStringToObject(cmd, "sessionPath", s->path);
-    pi_send(a.pi, cmd, "switch");
+    id = pi_send(a.pi, cmd, "switch");
+    if (id == NULL) {
+      add_system_item(TR("Failed to start the session process"));
+      return;
+    }
+    TKMEM_FREE(id);
   }
   TKMEM_FREE(a.session_path);
   a.session_path = xstrdup(s->path);
@@ -2871,7 +2936,7 @@ static void open_session(session_info_t* s) {
   a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
   update_header();
   set_state(TR("· opening session…"));
-  refresh_sidebar_now();
+  mark_sidebar_dirty();
 }
 
 /* 新建：前台正在跑时不打断它（转后台），另起一个进程开新会话 */
@@ -2885,7 +2950,7 @@ static void new_chat(void) {
     if (!start_process(a.cwd)) return;
     return;
   }
-  if (a.streaming && fg != NULL) {
+  if (fg_turn_active() && fg != NULL) {
     char* err = NULL;
     worker_t* nw = worker_slot(fg->cwd, NULL); /* 不带 --session：pi 自己新建会话文件 */
     worker_demote();
@@ -2906,7 +2971,7 @@ static void new_chat(void) {
       cmd_get_models();
       cmd_get_commands();
       cmd_get_stats();
-      refresh_sidebar_now();
+      mark_sidebar_dirty();
       composer_take_over();
       TKMEM_FREE(err);
       return;
@@ -2917,7 +2982,10 @@ static void new_chat(void) {
     worker_promote(fg);
     return;
   }
-  pi_send_simple(a.pi, "new_session");
+  if (!pi_send_simple(a.pi, "new_session")) {
+    add_system_item(TR("Failed to start the session process"));
+    return;
+  }
   TKMEM_FREE(a.session_path);
   a.session_path = NULL;
   TKMEM_FREE(a.session_name);
@@ -3009,7 +3077,7 @@ static ret_t on_project_row_click(void* ctx, event_t* e) {
   if (p == NULL) return RET_OK;
   p->collapsed = p->collapsed ? FALSE : TRUE;
   log_debug("piGui: 点了项目名 %s：折叠=%d\n", p->name, (int)p->collapsed);
-  refresh_sidebar_now();
+  mark_sidebar_dirty(); /* 下一拍再重建，别在行点击事件里销毁正在派发的控件 */
   return RET_OK;
 }
 
@@ -3451,18 +3519,31 @@ static ret_t on_session_row_click(void* ctx, event_t* e) {
   session_info_t* s = ev_session(e); /* 不用 ctx：重扫后那是废指针 */
   (void)ctx;
   if (s == NULL) return RET_OK;
-  /* Ctrl+点 / Shift+点：AWTK 的 pointer 事件不带修饰键（SDL 主循环只填坐标和按钮），
-     所以靠窗口层镜像的 s_mod_ctrl/s_mod_shift（见 on_key_mod）。 */
-  if (s_mod_ctrl) {
-    sel_toggle(s, "Ctrl+点");
-    return RET_OK;
-  }
-  if (s_mod_shift) {
-    sel_range_to(s->path);
-    s_sel_mode = TRUE;
-    log_debug("piGui: Shift 连选到 %s（现在 %d 个）\n", s->path, (int)s_sel_n);
-    sel_refresh();
-    return RET_OK;
+  /* Ctrl+点 / Shift+点：EVT_CLICK 是 list_item 自己造的，不带修饰键；
+     直接读 AWTK 输入设备状态里的真实按键状态。 */
+  {
+    /* 用 AWTK 记着的真实按键状态，别用窗口事件里镜像的那份：
+       对话框/原生窗口丢一次 keyup，镜像就会一直停在 Ctrl/Shift 上，之后点谁都变成勾选 */
+    bool_t ctrl = s_mod_ctrl;
+    bool_t shift = s_mod_shift;
+    widget_t* wm = window_manager();
+    input_device_status_t* ids =
+        wm != NULL ? window_manager_get_input_device_status(wm) : NULL;
+    if (ids != NULL) {
+      ctrl = ids->ctrl ? TRUE : FALSE;
+      shift = ids->shift ? TRUE : FALSE;
+    }
+    if (ctrl) {
+      sel_toggle(s, "Ctrl+点");
+      return RET_OK;
+    }
+    if (shift) {
+      sel_range_to(s->path);
+      s_sel_mode = TRUE;
+      log_debug("piGui: Shift 连选到 %s（现在 %d 个）\n", s->path, (int)s_sel_n);
+      sel_refresh();
+      return RET_OK;
+    }
   }
   if (s_sel_mode) {
     /* 多选模式里点行 = 勾/去勾，不是打开会话 */
@@ -3646,6 +3727,9 @@ static void sel_refresh(void) {
   bool_t bar_was = (s_wSelBar != NULL) ? s_wSelBar->visible : FALSE;
   log_debug("piGui: 多选模式=%d 已选=%d\n", s_sel_mode ? 1 : 0, (int)s_sel_n);
   sel_prune();
+  /* 一个都没选中就自动退出多选：否则再点会话行仍然是“勾选”而不是“打开”，
+     看起来就是怎么点都切不过去 */
+  s_sel_mode = session_sel_mode_keep(s_sel_mode, s_sel_n);
   sel_bar_ensure();
   if (s_wSelBar != NULL) widget_set_visible(s_wSelBar, s_sel_mode);
   sel_bar_text();
@@ -5283,6 +5367,23 @@ static ret_t on_side_context(void* ctx, event_t* e) {
   return RET_STOP;
 }
 
+/* 鼠标正按在侧栏里（正在点会话行/拖滚动条）时不要重建行：list_item 靠根下时的 pressed
+   标记发 EVT_CLICK，控件在按下和抬起之间被销毁，这次点击就丢了。 */
+static bool_t sidebar_pointer_pressed(void) {
+  widget_t* wm = window_manager();
+  input_device_status_t* ids = NULL;
+  widget_t* t = NULL;
+  if (a.win == NULL || a.sv_sessions == NULL || wm == NULL) return FALSE;
+  ids = window_manager_get_input_device_status(wm);
+  if (ids == NULL || !ids->pressed) return FALSE;
+  t = widget_find_target(a.win, window_manager_get_pointer_x(wm), window_manager_get_pointer_y(wm));
+  while (t != NULL) {
+    if (t == a.sv_sessions) return TRUE;
+    t = t->parent;
+  }
+  return FALSE;
+}
+
 static void refresh_sidebar_now(void) {
   int32_t y = 4;
   int32_t i;
@@ -5292,6 +5393,10 @@ static void refresh_sidebar_now(void) {
   widget_t* cur_row = NULL;
   widget_t* fl = widget_lookup(a.win, "filter", TRUE);
   if (sv == NULL) return;
+  if (sidebar_pointer_pressed()) {
+    a.sidebar_dirty = TRUE; /* 抬手后再重建 */
+    return;
+  }
   marquee_stop(); /* 销毁行控件前先停跑马灯，避免 s_mq_lb 悬空 */
   if (fl != NULL) {
     char buf[256] = {0};
@@ -5443,7 +5548,8 @@ static void catalog_rescan(void) {
     }
   }
 
-  chat_destroy_rows(a.sv_sessions);
+  /* 不在 scan 这里销毁行：refresh_sidebar_now 会销毁重建；若此刻鼠标正按在行上，
+     它会延后一拍，旧行靠 spath 属性还能查新 catalog，不能先把行拆掉 */
   catalog_free(&(a.catalog));
   catalog_init(&(a.catalog));
   catalog_scan(&(a.catalog));

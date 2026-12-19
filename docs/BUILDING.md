@@ -201,6 +201,10 @@ current session and the two interfere. Use another directory, e.g.
 
 - `tools/fakepi.js`: fake pi speaking the same RPC protocol, to trigger extension dialogs and state.
   `PIGUI_PI_CMD="node tools/fakepi.js select" ./pigui.exe` → `confirm|input|editor|select|notify`
+- **UI automation (AWTK appium agent)**: `tools/uiauto_test.py` drives real pi for “new session / send / session file”;
+  `tools/uiauto_switch_test.py` with `tools/fakepi_switch.js` deterministically tests session switching (idle
+  `switch_session`, failure rollback, spawn a `--session` process while the foreground is busy, re-adopt a background
+  session). Linux CI runs the switch test under Xvfb.
 - `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual
   screen (needed while a native modal dialog is open, since it is a separate window).
 - `tools/enumwin.ps1`: list all top-level windows of a process with their class names — used to check “did anything else

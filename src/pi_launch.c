@@ -85,6 +85,40 @@ char* pi_find_node_bin(void) {
   return NULL;
 }
 
+char* pi_find_npm_bin(void) {
+  char* p = find_in_path("npm");
+  if (p != NULL) return p;
+  {
+    char saved[512];
+    if (load_custom_node_dir(saved, sizeof(saved))) {
+      char* cand = path_join(saved, "npm");
+      if (cand != NULL) {
+        p = find_in_path(cand);
+        TKMEM_FREE(cand);
+        if (p != NULL) return p;
+      }
+    }
+  }
+  /* 和 node 放在同一个安装目录：node 通过兜底目录找到时，npm 直接取它的同级文件 */
+  {
+    char* node = pi_find_node_bin();
+    if (node != NULL) {
+      char* dir = path_parent(node);
+      TKMEM_FREE(node);
+      if (dir != NULL) {
+        char* cand = path_join(dir, "npm");
+        if (cand != NULL) {
+          p = find_in_path(cand);
+          TKMEM_FREE(cand);
+        }
+        TKMEM_FREE(dir);
+        if (p != NULL) return p;
+      }
+    }
+  }
+  return NULL;
+}
+
 /* 把一行命令拆成 argv（PIGUI_PI_CMD / --session "带空格的路径" 都靠它）。
  * 双引号、单引号都认；不转义反斜杠。 */
 static char** split_cmdline(const char* line, int32_t* out_n) {

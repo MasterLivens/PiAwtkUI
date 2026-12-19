@@ -82,5 +82,6 @@ void test_installer(void);
 void test_app_log(void);
 void test_image_viewer(void);
 void test_platform(void);
+void test_session_route(void);
 
 #endif /*PIGUI_TEST_H*/

@@ -189,6 +189,9 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 
 - `tools/fakepi.js`：假 pi（走同样的 RPC 协议），用来触发扩展弹窗与状态。
   `PIGUI_PI_CMD="node tools/fakepi.js select" ./pigui.exe` → `confirm|input|editor|select|notify`
+- **UI 自动化（AWTK appium 代理）**：`tools/uiauto_test.py` 走真实 pi 测“新建会话/发消息/落盘”；
+  `tools/uiauto_switch_test.py` 配 `tools/fakepi_switch.js` 确定性测会话切换（空闲 `switch_session`、
+  失败回滚、前台在跑时另起 `--session` 进程、点回后台会话接回原进程）。Linux CI 在 Xvfb 下自动跑后者。
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。`-Full` 截整块虚拟屏幕（原生模态框是另一个窗口，开着框时必须用它）。
 - `tools/enumwin.ps1`：列出某进程的全部顶层窗口和类名，用来确认“有没有多开别的窗口”（比如漏出来的 `ConsoleWindowClass`）。
 - `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。

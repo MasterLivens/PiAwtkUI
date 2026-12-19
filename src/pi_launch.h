@@ -13,6 +13,9 @@ void pi_save_custom_node_dir(const char* dir);
 /** 查找 Node.js（PATH、nvm/volta 等平台目录、自定义安装目录）。返回 TKMEM 字符串，需释放。 */
 char* pi_find_node_bin(void);
 
+/** 查找 npm（PATH、自定义 Node.js 安装目录、node 所在目录）。返回 TKMEM 字符串，需释放。 */
+char* pi_find_npm_bin(void);
+
 /**
  * 拼装启动 pi 的参数数组（PIGUI_PI_CMD > pi-launcher.js + node > PATH 里的 pi）。
  * @param extra_args 追加参数（可为 NULL）。

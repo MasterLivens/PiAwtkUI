@@ -73,6 +73,42 @@ void test_pi_launch(void) {
     TKMEM_FREE(file);
   }
 
+#if defined(_WIN32)
+  /* 自定义 Node.js 安装目录（换盘安装）里要能同时找到 node 和 npm */
+  {
+    char* old_path = test_env_take("PATH");
+    char* old_appdata = test_env_take("APPDATA");
+    char* old_pf = test_env_take("ProgramFiles");
+    char dir[1024];
+    char node_file[1024];
+    char npm_file[1024];
+    char* found;
+    tk_snprintf(dir, sizeof(dir), "%s/custom_node", test_temp_dir());
+    path_ensure_dir(dir);
+    tk_snprintf(node_file, sizeof(node_file), "%s/node.exe", dir);
+    tk_snprintf(npm_file, sizeof(npm_file), "%s/npm.cmd", dir);
+    write_file_all(node_file, "", 0);
+    write_file_all(npm_file, "@echo off\r\n", 11);
+    test_env_set("PIGUI_PI_CMD", NULL);
+    test_env_set("LOCALAPPDATA", test_temp_dir());
+    test_env_set("APPDATA", test_temp_path("no_appdata"));
+    test_env_set("ProgramFiles", test_temp_path("no_program_files"));
+    test_env_set("PATH", "C:\\Windows\\System32");
+    pi_save_custom_node_dir(dir);
+    found = pi_find_node_bin();
+    TEST_ASSERT_NOT_NULL(found);
+    if (found != NULL) TEST_ASSERT_STR_CONTAINS(found, "custom_node");
+    TKMEM_FREE(found);
+    found = pi_find_npm_bin();
+    TEST_ASSERT_NOT_NULL(found);
+    if (found != NULL) TEST_ASSERT_STR_CONTAINS(found, "custom_node");
+    TKMEM_FREE(found);
+    test_env_restore("PATH", old_path);
+    test_env_restore("APPDATA", old_appdata);
+    test_env_restore("ProgramFiles", old_pf);
+  }
+#endif
+
   test_env_restore("PIGUI_PI_CMD", old_cmd);
   test_env_restore("XDG_DATA_HOME", old_xdg);
   test_env_restore("LOCALAPPDATA", old_local);

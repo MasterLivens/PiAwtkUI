@@ -36,7 +36,7 @@ bool_t installer_has_node(void) {
   if (platform_env_get_bool("PIGUI_SIMULATE_NO_NODE")) return FALSE;
   {
     char* n = pi_find_node_bin();
-    char* m = platform_find_in_path("npm");
+    char* m = pi_find_npm_bin();
     bool_t ok = (n != NULL && m != NULL);
     TKMEM_FREE(n);
     TKMEM_FREE(m);
@@ -285,7 +285,7 @@ installer_task_t* installer_pi_start(char** err_msg) {
     return inst;
   }
   TKMEM_FREE(custom);
-  npm = platform_find_in_path("npm");
+  npm = pi_find_npm_bin();
   if (npm == NULL) {
     if (err_msg != NULL) {
       *err_msg = tk_strdup(TR("Node.js / npm not found. Install Node.js (https://nodejs.org) first, then try again."));

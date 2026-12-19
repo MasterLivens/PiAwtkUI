@@ -24,6 +24,11 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Setup Node.js (fake pi for UI automation)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Install build dependencies
         # libgtk-3-dev 不是可选的：仓里这份 AWTK 分支给自带 SDL2 的 X11 驱动加了
         # X11_GetWindowDpiRatio（3rd/SDL/src/video/x11/SDL_x11window.c 里 #include <gtk/gtk.h>），
@@ -38,7 +43,7 @@ jobs:
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
             libxss-dev libxinerama-dev libwayland-dev libxkbcommon-dev \
             libasound2-dev libpulse-dev libdbus-1-dev libudev-dev \
-            libgtk-3-dev
+            libgtk-3-dev xvfb libgl1-mesa-dri
 
       - name: Fetch and build FreeType ${{ env.FREETYPE_VERSION }}
         run: |
@@ -87,6 +92,29 @@ jobs:
             -DAWTK_TEXT_SHAPING=harfbuzz \
             -DPIGUI_TEST_HOOKS=OFF
           cmake --build build_linux
+
+      - name: Unit tests (Linux)
+        run: ctest --test-dir build_linux --output-on-failure
+
+      - name: Build & run UI automation (Linux + Xvfb, fake pi)
+        # 不用真实 pi / 模型：tools/fakepi_switch.js 按 RPC 协议回包，专测会话切换与状态回滚。
+        # 自动化代理库放在仓库同级目录（CMakeLists 默认找 ../awtk-ui-automation、../awtk-restful-httpd）。
+        run: |
+          git clone --depth 1 https://github.com/zlgopen/awtk-restful-httpd.git ../awtk-restful-httpd
+          git clone --depth 1 https://github.com/zlgopen/awtk-ui-automation.git ../awtk-ui-automation
+          cmake -S . -B build_uiauto -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAWTK_DIR="$PWD/third_party/awtk" \
+            -DAWTK_BUILD="$PWD/third_party/awtk/build_linux" \
+            -DAWTK_BACKEND_PLUGINS=OFF \
+            -DAWTK_FONT_LOADER=freetype \
+            -DAWTK_TEXT_SHAPING=harfbuzz \
+            -DPIGUI_TEST_HOOKS=ON \
+            -DPIGUI_UIAUTOMATION=ON \
+            -DPIGUI_BUILD_TESTS=OFF
+          cmake --build build_uiauto
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 tools/uiauto_switch_test.py --bin "$PWD/build_uiauto/pigui" --port 8001
 
       - name: Package Linux artifact
         run: |

@@ -60,6 +60,36 @@ void test_platform(void) {
     TEST_ASSERT_FALSE(platform_env_exist("PIGUI_UNIT_TEST_ENV"));
   }
 
+#if defined(_WIN32)
+  /* PATH 还没刷新时：要能兜底找到 %LOCALAPPDATA%\Programs\nodejs 下的 node / npm，
+   * 不能被 "%LOCALAPPDATA%" 里含 "APPDATA" 子串误判成 Roaming\npm。 */
+  {
+    char* old_path = test_env_take("PATH");
+    char* old_appdata = test_env_take("APPDATA");
+    char* old_local = test_env_take("LOCALAPPDATA");
+    char* old_pf = test_env_take("ProgramFiles");
+    char dir[1024];
+    char file[1024];
+    char* found;
+    tk_snprintf(dir, sizeof(dir), "%s/Programs/nodejs", test_temp_dir());
+    path_ensure_dir(dir);
+    tk_snprintf(file, sizeof(file), "%s/pigui_probe_npm.cmd", dir);
+    write_file_all(file, "@echo off\r\n", 11);
+    test_env_set("PATH", "C:\\Windows\\System32");
+    test_env_set("APPDATA", test_temp_path("no_appdata"));
+    test_env_set("ProgramFiles", test_temp_path("no_program_files"));
+    test_env_set("LOCALAPPDATA", test_temp_dir());
+    found = platform_find_in_path("pigui_probe_npm");
+    TEST_ASSERT_NOT_NULL(found);
+    if (found != NULL) TEST_ASSERT_STR_CONTAINS(found, "Programs\\nodejs");
+    TKMEM_FREE(found);
+    test_env_restore("PATH", old_path);
+    test_env_restore("APPDATA", old_appdata);
+    test_env_restore("LOCALAPPDATA", old_local);
+    test_env_restore("ProgramFiles", old_pf);
+  }
+#endif
+
 #if !defined(_WIN32) && !defined(__APPLE__)
   /* Linux 没有自动安装包管理器：必须清空输出参数并返回 UNSUPPORTED */
   {
