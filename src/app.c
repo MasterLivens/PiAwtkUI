@@ -156,8 +156,8 @@ void app_set_res_root(const char* root) {
   s_res_root = root == NULL ? NULL : xstrdup(root);
 }
 
-#define SIDEBAR_ROW_H ((int32_t)(34 * app_scale()))
-#define SIDEBAR_HEAD_H ((int32_t)(40 * app_scale()))
+#define SIDEBAR_ROW_H ((int32_t)(32 * app_scale()))
+#define SIDEBAR_HEAD_H ((int32_t)(34 * app_scale()))
 
 typedef struct _model_entry {
   char* label;
@@ -3864,25 +3864,74 @@ static const char* project_mark(bool_t collapsed) {
   return collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe"; /* U+25B8 / U+25BE */
 }
 
+#define REMOTE_HOST_COLLAPSE_MAX 32
+typedef struct _remote_host_collapse_t {
+  char name[128];
+  bool_t collapsed;
+} remote_host_collapse_t;
+static remote_host_collapse_t s_host_collapse[REMOTE_HOST_COLLAPSE_MAX];
+
+static bool_t remote_host_is_collapsed(const char* host_id) {
+  int32_t i, free_i = -1;
+  if (host_id == NULL || host_id[0] == '\0') return FALSE;
+  for (i = 0; i < REMOTE_HOST_COLLAPSE_MAX; i++) {
+    if (s_host_collapse[i].name[0] != '\0' && tk_str_eq(s_host_collapse[i].name, host_id)) {
+      return s_host_collapse[i].collapsed;
+    }
+    if (free_i < 0 && s_host_collapse[i].name[0] == '\0') free_i = i;
+  }
+  return FALSE;
+}
+
+static void remote_host_toggle_collapse(const char* host_id) {
+  int32_t i, free_i = -1;
+  if (host_id == NULL || host_id[0] == '\0') return;
+  for (i = 0; i < REMOTE_HOST_COLLAPSE_MAX; i++) {
+    if (s_host_collapse[i].name[0] != '\0' && tk_str_eq(s_host_collapse[i].name, host_id)) {
+      s_host_collapse[i].collapsed = s_host_collapse[i].collapsed ? FALSE : TRUE;
+      return;
+    }
+    if (free_i < 0 && s_host_collapse[i].name[0] == '\0') free_i = i;
+  }
+  if (free_i >= 0) {
+    tk_strncpy(s_host_collapse[free_i].name, host_id, sizeof(s_host_collapse[free_i].name) - 1);
+    s_host_collapse[free_i].collapsed = TRUE;
+  }
+}
+
+static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  const char* host = w == NULL ? NULL : widget_get_prop_str(w, "phost", NULL);
+  (void)ctx;
+  if (host == NULL || host[0] == '\0') return RET_OK;
+  remote_host_toggle_collapse(host);
+  mark_sidebar_dirty();
+  return RET_OK;
+}
+
+static void sidebar_add_section_label(widget_t* sv, int32_t* y, const char* text) {
+  int32_t h = SC(22);
+  widget_t* lb = label_create(sv, SC(12), *y, sv->w - SC(24), h);
+  if (lb != NULL) {
+    widget_use_style(lb, "side_section");
+    set_text_safe(lb, text);
+  }
+  *y += h + SC(2);
+}
+
 static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool_t remote) {
-  /* 普通 view 不发 EVT_CLICK；用 list_item 才能点（且拖动滚动不会误触）。
-     行右边再加一个「+」子按钮：在它身上点 = 在这个文件夹下新建会话。 */
-  int32_t row_w = sv->w - 12;
-  int32_t btn = SC(28);
-  widget_t* row = list_item_create(sv, 10, *y, row_w, SIDEBAR_HEAD_H);
+  int32_t row_w = remote ? sv->w - SC(20) : sv->w - 12;
+  int32_t row_x = remote ? SC(16) : 10;
+  int32_t btn = SC(24);
+  widget_t* row = list_item_create(sv, row_x, *y, row_w, SIDEBAR_HEAD_H);
   widget_t* lb;
   widget_t* plus;
   char head[256];
 
   if (row == NULL) return;
-  if (remote) {
-    tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed),
-                p->name == NULL ? "?" : p->name, p->n == 0 ? TR("(no sessions)") : "");
-  } else {
-    tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed), p->name,
-                p->n == 0 ? TR("(no sessions)") : "");
-  }
-  lb = label_create(row, remote ? 8 : 4, 0, row_w - btn - (remote ? 18 : 14), SIDEBAR_HEAD_H);
+  tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed),
+              p->name == NULL ? "?" : p->name, p->n == 0 ? TR("(no sessions)") : "");
+  lb = label_create(row, SC(6), 0, row_w - btn - SC(12), SIDEBAR_HEAD_H);
   widget_set_name(row, "prow");
   if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
   if (p->host_id != NULL && p->host_id[0] != '\0') widget_set_prop_str(row, "phost", p->host_id);
@@ -3893,7 +3942,7 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
   widget_on(row, EVT_CLICK, on_project_row_click, p);
   widget_on(row, EVT_CONTEXT_MENU, on_project_context, p);
 
-  plus = button_create(row, row_w - btn - 4, (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
+  plus = button_create(row, row_w - btn - SC(2), (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
   if (plus != NULL) {
     widget_set_name(plus, "pnew");
     widget_use_style(plus, "side");
@@ -3904,33 +3953,36 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
   *y += SIDEBAR_HEAD_H;
 }
 
-/* 远程主机分组标题：比普通项目行更醒目，一眼区分本地项目和远程主机的会话 */
+/* 远程主机分组标题：可点击折叠，深蓝卡片 + 左侧强调条，不再用大 emoji */
 static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char* host_id) {
   int32_t row_w = sv->w - 12;
-  int32_t h = SC(34);
-  widget_t* row = view_create(sv, 10, *y, row_w, h);
+  int32_t h = SC(32);
+  bool_t collapsed = remote_host_is_collapsed(host_id);
+  widget_t* row = list_item_create(sv, 10, *y, row_w, h);
   widget_t* bar;
-  widget_t* icon;
+  widget_t* chev;
   widget_t* name;
   widget_t* badge;
   if (row == NULL || host_id == NULL) return;
   widget_set_name(row, "phost_row");
+  widget_set_prop_str(row, "phost", host_id);
   widget_use_style(row, "side_remote_head");
-  bar = view_create(row, 0, (h - SC(22)) / 2, SC(3), SC(22));
+  widget_on(row, EVT_CLICK, on_remote_host_row_click, NULL);
+  bar = view_create(row, 0, SC(5), SC(3), h - SC(10));
   if (bar != NULL) widget_use_style(bar, "side_remote_accent");
-  icon = label_create(row, SC(10), 0, SC(24), h);
-  if (icon != NULL) {
-    widget_use_style(icon, "side_remote_icon");
-    set_text_safe(icon, "\xf0\x9f\x96\xa5");
+  chev = label_create(row, SC(8), 0, SC(16), h);
+  if (chev != NULL) {
+    widget_use_style(chev, "side_remote_chev");
+    set_text_safe(chev, project_mark(collapsed));
   }
-  name = label_create(row, SC(36), 0, row_w - SC(36) - SC(66), h);
+  name = label_create(row, SC(26), 0, row_w - SC(26) - SC(54), h);
   if (name != NULL) {
     widget_set_name(name, "phost_name");
     widget_use_style(name, "side_remote_host_name");
     widget_set_prop_bool(name, WIDGET_PROP_ELLIPSES, TRUE);
     set_text_safe(name, host_id);
   }
-  badge = label_create(row, row_w - SC(60), 0, SC(50), h);
+  badge = label_create(row, row_w - SC(52), 0, SC(44), h);
   if (badge != NULL) {
     widget_use_style(badge, "side_remote_badge");
     set_text_safe(badge, TR("Remote"));
@@ -3953,6 +4005,15 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     char when[64];
     const char* title;
     session_state_t st;
+    bool_t is_cur;
+    int32_t rx, rw, h, tw, bar, dot_x, dot_w, xt, title_w, left_w;
+    bool_t show_sel, show_focus;
+    widget_t* row;
+    widget_t* lbcb = NULL;
+    widget_t* lbdot;
+    widget_t* tclip;
+    widget_t* lb;
+    widget_t* lb2;
     if (a.filter_text != NULL && *a.filter_text != '\0' &&
         (s->title == NULL || !str_contains_ci(s->title, a.filter_text)))
       continue;
@@ -3964,71 +4025,87 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
       format_relative_time(s->mtime_ms, when, sizeof(when));
     }
     tk_snprintf(label, sizeof(label), "%s", title);
-    {
-      int32_t rx = remote ? SC(16) : 18;
-      int32_t rw = remote ? sv->w - SC(22) : sv->w - 20;
-      widget_t* row = list_item_create(sv, rx, *y, rw, SIDEBAR_ROW_H);
-      int32_t tw = SC(112);
-      int32_t bar = SC(14);
-      int32_t cboxw = SC(22);
-      int32_t dotw = SC(16);
-      int32_t xt = 2 + cboxw + dotw;
-      int32_t title_w = tk_max(20, rw - xt - tw - bar - (remote ? SC(4) : 0));
-      widget_t* lbcb = label_create(row, 2, 0, cboxw, SIDEBAR_ROW_H);
-      widget_t* lbdot = label_create(row, 2 + cboxw, 0, dotw, SIDEBAR_ROW_H);
-      widget_t* tclip = clip_view_create(row, xt, 0, title_w, SIDEBAR_ROW_H);
-      widget_t* lb = label_create(tclip != NULL ? tclip : row, tclip != NULL ? 0 : xt, 0,
-                                  title_w, SIDEBAR_ROW_H);
-      widget_t* lb2 = label_create(row, rw - tw - bar - (remote ? SC(4) : 0), 0, tw,
-                                   SIDEBAR_ROW_H);
-      widget_set_name(row, "srow");
-      if (tclip != NULL) {
-        widget_set_name(tclip, "tclip");
-        widget_set_sensitive(tclip, FALSE);
-      }
-      if (lb != NULL) {
-        widget_set_name(lb, "title");
-        widget_on(lb, EVT_DESTROY, on_marquee_lb_destroy, NULL);
-      }
-      if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
-      if (s->host_id != NULL && s->host_id[0] != '\0')
-        widget_set_prop_str(row, "shost", s->host_id);
-      widget_use_style(row, remote ? "side_remote_item" : "default");
+    is_cur = (a.session_path != NULL && path_same(a.session_path, s->path) &&
+              host_same_id(a.session_host, s->host_id))
+                 ? TRUE
+                 : FALSE;
+    rx = remote ? SC(18) : SC(12);
+    rw = remote ? sv->w - SC(22) : sv->w - SC(16);
+    h = SIDEBAR_ROW_H;
+    show_sel = s_sel_mode ? TRUE : FALSE;
+    show_focus = (!show_sel && s_focus_path[0] != '\0' && path_same(s_focus_path, s->path))
+                     ? TRUE
+                     : FALSE;
+    left_w = (show_sel || show_focus) ? SC(16) : 0;
+    dot_x = SC(8) + left_w;
+    dot_w = SC(14);
+    xt = dot_x + dot_w;
+    tw = SC(84);
+    bar = SC(10);
+    title_w = tk_max(SC(30), rw - xt - tw - bar);
+
+    row = list_item_create(sv, rx, *y, rw, h);
+    if (row == NULL) return;
+    widget_set_name(row, "srow");
+    if (show_sel) {
+      lbcb = label_create(row, SC(5), 0, SC(16), h);
+      widget_set_name(lbcb, "cbx");
       widget_use_style(lbcb, "side_cbox");
-      widget_use_style(lbdot, session_dot_style(st));
-      widget_use_style(lb, remote ? "side_remote_session" : "side_session");
-      widget_use_style(lb2, remote ? "side_remote_time" : "side_time");
-      widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
-      if (lbcb != NULL) widget_set_name(lbcb, "cbx");
-      if (lbcb != NULL) widget_on(lbcb, EVT_CLICK, on_cbox_click, s);
-      if (lbdot != NULL) {
-        widget_set_name(lbdot, "dot");
-        set_text_safe(lbdot, session_dot_mark(st));
-      }
-      if (lb2 != NULL) widget_set_name(lb2, "time");
-      if (a.session_path != NULL && path_same(a.session_path, s->path)) *cur_row = row;
-      {
-        sb_t s2;
-        sb_init(&s2);
-        if (*cur_row == row) sb_append(&s2, "* ");
-        sb_append(&s2, label);
-        set_text_safe(lb, sb_str(&s2));
-        sb_free(&s2);
-      }
-      if (s_sel_mode && lbcb != NULL)
-        set_text_safe(lbcb, sel_mark(sel_has(s->path)));
-      else if (s_focus_path[0] != '\0' && path_same(s_focus_path, s->path) && lbcb != NULL)
-        set_text_safe(lbcb, project_mark(TRUE));
-      widget_set_text_utf8(lb2, when);
-      widget_on(row, EVT_CLICK, on_session_row_click, s);
-      widget_on(row, EVT_CONTEXT_MENU, on_session_context, s);
-      widget_on(row, EVT_POINTER_ENTER, on_row_enter, s);
-      widget_on(row, EVT_POINTER_LEAVE, on_row_leave, s);
-      if (platform_env_get_bool("PIGUI_ROWS"))
-        log_debug("piGui: 侧栏行 %d = 会话 %s%s 状态=%s 时间=%s\n", (*row_no)++, title,
-                  remote ? TR(" (remote)") : "", session_state_word(st), when);
-      *y += SIDEBAR_ROW_H;
+      widget_on(lbcb, EVT_CLICK, on_cbox_click, s);
+    } else if (show_focus) {
+      lbcb = label_create(row, SC(4), 0, SC(14), h);
+      widget_set_name(lbcb, "focusmark");
+      widget_use_style(lbcb, "side_cbox");
+      set_text_safe(lbcb, project_mark(TRUE));
     }
+    lbdot = label_create(row, dot_x, 0, dot_w, h);
+    tclip = clip_view_create(row, xt, 0, title_w, h);
+    lb = label_create(tclip != NULL ? tclip : row, tclip != NULL ? 0 : xt, 0, title_w, h);
+    lb2 = label_create(row, rw - tw - bar, 0, tw, h);
+    if (tclip != NULL) {
+      widget_set_name(tclip, "tclip");
+      widget_set_sensitive(tclip, FALSE);
+    }
+    if (lb != NULL) widget_set_name(lb, "title");
+    if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
+    if (s->host_id != NULL && s->host_id[0] != '\0') widget_set_prop_str(row, "shost", s->host_id);
+    if (is_cur) {
+      widget_t* cur = view_create(row, 0, SC(6), SC(2), h - SC(12));
+      if (cur != NULL) {
+        widget_set_name(cur, "curmark");
+        widget_use_style(cur, "side_active_bar");
+      }
+    }
+    widget_use_style(row, remote ? (is_cur ? "side_remote_item_active" : "side_remote_item")
+                                 : (is_cur ? "side_item_active" : "default"));
+    if (lbdot != NULL) {
+      widget_set_name(lbdot, "dot");
+      widget_use_style(lbdot, session_dot_style(st));
+      set_text_safe(lbdot, session_dot_mark(st));
+    }
+    if (lb != NULL) {
+      widget_use_style(lb, remote ? "side_remote_session"
+                                  : (is_cur ? "side_session_active" : "side_session"));
+      widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+      set_text_safe(lb, label);
+      widget_on(lb, EVT_DESTROY, on_marquee_lb_destroy, NULL);
+    }
+    if (lb2 != NULL) {
+      widget_set_name(lb2, "time");
+      widget_use_style(lb2, remote ? "side_remote_time" : (is_cur ? "side_time_active" : "side_time"));
+      widget_set_prop_bool(lb2, WIDGET_PROP_ELLIPSES, TRUE);
+      widget_set_text_utf8(lb2, when);
+    }
+    if (is_cur) *cur_row = row;
+    if (show_sel && lbcb != NULL) set_text_safe(lbcb, sel_mark(sel_has(s->path)));
+    widget_on(row, EVT_CLICK, on_session_row_click, s);
+    widget_on(row, EVT_CONTEXT_MENU, on_session_context, s);
+    widget_on(row, EVT_POINTER_ENTER, on_row_enter, s);
+    widget_on(row, EVT_POINTER_LEAVE, on_row_leave, s);
+    if (platform_env_get_bool("PIGUI_ROWS"))
+      log_debug("piGui: 侧栏行 %d = 会话 %s%s 状态=%s 时间=%s\n", (*row_no)++, title,
+                remote ? TR(" (remote)") : "", session_state_word(st), when);
+    *y += h;
   }
 }
 
@@ -5838,13 +5915,14 @@ static void refresh_sidebar_now(void) {
   }
   chat_destroy_rows(sv);
 
-  /* 先放本机项目 */
+  /* 本机区域 */
+  sidebar_add_section_label(sv, &y, TR("Local"));
   for (i = 0; i < a.catalog.n; i++) {
     project_t* p = a.catalog.v[i];
     if (p->host_id != NULL && p->host_id[0] != '\0') continue;
     sidebar_add_project_entries(sv, &y, &row_no, p, &cur_row, FALSE);
   }
-  /* 再按远端主机分组：每组一个醒目标题 + 该主机的项目/会话 */
+  /* 再按远端主机分组：每组一个可折叠标题 + 该主机的项目/会话 */
   {
     bool_t any_remote = FALSE;
     int32_t first_group = TRUE;
@@ -5868,6 +5946,7 @@ static void refresh_sidebar_now(void) {
       if (!first_group) y += SC(8);
       first_group = FALSE;
       sidebar_add_remote_host_header(sv, &y, p->host_id);
+      if (remote_host_is_collapsed(p->host_id)) continue;
       for (k = 0; k < a.catalog.n; k++) {
         project_t* q = a.catalog.v[k];
         if (q->host_id == NULL || !tk_str_eq(q->host_id, p->host_id)) continue;

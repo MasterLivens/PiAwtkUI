@@ -76,12 +76,15 @@ def current_rows(xml_text):
     def fn(e, x, y):
         if e.attrib.get("name") != "srow":
             return
+        title = ""
+        is_cur = False
         for c in e.iter():
             if c.attrib.get("name") == "title":
-                t = c.attrib.get("text", "")
-                if t.startswith("* "):
-                    out.append(t[2:])
-                break
+                title = c.attrib.get("text", "")
+            elif c.attrib.get("name") == "curmark":
+                is_cur = True
+        if is_cur:
+            out.append(title)
 
     walk(root, 0, 0, fn)
     return out

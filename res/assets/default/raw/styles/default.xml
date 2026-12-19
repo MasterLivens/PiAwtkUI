@@ -85,11 +85,16 @@
   </style>
 
   <!-- 侧栏远程主机分组：深蓝卡片 + 左侧强调条，和本机项目/会话明显区分 -->
-  <style name="side_remote_head" border_color="#2D3D52">
-    <normal bg_color="#1E2A3A" round_radius="8"/>
+  <style name="side_remote_head" border_color="#2B3E56">
+    <normal bg_color="#1C2837" round_radius="8"/>
+    <over bg_color="#233247" round_radius="8" border_color="#3B5373"/>
+    <pressed bg_color="#2A3A52" round_radius="8" border_color="#48648C"/>
   </style>
   <style name="side_remote_accent">
-    <normal bg_color="#5E6AD2" round_radius="2"/>
+    <normal bg_color="#6C8CFF" round_radius="2"/>
+  </style>
+  <style name="side_active_bar">
+    <normal bg_color="#6C8CFF" round_radius="1"/>
   </style>
 
   <!-- 刚删完飘那条「撤销」（F02）：浮在输入框上方，比会话流亮一档 -->
@@ -330,18 +335,33 @@
             text_align_v="middle"/>
   </style>
 
+  <style name="side_section">
+    <normal text_color="#6F7888" font_name="default" font_size="11" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+
   <style name="side_project">
-    <normal text_color="#E2E2E2" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#D6DCE4" font_name="default" font_size="15" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_session">
-    <normal text_color="#D0D0D0" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#C9D1DC" font_name="default" font_size="14" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="side_session_active">
+    <normal text_color="#FFFFFF" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_time">
-    <normal text_color="#909090" font_name="default" font_size="12" text_align_h="right"
+    <normal text_color="#7D8796" font_name="default" font_size="11" text_align_h="right"
+            text_align_v="middle"/>
+  </style>
+
+  <style name="side_time_active">
+    <normal text_color="#AEB8C8" font_name="default" font_size="11" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
@@ -373,28 +393,28 @@
             text_align_v="middle"/>
   </style>
 
-  <style name="side_remote_icon">
-    <normal text_color="#8FB4FF" font_name="default" font_size="14" text_align_h="center"
+  <style name="side_remote_chev">
+    <normal text_color="#8FB4FF" font_name="default" font_size="12" text_align_h="center"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_host_name">
-    <normal text_color="#F1F5FF" font_name="default" font_size="15" text_align_h="left"
+    <normal text_color="#F1F5FF" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="side_remote_badge">
-    <normal text_color="#8FB4FF" font_name="default" font_size="11" text_align_h="right"
+    <normal text_color="#85A9E8" font_name="default" font_size="11" text_align_h="right"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_project">
-    <normal text_color="#DCE8F8" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#DCE7F7" font_name="default" font_size="15" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_session">
-    <normal text_color="#E8EFFA" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#DCE8FA" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_time">
-    <normal text_color="#8EA7C7" font_name="default" font_size="12" text_align_h="right"
+    <normal text_color="#89A5C9" font_name="default" font_size="11" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
@@ -660,13 +680,21 @@
     <checked bg_color="#3C3C3C" round_radius="6"/>
     <checked_with bg_color="#3C3C3C" round_radius="6"/>
   </style>
-  <!-- 侧栏远程会话行：淡蓝底卡片，和本机会话行区分 -->
+  <!-- 侧栏当前会话 / 远程会话行 -->
+  <style name="side_item_active">
+    <normal bg_color="#28313F" round_radius="6"/>
+    <over bg_color="#2E3848" round_radius="6"/>
+    <pressed bg_color="#343F52" round_radius="6"/>
+  </style>
   <style name="side_remote_item">
-    <normal bg_color="#1B2533" round_radius="6"/>
-    <over bg_color="#253246" round_radius="6"/>
-    <pressed bg_color="#2C3A52" round_radius="6"/>
-    <checked bg_color="#2C3A52" round_radius="6"/>
-    <checked_with bg_color="#2C3A52" round_radius="6"/>
+    <normal bg_color="#00000000" border="l" border_color="#334B6C"/>
+    <over bg_color="#202C3D" round_radius="5" border="l" border_color="#6488BD"/>
+    <pressed bg_color="#28374D" round_radius="5" border="l" border_color="#7C9FD6"/>
+  </style>
+  <style name="side_remote_item_active">
+    <normal bg_color="#25354B" round_radius="6" border="l" border_color="#6C8CFF"/>
+    <over bg_color="#2C3F59" round_radius="6" border="l" border_color="#8FB4FF"/>
+    <pressed bg_color="#334863" round_radius="6" border="l" border_color="#A8C4FF"/>
   </style>
   <!-- 聊天区消息行（list_item）：悬停/按下时不要画灰底，保持纯黑底以免干扰选字 -->
   <style name="row_plain">
