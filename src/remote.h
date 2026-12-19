@@ -53,6 +53,8 @@ void remote_disc_list_free(remote_disc_t* list, int32_t n);
 /** 判断发现的服务是否就是本机（回环地址 / 本机主机名 / 本机网卡 IP）。 */
 bool_t remote_disc_is_local(const remote_disc_t* d);
 bool_t remote_merge_catalog(catalog_t* c);
+/** 只拉取/合并一台主机的项目与会话（可在后台线程用主机配置副本调用）。 */
+bool_t remote_merge_catalog_host(catalog_t* c, const remote_host_t* h);
 
 /** 打开远程 pi 会话：握手成功后返回连接（后续读写就是 pi RPC JSONL）。 */
 remote_conn_t* remote_connect_open(const remote_host_t* h, const char* cwd,

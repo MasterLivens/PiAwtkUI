@@ -84,6 +84,8 @@ static widget_t* open_dialog_no_fit(const char* name);
 static void refresh_sidebar_now(void);
 #define path_same(a, b) sessions_path_same((a), (b))
 static void catalog_rescan(void);
+static void catalog_merge_remote_cache(catalog_t* c);
+static void remote_catalog_refresh_async(void);
 static void update_side_foot(void);
 static void update_header(void);
 static void refresh_sidebar_now(void);
@@ -1853,6 +1855,190 @@ static bool_t catalog_find_session(const char* path, session_info_t** found) {
     }
   }
   return FALSE;
+}
+
+/* ==================== 远程会话目录异步刷新 ====================
+ * 拉取远端 list_sessions 是网络操作，绝不能放在界面线程里同步做；
+ * 后台线程拉取完只产生一份远端 catalog 缓存，主线程定时合并并刷新侧栏。 */
+typedef struct _remote_cat_job_t {
+  remote_host_t* hosts;
+  int32_t n;
+} remote_cat_job_t;
+
+static tk_thread_t* s_rcat_thread = NULL;
+static tk_mutex_t* s_rcat_lock = NULL;
+static bool_t s_rcat_scanning = FALSE;
+static bool_t s_rcat_pending = FALSE;
+static bool_t s_rcat_new_ready = FALSE;
+static catalog_t s_rcat_new;
+static catalog_t s_rcat_cache;
+static bool_t s_rcat_cache_valid = FALSE;
+
+static void catalog_copy_project_into(catalog_t* dst, const project_t* sp) {
+  project_t* dp;
+  int32_t j;
+  if (dst == NULL || sp == NULL) return;
+  dp = catalog_add_project_host(dst, sp->dir, sp->host_id);
+  if (dp == NULL) return;
+  for (j = 0; j < sp->n; j++) {
+    const session_info_t* ss = sp->items[j];
+    if (ss == NULL) continue;
+    catalog_add_remote_session(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms);
+  }
+}
+
+static void catalog_merge_remote_cache(catalog_t* c) {
+  int32_t i, j, total = 0;
+  if (c == NULL) return;
+  if (s_rcat_cache_valid) {
+    for (i = 0; i < s_rcat_cache.n; i++) {
+      catalog_copy_project_into(c, s_rcat_cache.v[i]);
+    }
+  }
+  for (i = 0; i < c->n; i++) {
+    for (j = 0; j < c->v[i]->n; j++) total++;
+  }
+  c->total = total;
+}
+
+static void remote_catalog_cache_drop_host(const char* host_name) {
+  catalog_t nc;
+  int32_t i;
+  if (host_name == NULL || host_name[0] == '\0' || !s_rcat_cache_valid) return;
+  catalog_init(&nc);
+  for (i = 0; i < s_rcat_cache.n; i++) {
+    project_t* p = s_rcat_cache.v[i];
+    if (p != NULL && p->host_id != NULL && tk_str_eq(p->host_id, host_name)) continue;
+    catalog_copy_project_into(&nc, p);
+  }
+  catalog_free(&s_rcat_cache);
+  s_rcat_cache = nc;
+}
+
+static void remote_cat_job_free(remote_cat_job_t* job) {
+  int32_t i;
+  if (job == NULL) return;
+  for (i = 0; i < job->n; i++) {
+    TKMEM_FREE(job->hosts[i].name);
+    TKMEM_FREE(job->hosts[i].host);
+    TKMEM_FREE(job->hosts[i].token);
+  }
+  TKMEM_FREE(job->hosts);
+  TKMEM_FREE(job);
+}
+
+static void* remote_cat_worker(void* args) {
+  remote_cat_job_t* job = (remote_cat_job_t*)args;
+  catalog_t tmp;
+  int32_t i;
+  catalog_init(&tmp);
+  for (i = 0; i < job->n; i++) {
+    remote_merge_catalog_host(&tmp, &job->hosts[i]);
+  }
+  if (s_rcat_lock != NULL) tk_mutex_lock(s_rcat_lock);
+  catalog_free(&s_rcat_new);
+  s_rcat_new = tmp;
+  s_rcat_new_ready = TRUE;
+  if (s_rcat_lock != NULL) tk_mutex_unlock(s_rcat_lock);
+  remote_cat_job_free(job);
+  return NULL;
+}
+
+static void remote_catalog_refresh_async(void) {
+  int32_t i, n;
+  remote_cat_job_t* job;
+  if (s_rcat_lock == NULL) s_rcat_lock = tk_mutex_create();
+  if (s_rcat_scanning) {
+    s_rcat_pending = TRUE;
+    return;
+  }
+  if (s_rcat_thread != NULL) {
+    tk_thread_join(s_rcat_thread);
+    tk_thread_destroy(s_rcat_thread);
+    s_rcat_thread = NULL;
+  }
+  n = remote_hosts_count();
+  if (n <= 0) {
+    bool_t had = s_rcat_cache_valid && s_rcat_cache.n > 0;
+    catalog_free(&s_rcat_cache);
+    catalog_init(&s_rcat_cache);
+    s_rcat_cache_valid = TRUE;
+    s_rcat_pending = FALSE;
+    if (had) catalog_rescan();
+    return;
+  }
+  job = (remote_cat_job_t*)TKMEM_ZALLOC(remote_cat_job_t);
+  if (job == NULL) return;
+  job->n = n;
+  job->hosts = (remote_host_t*)TKMEM_ZALLOCN(remote_host_t, n);
+  if (job->hosts == NULL) {
+    TKMEM_FREE(job);
+    return;
+  }
+  for (i = 0; i < n; i++) {
+    const remote_host_t* h = remote_host_at(i);
+    if (h == NULL) continue;
+    job->hosts[i].name = xstrdup(h->name == NULL ? "" : h->name);
+    job->hosts[i].host = xstrdup(h->host == NULL ? "" : h->host);
+    job->hosts[i].port = h->port;
+    job->hosts[i].token = xstrdup(h->token == NULL ? "" : h->token);
+  }
+  s_rcat_scanning = TRUE;
+  s_rcat_pending = FALSE;
+  s_rcat_thread = tk_thread_create(remote_cat_worker, job);
+  if (s_rcat_thread == NULL || tk_thread_start(s_rcat_thread) != RET_OK) {
+    if (s_rcat_thread != NULL) tk_thread_destroy(s_rcat_thread);
+    s_rcat_thread = NULL;
+    s_rcat_scanning = FALSE;
+    remote_cat_job_free(job);
+  }
+}
+
+static ret_t remote_catalog_tick(const timer_info_t* timer) {
+  bool_t got = FALSE;
+  (void)timer;
+  if (s_rcat_new_ready) {
+    catalog_t tmp;
+    if (s_rcat_lock != NULL) tk_mutex_lock(s_rcat_lock);
+    tmp = s_rcat_new;
+    catalog_init(&s_rcat_new);
+    s_rcat_new_ready = FALSE;
+    if (s_rcat_lock != NULL) tk_mutex_unlock(s_rcat_lock);
+    if (s_rcat_thread != NULL) {
+      tk_thread_join(s_rcat_thread);
+      tk_thread_destroy(s_rcat_thread);
+      s_rcat_thread = NULL;
+    }
+    s_rcat_scanning = FALSE;
+    catalog_free(&s_rcat_cache);
+    s_rcat_cache = tmp;
+    s_rcat_cache_valid = TRUE;
+    got = TRUE;
+  }
+  if (got) catalog_rescan();
+  if (s_rcat_pending && !s_rcat_scanning) {
+    s_rcat_pending = FALSE;
+    remote_catalog_refresh_async();
+  }
+  return RET_REPEAT;
+}
+
+static void remote_catalog_shutdown(void) {
+  if (s_rcat_thread != NULL) {
+    tk_thread_join(s_rcat_thread);
+    tk_thread_destroy(s_rcat_thread);
+    s_rcat_thread = NULL;
+  }
+  s_rcat_scanning = FALSE;
+  s_rcat_pending = FALSE;
+  catalog_free(&s_rcat_new);
+  catalog_free(&s_rcat_cache);
+  s_rcat_cache_valid = FALSE;
+  s_rcat_new_ready = FALSE;
+  if (s_rcat_lock != NULL) {
+    tk_mutex_destroy(s_rcat_lock);
+    s_rcat_lock = NULL;
+  }
 }
 
 /* pi 刚新建的会话文件在磁盘扫描里还没有 → 侧栏里看不到也就点不回去，补扫一次 */
@@ -4289,7 +4475,7 @@ static int32_t undo_last_delete(void) {
   undo_clear();
   undo_bar_hide();
   catalog_scan(&(a.catalog));
-  remote_merge_catalog(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   refresh_sidebar_now(); /* 会话回来了：行要重建（sel_refresh 只重画勾） */
   sel_refresh();         /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
   update_side_foot();
@@ -4503,7 +4689,7 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   catalog_scan(&(a.catalog));
-  remote_merge_catalog(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   /* 不管勾不勾都要重建行：上面 catalog_scan 把老的 session_info_t 全 free 了，
      旧行上的 ctx 是废指针（勾选状态存的是路径，重建后照样在）。 */
   (void)keep_sel;
@@ -4654,7 +4840,7 @@ static void do_delete(char** paths, int32_t n) {
   sel_clear();
   s_sel_mode = FALSE;
   catalog_scan(&(a.catalog));
-  remote_merge_catalog(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   refresh_sidebar_now(); /* 删掉的会话要从列表里消失：得重建行 */
   sel_refresh();         /* 隐藏多选条、回收它占的 34px、还原「Sessions」标题 */
   if (a.pi == NULL) set_state(TR("· disconnected"));
@@ -5649,14 +5835,18 @@ static void catalog_rescan(void) {
   char** kept = NULL;
   int32_t n_kept = 0;
 
-  /* 保留用户手动添加的项目 */
+  /* 保留用户手动添加的本机项目（远程项目由远端缓存重新合并，别当成本机 added 项目复制） */
   for (i = 0; i < a.catalog.n; i++) {
-    if (a.catalog.v[i]->added) n_kept++;
+    if (a.catalog.v[i]->added &&
+        (a.catalog.v[i]->host_id == NULL || a.catalog.v[i]->host_id[0] == '\0'))
+      n_kept++;
   }
   if (n_kept > 0) {
     kept = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)n_kept);
     for (i = 0, n_kept = 0; i < a.catalog.n; i++) {
-      if (a.catalog.v[i]->added) kept[n_kept++] = xstrdup(a.catalog.v[i]->dir);
+      if (a.catalog.v[i]->added &&
+          (a.catalog.v[i]->host_id == NULL || a.catalog.v[i]->host_id[0] == '\0'))
+        kept[n_kept++] = xstrdup(a.catalog.v[i]->dir);
     }
   }
 
@@ -5665,7 +5855,7 @@ static void catalog_rescan(void) {
   catalog_free(&(a.catalog));
   catalog_init(&(a.catalog));
   catalog_scan(&(a.catalog));
-  remote_merge_catalog(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   for (i = 0; i < n_kept; i++) {
     catalog_add_project(&(a.catalog), kept[i]);
     TKMEM_FREE(kept[i]);
@@ -7823,9 +8013,11 @@ static ret_t on_remote_reply_ok(void* ctx, event_t* e) {
   if (remote_host_remove(s_remote_del_name, &err)) {
     char msg[256];
     remote_status_invalidate(s_remote_del_name);
+    remote_catalog_cache_drop_host(s_remote_del_name);
     tk_snprintf(msg, sizeof(msg), TR("Removed remote host %s"), s_remote_del_name);
     add_system_item(msg);
     state_flash(TR("Remote host removed"));
+    remote_catalog_refresh_async();
     catalog_rescan();
     if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   } else {
@@ -7930,6 +8122,7 @@ static ret_t on_remote_row_start(void* ctx, event_t* e) {
       }
       remote_disc_rescan_async();
     }
+    remote_catalog_refresh_async();
     catalog_rescan();
     if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   } else {
@@ -8188,9 +8381,10 @@ static ret_t on_remote_reply_refresh(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
   remote_disc_rescan_async();
+  remote_catalog_refresh_async();
   catalog_rescan();
   if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
-  state_flash(TR("Remote sessions refreshed"));
+  state_flash(TR("Refreshing remote sessions…"));
   return RET_OK;
 }
 
@@ -8267,6 +8461,7 @@ static ret_t on_btn_remote(void* ctx, event_t* e) {
   remote_dlg_populate(dlg);
   widget_add_timer(dlg, remote_scan_tick, 120);
   remote_disc_rescan_async();
+  remote_catalog_refresh_async();
   return RET_OK;
 }
 
@@ -8348,10 +8543,14 @@ static ret_t on_redit_ok(void* ctx, event_t* e) {
     char msg[256];
     remote_status_invalidate(s_remote_edit_old);
     remote_status_invalidate(name);
+    if (s_remote_edit_old[0] != '\0' && !tk_str_eq(s_remote_edit_old, name)) {
+      remote_catalog_cache_drop_host(s_remote_edit_old);
+    }
     tk_snprintf(msg, sizeof(msg), TR("Saved remote host %s"), name);
     add_system_item(msg);
     state_flash(TR("Remote host saved"));
     window_close(dlg);
+    remote_catalog_refresh_async();
     catalog_rescan();
     if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   } else if (out != NULL) {
@@ -10717,6 +10916,7 @@ ret_t app_open(int argc, char* argv[]) {
   style_scale_set(s_scale);
   style_scale_apply_tree(a.win); /* 把样式里的行距按比例盖好（字号已由 AWTK 按 DPI 换算） */
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
+  widget_add_timer(a.win, remote_catalog_tick, 150);
   relayout_window();
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
@@ -11004,7 +11204,8 @@ ret_t app_open(int argc, char* argv[]) {
   updater_init();
   local_service_load();
   catalog_scan(&(a.catalog));
-  remote_merge_catalog(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
+  remote_catalog_refresh_async();
   app_logf("步骤：会话目录 %s，找到 %d 个项目 / %d 个会话",
            a.catalog.root == NULL ? "(读不到用户目录)" : a.catalog.root, (int)a.catalog.n,
            (int)a.catalog.total);
@@ -11097,6 +11298,7 @@ ret_t app_open(int argc, char* argv[]) {
 void app_close(void) {
   mention_shutdown();
   local_agent_stop_all();
+  remote_catalog_shutdown();
   remote_disc_shutdown();
   updater_shutdown();
   remote_global_shutdown();

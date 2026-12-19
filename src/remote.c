@@ -899,6 +899,71 @@ bool_t remote_host_remove(const char* name, char** err_msg) {
   return remote_hosts_save(err_msg);
 }
 
+bool_t remote_merge_catalog_host(catalog_t* c, const remote_host_t* h) {
+  char* line = NULL;
+  char* err = NULL;
+  cJSON* resp;
+  cJSON* okv;
+  cJSON* projects;
+  bool_t any = FALSE;
+  if (c == NULL || h == NULL) return FALSE;
+  if (!remote_request_obj(h, "list_sessions", NULL, &line, &err)) {
+    log_warn("piGui: 远程主机 %s 不可用：%s\n", h->name == NULL ? "?" : h->name,
+             err == NULL ? "?" : err);
+    TKMEM_FREE(err);
+    TKMEM_FREE(line);
+    return FALSE;
+  }
+  resp = cJSON_Parse(line);
+  TKMEM_FREE(line);
+  if (resp == NULL) return FALSE;
+  okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+  projects = cJSON_GetObjectItemCaseSensitive(resp, "projects");
+  if (!cJSON_IsTrue(okv) || !cJSON_IsArray(projects)) {
+    cJSON_Delete(resp);
+    return FALSE;
+  }
+  any = TRUE;
+  {
+    cJSON* pj = NULL;
+    cJSON_ArrayForEach(pj, projects) {
+      const char* dir = NULL;
+      cJSON* v = cJSON_GetObjectItemCaseSensitive(pj, "dir");
+      if (cJSON_IsString(v)) dir = v->valuestring;
+      if (dir == NULL || dir[0] == '\0') continue;
+      {
+        project_t* proj = catalog_add_project_host(c, dir, h->name);
+        cJSON* ss = cJSON_GetObjectItemCaseSensitive(pj, "sessions");
+        cJSON* si = NULL;
+        if (proj == NULL) continue;
+        cJSON_ArrayForEach(si, ss) {
+          const char* p = NULL;
+          const char* id = NULL;
+          const char* cwd = NULL;
+          const char* title = NULL;
+          int64_t mtime = 0;
+          if (!cJSON_IsObject(si)) continue;
+          v = cJSON_GetObjectItemCaseSensitive(si, "path");
+          if (cJSON_IsString(v)) p = v->valuestring;
+          v = cJSON_GetObjectItemCaseSensitive(si, "id");
+          if (cJSON_IsString(v)) id = v->valuestring;
+          v = cJSON_GetObjectItemCaseSensitive(si, "cwd");
+          if (cJSON_IsString(v)) cwd = v->valuestring;
+          v = cJSON_GetObjectItemCaseSensitive(si, "title");
+          if (cJSON_IsString(v)) title = v->valuestring;
+          v = cJSON_GetObjectItemCaseSensitive(si, "mtime_ms");
+          if (cJSON_IsNumber(v)) mtime = (int64_t)v->valuedouble;
+          if (p != NULL && p[0] != '\0') {
+            catalog_add_remote_session(proj, p, id, cwd == NULL ? dir : cwd, title, mtime);
+          }
+        }
+      }
+    }
+  }
+  cJSON_Delete(resp);
+  return any;
+}
+
 bool_t remote_merge_catalog(catalog_t* c) {
   int32_t hi, nhosts;
   bool_t any = FALSE;
@@ -906,65 +971,7 @@ bool_t remote_merge_catalog(catalog_t* c) {
   remote_hosts_ensure();
   nhosts = s_hosts_n;
   for (hi = 0; hi < nhosts; hi++) {
-    const remote_host_t* h = &s_hosts[hi];
-    char* line = NULL;
-    char* err = NULL;
-    cJSON* resp;
-    cJSON* okv;
-    cJSON* projects;
-    if (!remote_request_obj(h, "list_sessions", NULL, &line, &err)) {
-      log_warn("piGui: 远程主机 %s 不可用：%s\n", h->name, err == NULL ? "?" : err);
-      TKMEM_FREE(err);
-      TKMEM_FREE(line);
-      continue;
-    }
-    resp = cJSON_Parse(line);
-    TKMEM_FREE(line);
-    if (resp == NULL) continue;
-    okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
-    projects = cJSON_GetObjectItemCaseSensitive(resp, "projects");
-    if (!cJSON_IsTrue(okv) || !cJSON_IsArray(projects)) {
-      cJSON_Delete(resp);
-      continue;
-    }
-    any = TRUE;
-    {
-      cJSON* pj = NULL;
-      cJSON_ArrayForEach(pj, projects) {
-        const char* dir = NULL;
-        cJSON* v = cJSON_GetObjectItemCaseSensitive(pj, "dir");
-        if (cJSON_IsString(v)) dir = v->valuestring;
-        if (dir == NULL || dir[0] == '\0') continue;
-        {
-          project_t* proj = catalog_add_project_host(c, dir, h->name);
-          cJSON* ss = cJSON_GetObjectItemCaseSensitive(pj, "sessions");
-          cJSON* si = NULL;
-          if (proj == NULL) continue;
-          cJSON_ArrayForEach(si, ss) {
-            const char* p = NULL;
-            const char* id = NULL;
-            const char* cwd = NULL;
-            const char* title = NULL;
-            int64_t mtime = 0;
-            if (!cJSON_IsObject(si)) continue;
-            v = cJSON_GetObjectItemCaseSensitive(si, "path");
-            if (cJSON_IsString(v)) p = v->valuestring;
-            v = cJSON_GetObjectItemCaseSensitive(si, "id");
-            if (cJSON_IsString(v)) id = v->valuestring;
-            v = cJSON_GetObjectItemCaseSensitive(si, "cwd");
-            if (cJSON_IsString(v)) cwd = v->valuestring;
-            v = cJSON_GetObjectItemCaseSensitive(si, "title");
-            if (cJSON_IsString(v)) title = v->valuestring;
-            v = cJSON_GetObjectItemCaseSensitive(si, "mtime_ms");
-            if (cJSON_IsNumber(v)) mtime = (int64_t)v->valuedouble;
-            if (p != NULL && p[0] != '\0') {
-              catalog_add_remote_session(proj, p, id, cwd == NULL ? dir : cwd, title, mtime);
-            }
-          }
-        }
-      }
-    }
-    cJSON_Delete(resp);
+    if (remote_merge_catalog_host(c, &s_hosts[hi])) any = TRUE;
   }
   if (any) {
     int32_t i, j, total = 0;
@@ -975,7 +982,6 @@ bool_t remote_merge_catalog(catalog_t* c) {
   }
   return any;
 }
-
 
 /* ==================== LAN discovery (mDNS) ==================== */
 
