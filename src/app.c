@@ -6876,9 +6876,52 @@ static char s_remote_edit_old[128] = "";
 static char s_remote_del_name[128] = "";
 static remote_disc_t* s_disc_list = NULL;
 static int32_t s_disc_n = 0;
+static tk_thread_t* s_disc_thread = NULL;
+static tk_mutex_t* s_disc_lock = NULL;
+static bool_t s_disc_scanning = FALSE;
+static bool_t s_disc_pending = FALSE;
+static bool_t s_disc_new_ready = FALSE;
+static remote_disc_t* s_disc_new_list = NULL;
+static int32_t s_disc_new_n = 0;
+#define REMOTE_STATUS_MAX 64
+typedef struct _remote_status_t {
+  char name[128];
+  bool_t valid;
+  bool_t online;
+  char detail[512];
+} remote_status_t;
+static remote_status_t s_remote_status[REMOTE_STATUS_MAX];
 static char s_local_port[16] = "";
 static char s_local_token[192] = "";
 static bool_t s_local_cfg_loaded = FALSE;
+
+static remote_status_t* remote_status_find(const char* name, bool_t create) {
+  int32_t i, free_i = -1;
+  if (name == NULL || name[0] == '\0') return NULL;
+  for (i = 0; i < REMOTE_STATUS_MAX; i++) {
+    if (s_remote_status[i].name[0] != '\0' && tk_str_eq(s_remote_status[i].name, name)) {
+      return &s_remote_status[i];
+    }
+    if (free_i < 0 && s_remote_status[i].name[0] == '\0') free_i = i;
+  }
+  if (!create || free_i < 0) return NULL;
+  memset(&s_remote_status[free_i], 0, sizeof(s_remote_status[free_i]));
+  tk_strncpy(s_remote_status[free_i].name, name, sizeof(s_remote_status[free_i].name) - 1);
+  return &s_remote_status[free_i];
+}
+
+static void remote_status_set(const char* name, bool_t online, const char* detail) {
+  remote_status_t* st = remote_status_find(name, TRUE);
+  if (st == NULL) return;
+  st->valid = TRUE;
+  st->online = online;
+  tk_strncpy(st->detail, detail == NULL ? "" : detail, sizeof(st->detail) - 1);
+}
+
+static void remote_status_invalidate(const char* name) {
+  remote_status_t* st = remote_status_find(name, FALSE);
+  if (st != NULL) st->valid = FALSE;
+}
 
 static const char* remote_ev_host(event_t* e) {
   widget_t* w = (e == NULL) ? NULL : WIDGET(e->target);
@@ -7376,25 +7419,106 @@ static void remote_disc_clear(void) {
   s_disc_n = 0;
 }
 
-static void remote_disc_rescan(void) {
-  int32_t i, keep = 0;
+static void* remote_disc_worker(void* args) {
+  remote_disc_t* list = NULL;
+  int32_t n = 0, i, keep = 0;
   bool_t show_local = FALSE;
-  remote_disc_clear();
-  s_disc_n = remote_discover_lan(700, &s_disc_list);
+  (void)args;
+  n = remote_discover_lan(700, &list);
 #ifdef PIGUI_ENABLE_TEST_HOOKS
   show_local = platform_env_get_bool("PIGUI_SHOW_LOCAL_DISCOVERY");
 #else
   (void)show_local;
 #endif
-  if (!show_local && s_disc_list != NULL) {
-    for (i = 0; i < s_disc_n; i++) {
-      if (remote_disc_is_local(&s_disc_list[i])) continue;
-      if (keep != i) s_disc_list[keep] = s_disc_list[i];
+  if (!show_local && list != NULL) {
+    for (i = 0; i < n; i++) {
+      if (remote_disc_is_local(&list[i])) continue;
+      if (keep != i) list[keep] = list[i];
       keep++;
     }
-    s_disc_n = keep;
+    n = keep;
   }
-  app_logf("步骤：mDNS 局域网发现 %d 个服务", (int)s_disc_n);
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  if (s_disc_new_list != NULL) remote_disc_list_free(s_disc_new_list, s_disc_new_n);
+  s_disc_new_list = list;
+  s_disc_new_n = n;
+  s_disc_new_ready = TRUE;
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  return NULL;
+}
+
+static void remote_disc_rescan_async(void) {
+  if (s_disc_lock == NULL) s_disc_lock = tk_mutex_create();
+  if (s_disc_scanning) {
+    s_disc_pending = TRUE;
+    return;
+  }
+  if (s_disc_thread != NULL) {
+    tk_thread_join(s_disc_thread);
+    tk_thread_destroy(s_disc_thread);
+    s_disc_thread = NULL;
+  }
+  s_disc_pending = FALSE;
+  s_disc_scanning = TRUE;
+  s_disc_thread = tk_thread_create(remote_disc_worker, NULL);
+  if (s_disc_thread == NULL || tk_thread_start(s_disc_thread) != RET_OK) {
+    if (s_disc_thread != NULL) tk_thread_destroy(s_disc_thread);
+    s_disc_thread = NULL;
+    s_disc_scanning = FALSE;
+    s_disc_pending = TRUE;
+  }
+}
+
+static void remote_disc_shutdown(void) {
+  if (s_disc_thread != NULL) {
+    tk_thread_join(s_disc_thread);
+    tk_thread_destroy(s_disc_thread);
+    s_disc_thread = NULL;
+  }
+  s_disc_scanning = FALSE;
+  s_disc_pending = FALSE;
+  if (s_disc_new_list != NULL) {
+    remote_disc_list_free(s_disc_new_list, s_disc_new_n);
+    s_disc_new_list = NULL;
+    s_disc_new_n = 0;
+  }
+  s_disc_new_ready = FALSE;
+  if (s_disc_lock != NULL) {
+    tk_mutex_destroy(s_disc_lock);
+    s_disc_lock = NULL;
+  }
+  remote_disc_clear();
+}
+
+static ret_t remote_scan_tick(const timer_info_t* timer) {
+  bool_t got = FALSE;
+  remote_disc_t* list = NULL;
+  int32_t n = 0;
+  (void)timer;
+  if (s_remote_dlg == NULL) return RET_REMOVE;
+  if (s_disc_new_ready) {
+    if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+    list = s_disc_new_list;
+    n = s_disc_new_n;
+    s_disc_new_list = NULL;
+    s_disc_new_n = 0;
+    s_disc_new_ready = FALSE;
+    if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+    if (s_disc_thread != NULL) {
+      tk_thread_join(s_disc_thread);
+      tk_thread_destroy(s_disc_thread);
+      s_disc_thread = NULL;
+    }
+    s_disc_scanning = FALSE;
+    remote_disc_list_free(s_disc_list, s_disc_n);
+    s_disc_list = list;
+    s_disc_n = n;
+    app_logf("步骤：mDNS 局域网发现 %d 个服务", (int)s_disc_n);
+    got = TRUE;
+  }
+  if (s_disc_pending && !s_disc_scanning) remote_disc_rescan_async();
+  if (got && s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  return RET_REPEAT;
 }
 
 static bool_t remote_host_matches_disc(const remote_host_t* h, const remote_disc_t* d) {
@@ -7545,7 +7669,7 @@ static ret_t on_local_start(void* ctx, event_t* e) {
     tk_snprintf(msg, sizeof(msg), TR("Local service started on port %d"), (int)port);
     add_system_item(msg);
     state_flash(TR("Local service started"));
-    remote_disc_rescan();
+    remote_disc_rescan_async();
     if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   } else {
     char msg[512];
@@ -7591,7 +7715,7 @@ static ret_t on_local_stop(void* ctx, event_t* e) {
     memset(la, 0, sizeof(*la));
     state_flash(TR("Local service stopped"));
   }
-  remote_disc_rescan();
+  remote_disc_rescan_async();
   if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   return RET_OK;
 }
@@ -7698,6 +7822,7 @@ static ret_t on_remote_reply_ok(void* ctx, event_t* e) {
   (void)ctx;
   if (remote_host_remove(s_remote_del_name, &err)) {
     char msg[256];
+    remote_status_invalidate(s_remote_del_name);
     tk_snprintf(msg, sizeof(msg), TR("Removed remote host %s"), s_remote_del_name);
     add_system_item(msg);
     state_flash(TR("Remote host removed"));
@@ -7747,9 +7872,13 @@ static ret_t on_remote_row_test(void* ctx, event_t* e) {
     char* err = NULL;
     if (remote_ping_info(h, &info, &err)) {
       char sbuf[512];
+      char brief[512];
       remote_info_head(info, sbuf, sizeof(sbuf));
+      remote_info_brief(info, brief, sizeof(brief));
+      remote_status_set(h->name, TRUE, brief);
       state_flash(sbuf);
     } else {
+      remote_status_set(h->name, FALSE, err == NULL ? TR("Connection failed") : err);
       state_flash(err == NULL ? TR("Connection failed") : err);
     }
     TKMEM_FREE(info);
@@ -7787,6 +7916,7 @@ static ret_t on_remote_row_start(void* ctx, event_t* e) {
     char msg[512];
     char first[256];
     remote_info_head(info, first, sizeof(first));
+    remote_status_set(h->name, TRUE, first);
     tk_snprintf(msg, sizeof(msg), TR("Service started. Token: %s\n%s"), h->token, first);
     add_system_item(msg);
     state_flash(TR("Remote service started"));
@@ -7798,11 +7928,12 @@ static ret_t on_remote_row_start(void* ctx, event_t* e) {
         remote_edit_set(s_remote_dlg, "ed_local_port", portbuf);
         remote_edit_set(s_remote_dlg, "ed_local_token", h->token);
       }
-      remote_disc_rescan();
+      remote_disc_rescan_async();
     }
     catalog_rescan();
     if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   } else {
+    remote_status_set(h->name, FALSE, err == NULL ? TR("Failed to start remote service") : err);
     state_flash(TR("Failed to start remote service"));
     if (err != NULL) add_system_item(err);
   }
@@ -7894,8 +8025,8 @@ static void remote_dlg_populate_disc(widget_t* dlg) {
     y += row_h + SC(6);
   }
   if (s_disc_n == 0) {
-    remote_dlg_empty_state(sv, TR("No services discovered"),
-                           TR("Click Scan LAN to refresh"));
+    remote_dlg_empty_state(sv, s_disc_scanning ? TR("Scanning LAN…") : TR("No services discovered"),
+                           s_disc_scanning ? "" : TR("Click Scan LAN to refresh"));
     scroll_view_set_virtual_h(sv, sv->h);
   } else {
     scroll_view_set_virtual_h(sv, y + SC(2));
@@ -7925,9 +8056,7 @@ static void remote_dlg_populate(widget_t* dlg) {
     widget_t* btn;
     char addr[256];
     char namebuf[160];
-    char* info = NULL;
-    char* err = NULL;
-    bool_t online;
+    remote_status_t* rstat;
     int32_t bw = SC(44), bws = SC(52), gap = SC(6);
     int32_t total = bw * 3 + bws + gap * 3;
     int32_t bx = sv->w - total - SC(8);
@@ -7953,22 +8082,16 @@ static void remote_dlg_populate(widget_t* dlg) {
     widget_use_style(lb_status, "remote_row_status");
     widget_set_prop_bool(lb_status, WIDGET_PROP_ELLIPSES, TRUE);
 
-    online = remote_ping_info(h, &info, &err);
-    if (online) {
-      char sbuf[512];
-      remote_info_brief(info, sbuf, sizeof(sbuf));
-      {
-        char line[600];
-        tk_snprintf(line, sizeof(line), "%s · %s", TR("Online"), sbuf);
-        set_text_safe(lb_status, line);
-      }
-    } else {
+    rstat = remote_status_find(h->name, FALSE);
+    if (rstat != NULL && rstat->valid) {
       char line[600];
-      tk_snprintf(line, sizeof(line), "%s · %s", TR("Offline"), err == NULL ? "?" : err);
+      tk_snprintf(line, sizeof(line), "%s · %s",
+                  rstat->online ? TR("Online") : TR("Offline"),
+                  rstat->detail[0] != '\0' ? rstat->detail : "?");
       set_text_safe(lb_status, line);
+    } else {
+      set_text_safe(lb_status, TR("Not checked yet"));
     }
-    TKMEM_FREE(info);
-    TKMEM_FREE(err);
 
     {
       int32_t by = (row_h - SC(30)) / 2;
@@ -8029,7 +8152,9 @@ static void remote_dlg_populate(widget_t* dlg) {
   {
     widget_t* hint = widget_lookup(dlg, "lb_remote_hint", TRUE);
     if (hint != NULL) {
-      if (s_disc_n > 0) {
+      if (s_disc_scanning) {
+        set_text_safe(hint, TR("Scanning LAN…"));
+      } else if (s_disc_n > 0) {
         char hb[160];
         tk_snprintf(hb, sizeof(hb), "mDNS · %d", (int)s_disc_n);
         set_text_safe(hint, hb);
@@ -8062,7 +8187,7 @@ static ret_t on_btn_remote_close(void* ctx, event_t* e) {
 static ret_t on_remote_reply_refresh(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
-  remote_disc_rescan();
+  remote_disc_rescan_async();
   catalog_rescan();
   if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
   state_flash(TR("Remote sessions refreshed"));
@@ -8072,11 +8197,9 @@ static ret_t on_remote_reply_refresh(void* ctx, event_t* e) {
 static ret_t on_remote_reply_scan(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
-  char msg[128];
-  remote_disc_rescan();
+  remote_disc_rescan_async();
   if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
-  tk_snprintf(msg, sizeof(msg), TR("Discovered %d service(s)"), (int)s_disc_n);
-  state_flash(msg);
+  state_flash(TR("Scanning LAN…"));
   return RET_OK;
 }
 
@@ -8141,8 +8264,9 @@ static ret_t on_btn_remote(void* ctx, event_t* e) {
     sv = widget_lookup(dlg, "disc", TRUE);
     if (sv != NULL) widget_on(sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, sv);
   }
-  remote_disc_rescan();
   remote_dlg_populate(dlg);
+  widget_add_timer(dlg, remote_scan_tick, 120);
+  remote_disc_rescan_async();
   return RET_OK;
 }
 
@@ -8222,6 +8346,8 @@ static ret_t on_redit_ok(void* ctx, event_t* e) {
     if (out != NULL) set_text_safe(out, TR("Token may contain only letters, digits, . _ -"));
   } else if (remote_host_upsert(s_remote_edit_old, name, host, port, token, &err)) {
     char msg[256];
+    remote_status_invalidate(s_remote_edit_old);
+    remote_status_invalidate(name);
     tk_snprintf(msg, sizeof(msg), TR("Saved remote host %s"), name);
     add_system_item(msg);
     state_flash(TR("Remote host saved"));
@@ -10971,7 +11097,7 @@ ret_t app_open(int argc, char* argv[]) {
 void app_close(void) {
   mention_shutdown();
   local_agent_stop_all();
-  remote_disc_clear();
+  remote_disc_shutdown();
   updater_shutdown();
   remote_global_shutdown();
   if (s_pi_inst != NULL) {

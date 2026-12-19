@@ -383,3 +383,5 @@ Failed to fetch GitHub release info.=获取 GitHub 最新版本失败。
 Other piGui instances are running=其他 piGui 实例正在运行
 %d other piGui instance(s) are using the same install folder. Close them first; if you choose Upgrade anyway and they stay open, the upgrade will fail and restart the old version.=同一安装目录还有 %d 个 piGui 实例正在运行。建议先关闭它们；如果坚持升级且它们未关闭，升级会失败并自动重启旧版本。
 Upgrade anyway=仍然升级
+Not checked yet=尚未检查
+Scanning LAN…=正在扫描局域网…
