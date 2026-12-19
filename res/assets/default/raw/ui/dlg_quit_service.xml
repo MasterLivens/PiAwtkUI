@@ -1,0 +1,9 @@
+<dialog name="dlg_quit_service" x="c" y="m" w="700" h="300" title="Local service is running" style="default" resize="false"
+        highlight="default(alpha=90)">
+  <label name="lb_title" x="24" y="20" w="-48" h="30" style="t_head" text=""/>
+  <mledit name="lb_msg" x="24" y="58" w="-48" h="112" style="default" readonly="true" focusable="false"
+          open_im_when_focused="false" text=""/>
+  <button name="btn_cancel" x="272" y="236" w="100" h="38" style="default" text="Cancel"/>
+  <button name="btn_quit_stop" x="384" y="236" w="140" h="38" style="stop" text="Stop service &amp; quit"/>
+  <button name="btn_quit_keep" x="536" y="236" w="140" h="38" style="send" text="Keep service &amp; quit"/>
+</dialog>

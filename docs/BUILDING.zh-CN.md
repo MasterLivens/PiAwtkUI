@@ -192,8 +192,32 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
 - **UI 自动化（AWTK appium 代理）**：`tools/uiauto_test.py` 走真实 pi 测“新建会话/发消息/落盘”；
   `tools/uiauto_switch_test.py` 配 `tools/fakepi_switch.js` 确定性测会话切换（空闲 `switch_session`、
   失败回滚、前台在跑时另起 `--session` 进程、点回后台会话接回原进程）；
-  `tools/uiauto_mention_test.py` 测输入框 `@` 文件补全（弹层、过滤、Enter/Tab/鼠标、目录继续补全、带空格引号路径）。
-  Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这两个 UI 自动化测试。
+  `tools/uiauto_mention_test.py` 测输入框 `@` 文件补全（弹层、过滤、Enter/Tab/鼠标、目录继续补全、带空格引号路径）；
+  `tools/uiauto_remote_test.py` 在「远端主机」界面点「启动服务」拉起内置 `pigui-agent.js`，验证 mDNS 发现、添加主机、远程会话打开/发 prompt，并验证退出时保留服务提示；
+  `tools/uiauto_update_test.py` 用本地假 release 数据验证关于页「升级」按钮的检查/下载/解压/就绪状态和已是最新状态。
+  Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这些 UI 自动化测试。
+- **关于页升级与局域网发现过滤**：关于页包含独立的「版本与更新」卡片，点「升级」会从 GitHub Releases 检查最新版本，
+  后台下载并解压当前平台安装包；准备完成后用户可点「重启并升级」由独立脚本替换安装目录并重启（不会打断下载前的使用，也不自动重启）。
+  同一安装目录有其他 piGui 实例时会先提醒；升级脚本等待旧进程退出并重试复制，失败则记录日志并重新启动旧版本。
+  `PIGUI_UPDATE_API_URL` 可覆盖 GitHub API（测试用 `file://` 假数据）；升级状态目录为应用数据目录下的 `updates/`。
+  局域网 mDNS 发现默认过滤本机自己的服务（回环地址 / 本机主机名 / 本机网卡 IP），本机服务只在右侧「本机服务」卡片显示；
+  测试构建可用 `PIGUI_SHOW_LOCAL_DISCOVERY=1` 临时放开。
+- **跨机器会话（MVP）**：本机打开 piGui 左侧 🖥 按钮打开「远端主机」管理界面：
+  - 顶部「本机服务」卡片：自动生成 Token，点「启动服务」直接用内置 `pigui-agent.js` 启动本机 agent（监听 `0.0.0.0`），
+    启动后自动通过 **mDNS** 广播 `_pigui-agent._tcp.local`；支持停止服务、复制令牌。
+  - 「已保存主机」列表：可添加、编辑、测试连接、启动服务（本机地址会启动本机服务；`user@host` 则通过 SSH 在远端启动）、删除、刷新全部。
+    添加主机对话框只负责配置，不再包含启动按钮；Token 由远端机器显示，需手动填入。
+  - 「局域网发现（mDNS）」列表：启动/扫描局域网自动列出同网段的 `pigui-agent`，点「添加」自动填好名称/地址/端口，
+    再填入对方显示的令牌即可。
+  - 退出 piGui 时，如果有通过界面启动且仍在运行的本机服务，会提示「保留服务并退出 / 停止服务并退出 / 取消」。
+  - 也可以手动执行 `node tools/pigui-agent.js --port 8765 --token <token>`（源码仓库；发布包根目录自带一份 `pigui-agent.js`，
+    解压后可直接 `node pigui-agent.js --port 8765 --token <token>`；默认只绑 127.0.0.1，监听局域网请加 `--bind 0.0.0.0`），
+    跨机也可用 SSH 隧道 `ssh -L 8765:127.0.0.1:8765 user@remote`。发布包同时包含 `res/assets/default/raw/agent/pigui-agent.js` 供应用启动本机服务。
+  - 主机配置写入状态目录 `hosts.json`（或 `PIGUI_REMOTE_HOSTS` 指定路径），本机服务配置写入 `local-service.json`。
+    保存后侧栏会合并远程项目（项目名后带 `[名称]`），点远程会话会通过 agent 在远端启动/接管 pi RPC 进程。
+  - mDNS 只广播服务名称、地址、端口、平台、协议版本，不广播 Token。测试可用 `PIGUI_MDNS_PORT` 指定非 5353 端口。
+  - 远程会话传输已加密：先做基于 Token 的 HMAC 握手（Token 不在网络上传输），之后所有 JSONL / pi RPC 数据走 AES-256-GCM 密文帧；旧的明文协议会被拒绝。
+  - 当前 MVP 暂不支持远程 `@` 补全、附件上传、远程删/改名/选文件夹。
 - `tools/shot.ps1` / `tools/crop.ps1`：截图、裁剪，用来肉眼核对布局。`-Full` 截整块虚拟屏幕（原生模态框是另一个窗口，开着框时必须用它）。
 - `tools/enumwin.ps1`：列出某进程的全部顶层窗口和类名，用来确认“有没有多开别的窗口”（比如漏出来的 `ConsoleWindowClass`）。
 - `tools/winact.ps1`：对窗口下命令（`-Action restore|max|resize`），验证缩放与最大化。

@@ -15,6 +15,7 @@
     <button name="btn_folder" x="8" y="14" w="40" h="32" style="rail" text="📂" focusable="false"/>
     <button name="btn_refresh" x="8" y="52" w="40" h="32" style="rail" text="🔄" focusable="false"/>
     <button name="btn_lang" x="8" y="90" w="40" h="32" style="rail" text="🌐" focusable="false"/>
+    <button name="btn_remote" x="8" y="128" w="40" h="32" style="rail" text="🖥" focusable="false"/>
     <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="ℹ️" focusable="false"/>
   </view>
 

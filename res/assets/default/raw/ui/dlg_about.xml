@@ -1,7 +1,19 @@
-<dialog name="dlg_about" x="c" y="m" w="680" h="600" title="About piGui" style="default" resize="false">
-  <!-- 固定文案写英文（= i18n 的 key），打开时由 src/app.c 换成当前语言。 -->
-  <label name="lb_title" x="24" y="20" w="-48" h="30" style="t_head" text="About piGui"/>
-  <mledit name="lb_info" x="24" y="58" w="-48" h="-104" style="default" readonly="true"
-          focusable="true" open_im_when_focused="false"/>
-  <button name="btn_ok" x="556" y="540" w="100" h="38" style="send" text="Close"/>
+<dialog name="dlg_about" x="c" y="m" w="760" h="650" title="About piGui" style="default" resize="false">
+  <label name="lb_title" x="28" y="20" w="-56" h="30" style="t_head" text="About piGui"/>
+  <label name="lb_about_sub" x="28" y="50" w="-56" h="20" style="remote_sub" text=""/>
+
+  <view name="update_card" x="28" y="82" w="704" h="132" style="remote_card">
+    <label name="lb_update_title" x="20" y="16" w="220" h="20" style="remote_section" text="Version &amp; updates"/>
+    <button name="btn_upgrade" x="540" y="16" w="144" h="38" style="send" text="Upgrade"/>
+    <label name="lb_update_current" x="20" y="40" w="480" h="26" style="remote_card_title" text=""/>
+    <label name="lb_update_status" x="20" y="72" w="-40" h="34" style="remote_sub" line_wrap="true" text=""/>
+    <progress_bar name="pb_update" x="20" y="112" w="664" h="6" value="0" show_text="false" visible="false"/>
+  </view>
+
+  <view name="info_card" x="28" y="230" w="704" h="332" style="remote_card">
+    <mledit name="lb_info" x="16" y="12" w="-32" h="-24" style="about_info" readonly="true"
+            focusable="true" open_im_when_focused="false"/>
+  </view>
+
+  <button name="btn_ok" x="632" y="592" w="100" h="38" style="default" text="Close"/>
 </dialog>

@@ -205,8 +205,34 @@ current session and the two interfere. Use another directory, e.g.
   `tools/uiauto_switch_test.py` with `tools/fakepi_switch.js` deterministically tests session switching (idle
   `switch_session`, failure rollback, spawn a `--session` process while the foreground is busy, re-adopt a background
   session); `tools/uiauto_mention_test.py` tests the composer `@` file completion popup (filtering, Enter/Tab/mouse,
-  continuing into directories, quoted paths with spaces). Linux CI (Xvfb virtual display), macOS CI and Windows CI all
-  run both UI automation tests automatically.
+  continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` starts the local service from the
+  Remote hosts dialog, verifies mDNS discovery -> add host -> remote session open/prompt, checks the keep-service-on-quit prompt,
+  and verifies local services are filtered from LAN discovery by default; `tools/uiauto_update_test.py` uses a local fake release
+  feed to verify the About dialog Upgrade button (check/download/extract/ready and up-to-date states).
+  Linux CI (Xvfb virtual display), macOS CI and Windows CI all run these UI automation tests automatically.
+- **About updates & local discovery filter**: the About dialog has a Version & updates card; clicking Upgrade checks GitHub Releases,
+  downloads and extracts the platform package in the background, then offers **Restart & upgrade** (a detached helper replaces the
+  install folder and relaunches after the app exits). `PIGUI_UPDATE_API_URL` can override the release API for tests; update state lives
+  in the app data `updates/` folder. LAN mDNS discovery filters out this machine (loopback / local hostname / local interface IP) by
+  default; test builds can set `PIGUI_SHOW_LOCAL_DISCOVERY=1` to show it for UI automation.
+- **Cross-machine sessions (MVP)**: click the 🖥 rail button to open the Remote hosts dialog:
+  - **Local service** card: auto-generates a token; **Start service** launches the bundled `pigui-agent.js` bound to `0.0.0.0`
+    and advertises `_pigui-agent._tcp.local` via mDNS; supports stop and copy-token.
+  - **Saved hosts**: add/edit/test/start/delete/refresh. The Add host dialog only configures a host (no start button); the token is
+    shown by the remote agent and entered manually. Starting a local host runs the local service; `user@host` starts over SSH.
+  - **LAN discovery (mDNS)**: lists nearby `pigui-agent` services found on the LAN; clicking **Add** prefills name/host/port and
+    prompts for the token. mDNS broadcasts name, address, port, platform and protocol version only — never the token.
+  - Remote sessions are encrypted: a token-based HMAC handshake (the token itself is never sent) followed by AES-256-GCM
+    frames for all JSONL / pi RPC traffic; the legacy plaintext protocol is rejected.
+  - On quit, if a locally started service is still running, piGui asks whether to **Keep service & quit**, **Stop service & quit**,
+    or Cancel.
+  - You can still run `node tools/pigui-agent.js --port 8765 --token <token>` manually from the source repo; release packages also
+    ship a root-level `pigui-agent.js` (run `node pigui-agent.js --port 8765 --token <token>` after extracting) plus the internal
+    copy at `res/assets/default/raw/agent/pigui-agent.js` used by the app. Binds 127.0.0.1 by default; add `--bind 0.0.0.0` for LAN,
+    or use `ssh -L 8765:127.0.0.1:8765 user@remote` for tunneling. Hosts are saved to `hosts.json`
+    (or `PIGUI_REMOTE_HOSTS`), local service settings to `local-service.json`; tests can override the mDNS port with `PIGUI_MDNS_PORT`.
+  - Remote projects appear in the sidebar with `[name]`; clicking a remote session starts/adopts a remote pi RPC process through the agent.
+  - The MVP does not yet support remote `@` completion, attachment upload, or remote delete/rename/folder picker.
 - `tools/shot.ps1` / `tools/crop.ps1`: screenshots and crops, for eyeballing layout. `-Full` captures the whole virtual
   screen (needed while a native modal dialog is open, since it is a separate window).
 - `tools/enumwin.ps1`: list all top-level windows of a process with their class names — used to check “did anything else

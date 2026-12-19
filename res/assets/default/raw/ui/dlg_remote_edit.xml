@@ -1,0 +1,23 @@
+<dialog name="dlg_remote_edit" x="c" y="m" w="620" h="440" title="Remote host" style="default" resize="false"
+        highlight="default(alpha=90)">
+  <label name="lb_redit_title" x="24" y="18" w="-48" h="30" style="t_head" text="Add remote host"/>
+
+  <label name="lb_redit_name" x="24" y="64" w="110" h="28" style="t_dim" text="Name"/>
+  <edit name="ed_remote_name" x="140" y="58" w="-164" h="38" style="default" open_im_when_focused="false"/>
+
+  <label name="lb_redit_host" x="24" y="112" w="110" h="28" style="t_dim" text="Host"/>
+  <edit name="ed_remote_host" x="140" y="106" w="-164" h="38" style="default" open_im_when_focused="false"/>
+
+  <label name="lb_redit_port" x="24" y="160" w="110" h="28" style="t_dim" text="Port"/>
+  <edit name="ed_remote_port" x="140" y="154" w="-164" h="38" style="default" open_im_when_focused="false"/>
+
+  <label name="lb_redit_token" x="24" y="208" w="110" h="28" style="t_dim" text="Token"/>
+  <edit name="ed_remote_token" x="140" y="202" w="-164" h="38" style="default" open_im_when_focused="false"/>
+
+  <mledit name="lb_redit_test" x="24" y="252" w="-48" h="86" style="t_meta" readonly="true" focusable="false"
+          open_im_when_focused="false" text=""/>
+
+  <button name="btn_redit_test" x="24" y="376" w="140" h="38" style="default" text="Test connection"/>
+  <button name="btn_redit_cancel" x="360" y="376" w="100" h="38" style="default" text="Cancel"/>
+  <button name="btn_redit_ok" x="472" y="376" w="100" h="38" style="send" text="Save"/>
+</dialog>

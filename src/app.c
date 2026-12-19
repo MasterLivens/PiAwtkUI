@@ -14,13 +14,17 @@
 #include "fonts.h"
 #include "model.h"
 #include "pi.h"
+#include "pi_launch.h"
 #include "sessions.h"
 #include "session_route.h"
 #include "mention.h"
+#include "remote.h"
 #include "util.h"
 #include "tkc/mutex.h"
+#include "tkc/process.h"
 #include "tkc/thread.h"
 #include "style_scale.h"
+#include "updater.h"
 
 #include <cJSON.h>
 #include <math.h>
@@ -76,9 +80,12 @@ static void relayout_window(void);
 static void update_attach_ui(void);
 static void attach_add(const char* path);
 static widget_t* open_dialog(const char* name);
+static widget_t* open_dialog_no_fit(const char* name);
 static void refresh_sidebar_now(void);
 #define path_same(a, b) sessions_path_same((a), (b))
 static void catalog_rescan(void);
+static void catalog_merge_remote_cache(catalog_t* c);
+static void remote_catalog_refresh_async(void);
 static void update_side_foot(void);
 static void update_header(void);
 static void refresh_sidebar_now(void);
@@ -149,8 +156,8 @@ void app_set_res_root(const char* root) {
   s_res_root = root == NULL ? NULL : xstrdup(root);
 }
 
-#define SIDEBAR_ROW_H ((int32_t)(34 * app_scale()))
-#define SIDEBAR_HEAD_H ((int32_t)(40 * app_scale()))
+#define SIDEBAR_ROW_H ((int32_t)(32 * app_scale()))
+#define SIDEBAR_HEAD_H ((int32_t)(34 * app_scale()))
 
 typedef struct _model_entry {
   char* label;
@@ -204,6 +211,7 @@ typedef struct _app {
 
   char* cwd;
   char* session_path;
+  char* session_host;
   char* session_name;
   char* last_dir;
   char* state_text;
@@ -983,6 +991,7 @@ static const struct {
     {"btn_folder", "\xf0\x9f\x93\x82"}, /* 📂 选项目文件夹 */
     {"btn_refresh", "\xf0\x9f\x94\x84"}, /* 🔄 重扫会话 */
     {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
+    {"btn_remote", "\xf0\x9f\x96\xa5"}, /* 🖥 远端主机 */
     {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
 };
 #define RAIL_ICON_FONT 18 /* 图标比文字大一号才看得清（100% 基准像素，字身 EM） */
@@ -1659,9 +1668,16 @@ typedef struct _worker {
   pi_t* pi;
   char* cwd;
   char* session_path; /* 这个进程绑定的会话文件（get_state 会校准） */
+  char* host_id;      /* NULL/空 = 本机；否则是 remote_host_t.name */
   bool_t fg;          /* 前台：界面显示它的转录 */
   bool_t streaming;   /* 它那一轮还没结束 */
 } worker_t;
+
+static bool_t host_same_id(const char* a, const char* b) {
+  const char* x = (a != NULL && a[0] != '\0') ? a : "";
+  const char* y = (b != NULL && b[0] != '\0') ? b : "";
+  return tk_str_eq(x, y);
+}
 
 static worker_t s_wk[WORKER_MAX];
 static int32_t s_wk_n = 0; /* 高位水位，槽位回收后置空不搬动 */
@@ -1676,11 +1692,23 @@ static worker_t* fg_worker(void) {
   return NULL;
 }
 
-static worker_t* worker_find(const char* session_path) {
+static worker_t* worker_find_host(const char* session_path, const char* host_id) {
   int32_t i;
   if (session_path == NULL) return NULL;
   for (i = 0; i < s_wk_n; i++) {
     /* 已经退出的进程不能算“这个会话已经有进程”，否则点它会接到一个死管道上 */
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) &&
+        host_same_id(s_wk[i].host_id, host_id) &&
+        path_same(s_wk[i].session_path, session_path))
+      return s_wk + i;
+  }
+  return NULL;
+}
+
+static worker_t* worker_find(const char* session_path) {
+  int32_t i;
+  if (session_path == NULL) return NULL;
+  for (i = 0; i < s_wk_n; i++) {
     if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) &&
         path_same(s_wk[i].session_path, session_path))
       return s_wk + i;
@@ -1689,16 +1717,20 @@ static worker_t* worker_find(const char* session_path) {
 }
 
 /* 这个目录下有没有还活着的进程（前台后台都算）——「在这个文件夹下新建会话」要用 */
-static worker_t* worker_for_cwd(const char* dir) {
+static worker_t* worker_for_cwd_host(const char* dir, const char* host_id) {
   int32_t i;
   if (dir == NULL) return NULL;
   for (i = 0; i < s_wk_n; i++) {
-    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) && s_wk[i].cwd != NULL &&
-        path_same(s_wk[i].cwd, dir)) {
+    if (s_wk[i].pi != NULL && pi_is_alive(s_wk[i].pi) && host_same_id(s_wk[i].host_id, host_id) &&
+        s_wk[i].cwd != NULL && path_same(s_wk[i].cwd, dir)) {
       return s_wk + i;
     }
   }
   return NULL;
+}
+
+static worker_t* worker_for_cwd(const char* dir) {
+  return worker_for_cwd_host(dir, NULL);
 }
 
 /* 侧栏/状态栏用：后台里有几个还在跑 */
@@ -1727,15 +1759,19 @@ static bool_t fg_turn_active(void) {
 }
 
 /* 注意前台那个 pi 不在后台 worker 数组里，得单独查 a.pi，否则“当前打开的会话”会被读成没开。 */
-static session_state_t session_state(const char* path) {
+static session_state_t session_state_host(const char* path, const char* host_id) {
   worker_t* w = NULL;
   if (path == NULL) return SS_IDLE;
-  if (a.pi != NULL && a.session_path != NULL && a.session_path[0] != '\0' &&
-      path_same(a.session_path, path))
+  if (a.pi != NULL && host_same_id(a.session_host, host_id) && a.session_path != NULL &&
+      a.session_path[0] != '\0' && path_same(a.session_path, path))
     return session_state_classify(pi_is_alive(a.pi), fg_turn_active());
-  w = worker_find(path);
+  w = worker_find_host(path, host_id);
   if (w == NULL) return SS_IDLE;
   return session_state_classify(TRUE, w->streaming);
+}
+
+static session_state_t session_state(const char* path) {
+  return session_state_host(path, NULL);
 }
 
 static const char* session_state_word(session_state_t st) {
@@ -1787,6 +1823,24 @@ static void worker_set_session_here(worker_t* w, const char* path) {
 
 /* 目录里有没有这个会话文件；found 带出条目（标题可能为空：刚建的会话
    第一条消息还没落盘，要等下一次扫描才有标题） */
+static bool_t catalog_find_session_host(const char* path, const char* host_id,
+                                        session_info_t** found) {
+  int32_t i, j;
+  if (path == NULL) return FALSE;
+  if (found != NULL) *found = NULL;
+  for (i = 0; i < a.catalog.n; i++) {
+    project_t* pr = a.catalog.v[i];
+    for (j = 0; j < pr->n; j++) {
+      if (pr->items[j] != NULL && path_same(pr->items[j]->path, path) &&
+          host_same_id(pr->items[j]->host_id, host_id)) {
+        if (found != NULL) *found = pr->items[j];
+        return TRUE;
+      }
+    }
+  }
+  return FALSE;
+}
+
 static bool_t catalog_find_session(const char* path, session_info_t** found) {
   int32_t i, j;
   if (path == NULL) return FALSE;
@@ -1801,6 +1855,190 @@ static bool_t catalog_find_session(const char* path, session_info_t** found) {
     }
   }
   return FALSE;
+}
+
+/* ==================== 远程会话目录异步刷新 ====================
+ * 拉取远端 list_sessions 是网络操作，绝不能放在界面线程里同步做；
+ * 后台线程拉取完只产生一份远端 catalog 缓存，主线程定时合并并刷新侧栏。 */
+typedef struct _remote_cat_job_t {
+  remote_host_t* hosts;
+  int32_t n;
+} remote_cat_job_t;
+
+static tk_thread_t* s_rcat_thread = NULL;
+static tk_mutex_t* s_rcat_lock = NULL;
+static bool_t s_rcat_scanning = FALSE;
+static bool_t s_rcat_pending = FALSE;
+static bool_t s_rcat_new_ready = FALSE;
+static catalog_t s_rcat_new;
+static catalog_t s_rcat_cache;
+static bool_t s_rcat_cache_valid = FALSE;
+
+static void catalog_copy_project_into(catalog_t* dst, const project_t* sp) {
+  project_t* dp;
+  int32_t j;
+  if (dst == NULL || sp == NULL) return;
+  dp = catalog_add_project_host(dst, sp->dir, sp->host_id);
+  if (dp == NULL) return;
+  for (j = 0; j < sp->n; j++) {
+    const session_info_t* ss = sp->items[j];
+    if (ss == NULL) continue;
+    catalog_add_remote_session(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms);
+  }
+}
+
+static void catalog_merge_remote_cache(catalog_t* c) {
+  int32_t i, j, total = 0;
+  if (c == NULL) return;
+  if (s_rcat_cache_valid) {
+    for (i = 0; i < s_rcat_cache.n; i++) {
+      catalog_copy_project_into(c, s_rcat_cache.v[i]);
+    }
+  }
+  for (i = 0; i < c->n; i++) {
+    for (j = 0; j < c->v[i]->n; j++) total++;
+  }
+  c->total = total;
+}
+
+static void remote_catalog_cache_drop_host(const char* host_name) {
+  catalog_t nc;
+  int32_t i;
+  if (host_name == NULL || host_name[0] == '\0' || !s_rcat_cache_valid) return;
+  catalog_init(&nc);
+  for (i = 0; i < s_rcat_cache.n; i++) {
+    project_t* p = s_rcat_cache.v[i];
+    if (p != NULL && p->host_id != NULL && tk_str_eq(p->host_id, host_name)) continue;
+    catalog_copy_project_into(&nc, p);
+  }
+  catalog_free(&s_rcat_cache);
+  s_rcat_cache = nc;
+}
+
+static void remote_cat_job_free(remote_cat_job_t* job) {
+  int32_t i;
+  if (job == NULL) return;
+  for (i = 0; i < job->n; i++) {
+    TKMEM_FREE(job->hosts[i].name);
+    TKMEM_FREE(job->hosts[i].host);
+    TKMEM_FREE(job->hosts[i].token);
+  }
+  TKMEM_FREE(job->hosts);
+  TKMEM_FREE(job);
+}
+
+static void* remote_cat_worker(void* args) {
+  remote_cat_job_t* job = (remote_cat_job_t*)args;
+  catalog_t tmp;
+  int32_t i;
+  catalog_init(&tmp);
+  for (i = 0; i < job->n; i++) {
+    remote_merge_catalog_host(&tmp, &job->hosts[i]);
+  }
+  if (s_rcat_lock != NULL) tk_mutex_lock(s_rcat_lock);
+  catalog_free(&s_rcat_new);
+  s_rcat_new = tmp;
+  s_rcat_new_ready = TRUE;
+  if (s_rcat_lock != NULL) tk_mutex_unlock(s_rcat_lock);
+  remote_cat_job_free(job);
+  return NULL;
+}
+
+static void remote_catalog_refresh_async(void) {
+  int32_t i, n;
+  remote_cat_job_t* job;
+  if (s_rcat_lock == NULL) s_rcat_lock = tk_mutex_create();
+  if (s_rcat_scanning) {
+    s_rcat_pending = TRUE;
+    return;
+  }
+  if (s_rcat_thread != NULL) {
+    tk_thread_join(s_rcat_thread);
+    tk_thread_destroy(s_rcat_thread);
+    s_rcat_thread = NULL;
+  }
+  n = remote_hosts_count();
+  if (n <= 0) {
+    bool_t had = s_rcat_cache_valid && s_rcat_cache.n > 0;
+    catalog_free(&s_rcat_cache);
+    catalog_init(&s_rcat_cache);
+    s_rcat_cache_valid = TRUE;
+    s_rcat_pending = FALSE;
+    if (had) catalog_rescan();
+    return;
+  }
+  job = (remote_cat_job_t*)TKMEM_ZALLOC(remote_cat_job_t);
+  if (job == NULL) return;
+  job->n = n;
+  job->hosts = (remote_host_t*)TKMEM_ZALLOCN(remote_host_t, n);
+  if (job->hosts == NULL) {
+    TKMEM_FREE(job);
+    return;
+  }
+  for (i = 0; i < n; i++) {
+    const remote_host_t* h = remote_host_at(i);
+    if (h == NULL) continue;
+    job->hosts[i].name = xstrdup(h->name == NULL ? "" : h->name);
+    job->hosts[i].host = xstrdup(h->host == NULL ? "" : h->host);
+    job->hosts[i].port = h->port;
+    job->hosts[i].token = xstrdup(h->token == NULL ? "" : h->token);
+  }
+  s_rcat_scanning = TRUE;
+  s_rcat_pending = FALSE;
+  s_rcat_thread = tk_thread_create(remote_cat_worker, job);
+  if (s_rcat_thread == NULL || tk_thread_start(s_rcat_thread) != RET_OK) {
+    if (s_rcat_thread != NULL) tk_thread_destroy(s_rcat_thread);
+    s_rcat_thread = NULL;
+    s_rcat_scanning = FALSE;
+    remote_cat_job_free(job);
+  }
+}
+
+static ret_t remote_catalog_tick(const timer_info_t* timer) {
+  bool_t got = FALSE;
+  (void)timer;
+  if (s_rcat_new_ready) {
+    catalog_t tmp;
+    if (s_rcat_lock != NULL) tk_mutex_lock(s_rcat_lock);
+    tmp = s_rcat_new;
+    catalog_init(&s_rcat_new);
+    s_rcat_new_ready = FALSE;
+    if (s_rcat_lock != NULL) tk_mutex_unlock(s_rcat_lock);
+    if (s_rcat_thread != NULL) {
+      tk_thread_join(s_rcat_thread);
+      tk_thread_destroy(s_rcat_thread);
+      s_rcat_thread = NULL;
+    }
+    s_rcat_scanning = FALSE;
+    catalog_free(&s_rcat_cache);
+    s_rcat_cache = tmp;
+    s_rcat_cache_valid = TRUE;
+    got = TRUE;
+  }
+  if (got) catalog_rescan();
+  if (s_rcat_pending && !s_rcat_scanning) {
+    s_rcat_pending = FALSE;
+    remote_catalog_refresh_async();
+  }
+  return RET_REPEAT;
+}
+
+static void remote_catalog_shutdown(void) {
+  if (s_rcat_thread != NULL) {
+    tk_thread_join(s_rcat_thread);
+    tk_thread_destroy(s_rcat_thread);
+    s_rcat_thread = NULL;
+  }
+  s_rcat_scanning = FALSE;
+  s_rcat_pending = FALSE;
+  catalog_free(&s_rcat_new);
+  catalog_free(&s_rcat_cache);
+  s_rcat_cache_valid = FALSE;
+  s_rcat_new_ready = FALSE;
+  if (s_rcat_lock != NULL) {
+    tk_mutex_destroy(s_rcat_lock);
+    s_rcat_lock = NULL;
+  }
 }
 
 /* pi 刚新建的会话文件在磁盘扫描里还没有 → 侧栏里看不到也就点不回去，补扫一次 */
@@ -1844,6 +2082,11 @@ static void worker_fg_sync(void) {
     w->session_path = a.session_path == NULL ? NULL : xstrdup(a.session_path);
     a.sidebar_dirty = TRUE; /* 侧栏「当前/运行中」标记要重画 */
   }
+  if (!host_same_id(a.session_host, w->host_id)) {
+    TKMEM_FREE(w->host_id);
+    w->host_id = (a.session_host != NULL && a.session_host[0] != '\0') ? xstrdup(a.session_host) : NULL;
+    a.sidebar_dirty = TRUE;
+  }
 }
 
 /* 关掉一个进程。槽位就地清空（不搬动）：pi_start 里存的回调 ctx 是指向本数组的指针，
@@ -1864,8 +2107,10 @@ static void worker_close(worker_t* w) {
   }
   TKMEM_FREE(w->cwd);
   TKMEM_FREE(w->session_path);
+  TKMEM_FREE(w->host_id);
   w->cwd = NULL;
   w->session_path = NULL;
+  w->host_id = NULL;
   w->streaming = FALSE;
 }
 
@@ -1878,7 +2123,7 @@ static int32_t worker_alive_count(void) {
 }
 
 /* 腾一个槽出来：先捡空槽；没有就收掉一个空闲的后台进程（正在跑的不收），再没有就失败 */
-static worker_t* worker_slot(const char* cwd, const char* session_path) {
+static worker_t* worker_slot(const char* cwd, const char* session_path, const char* host_id) {
   int32_t i;
   for (i = 0; i < s_wk_n; i++) {
     if (s_wk[i].pi == NULL) break;
@@ -1911,6 +2156,7 @@ static worker_t* worker_slot(const char* cwd, const char* session_path) {
     w->pi = pi_create();
     w->cwd = cwd == NULL ? NULL : xstrdup(cwd);
     w->session_path = session_path == NULL ? NULL : xstrdup(session_path);
+    w->host_id = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
     w->fg = FALSE;
     w->streaming = FALSE;
     return w;
@@ -1922,9 +2168,13 @@ static bool_t worker_launch(worker_t* w, char** err) {
   char* args = NULL;
   bool_t ok;
   if (w == NULL || w->pi == NULL) return FALSE;
-  if (w->session_path != NULL) args = xstrdupf("--session \"%s\"", w->session_path);
-  ok = pi_start(w->pi, w->cwd, args, on_record, w, err);
-  TKMEM_FREE(args);
+  if (w->host_id != NULL) {
+    ok = pi_start_remote(w->pi, w->host_id, w->cwd, w->session_path, on_record, w, err);
+  } else {
+    if (w->session_path != NULL) args = xstrdupf("--session \"%s\"", w->session_path);
+    ok = pi_start(w->pi, w->cwd, args, on_record, w, err);
+    TKMEM_FREE(args);
+  }
   if (ok) {
     TKMEM_FREE(a.cwd);
     a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
@@ -1937,7 +2187,8 @@ static const char* bg_session_label(worker_t* w) {
   session_info_t* got = NULL;
   static char buf[160];
   if (w == NULL) return "?";
-  if (catalog_find_session(w->session_path, &got) && got != NULL && got->title != NULL &&
+  if (catalog_find_session_host(w->session_path, w->host_id, &got) && got != NULL &&
+      got->title != NULL &&
       got->title[0] != '\0') {
     one_line(buf, sizeof(buf), got->title);
     return buf;
@@ -2038,6 +2289,8 @@ static void worker_promote(worker_t* w) {
   a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
   TKMEM_FREE(a.session_path);
   a.session_path = w->session_path == NULL ? NULL : xstrdup(w->session_path);
+  TKMEM_FREE(a.session_host);
+  a.session_host = w->host_id == NULL ? NULL : xstrdup(w->host_id);
   a.streaming = w->streaming;
   a.hint_new_session = FALSE; /* 切到一个已有的会话，不该带“新会话”提示 */
   tr_clear(&(a.tr));
@@ -2198,7 +2451,7 @@ static void fork_handle_response(cJSON* data) {
     const char* base = a.session_name;
     session_info_t* s = NULL;
     if ((base == NULL || *base == '\0') && a.session_path != NULL &&
-        catalog_find_session(a.session_path, &s) && s != NULL)
+        catalog_find_session_host(a.session_path, a.session_host, &s) && s != NULL)
       base = s->title;
     if (base == NULL || *base == '\0') base = "session";
     {
@@ -2297,7 +2550,7 @@ static void on_record(void* ctx, cJSON* rec) {
           catalog_ensure_session(a.session_path);
           if (s_fork_name_pending != NULL) {
             session_info_t* fs = NULL;
-            if (catalog_find_session(a.session_path, &fs) && fs != NULL) {
+            if (catalog_find_session_host(a.session_path, a.session_host, &fs) && fs != NULL) {
               TKMEM_FREE(fs->title);
               fs->title = xstrdup(s_fork_name_pending);
             }
@@ -2314,8 +2567,8 @@ static void on_record(void* ctx, cJSON* rec) {
           session_info_t* fs = NULL;
           TKMEM_FREE(a.session_name);
           a.session_name = NULL;
-          if (catalog_find_session(a.session_path, &fs) && fs != NULL && fs->title != NULL &&
-              fs->title[0] != '\0')
+          if (catalog_find_session_host(a.session_path, a.session_host, &fs) && fs != NULL &&
+              fs->title != NULL && fs->title[0] != '\0')
             a.session_name = xstrdup(fs->title);
         }
       }
@@ -2761,7 +3014,7 @@ static void show_ext_ui(pi_t* pi, cJSON* rec) {
 
 static void refresh_sidebar_now(void);
 
-static bool_t start_process(const char* dir) {
+static bool_t start_process_host(const char* dir, const char* host_id) {
   char* err = NULL;
   worker_t* w;
   worker_t* old = fg_worker();
@@ -2773,7 +3026,7 @@ static bool_t start_process(const char* dir) {
     else
       worker_close(old);
   }
-  w = worker_slot(dir, NULL);
+  w = worker_slot(dir, NULL, host_id);
   if (w == NULL) {
     app_logf("步骤：启动 pi 失败：进程位已满（%d 个）", (int)worker_alive_count());
     add_system_item_f(TR("Already %d sessions running; stop one before starting another"), (int)worker_alive_count());
@@ -2787,6 +3040,8 @@ static bool_t start_process(const char* dir) {
     a.last_dir = xstrdup(dir);
     TKMEM_FREE(a.session_path);
     a.session_path = NULL;
+    TKMEM_FREE(a.session_host);
+    a.session_host = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
     tr_clear(&(a.tr));
     a.cur_assistant = NULL;
     a.streaming = FALSE;
@@ -2813,6 +3068,10 @@ static bool_t start_process(const char* dir) {
   return FALSE;
 }
 
+static bool_t start_process(const char* dir) {
+  return start_process_host(dir, NULL);
+}
+
 /* 点会话：**绝不打断正在跑的**。
  * 已有该会话的进程 → 切过去看（那边继续跑）；前台进程闲着 → 复用它的进程 switch_session；
  * 前台正忙 → 前台转后台，另起一个进程绑到这个会话文件。 */
@@ -2824,10 +3083,11 @@ static void open_session(session_info_t* s) {
   if (s == NULL || s->path == NULL) return;
   a.side_focus_row = TRUE; /* 人主动切会话才滚到那一行（刷新时别老自动滚，见 refresh_sidebar_now） */
   a.hint_new_session = FALSE; /* 这是打开已有会话，不该带“新会话”提示 */
-  log_debug("piGui: 打开会话 path=%s cwd=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd);
+  log_debug("piGui: 打开会话 path=%s cwd=%s host=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd,
+            s->host_id == NULL ? "local" : s->host_id);
   worker_fg_sync();
 
-  w = worker_find(s->path);
+  w = worker_find_host(s->path, s->host_id);
   fg = fg_worker();
   memset(&ri, 0, sizeof(ri));
   ri.has_target = TRUE;
@@ -2836,7 +3096,10 @@ static void open_session(session_info_t* s) {
   ri.fg_exists = fg != NULL ? TRUE : FALSE;
   ri.fg_alive = (fg != NULL && pi_is_alive(fg->pi)) ? TRUE : FALSE;
   ri.fg_busy = (fg_turn_active() || (fg != NULL && fg->streaming)) ? TRUE : FALSE;
-  ri.fg_same_project = (s->cwd != NULL && a.cwd != NULL && path_same(a.cwd, s->cwd)) ? TRUE : FALSE;
+  ri.fg_same_project = (host_same_id(s->host_id, a.session_host) && s->cwd != NULL &&
+                        a.cwd != NULL && path_same(a.cwd, s->cwd))
+                           ? TRUE
+                           : FALSE;
   route = session_route_decide(&ri);
   if (route == SESSION_ROUTE_IGNORE || route == SESSION_ROUTE_NOOP) return;
   if (route == SESSION_ROUTE_PROMOTE) {
@@ -2859,6 +3122,8 @@ static void open_session(session_info_t* s) {
     TKMEM_FREE(id);
     TKMEM_FREE(a.session_path);
     a.session_path = xstrdup(s->path);
+    TKMEM_FREE(a.session_host);
+    a.session_host = (s->host_id != NULL && s->host_id[0] != '\0') ? xstrdup(s->host_id) : NULL;
     worker_set_session_here(fg, s->path);
     TKMEM_FREE(a.session_name);
     a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
@@ -2868,25 +3133,32 @@ static void open_session(session_info_t* s) {
     return;
   }
 
+  if (route == SESSION_ROUTE_START_SWITCH && s->host_id != NULL && s->host_id[0] != '\0') {
+    /* 远程会话没有活着的本地进程：直接起远程进程绑定会话，不走本地 start_process */
+    route = SESSION_ROUTE_SPAWN_BOUND;
+  }
+
   if (route == SESSION_ROUTE_SPAWN_BOUND) {
     /* 前台正在跑（或跨项目）：转后台继续，另起进程绑目标会话 */
     char* err = NULL;
     worker_t* nw;
-    log_debug("piGui: 前台还在跑 → 转后台（不打断），另起进程绑 %s\n", s->path);
+    log_debug("piGui: 前台还在跑/跨项目 → 转后台（不打断），另起进程绑 %s\n", s->path);
     worker_demote();
-    w = worker_find(s->path);
+    w = worker_find_host(s->path, s->host_id);
     if (w != NULL && pi_is_alive(w->pi)) {
       /* 降下来之后才发现这个会话本来就有一个进程在跑：直接接回它，不再起第二个 */
       worker_promote(w);
       return;
     }
-    nw = worker_slot(s->cwd == NULL ? a.cwd : s->cwd, s->path);
+    nw = worker_slot(s->cwd == NULL ? a.cwd : s->cwd, s->path, s->host_id);
     if (nw != NULL && worker_launch(nw, &err)) {
       nw->fg = TRUE;
       a.pi = nw->pi;
       log_debug("piGui: 新进程已起（会话 %s），前台进程数=%d\n", s->path, (int)worker_alive_count());
       TKMEM_FREE(a.session_path);
       a.session_path = xstrdup(s->path);
+      TKMEM_FREE(a.session_host);
+      a.session_host = (s->host_id != NULL && s->host_id[0] != '\0') ? xstrdup(s->host_id) : NULL;
       TKMEM_FREE(a.session_name);
       a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
       a.streaming = FALSE;
@@ -2936,6 +3208,8 @@ static void open_session(session_info_t* s) {
   }
   TKMEM_FREE(a.session_path);
   a.session_path = xstrdup(s->path);
+  TKMEM_FREE(a.session_host);
+  a.session_host = NULL;
   worker_fg_sync();
   TKMEM_FREE(a.session_name);
   a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
@@ -2952,12 +3226,12 @@ static void new_chat(void) {
       add_system_item(TR("Pick a project folder first"));
       return;
     }
-    if (!start_process(a.cwd)) return;
+    if (!start_process_host(a.cwd, a.session_host)) return;
     return;
   }
   if (fg_turn_active() && fg != NULL) {
     char* err = NULL;
-    worker_t* nw = worker_slot(fg->cwd, NULL); /* 不带 --session：pi 自己新建会话文件 */
+    worker_t* nw = worker_slot(fg->cwd, NULL, fg->host_id); /* pi 自己新建会话文件 */
     worker_demote();
     if (nw != NULL && worker_launch(nw, &err)) {
       nw->fg = TRUE;
@@ -2965,6 +3239,8 @@ static void new_chat(void) {
       a.streaming = FALSE;
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
+      TKMEM_FREE(a.session_host);
+      a.session_host = fg->host_id == NULL ? NULL : xstrdup(fg->host_id);
       TKMEM_FREE(a.session_name);
       a.session_name = NULL;
       tr_clear(&(a.tr));
@@ -3011,22 +3287,23 @@ static void new_chat(void) {
  * 1) 就是当前项目 → 在当前进程上发 new_session；
  * 2) 这个文件夹已经有活着的进程 → 先升前台，再在它上面 new_session；
  * 3) 还没有 → 起一个不绑会话文件的进程（pi 自己新建会话文件），前台照旧转后台继续跑。 */
-static void new_chat_in_folder(const char* dir) {
+static void new_chat_in_folder(const char* dir, const char* host_id) {
   worker_t* w;
   if (dir == NULL) return;
-  catalog_add_project(&(a.catalog), dir); /* 手动添加的项目/刚打开的项目都要保证侧栏里有这一组 */
+  catalog_add_project_host(&(a.catalog), dir, host_id); /* 手动添加的项目/刚打开的项目都要保证侧栏里有这一组 */
   a.sidebar_dirty = TRUE;
-  if (a.cwd != NULL && path_same(a.cwd, dir) && pi_is_alive(a.pi)) {
+  if (a.cwd != NULL && host_same_id(a.session_host, host_id) && path_same(a.cwd, dir) &&
+      pi_is_alive(a.pi)) {
     new_chat();
     return;
   }
-  w = worker_for_cwd(dir);
+  w = worker_for_cwd_host(dir, host_id);
   if (w != NULL) {
     worker_promote(w);
     new_chat();
     return;
   }
-  start_process(dir);
+  start_process_host(dir, host_id);
 }
 
 /* 「打开」：弹一个系统“选文件夹”对话框，选了就在里面起 pi + 开新会话。
@@ -3068,12 +3345,15 @@ static const char* row_prop_path(widget_t* w, const char* prop) {
 
 static session_info_t* ev_session(event_t* e) {
   session_info_t* s = NULL;
-  catalog_find_session(row_prop_path(e == NULL ? NULL : WIDGET(e->target), "spath"), &s);
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  const char* host = row_prop_path(w, "shost");
+  catalog_find_session_host(row_prop_path(w, "spath"), host, &s);
   return s;
 }
 static project_t* ev_project(event_t* e) {
-  return catalog_find_project(&(a.catalog),
-                              row_prop_path(e == NULL ? NULL : WIDGET(e->target), "pdir"));
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  return catalog_find_project_host(&(a.catalog), row_prop_path(w, "pdir"),
+                                   row_prop_path(w, "phost"));
 }
 
 static ret_t on_project_row_click(void* ctx, event_t* e) {
@@ -3094,7 +3374,7 @@ static ret_t on_project_row_new(void* ctx, event_t* e) {
   (void)ctx;
   if (p == NULL) return RET_OK;
   log_debug("piGui: 项目行「+」：%s 下新建会话\n", p->dir == NULL ? "?" : p->dir);
-  new_chat_in_folder(p->dir);
+  new_chat_in_folder(p->dir, p->host_id);
   return RET_STOP;
 }
 
@@ -3467,7 +3747,7 @@ static ret_t on_row_enter(void* ctx, event_t* e) {
   widget_t* lb2 = row == NULL ? NULL : widget_lookup(row, "time", TRUE);
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   if (s == NULL || lb2 == NULL) return RET_OK;
-  set_text_safe(lb2, session_state_word(session_state(s->path)));
+  set_text_safe(lb2, session_state_word(session_state_host(s->path, s->host_id)));
   widget_invalidate_force(lb2, NULL);
   if (cbx != NULL && !s_sel_mode) {
     set_text_safe(cbx, sel_mark(FALSE));
@@ -3486,7 +3766,8 @@ static ret_t on_row_leave(void* ctx, event_t* e) {
   char when[64];
   marquee_stop();
   if (s == NULL || lb2 == NULL) return RET_OK;
-  if (session_state(s->path) == SS_BUSY) tk_snprintf(when, sizeof(when), "%s", TR("running"));
+  if (session_state_host(s->path, s->host_id) == SS_BUSY)
+    tk_snprintf(when, sizeof(when), "%s", TR("running"));
   else format_relative_time(s->mtime_ms, when, sizeof(when));
   set_text_safe(lb2, when);
   widget_invalidate_force(lb2, NULL);
@@ -3583,30 +3864,85 @@ static const char* project_mark(bool_t collapsed) {
   return collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe"; /* U+25B8 / U+25BE */
 }
 
-static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
-  /* 普通 view 不发 EVT_CLICK；用 list_item 才能点（且拖动滚动不会误触）。
-     行右边再加一个「+」子按钮：在它身上点 = 在这个文件夹下新建会话。 */
-  int32_t row_w = sv->w - 12;
-  int32_t btn = SC(28);
-  widget_t* row = list_item_create(sv, 10, *y, row_w, SIDEBAR_HEAD_H);
+#define REMOTE_HOST_COLLAPSE_MAX 32
+typedef struct _remote_host_collapse_t {
+  char name[128];
+  bool_t collapsed;
+} remote_host_collapse_t;
+static remote_host_collapse_t s_host_collapse[REMOTE_HOST_COLLAPSE_MAX];
+
+static bool_t remote_host_is_collapsed(const char* host_id) {
+  int32_t i, free_i = -1;
+  if (host_id == NULL || host_id[0] == '\0') return FALSE;
+  for (i = 0; i < REMOTE_HOST_COLLAPSE_MAX; i++) {
+    if (s_host_collapse[i].name[0] != '\0' && tk_str_eq(s_host_collapse[i].name, host_id)) {
+      return s_host_collapse[i].collapsed;
+    }
+    if (free_i < 0 && s_host_collapse[i].name[0] == '\0') free_i = i;
+  }
+  return FALSE;
+}
+
+static void remote_host_toggle_collapse(const char* host_id) {
+  int32_t i, free_i = -1;
+  if (host_id == NULL || host_id[0] == '\0') return;
+  for (i = 0; i < REMOTE_HOST_COLLAPSE_MAX; i++) {
+    if (s_host_collapse[i].name[0] != '\0' && tk_str_eq(s_host_collapse[i].name, host_id)) {
+      s_host_collapse[i].collapsed = s_host_collapse[i].collapsed ? FALSE : TRUE;
+      return;
+    }
+    if (free_i < 0 && s_host_collapse[i].name[0] == '\0') free_i = i;
+  }
+  if (free_i >= 0) {
+    tk_strncpy(s_host_collapse[free_i].name, host_id, sizeof(s_host_collapse[free_i].name) - 1);
+    s_host_collapse[free_i].collapsed = TRUE;
+  }
+}
+
+static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  const char* host = w == NULL ? NULL : widget_get_prop_str(w, "phost", NULL);
+  (void)ctx;
+  if (host == NULL || host[0] == '\0') return RET_OK;
+  remote_host_toggle_collapse(host);
+  mark_sidebar_dirty();
+  return RET_OK;
+}
+
+static void sidebar_add_section_label(widget_t* sv, int32_t* y, const char* text) {
+  int32_t h = SC(22);
+  widget_t* lb = label_create(sv, SC(12), *y, sv->w - SC(24), h);
+  if (lb != NULL) {
+    widget_use_style(lb, "side_section");
+    set_text_safe(lb, text);
+  }
+  *y += h + SC(2);
+}
+
+static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool_t remote) {
+  int32_t row_w = remote ? sv->w - SC(20) : sv->w - 12;
+  int32_t row_x = remote ? SC(16) : 10;
+  int32_t btn = SC(24);
+  widget_t* row = list_item_create(sv, row_x, *y, row_w, SIDEBAR_HEAD_H);
   widget_t* lb;
   widget_t* plus;
   char head[256];
 
   if (row == NULL) return;
-  tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed), p->name,
-              p->n == 0 ? TR("(no sessions)") : "");
-  lb = label_create(row, 4, 0, row_w - btn - 14, SIDEBAR_HEAD_H);
+  tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed),
+              p->name == NULL ? "?" : p->name, p->n == 0 ? TR("(no sessions)") : "");
+  lb = label_create(row, SC(6), 0, row_w - btn - SC(12), SIDEBAR_HEAD_H);
   widget_set_name(row, "prow");
   if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
+  if (p->host_id != NULL && p->host_id[0] != '\0') widget_set_prop_str(row, "phost", p->host_id);
   widget_use_style(row, "default");
-  widget_use_style(lb, "side_project");
+  widget_use_style(lb, remote ? "side_remote_project" : "side_project");
   widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
   set_text_safe(lb, head);
   widget_on(row, EVT_CLICK, on_project_row_click, p);
   widget_on(row, EVT_CONTEXT_MENU, on_project_context, p);
 
-  plus = button_create(row, row_w - btn - 4, (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
+  plus = button_create(row, row_w - btn - SC(2), (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
   if (plus != NULL) {
     widget_set_name(plus, "pnew");
     widget_use_style(plus, "side");
@@ -3615,6 +3951,162 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p) {
     widget_on(plus, EVT_CLICK, on_project_row_new, p);
   }
   *y += SIDEBAR_HEAD_H;
+}
+
+/* 远程主机分组标题：可点击折叠，深蓝卡片 + 左侧强调条，不再用大 emoji */
+static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char* host_id) {
+  int32_t row_w = sv->w - 12;
+  int32_t h = SC(32);
+  bool_t collapsed = remote_host_is_collapsed(host_id);
+  widget_t* row = list_item_create(sv, 10, *y, row_w, h);
+  widget_t* bar;
+  widget_t* chev;
+  widget_t* name;
+  widget_t* badge;
+  if (row == NULL || host_id == NULL) return;
+  widget_set_name(row, "phost_row");
+  widget_set_prop_str(row, "phost", host_id);
+  widget_use_style(row, "side_remote_head");
+  widget_on(row, EVT_CLICK, on_remote_host_row_click, NULL);
+  bar = view_create(row, 0, SC(5), SC(3), h - SC(10));
+  if (bar != NULL) widget_use_style(bar, "side_remote_accent");
+  chev = label_create(row, SC(8), 0, SC(16), h);
+  if (chev != NULL) {
+    widget_use_style(chev, "side_remote_chev");
+    set_text_safe(chev, project_mark(collapsed));
+  }
+  name = label_create(row, SC(26), 0, row_w - SC(26) - SC(54), h);
+  if (name != NULL) {
+    widget_set_name(name, "phost_name");
+    widget_use_style(name, "side_remote_host_name");
+    widget_set_prop_bool(name, WIDGET_PROP_ELLIPSES, TRUE);
+    set_text_safe(name, host_id);
+  }
+  badge = label_create(row, row_w - SC(52), 0, SC(44), h);
+  if (badge != NULL) {
+    widget_use_style(badge, "side_remote_badge");
+    set_text_safe(badge, TR("Remote"));
+  }
+  *y += h + SC(4);
+}
+
+static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_no, project_t* p,
+                                        widget_t** cur_row, bool_t remote) {
+  int32_t j;
+  sidebar_add_project_row(sv, y, p, remote);
+  if (platform_env_get_bool("PIGUI_ROWS"))
+    log_debug("piGui: 侧栏行 %d = 项目 %s%s 会话数=%d 目录=%s%s\n", (*row_no)++, p->name,
+              remote ? TR(" (remote)") : "", p->n, p->dir == NULL ? "?" : p->dir,
+              p->added ? TR("(added)") : "");
+  if (p->collapsed) return;
+  for (j = 0; j < p->n; j++) {
+    session_info_t* s = p->items[j];
+    char label[512];
+    char when[64];
+    const char* title;
+    session_state_t st;
+    bool_t is_cur;
+    int32_t rx, rw, h, tw, bar, dot_x, dot_w, xt, title_w, left_w;
+    bool_t show_sel, show_focus;
+    widget_t* row;
+    widget_t* lbcb = NULL;
+    widget_t* lbdot;
+    widget_t* tclip;
+    widget_t* lb;
+    widget_t* lb2;
+    if (a.filter_text != NULL && *a.filter_text != '\0' &&
+        (s->title == NULL || !str_contains_ci(s->title, a.filter_text)))
+      continue;
+    title = (s->title != NULL && *s->title != '\0') ? s->title : TR("(untitled session)");
+    st = session_state_host(s->path, s->host_id);
+    if (st == SS_BUSY) {
+      tk_snprintf(when, sizeof(when), "%s", TR("running"));
+    } else {
+      format_relative_time(s->mtime_ms, when, sizeof(when));
+    }
+    tk_snprintf(label, sizeof(label), "%s", title);
+    is_cur = (a.session_path != NULL && path_same(a.session_path, s->path) &&
+              host_same_id(a.session_host, s->host_id))
+                 ? TRUE
+                 : FALSE;
+    rx = remote ? SC(18) : SC(12);
+    rw = remote ? sv->w - SC(22) : sv->w - SC(16);
+    h = SIDEBAR_ROW_H;
+    show_sel = s_sel_mode ? TRUE : FALSE;
+    show_focus = (!show_sel && s_focus_path[0] != '\0' && path_same(s_focus_path, s->path))
+                     ? TRUE
+                     : FALSE;
+    left_w = (show_sel || show_focus) ? SC(16) : 0;
+    dot_x = SC(8) + left_w;
+    dot_w = SC(14);
+    xt = dot_x + dot_w;
+    tw = SC(84);
+    bar = SC(10);
+    title_w = tk_max(SC(30), rw - xt - tw - bar);
+
+    row = list_item_create(sv, rx, *y, rw, h);
+    if (row == NULL) return;
+    widget_set_name(row, "srow");
+    if (show_sel) {
+      lbcb = label_create(row, SC(5), 0, SC(16), h);
+      widget_set_name(lbcb, "cbx");
+      widget_use_style(lbcb, "side_cbox");
+      widget_on(lbcb, EVT_CLICK, on_cbox_click, s);
+    } else if (show_focus) {
+      lbcb = label_create(row, SC(4), 0, SC(14), h);
+      widget_set_name(lbcb, "focusmark");
+      widget_use_style(lbcb, "side_cbox");
+      set_text_safe(lbcb, project_mark(TRUE));
+    }
+    lbdot = label_create(row, dot_x, 0, dot_w, h);
+    tclip = clip_view_create(row, xt, 0, title_w, h);
+    lb = label_create(tclip != NULL ? tclip : row, tclip != NULL ? 0 : xt, 0, title_w, h);
+    lb2 = label_create(row, rw - tw - bar, 0, tw, h);
+    if (tclip != NULL) {
+      widget_set_name(tclip, "tclip");
+      widget_set_sensitive(tclip, FALSE);
+    }
+    if (lb != NULL) widget_set_name(lb, "title");
+    if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
+    if (s->host_id != NULL && s->host_id[0] != '\0') widget_set_prop_str(row, "shost", s->host_id);
+    if (is_cur) {
+      widget_t* cur = view_create(row, 0, SC(6), SC(2), h - SC(12));
+      if (cur != NULL) {
+        widget_set_name(cur, "curmark");
+        widget_use_style(cur, "side_active_bar");
+      }
+    }
+    widget_use_style(row, remote ? (is_cur ? "side_remote_item_active" : "side_remote_item")
+                                 : (is_cur ? "side_item_active" : "default"));
+    if (lbdot != NULL) {
+      widget_set_name(lbdot, "dot");
+      widget_use_style(lbdot, session_dot_style(st));
+      set_text_safe(lbdot, session_dot_mark(st));
+    }
+    if (lb != NULL) {
+      widget_use_style(lb, remote ? "side_remote_session"
+                                  : (is_cur ? "side_session_active" : "side_session"));
+      widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+      set_text_safe(lb, label);
+      widget_on(lb, EVT_DESTROY, on_marquee_lb_destroy, NULL);
+    }
+    if (lb2 != NULL) {
+      widget_set_name(lb2, "time");
+      widget_use_style(lb2, remote ? "side_remote_time" : (is_cur ? "side_time_active" : "side_time"));
+      widget_set_prop_bool(lb2, WIDGET_PROP_ELLIPSES, TRUE);
+      widget_set_text_utf8(lb2, when);
+    }
+    if (is_cur) *cur_row = row;
+    if (show_sel && lbcb != NULL) set_text_safe(lbcb, sel_mark(sel_has(s->path)));
+    widget_on(row, EVT_CLICK, on_session_row_click, s);
+    widget_on(row, EVT_CONTEXT_MENU, on_session_context, s);
+    widget_on(row, EVT_POINTER_ENTER, on_row_enter, s);
+    widget_on(row, EVT_POINTER_LEAVE, on_row_leave, s);
+    if (platform_env_get_bool("PIGUI_ROWS"))
+      log_debug("piGui: 侧栏行 %d = 会话 %s%s 状态=%s 时间=%s\n", (*row_no)++, title,
+                remote ? TR(" (remote)") : "", session_state_word(st), when);
+    *y += h;
+  }
 }
 
 /* ---------- 那条多选工具条 ---------- */
@@ -4188,6 +4680,7 @@ static int32_t undo_last_delete(void) {
   undo_clear();
   undo_bar_hide();
   catalog_scan(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   refresh_sidebar_now(); /* 会话回来了：行要重建（sel_refresh 只重画勾） */
   sel_refresh();         /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
   update_side_foot();
@@ -4401,6 +4894,7 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   catalog_scan(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   /* 不管勾不勾都要重建行：上面 catalog_scan 把老的 session_info_t 全 free 了，
      旧行上的 ctx 是废指针（勾选状态存的是路径，重建后照样在）。 */
   (void)keep_sel;
@@ -4519,6 +5013,8 @@ static void do_delete(char** paths, int32_t n) {
       /* 正打开的就是被删的这个：界面回到“没有会话”的样子 */
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
+      TKMEM_FREE(a.session_host);
+      a.session_host = NULL;
       TKMEM_FREE(a.session_name);
       a.session_name = NULL;
       tr_clear(&(a.tr));
@@ -4549,6 +5045,7 @@ static void do_delete(char** paths, int32_t n) {
   sel_clear();
   s_sel_mode = FALSE;
   catalog_scan(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   refresh_sidebar_now(); /* 删掉的会话要从列表里消失：得重建行 */
   sel_refresh();         /* 隐藏多选条、回收它占的 34px、还原「Sessions」标题 */
   if (a.pi == NULL) set_state(TR("· disconnected"));
@@ -5418,94 +5915,42 @@ static void refresh_sidebar_now(void) {
   }
   chat_destroy_rows(sv);
 
+  /* 本机区域 */
+  sidebar_add_section_label(sv, &y, TR("Local"));
   for (i = 0; i < a.catalog.n; i++) {
     project_t* p = a.catalog.v[i];
-    int32_t j;
-    {
-      sidebar_add_project_row(sv, &y, p);
-      if (platform_env_get_bool("PIGUI_ROWS"))
-        log_debug("piGui: 侧栏行 %d = 项目 %s 会话数=%d 目录=%s%s\n", row_no++, p->name, p->n,
-                  p->dir == NULL ? "?" : p->dir, p->added ? TR("(added)") : "");
-    }
-    if (p->collapsed) continue;
-    for (j = 0; j < p->n; j++) {
-      session_info_t* s = p->items[j];
-      char label[512];
-      if (a.filter_text != NULL && *a.filter_text != '\0' &&
-          (s->title == NULL || !str_contains_ci(s->title, a.filter_text))) continue;
-      char when[64];
-      const char* title = (s->title != NULL && *s->title != '\0') ? s->title : TR("(untitled session)");
-      /* 这个会话现在什么状态（没进程 / 开着闲着 / 真在跑）。行里靠状态点形状+颜色表示，
-         时间那一列在“真在跑”时直接写“运行中”；鼠标进来时那一列改成状态词（见 on_row_enter）。 */
-      session_state_t st = session_state(s->path);
-      if (st == SS_BUSY) {
-        tk_snprintf(when, sizeof(when), "%s", TR("running"));
-      } else {
-        format_relative_time(s->mtime_ms, when, sizeof(when));
+    if (p->host_id != NULL && p->host_id[0] != '\0') continue;
+    sidebar_add_project_entries(sv, &y, &row_no, p, &cur_row, FALSE);
+  }
+  /* 再按远端主机分组：每组一个可折叠标题 + 该主机的项目/会话 */
+  {
+    bool_t any_remote = FALSE;
+    int32_t first_group = TRUE;
+    for (i = 0; i < a.catalog.n; i++) {
+      project_t* p = a.catalog.v[i];
+      int32_t k;
+      bool_t seen = FALSE;
+      if (p->host_id == NULL || p->host_id[0] == '\0') continue;
+      if (!any_remote) {
+        any_remote = TRUE;
+        y += SC(10);
       }
-      tk_snprintf(label, sizeof(label), "%s", title);
-      {
-        widget_t* row = list_item_create(sv, 18, y, sv->w - 20, SIDEBAR_ROW_H);
-        /* 行内部（左→右）：[勾选槽 22][状态点 16][标题][时间列 112][滚动条让位 14]。
-           时间列要宽是因为“2026-11-20”和德/俄的“vor 3 Tagen”/“5 мин назад”很长；
-           不给滚动条（scroll_bar_d w=10）让位的话，时间字就会看起来“出界”。 */
-        int32_t tw = SC(112);
-        int32_t bar = SC(14);
-        int32_t cboxw = SC(22);
-        int32_t dotw = SC(16);
-        int32_t xt = 2 + cboxw + dotw;
-        int32_t title_w = tk_max(20, sv->w - 20 - xt - tw - bar);
-        widget_t* lbcb = label_create(row, 2, 0, cboxw, SIDEBAR_ROW_H);
-        widget_t* lbdot = label_create(row, 2 + cboxw, 0, dotw, SIDEBAR_ROW_H);
-        widget_t* tclip = clip_view_create(row, xt, 0, title_w, SIDEBAR_ROW_H);
-        widget_t* lb = label_create(tclip != NULL ? tclip : row, tclip != NULL ? 0 : xt, 0, title_w, SIDEBAR_ROW_H);
-        widget_t* lb2 = label_create(row, sv->w - 20 - tw - bar, 0, tw, SIDEBAR_ROW_H);
-        widget_set_name(row, "srow");
-        if (tclip != NULL) {
-          widget_set_name(tclip, "tclip");
-          widget_set_sensitive(tclip, FALSE);
+      for (k = 0; k < i; k++) {
+        project_t* prev = a.catalog.v[k];
+        if (prev->host_id != NULL && tk_str_eq(prev->host_id, p->host_id)) {
+          seen = TRUE;
+          break;
         }
-        if (lb != NULL) {
-          widget_set_name(lb, "title");
-          widget_on(lb, EVT_DESTROY, on_marquee_lb_destroy, NULL);
-        }
-        /* 行属于哪条会话记在控件身上：勾/去勾只要按行重画那个槽就行，不必重建整列 */
-        if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
-        widget_use_style(row, "default");
-        widget_use_style(lbcb, "side_cbox");
-        widget_use_style(lbdot, session_dot_style(st));
-        widget_use_style(lb, "side_session");
-        widget_use_style(lb2, "side_time");
-        widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
-        if (lbcb != NULL) widget_set_name(lbcb, "cbx");
-        if (lbcb != NULL) widget_on(lbcb, EVT_CLICK, on_cbox_click, s);
-        if (lbdot != NULL) {
-          widget_set_name(lbdot, "dot");
-          set_text_safe(lbdot, session_dot_mark(st));
-        }
-        if (lb2 != NULL) widget_set_name(lb2, "time");
-        if (a.session_path != NULL && path_same(a.session_path, s->path)) cur_row = row;
-        {
-          /* 标题前：当前会话打 * （勾选标记不再挤在标题里，画在行首那个槽里） */
-          sb_t s2;
-          sb_init(&s2);
-          if (cur_row == row) sb_append(&s2, "* ");
-          sb_append(&s2, label);
-          set_text_safe(lb, sb_str(&s2));
-          sb_free(&s2);
-        }
-        if (s_sel_mode && lbcb != NULL) set_text_safe(lbcb, sel_mark(sel_has(s->path)));
-        else if (s_focus_path[0] != '\0' && path_same(s_focus_path, s->path) && lbcb != NULL)
-          set_text_safe(lbcb, project_mark(TRUE)); /* 焦点行：行首一个 ▸ */
-        widget_set_text_utf8(lb2, when);
-        widget_on(row, EVT_CLICK, on_session_row_click, s);
-        widget_on(row, EVT_CONTEXT_MENU, on_session_context, s);
-        widget_on(row, EVT_POINTER_ENTER, on_row_enter, s);
-        widget_on(row, EVT_POINTER_LEAVE, on_row_leave, s);
-        if (platform_env_get_bool("PIGUI_ROWS"))
-          log_debug("piGui: 侧栏行 %d = 会话 %s 状态=%s 时间=%s\n", row_no++, title,
-                    session_state_word(st), when);
-        y += SIDEBAR_ROW_H;
+      }
+      if (seen) continue;
+      if (!first_group) y += SC(8);
+      first_group = FALSE;
+      sidebar_add_remote_host_header(sv, &y, p->host_id);
+      if (remote_host_is_collapsed(p->host_id)) continue;
+      for (k = 0; k < a.catalog.n; k++) {
+        project_t* q = a.catalog.v[k];
+        if (q->host_id == NULL || !tk_str_eq(q->host_id, p->host_id)) continue;
+        sidebar_add_project_entries(sv, &y, &row_no, q, &cur_row, TRUE);
       }
     }
   }
@@ -5542,14 +5987,18 @@ static void catalog_rescan(void) {
   char** kept = NULL;
   int32_t n_kept = 0;
 
-  /* 保留用户手动添加的项目 */
+  /* 保留用户手动添加的本机项目（远程项目由远端缓存重新合并，别当成本机 added 项目复制） */
   for (i = 0; i < a.catalog.n; i++) {
-    if (a.catalog.v[i]->added) n_kept++;
+    if (a.catalog.v[i]->added &&
+        (a.catalog.v[i]->host_id == NULL || a.catalog.v[i]->host_id[0] == '\0'))
+      n_kept++;
   }
   if (n_kept > 0) {
     kept = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)n_kept);
     for (i = 0, n_kept = 0; i < a.catalog.n; i++) {
-      if (a.catalog.v[i]->added) kept[n_kept++] = xstrdup(a.catalog.v[i]->dir);
+      if (a.catalog.v[i]->added &&
+          (a.catalog.v[i]->host_id == NULL || a.catalog.v[i]->host_id[0] == '\0'))
+        kept[n_kept++] = xstrdup(a.catalog.v[i]->dir);
     }
   }
 
@@ -5558,6 +6007,7 @@ static void catalog_rescan(void) {
   catalog_free(&(a.catalog));
   catalog_init(&(a.catalog));
   catalog_scan(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
   for (i = 0; i < n_kept; i++) {
     catalog_add_project(&(a.catalog), kept[i]);
     TKMEM_FREE(kept[i]);
@@ -6759,16 +7209,1956 @@ static ret_t on_btn_refresh(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+/* ==================== 远端主机管理界面 ==================== */
+
+static widget_t* s_remote_dlg = NULL;
+static widget_t* s_remote_edit_dlg = NULL;
+static widget_t* s_quit_dlg = NULL;
+static char s_remote_edit_old[128] = "";
+static char s_remote_del_name[128] = "";
+static remote_disc_t* s_disc_list = NULL;
+static int32_t s_disc_n = 0;
+static tk_thread_t* s_disc_thread = NULL;
+static tk_mutex_t* s_disc_lock = NULL;
+static bool_t s_disc_scanning = FALSE;
+static bool_t s_disc_pending = FALSE;
+static bool_t s_disc_new_ready = FALSE;
+static remote_disc_t* s_disc_new_list = NULL;
+static int32_t s_disc_new_n = 0;
+static bool_t s_local_probe_valid = FALSE;
+static int32_t s_local_probe_port = 0;
+static char s_local_probe_token[192] = "";
+static bool_t s_local_probe_online = FALSE;
+static char s_local_probe_detail[512] = "";
+typedef struct _remote_probe_job_t {
+  bool_t for_edit;
+  bool_t is_start;
+  uint64_t gen;
+  char name[128];
+  remote_host_t host;
+  bool_t done;
+  bool_t ok;
+  char* info;
+  char* err;
+  tk_mutex_t* lock;
+} remote_probe_job_t;
+static remote_probe_job_t* s_probe_job = NULL;
+static tk_thread_t* s_probe_thread = NULL;
+static uint64_t s_redit_gen = 0;
+#define REMOTE_STATUS_MAX 64
+typedef struct _remote_status_t {
+  char name[128];
+  bool_t valid;
+  bool_t online;
+  char detail[512];
+} remote_status_t;
+static remote_status_t s_remote_status[REMOTE_STATUS_MAX];
+static char s_local_port[16] = "";
+static char s_local_token[192] = "";
+static bool_t s_local_cfg_loaded = FALSE;
+
+static remote_status_t* remote_status_find(const char* name, bool_t create) {
+  int32_t i, free_i = -1;
+  if (name == NULL || name[0] == '\0') return NULL;
+  for (i = 0; i < REMOTE_STATUS_MAX; i++) {
+    if (s_remote_status[i].name[0] != '\0' && tk_str_eq(s_remote_status[i].name, name)) {
+      return &s_remote_status[i];
+    }
+    if (free_i < 0 && s_remote_status[i].name[0] == '\0') free_i = i;
+  }
+  if (!create || free_i < 0) return NULL;
+  memset(&s_remote_status[free_i], 0, sizeof(s_remote_status[free_i]));
+  tk_strncpy(s_remote_status[free_i].name, name, sizeof(s_remote_status[free_i].name) - 1);
+  return &s_remote_status[free_i];
+}
+
+static void remote_status_set(const char* name, bool_t online, const char* detail) {
+  remote_status_t* st = remote_status_find(name, TRUE);
+  if (st == NULL) return;
+  st->valid = TRUE;
+  st->online = online;
+  tk_strncpy(st->detail, detail == NULL ? "" : detail, sizeof(st->detail) - 1);
+}
+
+static void remote_status_invalidate(const char* name) {
+  remote_status_t* st = remote_status_find(name, FALSE);
+  if (st != NULL) st->valid = FALSE;
+}
+
+static const char* remote_ev_host(event_t* e) {
+  widget_t* w = (e == NULL) ? NULL : WIDGET(e->target);
+  if (w == NULL) return NULL;
+  return widget_get_prop_str(w, "rhost", NULL);
+}
+
+/* ping 信息第一行（agent v1 · os · user@host）；后面的 sessions 路径不往紧凑状态行里塞 */
+static void remote_info_head(const char* info, char* out, size_t cap) {
+  size_t n;
+  if (out == NULL || cap == 0) return;
+  out[0] = '\0';
+  if (info == NULL) return;
+  {
+    const char* nl = strchr(info, '\n');
+    n = nl == NULL ? strlen(info) : (size_t)(nl - info);
+  }
+  if (n >= cap) n = cap - 1;
+  memcpy(out, info, n);
+  out[n] = '\0';
+}
+
+/* 列表里的状态行更短：只要 agent v1 · os（user@host 留给详情/发现列表） */
+static void remote_info_brief(const char* info, char* out, size_t cap) {
+  const char* sep1;
+  const char* sep2;
+  size_t n;
+  remote_info_head(info, out, cap);
+  sep1 = strstr(out, " · ");
+  sep2 = sep1 == NULL ? NULL : strstr(sep1 + 3, " · ");
+  if (sep2 != NULL) {
+    n = (size_t)(sep2 - out);
+    if (n < cap) out[n] = '\0';
+  }
+}
+
+static char* remote_dlg_field(widget_t* dlg, const char* name) {
+  char buf[1024] = {0};
+  widget_t* w = widget_lookup(dlg, name, TRUE);
+  if (w != NULL) widget_get_text_utf8(w, buf, sizeof(buf));
+  return xstrdup(buf);
+}
+
+static void remote_edit_set(widget_t* dlg, const char* name, const char* text) {
+  widget_t* w = widget_lookup(dlg, name, TRUE);
+  if (w != NULL) widget_set_text_utf8(w, text == NULL ? "" : text);
+}
+
+static void remote_gen_token(char* out, size_t cap) {
+  static uint64_t seed = 0;
+  static const char* hex = "0123456789abcdef";
+  size_t i, n;
+  if (out == NULL || cap == 0) return;
+  if (seed == 0) seed = (uint64_t)now_epoch_ms() ^ (uint64_t)(uintptr_t)&seed;
+  n = cap - 1;
+  if (n > 24) n = 24;
+  for (i = 0; i < n; i++) {
+    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    out[i] = hex[(seed >> 33) & 0xF];
+  }
+  out[n] = '\0';
+}
+
+static const char* remote_net_host(const char* host) {
+  const char* at = host == NULL ? NULL : strrchr(host, '@');
+  return (at != NULL && at[1] != '\0') ? at + 1 : host;
+}
+
+static bool_t remote_is_local_host(const char* host) {
+  const char* h = remote_net_host(host);
+  return (ascii_ieq(h, "127.0.0.1") || ascii_ieq(h, "localhost") || tk_str_eq(h, "::1")) ? TRUE
+                                                                                       : FALSE;
+}
+
+/* token 会嵌入远端启动命令（node -e / PowerShell），限定安全字符避免注入 */
+static bool_t remote_token_safe(const char* token) {
+  size_t i, n;
+  if (token == NULL) return FALSE;
+  n = strlen(token);
+  if (n == 0 || n > 128) return FALSE;
+  for (i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)token[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          c == '.' || c == '_' || c == '-'))
+      return FALSE;
+  }
+  return TRUE;
+}
+
+static char* remote_agent_script_b64(void) {
+  const char* root = app_res_root();
+  char* path = (root != NULL && root[0] != '\0')
+                   ? path_join(root, "assets/default/raw/agent/pigui-agent.js")
+                   : xstrdup("res/assets/default/raw/agent/pigui-agent.js");
+  char* data;
+  char* b64 = NULL;
+  size_t len = 0;
+  if (path == NULL) return NULL;
+  data = read_file_all(path, &len);
+  TKMEM_FREE(path);
+  if (data == NULL || len <= 0) {
+    TKMEM_FREE(data);
+    return NULL;
+  }
+  b64 = base64_encode(data, (int32_t)len);
+  TKMEM_FREE(data);
+  return b64;
+}
+
+static char* remote_ps_encoded(const char* script) {
+  size_t i, n;
+  unsigned char* buf;
+  char* out;
+  if (script == NULL) return NULL;
+  n = strlen(script);
+  buf = (unsigned char*)TKMEM_ALLOC(n * 2 + 2);
+  if (buf == NULL) return NULL;
+  for (i = 0; i < n; i++) {
+    buf[i * 2] = (unsigned char)script[i];
+    buf[i * 2 + 1] = 0;
+  }
+  buf[n * 2] = 0;
+  buf[n * 2 + 1] = 0;
+  out = base64_encode(buf, (int32_t)(n * 2));
+  TKMEM_FREE(buf);
+  return out;
+}
+
+static bool_t remote_run_process(char* const* argv, const char* input, char** out_text) {
+  str_t out;
+  int32_t code = -1;
+  ret_t ret;
+  str_init(&out, 0);
+  ret = tk_process_run(NULL, argv, input, input == NULL ? 0 : (uint32_t)strlen(input), &out, 4000,
+                       &code);
+  if (out_text != NULL) *out_text = xstrdup(out.str == NULL ? "" : out.str);
+  str_reset(&out);
+  return (ret == RET_OK && code == 0) ? TRUE : FALSE;
+}
+
+#define LOCAL_AGENT_MAX 8
+typedef struct _local_agent_t {
+  tk_process_t* proc;
+  int32_t port;
+  char token[192];
+} local_agent_t;
+static local_agent_t s_local_agents[LOCAL_AGENT_MAX];
+
+static void local_agent_cleanup_dead(void) {
+  int32_t i;
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc != NULL && !tk_process_is_alive(s_local_agents[i].proc)) {
+      tk_process_destroy(s_local_agents[i].proc);
+      memset(&s_local_agents[i], 0, sizeof(s_local_agents[i]));
+    }
+  }
+}
+
+static local_agent_t* local_agent_find_port(int32_t port) {
+  int32_t i;
+  local_agent_cleanup_dead();
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc != NULL && s_local_agents[i].port == port) return &s_local_agents[i];
+  }
+  return NULL;
+}
+
+static bool_t local_agent_has_live(void) {
+  int32_t i;
+  bool_t any = FALSE;
+  local_agent_cleanup_dead();
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc != NULL) any = TRUE;
+  }
+  return any;
+}
+
+static void local_agent_stop_all(void) {
+  int32_t i;
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc != NULL) {
+      tk_process_t* proc = s_local_agents[i].proc;
+      s_local_agents[i].proc = NULL;
+      tk_process_terminate(proc);
+      tk_process_destroy(proc);
+      memset(&s_local_agents[i], 0, sizeof(s_local_agents[i]));
+    }
+  }
+}
+
+static void local_agent_detach_all(void) {
+  int32_t i;
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc != NULL) {
+      tk_process_t* proc = s_local_agents[i].proc;
+      s_local_agents[i].proc = NULL;
+      tk_process_detach(proc);
+      memset(&s_local_agents[i], 0, sizeof(s_local_agents[i]));
+    }
+  }
+}
+
+static void local_service_load(void) {
+  char* path;
+  char* text;
+  cJSON* root;
+  if (s_local_cfg_loaded) return;
+  s_local_cfg_loaded = TRUE;
+  tk_strncpy(s_local_port, "8765", sizeof(s_local_port) - 1);
+  s_local_token[0] = '\0';
+  path = path_join(app_state_dir(), "local-service.json");
+  if (path == NULL) return;
+  text = read_file_all(path, NULL);
+  TKMEM_FREE(path);
+  if (text == NULL) return;
+  root = cJSON_Parse(text);
+  TKMEM_FREE(text);
+  if (root == NULL) return;
+  {
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(root, "port");
+    if (cJSON_IsNumber(v) && v->valuedouble > 0 && v->valuedouble <= 65535) {
+      tk_snprintf(s_local_port, sizeof(s_local_port), "%d", (int)v->valuedouble);
+    }
+    v = cJSON_GetObjectItemCaseSensitive(root, "token");
+    if (cJSON_IsString(v) && v->valuestring != NULL) {
+      tk_strncpy(s_local_token, v->valuestring, sizeof(s_local_token) - 1);
+    }
+  }
+  cJSON_Delete(root);
+}
+
+static void local_service_save_cfg(const char* port_s, const char* token) {
+  char* base = app_state_dir();
+  char* path;
+  cJSON* root;
+  char* text;
+  if (base == NULL) return;
+  path_ensure_dir(base);
+  path = path_join(base, "local-service.json");
+  TKMEM_FREE(base);
+  if (path == NULL) return;
+  root = cJSON_CreateObject();
+  if (root == NULL) {
+    TKMEM_FREE(path);
+    return;
+  }
+  cJSON_AddNumberToObject(root, "port", atoi(port_s));
+  cJSON_AddStringToObject(root, "token", token == NULL ? "" : token);
+  text = cJSON_Print(root);
+  cJSON_Delete(root);
+  if (text != NULL) {
+    write_file_all(path, text, strlen(text));
+    cJSON_free(text);
+  }
+  TKMEM_FREE(path);
+  tk_strncpy(s_local_port, port_s == NULL ? "8765" : port_s, sizeof(s_local_port) - 1);
+  tk_strncpy(s_local_token, token == NULL ? "" : token, sizeof(s_local_token) - 1);
+}
+
+static bool_t remote_start_local_agent(int32_t port, const char* token, char** err_msg) {
+  char* node = pi_find_node_bin();
+  char* script = NULL;
+  const char* root = app_res_root();
+  char port_s[24];
+  int32_t i;
+  if (local_agent_find_port(port) != NULL) {
+    TKMEM_FREE(node);
+    return TRUE;
+  }
+  local_agent_cleanup_dead();
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc == NULL) break;
+  }
+  if (i >= LOCAL_AGENT_MAX) {
+    if (err_msg != NULL) *err_msg = xstrdup("本机 agent 数量已达上限");
+    TKMEM_FREE(node);
+    return FALSE;
+  }
+  script = (root != NULL && root[0] != '\0')
+               ? path_join(root, "assets/default/raw/agent/pigui-agent.js")
+               : xstrdup("res/assets/default/raw/agent/pigui-agent.js");
+  if (script == NULL) {
+    TKMEM_FREE(node);
+    return FALSE;
+  }
+  tk_snprintf(port_s, sizeof(port_s), "%d", (int)port);
+  {
+    char* argv[] = {node == NULL ? (char*)"node" : node,
+                    script,
+                    (char*)"--port",
+                    port_s,
+                    (char*)"--token",
+                    (char*)token,
+                    (char*)"--bind",
+                    (char*)"0.0.0.0",
+                    NULL};
+    tk_process_t* proc = tk_process_create();
+    char* perr = NULL;
+    char* adir = app_state_dir();
+    char* alog = adir == NULL ? NULL : path_join(adir, "local-agent.log");
+    if (proc == NULL || tk_process_start(proc, NULL, argv, NULL, alog, &perr) != RET_OK) {
+      if (err_msg != NULL)
+        *err_msg = xstrdupf("本机 agent 启动失败：%s", perr == NULL ? "?" : perr);
+      TKMEM_FREE(perr);
+      if (proc != NULL) tk_process_destroy(proc);
+      TKMEM_FREE(alog);
+      TKMEM_FREE(adir);
+      TKMEM_FREE(node);
+      TKMEM_FREE(script);
+      return FALSE;
+    }
+    TKMEM_FREE(alog);
+    TKMEM_FREE(adir);
+    sleep_ms(200);
+    {
+      int32_t acode = -1;
+      bool_t aalive = tk_process_is_alive(proc);
+      if (!aalive) tk_process_get_exit_code(proc, &acode);
+      app_logf("步骤：本机 agent 已启动 port=%d node=%s script=%s alive=%d code=%d", (int)port,
+               node == NULL ? "(null)" : node, script, (int)aalive, (int)acode);
+      if (!aalive) {
+        if (err_msg != NULL) {
+          *err_msg = xstrdupf("本机 agent 启动后立即退出（code=%d），端口 %d 可能已被占用",
+                              (int)acode, (int)port);
+        }
+        tk_process_destroy(proc);
+        TKMEM_FREE(node);
+        TKMEM_FREE(script);
+        return FALSE;
+      }
+    }
+    s_local_agents[i].proc = proc;
+    s_local_agents[i].port = port;
+    tk_strncpy(s_local_agents[i].token, token == NULL ? "" : token,
+               sizeof(s_local_agents[i].token) - 1);
+  }
+  TKMEM_FREE(node);
+  TKMEM_FREE(script);
+  return TRUE;
+}
+
+static bool_t remote_start_agent(const char* host_input, int32_t port, const char* token,
+                                 char** out_info, char** err_msg) {
+  char* b64 = NULL;
+  char* bootstrap = NULL;
+  char* target = (char*)host_input;
+  char* output = NULL;
+  bool_t started = FALSE;
+  bool_t local = remote_is_local_host(host_input);
+  if (out_info != NULL) *out_info = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  app_logf("步骤：启动远端服务 host=%s port=%d local=%d", host_input, (int)port, (int)local);
+  b64 = remote_agent_script_b64();
+  if (b64 == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("找不到内置的 pigui-agent.js（资源缺失）");
+    return FALSE;
+  }
+  bootstrap = xstrdupf(
+      "const fs=require('fs'),os=require('os'),p=require('path'),cp=require('child_process');"
+      "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{"
+      "const f=p.join(os.homedir(),'.pi','agent','bin','pigui-agent.js');"
+      "fs.mkdirSync(p.dirname(f),{recursive:true});"
+      "fs.writeFileSync(f,Buffer.from(d.trim(),'base64'));"
+      "const c=cp.spawn(process.execPath,[f],{detached:true,stdio:'ignore',"
+      "env:{...process.env,PIGUI_AGENT_PORT:'%d',PIGUI_AGENT_TOKEN:'%s',PIGUI_AGENT_BIND:'0.0.0.0'}});"
+      "c.unref();console.log('PIGUI_AGENT_STARTED');process.exit(0);});",
+      (int)port, token == NULL ? "" : token);
+  if (bootstrap == NULL) {
+    TKMEM_FREE(b64);
+    return FALSE;
+  }
+  if (local) {
+    started = remote_start_local_agent(port, token, err_msg);
+    if (!started) {
+      remote_host_t pre;
+      char* info = NULL;
+      char* perr = NULL;
+      memset(&pre, 0, sizeof(pre));
+      pre.name = (char*)"tmp";
+      pre.host = (char*)"127.0.0.1";
+      pre.port = port;
+      pre.token = (char*)token;
+      if (remote_ping_info(&pre, &info, &perr)) {
+        started = TRUE;
+        if (err_msg != NULL && *err_msg != NULL) {
+          TKMEM_FREE(*err_msg);
+          *err_msg = NULL;
+        }
+      }
+      TKMEM_FREE(info);
+      TKMEM_FREE(perr);
+    }
+  } else {
+    char* ssh = platform_find_in_path("ssh");
+    char* cmd = xstrdupf("node -e \"%s\"", bootstrap);
+    char* argv[] = {ssh == NULL ? (char*)"ssh" : ssh,
+                    (char*)"-o",
+                    (char*)"BatchMode=yes",
+                    (char*)"-o",
+                    (char*)"ConnectTimeout=6",
+                    (char*)"-o",
+                    (char*)"StrictHostKeyChecking=accept-new",
+                    target,
+                    cmd,
+                    NULL};
+    remote_run_process(argv, b64, &output);
+    started = (output != NULL && strstr(output, "PIGUI_AGENT_STARTED") != NULL) ? TRUE : FALSE;
+    TKMEM_FREE(cmd);
+    TKMEM_FREE(ssh);
+    if (!started) {
+      /* POSIX shell 不行就试 Windows 远端 PowerShell（-EncodedCommand 避开 cmd 引号问题） */
+      char* ps_script = xstrdupf(
+          "$ErrorActionPreference='Stop';$b=[Console]::In.ReadToEnd();"
+          "$f=Join-Path $env:USERPROFILE '.pi\\agent\\bin\\pigui-agent.js';"
+          "New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null;"
+          "[IO.File]::WriteAllBytes($f,[Convert]::FromBase64String($b.Trim()));"
+          "$env:PIGUI_AGENT_PORT='%d';$env:PIGUI_AGENT_TOKEN='%s';$env:PIGUI_AGENT_BIND='0.0.0.0';"
+          "Start-Process -FilePath 'node' -ArgumentList ('\"'+$f+'\"') -WindowStyle Hidden;"
+          "Write-Output 'PIGUI_AGENT_STARTED'",
+          (int)port, token == NULL ? "" : token);
+      char* enc = ps_script == NULL ? NULL : remote_ps_encoded(ps_script);
+      TKMEM_FREE(ps_script);
+      if (enc != NULL) {
+        char* ssh2 = platform_find_in_path("ssh");
+        char* cmd2 = xstrdupf("powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand %s", enc);
+        char* argv2[] = {ssh2 == NULL ? (char*)"ssh" : ssh2,
+                         (char*)"-o",
+                         (char*)"BatchMode=yes",
+                         (char*)"-o",
+                         (char*)"ConnectTimeout=6",
+                         (char*)"-o",
+                         (char*)"StrictHostKeyChecking=accept-new",
+                         target,
+                         cmd2,
+                         NULL};
+        char* output2 = NULL;
+        TKMEM_FREE(output);
+        output = NULL;
+        remote_run_process(argv2, b64, &output2);
+        started = (output2 != NULL && strstr(output2, "PIGUI_AGENT_STARTED") != NULL) ? TRUE : FALSE;
+        if (!started) {
+          TKMEM_FREE(output);
+          output = output2;
+        } else {
+          TKMEM_FREE(output2);
+        }
+        TKMEM_FREE(cmd2);
+        TKMEM_FREE(ssh2);
+        TKMEM_FREE(enc);
+      }
+      if (!started && err_msg != NULL) {
+        *err_msg = xstrdupf("通过 SSH 启动远端服务失败（需要配置免密登录/密钥）：%s",
+                            output == NULL ? "?" : output);
+      }
+    }
+  }
+  TKMEM_FREE(output);
+  TKMEM_FREE(bootstrap);
+  TKMEM_FREE(b64);
+  if (started && out_info != NULL) {
+    remote_host_t tmp;
+    char* info = NULL;
+    char* err = NULL;
+    int32_t tries;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.name = (char*)"tmp";
+    tmp.host = (char*)host_input;
+    tmp.port = port;
+    tmp.token = (char*)token;
+    for (tries = 0; tries < 6; tries++) {
+      app_logf("步骤：等待远端服务可连（第 %d 次）", (int)(tries + 1));
+      if (remote_ping_info(&tmp, &info, &err)) break;
+      app_logf("步骤：远端 ping 失败: %s", err == NULL ? "?" : err);
+      TKMEM_FREE(err);
+      err = NULL;
+      sleep_ms(250);
+    }
+    if (info != NULL) {
+      *out_info = info;
+    } else {
+      *out_info = xstrdupf("Service started; waiting for %s:%d to be reachable%s%s",
+                           remote_net_host(host_input), (int)port, err == NULL ? "" : ": ",
+                           err == NULL ? "" : err);
+      TKMEM_FREE(err);
+    }
+  }
+  return started;
+}
+
+static void remote_dlg_populate(widget_t* dlg);
+static void remote_edit_open(const remote_host_t* h);
+static void remote_edit_open_ex(const remote_host_t* h, const char* pf_name, const char* pf_host,
+                                int32_t pf_port, const char* hint);
+
+static void remote_disc_clear(void) {
+  remote_disc_list_free(s_disc_list, s_disc_n);
+  s_disc_list = NULL;
+  s_disc_n = 0;
+}
+
+typedef struct _remote_disc_job_t {
+  int32_t probe_port;
+  char probe_token[192];
+} remote_disc_job_t;
+
+static void* remote_disc_worker(void* args) {
+  remote_disc_t* list = NULL;
+  int32_t n = 0, i, keep = 0;
+  bool_t show_local = FALSE;
+  bool_t probe_valid = FALSE, probe_online = FALSE;
+  char probe_detail[512];
+  remote_disc_job_t* job = (remote_disc_job_t*)args;
+  probe_detail[0] = '\0';
+  if (job != NULL && job->probe_port > 0 && job->probe_token[0] != '\0') {
+    remote_host_t tmp;
+    char* info = NULL;
+    char* perr = NULL;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.name = (char*)"devprobe";
+    tmp.host = (char*)"127.0.0.1";
+    tmp.port = job->probe_port;
+    tmp.token = job->probe_token;
+    probe_valid = TRUE;
+    probe_online = remote_ping_info(&tmp, &info, &perr);
+    if (probe_online && info != NULL) {
+      remote_info_head(info, probe_detail, sizeof(probe_detail));
+    }
+    TKMEM_FREE(info);
+    TKMEM_FREE(perr);
+  }
+  n = remote_discover_lan(700, &list);
+#ifdef PIGUI_ENABLE_TEST_HOOKS
+  show_local = platform_env_get_bool("PIGUI_SHOW_LOCAL_DISCOVERY");
+#else
+  (void)show_local;
+#endif
+  if (!show_local && list != NULL) {
+    for (i = 0; i < n; i++) {
+      if (remote_disc_is_local(&list[i])) continue;
+      if (keep != i) list[keep] = list[i];
+      keep++;
+    }
+    n = keep;
+  }
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  if (s_disc_new_list != NULL) remote_disc_list_free(s_disc_new_list, s_disc_new_n);
+  s_disc_new_list = list;
+  s_disc_new_n = n;
+  s_disc_new_ready = TRUE;
+  if (probe_valid) {
+    s_local_probe_valid = TRUE;
+    s_local_probe_port = job == NULL ? 0 : job->probe_port;
+    tk_strncpy(s_local_probe_token, job == NULL ? "" : job->probe_token,
+               sizeof(s_local_probe_token) - 1);
+    s_local_probe_online = probe_online;
+    tk_strncpy(s_local_probe_detail, probe_detail, sizeof(s_local_probe_detail) - 1);
+  }
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  if (job != NULL) {
+    TKMEM_FREE(job);
+  }
+  return NULL;
+}
+
+static void remote_disc_rescan_async(void) {
+  if (s_disc_lock == NULL) s_disc_lock = tk_mutex_create();
+  if (s_disc_scanning) {
+    s_disc_pending = TRUE;
+    return;
+  }
+  if (s_disc_thread != NULL) {
+    tk_thread_join(s_disc_thread);
+    tk_thread_destroy(s_disc_thread);
+    s_disc_thread = NULL;
+  }
+  s_disc_pending = FALSE;
+  s_disc_scanning = TRUE;
+  {
+    remote_disc_job_t* job = (remote_disc_job_t*)TKMEM_ZALLOC(remote_disc_job_t);
+    if (job != NULL) {
+      job->probe_port = atoi(s_local_port);
+      if (job->probe_port <= 0 || job->probe_port > 65535) job->probe_port = REMOTE_DEFAULT_PORT;
+      tk_strncpy(job->probe_token, s_local_token, sizeof(job->probe_token) - 1);
+    }
+    s_disc_thread = tk_thread_create(remote_disc_worker, job);
+    if (s_disc_thread == NULL || tk_thread_start(s_disc_thread) != RET_OK) {
+      if (s_disc_thread != NULL) tk_thread_destroy(s_disc_thread);
+      s_disc_thread = NULL;
+      s_disc_scanning = FALSE;
+      s_disc_pending = TRUE;
+      TKMEM_FREE(job);
+    }
+  }
+}
+
+static void remote_disc_shutdown(void) {
+  if (s_disc_thread != NULL) {
+    tk_thread_join(s_disc_thread);
+    tk_thread_destroy(s_disc_thread);
+    s_disc_thread = NULL;
+  }
+  s_disc_scanning = FALSE;
+  s_disc_pending = FALSE;
+  if (s_disc_new_list != NULL) {
+    remote_disc_list_free(s_disc_new_list, s_disc_new_n);
+    s_disc_new_list = NULL;
+    s_disc_new_n = 0;
+  }
+  s_disc_new_ready = FALSE;
+  if (s_disc_lock != NULL) {
+    tk_mutex_destroy(s_disc_lock);
+    s_disc_lock = NULL;
+  }
+  remote_disc_clear();
+}
+
+static ret_t remote_scan_tick(const timer_info_t* timer) {
+  bool_t got = FALSE;
+  remote_disc_t* list = NULL;
+  int32_t n = 0;
+  (void)timer;
+  if (s_remote_dlg == NULL) return RET_REMOVE;
+  if (s_disc_new_ready) {
+    if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+    list = s_disc_new_list;
+    n = s_disc_new_n;
+    s_disc_new_list = NULL;
+    s_disc_new_n = 0;
+    s_disc_new_ready = FALSE;
+    if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+    if (s_disc_thread != NULL) {
+      tk_thread_join(s_disc_thread);
+      tk_thread_destroy(s_disc_thread);
+      s_disc_thread = NULL;
+    }
+    s_disc_scanning = FALSE;
+    remote_disc_list_free(s_disc_list, s_disc_n);
+    s_disc_list = list;
+    s_disc_n = n;
+    app_logf("步骤：mDNS 局域网发现 %d 个服务", (int)s_disc_n);
+    got = TRUE;
+  }
+  if (s_disc_pending && !s_disc_scanning) remote_disc_rescan_async();
+  if (got && s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  return RET_REPEAT;
+}
+
+static bool_t remote_host_matches_disc(const remote_host_t* h, const remote_disc_t* d) {
+  const char* net = remote_net_host(h->host);
+  if (h == NULL || d == NULL || net == NULL || d->host == NULL) return FALSE;
+  return (h->port == d->port && tk_str_ieq(net, d->host)) ? TRUE : FALSE;
+}
+
+static void local_service_refresh_ui(widget_t* dlg) {
+  widget_t* st;
+  widget_t* info_w;
+  widget_t* b_start;
+  widget_t* b_stop;
+  widget_t* b_copy;
+  char* port_s;
+  char* token;
+  int32_t port;
+  local_agent_t* la;
+  char* pinfo = NULL;
+  char* perr = NULL;
+  bool_t tracked = FALSE;
+  bool_t online = FALSE;
+  char status[128];
+  char infobuf[512];
+  if (dlg == NULL) return;
+  st = widget_lookup(dlg, "lb_local_status", TRUE);
+  info_w = widget_lookup(dlg, "lb_local_info", TRUE);
+  b_start = widget_lookup(dlg, "btn_local_start", TRUE);
+  b_stop = widget_lookup(dlg, "btn_local_stop", TRUE);
+  b_copy = widget_lookup(dlg, "btn_local_copy", TRUE);
+  port_s = remote_dlg_field(dlg, "ed_local_port");
+  token = remote_dlg_field(dlg, "ed_local_token");
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
+  la = local_agent_find_port(port);
+  if (la == NULL) {
+    int32_t i;
+    local_agent_cleanup_dead();
+    for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+      if (s_local_agents[i].proc != NULL) {
+        la = &s_local_agents[i];
+        port = la->port;
+        break;
+      }
+    }
+  }
+  tracked = (la != NULL && la->proc != NULL) ? TRUE : FALSE;
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  if (s_local_probe_valid && s_local_probe_port == port &&
+      tk_str_eq(s_local_probe_token, token)) {
+    online = s_local_probe_online;
+    if (online && s_local_probe_detail[0] != '\0') pinfo = xstrdup(s_local_probe_detail);
+  }
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  if (tracked) {
+    tk_snprintf(status, sizeof(status), "%s · %d", TR("Running"), (int)port);
+    if (st != NULL) widget_use_style(st, "remote_status_on");
+  } else if (online) {
+    tk_snprintf(status, sizeof(status), "%s · %d", TR("Running (external)"), (int)port);
+    if (st != NULL) widget_use_style(st, "remote_status_warn");
+  } else {
+    tk_snprintf(status, sizeof(status), "%s", TR("Stopped"));
+    if (st != NULL) widget_use_style(st, "remote_status_off");
+  }
+  if (st != NULL) set_text_safe(st, status);
+  if (online && pinfo != NULL) {
+    char first[256];
+    const char* sep1;
+    const char* sep2;
+    remote_info_head(pinfo, first, sizeof(first));
+    sep1 = strstr(first, " · ");
+    sep2 = sep1 == NULL ? NULL : strstr(sep1 + 3, " · ");
+    if (sep2 != NULL) {
+      tk_snprintf(infobuf, sizeof(infobuf), "%.*s\n%s", (int)(sep2 - first), first, sep2 + 3);
+    } else {
+      tk_snprintf(infobuf, sizeof(infobuf), "%s", first);
+    }
+    if (info_w != NULL) set_text_safe(info_w, infobuf);
+  } else if (tracked) {
+    tk_snprintf(infobuf, sizeof(infobuf), "agent 127.0.0.1:%d", (int)port);
+    if (info_w != NULL) set_text_safe(info_w, infobuf);
+  } else {
+    if (info_w != NULL) set_text_safe(info_w, TR("Local service will be advertised on the LAN via mDNS."));
+  }
+  if (b_start != NULL) {
+    widget_set_sensitive(b_start, (tracked || online) ? FALSE : TRUE);
+    widget_set_enable(b_start, (tracked || online) ? FALSE : TRUE);
+  }
+  if (b_stop != NULL) {
+    widget_set_sensitive(b_stop, tracked ? TRUE : FALSE);
+    widget_set_enable(b_stop, tracked ? TRUE : FALSE);
+  }
+  if (b_copy != NULL) {
+    widget_set_sensitive(b_copy, token[0] != '\0' ? TRUE : FALSE);
+    widget_set_enable(b_copy, token[0] != '\0' ? TRUE : FALSE);
+  }
+  TKMEM_FREE(pinfo);
+  TKMEM_FREE(perr);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+}
+
+static ret_t on_local_start(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_dlg;
+  widget_t* info_w;
+  char* port_s;
+  char* token;
+  int32_t port;
+  char* info = NULL;
+  char* err = NULL;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  port_s = remote_dlg_field(dlg, "ed_local_port");
+  token = remote_dlg_field(dlg, "ed_local_token");
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) {
+    port = REMOTE_DEFAULT_PORT;
+    TKMEM_FREE(port_s);
+    port_s = xstrdupf("%d", (int)port);
+    remote_edit_set(dlg, "ed_local_port", port_s);
+  }
+  if (token[0] == '\0') {
+    char gen[32];
+    remote_gen_token(gen, sizeof(gen));
+    TKMEM_FREE(token);
+    token = xstrdup(gen);
+    remote_edit_set(dlg, "ed_local_token", token);
+  }
+  info_w = widget_lookup(dlg, "lb_local_info", TRUE);
+  if (!remote_token_safe(token)) {
+    if (info_w != NULL) set_text_safe(info_w, TR("Token may contain only letters, digits, . _ -"));
+    TKMEM_FREE(port_s);
+    TKMEM_FREE(token);
+    return RET_OK;
+  }
+  local_service_save_cfg(port_s, token);
+  if (remote_start_agent("127.0.0.1", port, token, &info, &err)) {
+    char msg[256];
+    tk_snprintf(msg, sizeof(msg), TR("Local service started on port %d"), (int)port);
+    add_system_item(msg);
+    state_flash(TR("Local service started"));
+    remote_disc_rescan_async();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else {
+    char msg[512];
+    tk_snprintf(msg, sizeof(msg), TR("Failed to start local service: %s"),
+                err == NULL ? "?" : err);
+    if (info_w != NULL) set_text_safe(info_w, msg);
+    state_flash(msg);
+  }
+  TKMEM_FREE(info);
+  TKMEM_FREE(err);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static ret_t on_local_stop(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_dlg;
+  char* port_s;
+  int32_t port;
+  local_agent_t* la;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  port_s = remote_dlg_field(dlg, "ed_local_port");
+  port = atoi(port_s);
+  TKMEM_FREE(port_s);
+  la = local_agent_find_port(port);
+  if (la == NULL) {
+    int32_t i;
+    local_agent_cleanup_dead();
+    for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+      if (s_local_agents[i].proc != NULL) {
+        la = &s_local_agents[i];
+        break;
+      }
+    }
+  }
+  if (la != NULL && la->proc != NULL) {
+    tk_process_t* proc = la->proc;
+    la->proc = NULL;
+    tk_process_terminate(proc);
+    tk_process_destroy(proc);
+    memset(la, 0, sizeof(*la));
+    state_flash(TR("Local service stopped"));
+  }
+  remote_disc_rescan_async();
+  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  return RET_OK;
+}
+
+static ret_t on_local_copy(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_dlg;
+  char* token;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  token = remote_dlg_field(dlg, "ed_local_token");
+  if (token[0] != '\0' && clip_set_text_utf8(token)) {
+    state_flash(TR("Copied local token"));
+  }
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static ret_t on_quit_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_quit_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_quit_keep(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  local_agent_detach_all();
+  if (s_quit_dlg != NULL) window_close(s_quit_dlg);
+  app_logf("步骤：退出时保留通过界面启动的本机服务");
+  main_loop_quit(main_loop());
+  return RET_OK;
+}
+
+static ret_t on_quit_stop(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  local_agent_stop_all();
+  if (s_quit_dlg != NULL) window_close(s_quit_dlg);
+  app_logf("步骤：退出时停止通过界面启动的本机服务");
+  main_loop_quit(main_loop());
+  return RET_OK;
+}
+
+static ret_t on_quit_cancel(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_quit_dlg != NULL) window_close(s_quit_dlg);
+  return RET_OK;
+}
+
+static void show_quit_service_dialog(void) {
+  widget_t* dlg;
+  widget_t* b;
+  char msg[512];
+  int32_t port = REMOTE_DEFAULT_PORT;
+  int32_t i;
+  for (i = 0; i < LOCAL_AGENT_MAX; i++) {
+    if (s_local_agents[i].proc != NULL) {
+      port = s_local_agents[i].port;
+      break;
+    }
+  }
+  dlg = open_dialog_no_fit("dlg_quit_service");
+  if (dlg == NULL) return;
+  s_quit_dlg = dlg;
+  widget_on(dlg, EVT_DESTROY, on_quit_dlg_destroy, NULL);
+  set_dialog_text(dlg, "lb_title", TR("Local service is running"));
+  widget_set_text_utf8(dlg, TR("Local service is running"));
+  tk_snprintf(msg, sizeof(msg),
+              TR("A local agent service started by piGui is still running (port %d).\n"
+                 "Keep it so other devices can still connect, or stop it before quitting."),
+              (int)port);
+  set_dialog_text(dlg, "lb_msg", msg);
+  b = widget_lookup(dlg, "btn_cancel", TRUE);
+  if (b != NULL) {
+    widget_set_text_utf8(b, TR("Cancel"));
+    widget_on(b, EVT_CLICK, on_quit_cancel, NULL);
+  }
+  b = widget_lookup(dlg, "btn_quit_stop", TRUE);
+  if (b != NULL) {
+    widget_set_text_utf8(b, TR("Stop service & quit"));
+    widget_on(b, EVT_CLICK, on_quit_stop, NULL);
+  }
+  b = widget_lookup(dlg, "btn_quit_keep", TRUE);
+  if (b != NULL) {
+    widget_set_text_utf8(b, TR("Keep service & quit"));
+    widget_on(b, EVT_CLICK, on_quit_keep, NULL);
+  }
+}
+
+static ret_t on_request_quit_app(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_quit_dlg != NULL) return RET_STOP;
+  if (!local_agent_has_live()) return RET_OK;
+  show_quit_service_dialog();
+  return RET_STOP;
+}
+
+static ret_t on_remote_reply_ok(void* ctx, event_t* e) {
+  char* err = NULL;
+  (void)ctx;
+  if (remote_host_remove(s_remote_del_name, &err)) {
+    char msg[256];
+    remote_status_invalidate(s_remote_del_name);
+    remote_catalog_cache_drop_host(s_remote_del_name);
+    tk_snprintf(msg, sizeof(msg), TR("Removed remote host %s"), s_remote_del_name);
+    add_system_item(msg);
+    state_flash(TR("Remote host removed"));
+    remote_catalog_refresh_async();
+    catalog_rescan();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else {
+    add_system_item(err == NULL ? TR("Failed to remove remote host") : err);
+  }
+  TKMEM_FREE(err);
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_remote_row_del(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  widget_t* dlg;
+  widget_t* ok;
+  char msg[300];
+  (void)ctx;
+  if (name == NULL) return RET_OK;
+  tk_strncpy(s_remote_del_name, name, sizeof(s_remote_del_name) - 1);
+  dlg = open_dialog("dlg_confirm");
+  if (dlg == NULL) return RET_OK;
+  set_dialog_text(dlg, "lb_title", TR("Delete remote host"));
+  tk_snprintf(msg, sizeof(msg), TR("Remove remote host \"%s\"? This only deletes the local configuration; remote files are untouched."), name);
+  set_dialog_text(dlg, "lb_msg", msg);
+  widget_set_text_utf8(dlg, TR("Delete remote host"));
+  ok = widget_lookup(dlg, "btn_ok", TRUE);
+  if (ok != NULL) {
+    widget_set_text_utf8(ok, TR("Delete"));
+    widget_on(ok, EVT_CLICK, on_remote_reply_ok, NULL);
+  }
+  {
+    widget_t* cancel = widget_lookup(dlg, "btn_cancel", TRUE);
+    if (cancel != NULL) widget_on(cancel, EVT_CLICK, on_close_dialog, NULL);
+  }
+  return RET_STOP;
+}
+
+static void* remote_probe_worker(void* args) {
+  remote_probe_job_t* job = (remote_probe_job_t*)args;
+  char* info = NULL;
+  char* err = NULL;
+  bool_t ok;
+  if (job->is_start) {
+    ok = remote_start_agent(job->host.host, job->host.port, job->host.token, &info, &err);
+  } else {
+    ok = remote_ping_info(&job->host, &info, &err);
+  }
+  if (job->lock != NULL) tk_mutex_lock(job->lock);
+  job->ok = ok;
+  job->info = info;
+  job->err = err;
+  job->done = TRUE;
+  if (job->lock != NULL) tk_mutex_unlock(job->lock);
+  return NULL;
+}
+
+static bool_t remote_probe_start(bool_t for_edit, bool_t is_start, uint64_t gen, const char* name,
+                                 const char* host, int32_t port, const char* token) {
+  remote_probe_job_t* job;
+  if (s_probe_job != NULL) return FALSE;
+  job = (remote_probe_job_t*)TKMEM_ZALLOC(remote_probe_job_t);
+  if (job == NULL) return FALSE;
+  job->for_edit = for_edit;
+  job->is_start = is_start;
+  job->gen = gen;
+  tk_strncpy(job->name, name == NULL ? "" : name, sizeof(job->name) - 1);
+  job->host.name = xstrdup(name == NULL ? "" : name);
+  job->host.host = xstrdup(host == NULL ? "" : host);
+  job->host.port = port;
+  job->host.token = xstrdup(token == NULL ? "" : token);
+  job->lock = tk_mutex_create();
+  s_probe_job = job;
+  s_probe_thread = tk_thread_create(remote_probe_worker, job);
+  if (s_probe_thread == NULL || tk_thread_start(s_probe_thread) != RET_OK) {
+    if (s_probe_thread != NULL) tk_thread_destroy(s_probe_thread);
+    s_probe_thread = NULL;
+    TKMEM_FREE(job->host.name);
+    TKMEM_FREE(job->host.host);
+    TKMEM_FREE(job->host.token);
+    if (job->lock != NULL) tk_mutex_destroy(job->lock);
+    TKMEM_FREE(job);
+    s_probe_job = NULL;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static ret_t remote_probe_tick(const timer_info_t* timer) {
+  remote_probe_job_t* job;
+  bool_t done = FALSE;
+  (void)timer;
+  job = s_probe_job;
+  if (job == NULL) return RET_REPEAT;
+  if (job->lock != NULL) tk_mutex_lock(job->lock);
+  done = job->done;
+  if (job->lock != NULL) tk_mutex_unlock(job->lock);
+  if (!done) return RET_REPEAT;
+  if (s_probe_thread != NULL) {
+    tk_thread_join(s_probe_thread);
+    tk_thread_destroy(s_probe_thread);
+    s_probe_thread = NULL;
+  }
+  s_probe_job = NULL;
+  if (job->is_start) {
+    char head[512];
+    remote_info_head(job->info, head, sizeof(head));
+    if (job->ok) {
+      remote_status_set(job->name, TRUE, head[0] != '\0' ? head : "OK");
+      add_system_item(head[0] != '\0' ? head : TR("Remote service started"));
+      state_flash(TR("Remote service started"));
+      remote_catalog_refresh_async();
+      catalog_rescan();
+    } else {
+      remote_status_set(job->name, FALSE,
+                        job->err == NULL ? TR("Failed to start remote service") : job->err);
+      state_flash(TR("Failed to start remote service"));
+      if (job->err != NULL) add_system_item(job->err);
+    }
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else if (job->for_edit) {
+    if (s_remote_edit_dlg != NULL && job->gen == s_redit_gen) {
+      widget_t* out = widget_lookup(s_remote_edit_dlg, "lb_redit_test", TRUE);
+      widget_t* btn = widget_lookup(s_remote_edit_dlg, "btn_redit_test", TRUE);
+      if (out != NULL) {
+        if (job->ok) set_text_safe(out, job->info == NULL ? TR("Connection OK") : job->info);
+        else set_text_safe(out, job->err == NULL ? TR("Connection failed") : job->err);
+      }
+      if (btn != NULL) {
+        widget_set_enable(btn, TRUE);
+        widget_set_sensitive(btn, TRUE);
+      }
+    }
+  } else {
+    if (job->name[0] != '\0') {
+      if (job->ok) {
+        char head[512];
+        char brief[512];
+        remote_info_head(job->info, head, sizeof(head));
+        remote_info_brief(job->info, brief, sizeof(brief));
+        remote_status_set(job->name, TRUE, brief);
+        state_flash(head[0] != '\0' ? head : TR("Connection OK"));
+      } else {
+        remote_status_set(job->name, FALSE,
+                          job->err == NULL ? TR("Connection failed") : job->err);
+        state_flash(job->err == NULL ? TR("Connection failed") : job->err);
+      }
+    }
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  }
+  TKMEM_FREE(job->host.name);
+  TKMEM_FREE(job->host.host);
+  TKMEM_FREE(job->host.token);
+  TKMEM_FREE(job->info);
+  TKMEM_FREE(job->err);
+  if (job->lock != NULL) tk_mutex_destroy(job->lock);
+  TKMEM_FREE(job);
+  return RET_REPEAT;
+}
+
+static void remote_probe_shutdown(void) {
+  remote_probe_job_t* job = s_probe_job;
+  if (s_probe_thread != NULL) {
+    tk_thread_join(s_probe_thread);
+    tk_thread_destroy(s_probe_thread);
+    s_probe_thread = NULL;
+  }
+  if (job != NULL) {
+    TKMEM_FREE(job->host.name);
+    TKMEM_FREE(job->host.host);
+    TKMEM_FREE(job->host.token);
+    TKMEM_FREE(job->info);
+    TKMEM_FREE(job->err);
+    if (job->lock != NULL) tk_mutex_destroy(job->lock);
+    TKMEM_FREE(job);
+    s_probe_job = NULL;
+  }
+}
+
+static ret_t on_remote_row_test(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  const remote_host_t* h;
+  (void)ctx;
+  if (name == NULL) return RET_OK;
+  h = remote_host_find(name);
+  if (h != NULL) {
+    state_flash(TR("Testing connection…"));
+    remote_probe_start(FALSE, FALSE, 0, h->name, h->host, h->port, h->token);
+  }
+  return RET_STOP;
+}
+
+static ret_t on_remote_row_edit(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  (void)ctx;
+  if (name != NULL) remote_edit_open(remote_host_find(name));
+  return RET_STOP;
+}
+
+static ret_t on_remote_row_start(void* ctx, event_t* e) {
+  const char* name = remote_ev_host(e);
+  const remote_host_t* h;
+  remote_status_t* rstat;
+  bool_t local;
+  char* info = NULL;
+  char* err = NULL;
+  (void)ctx;
+  if (name == NULL) return RET_OK;
+  h = remote_host_find(name);
+  if (h == NULL) return RET_STOP;
+  rstat = remote_status_find(h->name, FALSE);
+  if (rstat != NULL && rstat->valid && rstat->online) {
+    state_flash(TR("Service is already online"));
+    return RET_STOP;
+  }
+  if (h->token == NULL || h->token[0] == '\0') {
+    state_flash(TR("Token is required"));
+    return RET_STOP;
+  }
+  if (!remote_token_safe(h->token)) {
+    state_flash(TR("Token may contain only letters, digits, . _ -"));
+    return RET_STOP;
+  }
+  local = remote_is_local_host(h->host);
+  if (!local && strchr(h->host, '@') == NULL) {
+    state_flash(TR("To start a service on a remote machine, use SSH format user@host, or run pigui-agent on that machine."));
+    return RET_STOP;
+  }
+  if (!local) {
+    state_flash(TR("Starting service…"));
+    remote_probe_start(FALSE, TRUE, 0, h->name, h->host, h->port, h->token);
+    return RET_STOP;
+  }
+  if (remote_start_agent(h->host, h->port, h->token, &info, &err)) {
+    char msg[512];
+    char first[256];
+    remote_info_head(info, first, sizeof(first));
+    remote_status_set(h->name, TRUE, first);
+    tk_snprintf(msg, sizeof(msg), TR("Service started. Token: %s\n%s"), h->token, first);
+    add_system_item(msg);
+    state_flash(TR("Remote service started"));
+    {
+      char portbuf[24];
+      tk_snprintf(portbuf, sizeof(portbuf), "%d", (int)h->port);
+      local_service_save_cfg(portbuf, h->token);
+      if (s_remote_dlg != NULL) {
+        remote_edit_set(s_remote_dlg, "ed_local_port", portbuf);
+        remote_edit_set(s_remote_dlg, "ed_local_token", h->token);
+      }
+      remote_disc_rescan_async();
+    }
+    remote_catalog_refresh_async();
+    catalog_rescan();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else {
+    remote_status_set(h->name, FALSE, err == NULL ? TR("Failed to start remote service") : err);
+    state_flash(TR("Failed to start remote service"));
+    if (err != NULL) add_system_item(err);
+  }
+  TKMEM_FREE(info);
+  TKMEM_FREE(err);
+  return RET_STOP;
+}
+
+static ret_t on_disc_add(void* ctx, event_t* e) {
+  widget_t* btn = e == NULL ? NULL : WIDGET(e->target);
+  int32_t idx = btn == NULL ? -1 : widget_get_prop_int(btn, "didx", -1);
+  (void)ctx;
+  if (idx < 0 || idx >= s_disc_n) return RET_STOP;
+  {
+    const remote_disc_t* d = &s_disc_list[idx];
+    remote_edit_open_ex(NULL, d->name, d->host, d->port,
+                        TR("Enter the token shown on the remote machine, then click Test connection."));
+  }
+  return RET_STOP;
+}
+
+static void remote_dlg_empty_state(widget_t* sv, const char* title, const char* sub) {
+  widget_t* lb;
+  int32_t cy = sv->h / 2;
+  lb = label_create(sv, SC(12), cy - SC(24), sv->w - SC(24), SC(22));
+  if (lb != NULL) {
+    widget_use_style(lb, "remote_empty_title");
+    set_text_safe(lb, title);
+  }
+  lb = label_create(sv, SC(12), cy + SC(2), sv->w - SC(24), SC(20));
+  if (lb != NULL) {
+    widget_use_style(lb, "remote_empty_sub");
+    set_text_safe(lb, sub);
+  }
+}
+
+static void remote_dlg_populate_disc(widget_t* dlg) {
+  widget_t* sv = widget_lookup(dlg, "disc", TRUE);
+  int32_t i, y = 0;
+  int32_t row_h = SC(58);
+  if (sv == NULL) return;
+  chat_destroy_rows(sv);
+  scroll_view_set_offset(sv, 0, 0);
+  for (i = 0; i < s_disc_n; i++) {
+    const remote_disc_t* d = &s_disc_list[i];
+    widget_t* row;
+    widget_t* lb_name;
+    widget_t* lb_addr;
+    widget_t* btn;
+    bool_t exists = FALSE;
+    int32_t j;
+    char namebuf[160];
+    char addr[128];
+    if (d == NULL) continue;
+    for (j = 0; j < remote_hosts_count(); j++) {
+      const remote_host_t* h = remote_host_at(j);
+      if (h != NULL && remote_host_matches_disc(h, d)) {
+        exists = TRUE;
+        break;
+      }
+    }
+    row = view_create(sv, 0, y, sv->w, row_h);
+    if (row == NULL) continue;
+    widget_set_name(row, "disc_row");
+    widget_use_style(row, "remote_row");
+    tk_snprintf(namebuf, sizeof(namebuf), "%s", d->name == NULL ? "?" : d->name);
+    tk_snprintf(addr, sizeof(addr), "%s:%d", d->host == NULL ? "?" : d->host, (int)d->port);
+    lb_name = label_create(row, SC(12), SC(7), sv->w - SC(96), SC(22));
+    widget_set_name(lb_name, "dname");
+    widget_use_style(lb_name, "remote_row_name");
+    set_text_safe(lb_name, namebuf);
+    lb_addr = label_create(row, SC(12), SC(29), sv->w - SC(96), SC(18));
+    widget_set_name(lb_addr, "daddr");
+    widget_use_style(lb_addr, "remote_row_addr");
+    set_text_safe(lb_addr, addr);
+    btn = button_create(row, sv->w - SC(74), SC(14), SC(64), SC(30));
+    if (btn != NULL) {
+      widget_set_name(btn, "btn_disc_add");
+      widget_use_style(btn, "remote_btn");
+      widget_set_text_utf8(btn, TR(exists ? "Added" : "Add"));
+      widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+      widget_set_sensitive(btn, exists ? FALSE : TRUE);
+      widget_set_enable(btn, exists ? FALSE : TRUE);
+      if (!exists) {
+        widget_set_prop_int(btn, "didx", i);
+        widget_on(btn, EVT_CLICK, on_disc_add, NULL);
+      }
+    }
+    y += row_h + SC(6);
+  }
+  if (s_disc_n == 0) {
+    remote_dlg_empty_state(sv, s_disc_scanning ? TR("Scanning LAN…") : TR("No services discovered"),
+                           s_disc_scanning ? "" : TR("Click Scan LAN to refresh"));
+    scroll_view_set_virtual_h(sv, sv->h);
+  } else {
+    scroll_view_set_virtual_h(sv, y + SC(2));
+  }
+  {
+    widget_t* sb = widget_lookup(sv, "scroll_bar", FALSE);
+    if (sb != NULL) widget_set_visible(sb, s_disc_n > 0 && y > sv->h);
+  }
+  style_scale_apply_tree(sv);
+  widget_invalidate_force(sv, NULL);
+}
+
+static void remote_dlg_populate(widget_t* dlg) {
+  widget_t* sv = widget_lookup(dlg, "hosts", TRUE);
+  int32_t n = remote_hosts_count();
+  int32_t i, y = 0;
+  int32_t row_h = SC(76);
+  if (sv == NULL) return;
+  chat_destroy_rows(sv);
+  scroll_view_set_offset(sv, 0, 0);
+  for (i = 0; i < n; i++) {
+    const remote_host_t* h = remote_host_at(i);
+    widget_t* row;
+    widget_t* lb_name;
+    widget_t* lb_addr;
+    widget_t* lb_status;
+    widget_t* btn;
+    char addr[256];
+    char namebuf[160];
+    remote_status_t* rstat;
+    int32_t bw = SC(44), bws = SC(84), gap = SC(6);
+    int32_t total = bw * 3 + bws + gap * 3;
+    int32_t bx = sv->w - total - SC(8);
+    int32_t text_w = bx - SC(22);
+    if (h == NULL) continue;
+    if (text_w < SC(80)) text_w = SC(80);
+    row = view_create(sv, 0, y, sv->w, row_h);
+    if (row == NULL) continue;
+    widget_set_name(row, "rhost_row");
+    widget_use_style(row, "remote_row");
+    tk_snprintf(namebuf, sizeof(namebuf), "%s", h->name == NULL ? "?" : h->name);
+    tk_snprintf(addr, sizeof(addr), "%s:%d", h->host == NULL ? "?" : h->host, (int)h->port);
+    lb_name = label_create(row, SC(12), SC(7), text_w, SC(22));
+    widget_set_name(lb_name, "rname");
+    widget_use_style(lb_name, "remote_row_name");
+    set_text_safe(lb_name, namebuf);
+    lb_addr = label_create(row, SC(12), SC(29), text_w, SC(18));
+    widget_set_name(lb_addr, "raddr");
+    widget_use_style(lb_addr, "remote_row_addr");
+    set_text_safe(lb_addr, addr);
+    lb_status = label_create(row, SC(12), SC(50), text_w, SC(18));
+    widget_set_name(lb_status, "rstatus");
+    widget_use_style(lb_status, "remote_row_status");
+    widget_set_prop_bool(lb_status, WIDGET_PROP_ELLIPSES, TRUE);
+
+    rstat = remote_status_find(h->name, FALSE);
+    if (rstat != NULL && rstat->valid) {
+      char line[600];
+      tk_snprintf(line, sizeof(line), "%s · %s",
+                  rstat->online ? TR("Online") : TR("Offline"),
+                  rstat->detail[0] != '\0' ? rstat->detail : "?");
+      set_text_safe(lb_status, line);
+    } else {
+      set_text_safe(lb_status, TR("Not checked yet"));
+    }
+
+    {
+      int32_t by = (row_h - SC(30)) / 2;
+      btn = button_create(row, bx, by, bw, SC(30));
+      if (btn != NULL) {
+        widget_set_name(btn, "redit");
+        widget_use_style(btn, "remote_btn");
+        widget_set_text_utf8(btn, TR("Edit"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_on(btn, EVT_CLICK, on_remote_row_edit, NULL);
+      }
+      btn = button_create(row, bx + bw + gap, by, bw, SC(30));
+      if (btn != NULL) {
+        widget_set_name(btn, "rtest");
+        widget_use_style(btn, "remote_btn");
+        widget_set_text_utf8(btn, TR("Test"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_on(btn, EVT_CLICK, on_remote_row_test, NULL);
+      }
+      btn = button_create(row, bx + (bw + gap) * 2, by, bws, SC(30));
+      if (btn != NULL) {
+        bool_t online_now = (rstat != NULL && rstat->valid && rstat->online) ? TRUE : FALSE;
+        widget_set_name(btn, "rstart");
+        widget_use_style(btn, "remote_btn");
+        widget_set_text_utf8(btn, TR("Start service"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_set_enable(btn, online_now ? FALSE : TRUE);
+        widget_set_sensitive(btn, online_now ? FALSE : TRUE);
+        widget_on(btn, EVT_CLICK, on_remote_row_start, NULL);
+      }
+      btn = button_create(row, bx + (bw + gap) * 2 + bws + gap, by, bw, SC(30));
+      if (btn != NULL) {
+        widget_set_name(btn, "rdel");
+        widget_use_style(btn, "remote_btn_danger");
+        widget_set_text_utf8(btn, TR("Delete"));
+        widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+        widget_set_prop_str(btn, "rhost", h->name);
+        widget_on(btn, EVT_CLICK, on_remote_row_del, NULL);
+      }
+    }
+    y += row_h + SC(6);
+  }
+  if (n == 0) {
+    remote_dlg_empty_state(sv, TR("No saved hosts yet"),
+                           TR("Click Add host, or pick a discovered service"));
+    scroll_view_set_virtual_h(sv, sv->h);
+  } else {
+    scroll_view_set_virtual_h(sv, y + SC(2));
+  }
+  {
+    widget_t* sb = widget_lookup(sv, "scroll_bar", FALSE);
+    if (sb != NULL) widget_set_visible(sb, n > 0 && y > sv->h);
+  }
+  style_scale_apply_tree(sv);
+  widget_invalidate_force(sv, NULL);
+  remote_dlg_populate_disc(dlg);
+  local_service_refresh_ui(dlg);
+  {
+    widget_t* hint = widget_lookup(dlg, "lb_remote_hint", TRUE);
+    if (hint != NULL) {
+      if (s_disc_scanning) {
+        set_text_safe(hint, TR("Scanning LAN…"));
+      } else if (s_disc_n > 0) {
+        char hb[160];
+        tk_snprintf(hb, sizeof(hb), "mDNS · %d", (int)s_disc_n);
+        set_text_safe(hint, hb);
+      } else {
+        set_text_safe(hint, "mDNS · _pigui-agent._tcp.local");
+      }
+    }
+  }
+}
+
+static ret_t on_remote_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_remote_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_remote_edit_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_remote_edit_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_btn_remote_close(void* ctx, event_t* e) {
+  (void)ctx;
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_remote_reply_refresh(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  remote_disc_rescan_async();
+  remote_catalog_refresh_async();
+  catalog_rescan();
+  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  state_flash(TR("Refreshing remote sessions…"));
+  return RET_OK;
+}
+
+static ret_t on_remote_reply_scan(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  remote_disc_rescan_async();
+  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  state_flash(TR("Scanning LAN…"));
+  return RET_OK;
+}
+
+static ret_t on_remote_reply_add(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  remote_edit_open(NULL);
+  return RET_OK;
+}
+
+static ret_t on_remote_reply_copy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (clip_set_text_utf8("node pigui-agent.js --port 8765 --token <your-token>")) {
+    state_flash(TR("Copied agent command"));
+  }
+  return RET_OK;
+}
+
+static ret_t on_btn_remote(void* ctx, event_t* e) {
+  widget_t* dlg;
+  widget_t* ed;
+  (void)ctx;
+  (void)e;
+  if (s_remote_dlg != NULL) return RET_OK;
+  local_service_load();
+  if (s_local_token[0] == '\0') {
+    remote_gen_token(s_local_token, sizeof(s_local_token));
+    local_service_save_cfg(s_local_port, s_local_token);
+  }
+  dlg = open_dialog_no_fit("dlg_remote");
+  if (dlg == NULL) return RET_OK;
+  s_remote_dlg = dlg;
+  widget_on(dlg, EVT_DESTROY, on_remote_dlg_destroy, NULL);
+  remote_edit_set(dlg, "ed_local_port", s_local_port);
+  remote_edit_set(dlg, "ed_local_token", s_local_token);
+  ed = widget_lookup(dlg, "ed_local_port", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_local_token", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  {
+    widget_t* b = widget_lookup(dlg, "btn_local_start", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_local_start, NULL);
+    b = widget_lookup(dlg, "btn_local_stop", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_local_stop, NULL);
+    b = widget_lookup(dlg, "btn_local_copy", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_local_copy, NULL);
+    b = widget_lookup(dlg, "btn_remote_close", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_remote_close, NULL);
+    b = widget_lookup(dlg, "btn_remote_refresh", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_refresh, NULL);
+    b = widget_lookup(dlg, "btn_remote_add", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_add, NULL);
+    b = widget_lookup(dlg, "btn_remote_copy", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_copy, NULL);
+    b = widget_lookup(dlg, "btn_remote_scan", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_scan, NULL);
+  }
+  {
+    widget_t* sv = widget_lookup(dlg, "hosts", TRUE);
+    if (sv != NULL) widget_on(sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, sv);
+    sv = widget_lookup(dlg, "disc", TRUE);
+    if (sv != NULL) widget_on(sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, sv);
+  }
+  remote_dlg_populate(dlg);
+  widget_add_timer(dlg, remote_scan_tick, 120);
+  remote_disc_rescan_async();
+  remote_catalog_refresh_async();
+  return RET_OK;
+}
+
+static ret_t on_redit_cancel(void* ctx, event_t* e) {
+  (void)ctx;
+  return on_close_dialog(NULL, e);
+}
+
+static ret_t on_redit_test(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_edit_dlg;
+  widget_t* out;
+  widget_t* btn;
+  char* host = NULL;
+  char* port_s = NULL;
+  char* token = NULL;
+  char* name = NULL;
+  int32_t port;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  name = remote_dlg_field(dlg, "ed_remote_name");
+  host = remote_dlg_field(dlg, "ed_remote_host");
+  port_s = remote_dlg_field(dlg, "ed_remote_port");
+  token = remote_dlg_field(dlg, "ed_remote_token");
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
+  out = widget_lookup(dlg, "lb_redit_test", TRUE);
+  btn = widget_lookup(dlg, "btn_redit_test", TRUE);
+  if (host[0] == '\0') {
+    if (out != NULL) set_text_safe(out, TR("Host is required"));
+  } else if (s_probe_job == NULL) {
+    if (remote_probe_start(TRUE, FALSE, s_redit_gen, name[0] != '\0' ? name : host, host, port,
+                           token)) {
+      if (out != NULL) set_text_safe(out, TR("Testing connection…"));
+      if (btn != NULL) {
+        widget_set_enable(btn, FALSE);
+        widget_set_sensitive(btn, FALSE);
+      }
+    } else if (out != NULL) {
+      set_text_safe(out, TR("Testing connection…"));
+    }
+  } else if (out != NULL) {
+    set_text_safe(out, TR("Testing connection…"));
+  }
+  TKMEM_FREE(name);
+  TKMEM_FREE(host);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static ret_t on_redit_ok(void* ctx, event_t* e) {
+  widget_t* dlg = s_remote_edit_dlg;
+  widget_t* out;
+  char* name;
+  char* host;
+  char* port_s;
+  char* token;
+  char* err = NULL;
+  int32_t port;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  name = remote_dlg_field(dlg, "ed_remote_name");
+  host = remote_dlg_field(dlg, "ed_remote_host");
+  port_s = remote_dlg_field(dlg, "ed_remote_port");
+  token = remote_dlg_field(dlg, "ed_remote_token");
+  port = atoi(port_s);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
+  if (name[0] == '\0') {
+    TKMEM_FREE(name);
+    name = xstrdup(host);
+  }
+  out = widget_lookup(dlg, "lb_redit_test", TRUE);
+  if (host[0] == '\0') {
+    if (out != NULL) set_text_safe(out, TR("Host is required"));
+  } else if (token[0] != '\0' && !remote_token_safe(token)) {
+    if (out != NULL) set_text_safe(out, TR("Token may contain only letters, digits, . _ -"));
+  } else if (remote_host_upsert(s_remote_edit_old, name, host, port, token, &err)) {
+    char msg[256];
+    remote_status_invalidate(s_remote_edit_old);
+    remote_status_invalidate(name);
+    if (s_remote_edit_old[0] != '\0' && !tk_str_eq(s_remote_edit_old, name)) {
+      remote_catalog_cache_drop_host(s_remote_edit_old);
+    }
+    tk_snprintf(msg, sizeof(msg), TR("Saved remote host %s"), name);
+    add_system_item(msg);
+    state_flash(TR("Remote host saved"));
+    window_close(dlg);
+    remote_catalog_refresh_async();
+    catalog_rescan();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  } else if (out != NULL) {
+    set_text_safe(out, err == NULL ? TR("Failed to save remote host") : err);
+  }
+  TKMEM_FREE(err);
+  TKMEM_FREE(name);
+  TKMEM_FREE(host);
+  TKMEM_FREE(port_s);
+  TKMEM_FREE(token);
+  return RET_OK;
+}
+
+static void remote_edit_open_ex(const remote_host_t* h, const char* pf_name, const char* pf_host,
+                                int32_t pf_port, const char* hint) {
+  widget_t* dlg;
+  widget_t* ed;
+  if (s_remote_edit_dlg != NULL) return;
+  dlg = open_dialog_no_fit("dlg_remote_edit");
+  if (dlg == NULL) return;
+  s_remote_edit_dlg = dlg;
+  s_redit_gen++;
+  widget_on(dlg, EVT_DESTROY, on_remote_edit_destroy, NULL);
+  {
+    widget_t* b = widget_lookup(dlg, "btn_redit_cancel", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_cancel, NULL);
+    b = widget_lookup(dlg, "btn_redit_test", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_test, NULL);
+    b = widget_lookup(dlg, "btn_redit_ok", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_redit_ok, NULL);
+  }
+  ed = widget_lookup(dlg, "ed_remote_name", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_remote_host", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_remote_port", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+  ed = widget_lookup(dlg, "ed_remote_token", TRUE);
+  if (ed != NULL) edit_set_password_visible(ed, TRUE);
+
+  if (h != NULL) {
+    char portbuf[24];
+    tk_strncpy(s_remote_edit_old, h->name == NULL ? "" : h->name, sizeof(s_remote_edit_old) - 1);
+    set_dialog_text(dlg, "lb_redit_title", TR("Edit remote host"));
+    widget_set_text_utf8(dlg, TR("Edit remote host"));
+    remote_edit_set(dlg, "ed_remote_name", h->name);
+    remote_edit_set(dlg, "ed_remote_host", h->host);
+    tk_snprintf(portbuf, sizeof(portbuf), "%d", (int)h->port);
+    remote_edit_set(dlg, "ed_remote_port", portbuf);
+    remote_edit_set(dlg, "ed_remote_token", h->token == NULL ? "" : h->token);
+  } else {
+    s_remote_edit_old[0] = '\0';
+    set_dialog_text(dlg, "lb_redit_title", TR("Add remote host"));
+    widget_set_text_utf8(dlg, TR("Add remote host"));
+    remote_edit_set(dlg, "ed_remote_name", pf_name == NULL ? "" : pf_name);
+    remote_edit_set(dlg, "ed_remote_host", pf_host == NULL ? "" : pf_host);
+    if (pf_port > 0 && pf_port <= 65535) {
+      char portbuf[24];
+      tk_snprintf(portbuf, sizeof(portbuf), "%d", (int)pf_port);
+      remote_edit_set(dlg, "ed_remote_port", portbuf);
+    } else {
+      remote_edit_set(dlg, "ed_remote_port", "8765");
+    }
+    remote_edit_set(dlg, "ed_remote_token", "");
+  }
+  set_dialog_text(dlg, "lb_redit_test", hint == NULL ? "" : hint);
+}
+
+static void remote_edit_open(const remote_host_t* h) {
+  remote_edit_open_ex(h, NULL, NULL, 0, NULL);
+}
+
+static widget_t* s_about_dlg = NULL;
+
+static void about_update_refresh(widget_t* dlg) {
+  updater_status_t st;
+  widget_t* w;
+  widget_t* btn;
+  widget_t* pb;
+  char buf[512];
+  if (dlg == NULL) return;
+  updater_get_status(&st);
+  w = widget_lookup(dlg, "lb_update_current", TRUE);
+  if (w != NULL) {
+    tk_snprintf(buf, sizeof(buf), TR("Current version v%s"),
+                st.current_version[0] != '\0' ? st.current_version : PIGUI_VERSION);
+    widget_set_text_utf8(w, buf);
+  }
+  w = widget_lookup(dlg, "lb_update_status", TRUE);
+  btn = widget_lookup(dlg, "btn_upgrade", TRUE);
+  pb = widget_lookup(dlg, "pb_update", TRUE);
+  {
+    const char* btn_text = TR("Upgrade");
+    bool_t enabled = TRUE;
+    switch (st.state) {
+      case UPDATER_IDLE:
+        set_text_safe(w, TR("Check GitHub Releases and download the latest version."));
+        btn_text = TR("Upgrade");
+        break;
+      case UPDATER_CHECKING:
+        set_text_safe(w, TR("Checking GitHub for the latest version…"));
+        btn_text = TR("Checking…");
+        enabled = FALSE;
+        break;
+      case UPDATER_UP_TO_DATE:
+        tk_snprintf(buf, sizeof(buf), TR("You're up to date (v%s)."),
+                    st.latest_version[0] != '\0' ? st.latest_version : st.current_version);
+        set_text_safe(w, buf);
+        btn_text = TR("Check again");
+        break;
+      case UPDATER_DOWNLOADING:
+        if (st.progress >= 0) {
+          tk_snprintf(buf, sizeof(buf), TR("New version v%s found. Downloading… %d%%"),
+                      st.latest_version, (int)st.progress);
+        } else {
+          tk_snprintf(buf, sizeof(buf), TR("New version v%s found. Downloading…"),
+                      st.latest_version);
+        }
+        set_text_safe(w, buf);
+        btn_text = TR("Downloading…");
+        enabled = FALSE;
+        break;
+      case UPDATER_PREPARING:
+        set_text_safe(w, TR("Preparing update package…"));
+        btn_text = TR("Preparing…");
+        enabled = FALSE;
+        break;
+      case UPDATER_READY:
+        tk_snprintf(buf, sizeof(buf), TR("New version v%s is ready. Restart to finish upgrading."),
+                    st.latest_version);
+        set_text_safe(w, buf);
+        btn_text = TR("Restart & upgrade");
+        break;
+      case UPDATER_APPLYING:
+        set_text_safe(w, TR("Restarting and applying update…"));
+        btn_text = TR("Applying…");
+        enabled = FALSE;
+        break;
+      case UPDATER_ERROR:
+      default:
+        tk_snprintf(buf, sizeof(buf), TR("Upgrade failed: %s"),
+                    st.message[0] != '\0' ? st.message : TR("Unknown error."));
+        set_text_safe(w, buf);
+        btn_text = TR("Retry");
+        break;
+    }
+    if (btn != NULL) {
+      widget_set_text_utf8(btn, btn_text);
+      widget_set_enable(btn, enabled);
+      widget_set_sensitive(btn, enabled);
+    }
+  }
+  if (pb != NULL) {
+    bool_t show = (st.state == UPDATER_DOWNLOADING) ? TRUE : FALSE;
+    widget_set_visible(pb, show);
+    if (show) {
+      progress_bar_set_value(pb, st.progress >= 0 ? (double)st.progress : 0);
+      progress_bar_set_show_text(pb, FALSE);
+    }
+  }
+}
+
+static ret_t about_update_tick(const timer_info_t* timer) {
+  (void)timer;
+  if (s_about_dlg == NULL) return RET_REMOVE;
+  about_update_refresh(s_about_dlg);
+  return RET_REPEAT;
+}
+
+static ret_t on_about_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_about_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_update_anyway_ok(void* ctx, event_t* e) {
+  widget_t* btn = e == NULL ? NULL : WIDGET(e->target);
+  widget_t* dlg = btn == NULL ? NULL : widget_get_window(btn);
+  (void)ctx;
+  if (dlg != NULL) window_close(dlg);
+  if (updater_start_apply()) {
+    app_logf("步骤：升级包已就绪，启动升级助手并退出");
+    main_loop_quit(main_loop());
+  } else if (s_about_dlg != NULL) {
+    about_update_refresh(s_about_dlg);
+  }
+  return RET_OK;
+}
+
+static void ask_upgrade_with_others(int32_t others) {
+  widget_t* dlg = open_dialog("dlg_confirm");
+  widget_t* ok;
+  char msg[512];
+  if (dlg == NULL) return;
+  set_dialog_text(dlg, "lb_title", TR("Other piGui instances are running"));
+  tk_snprintf(msg, sizeof(msg),
+              TR("%d other piGui instance(s) are using the same install folder. Close them first; "
+                 "if you choose Upgrade anyway and they stay open, the upgrade will fail and restart "
+                 "the old version."),
+              (int)others);
+  set_dialog_text(dlg, "lb_msg", msg);
+  widget_set_text_utf8(dlg, TR("Other piGui instances are running"));
+  ok = widget_lookup(dlg, "btn_ok", TRUE);
+  if (ok != NULL) {
+    widget_set_text_utf8(ok, TR("Upgrade anyway"));
+    widget_on(ok, EVT_CLICK, on_update_anyway_ok, NULL);
+  }
+  {
+    widget_t* cancel = widget_lookup(dlg, "btn_cancel", TRUE);
+    if (cancel != NULL) widget_on(cancel, EVT_CLICK, on_close_dialog, NULL);
+  }
+}
+
+static ret_t on_btn_upgrade(void* ctx, event_t* e) {
+  updater_status_t st;
+  (void)ctx;
+  (void)e;
+  updater_get_status(&st);
+  if (st.state == UPDATER_READY) {
+    int32_t others = updater_count_other_instances();
+    if (others > 0) {
+      ask_upgrade_with_others(others);
+      return RET_STOP;
+    }
+    if (updater_start_apply()) {
+      app_logf("步骤：升级包已就绪，启动升级助手并退出");
+      main_loop_quit(main_loop());
+      return RET_OK;
+    }
+  } else {
+    updater_start_check();
+  }
+  about_update_refresh(s_about_dlg);
+  return RET_OK;
+}
+
 static ret_t on_btn_about(void* ctx, event_t* e) {
-  widget_t* dlg = open_dialog("dlg_about");
+  widget_t* dlg = open_dialog_no_fit("dlg_about");
   (void)ctx;
   (void)e;
   if (dlg != NULL) {
     widget_t* w = widget_lookup(dlg, "lb_info", TRUE);
     sb_t s;
+    s_about_dlg = dlg;
+    widget_on(dlg, EVT_DESTROY, on_about_dlg_destroy, NULL);
     sb_init(&s);
-    sb_appendf(&s, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
-    sb_appendf(&s, "\n%s", TR("Contact: WeChat masterlivens  ·  Email masterlivens@gmail.com"));
+    sb_appendf(&s, "%s", TR("Contact: WeChat masterlivens  ·  Email masterlivens@gmail.com"));
     sb_appendf(&s, "\n\n%s: %s\n", TR("Sessions folder"), sessions_root_dir());
     sb_appendf(&s, "%s: %s\n", TR("Current project"), a.cwd == NULL ? TR("(none)") : a.cwd);
     sb_appendf(&s, "%s: %s\n", TR("How pi starts"),
@@ -6838,18 +9228,18 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
     }
     sb_free(&s);
     {
-      widget_t* t = widget_lookup(dlg, "lb_title", TRUE);
-      if (t != NULL) {
-        sb_t tt;
-        sb_init(&tt);
-        sb_appendf(&tt, TR("piGui %s · a GUI for the pi agent"), PIGUI_VERSION);
-        sb_appendf(&tt, "\n%s", TR("Language: %s (the 🌐 button on the left changes it)"),
-                   i18n_current_label());
-        widget_set_text_utf8(t, sb_str(&tt));
-        sb_free(&tt);
+      widget_t* sub = widget_lookup(dlg, "lb_about_sub", TRUE);
+      if (sub != NULL) {
+        char sbuf[256];
+        tk_snprintf(sbuf, sizeof(sbuf), TR("piGui %s · Language: %s"), PIGUI_VERSION,
+                    i18n_current_label());
+        widget_set_text_utf8(sub, sbuf);
       }
     }
     widget_on(widget_lookup(dlg, "btn_ok", TRUE), EVT_CLICK, on_close_dialog, NULL);
+    widget_on(widget_lookup(dlg, "btn_upgrade", TRUE), EVT_CLICK, on_btn_upgrade, NULL);
+    about_update_refresh(dlg);
+    widget_add_timer(dlg, about_update_tick, 150);
   }
   return RET_OK;
 }
@@ -7182,6 +9572,7 @@ static widget_t* s_lbJump = NULL;
 static widget_t* s_btnFolder = NULL;
 static widget_t* s_btnRefresh = NULL;
 static widget_t* s_btnLang = NULL;
+static widget_t* s_btnRemote = NULL;
 static widget_t* s_lbSideTitle = NULL;
 
 static void cache_layout_widgets(void) {
@@ -7195,6 +9586,7 @@ static void cache_layout_widgets(void) {
   s_btnFolder = widget_lookup(a.win, "btn_folder", TRUE);
   s_btnRefresh = widget_lookup(a.win, "btn_refresh", TRUE);
   s_btnLang = widget_lookup(a.win, "btn_lang", TRUE);
+  s_btnRemote = widget_lookup(a.win, "btn_remote", TRUE);
   s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
   if (a.sv_sessions != NULL) {
@@ -7398,6 +9790,7 @@ static void relayout_window(void) {
     if (s_btnFolder != NULL) widget_move_resize(s_btnFolder, b_x, b_y, b_w, b_h);
     if (s_btnRefresh != NULL) widget_move_resize(s_btnRefresh, b_x, b_y + (b_h + gap), b_w, b_h);
     if (s_btnLang != NULL) widget_move_resize(s_btnLang, b_x, b_y + (b_h + gap) * 2, b_w, b_h);
+    if (s_btnRemote != NULL) widget_move_resize(s_btnRemote, b_x, b_y + (b_h + gap) * 3, b_w, b_h);
   }
   if (s_lbSideTitle != NULL)
     widget_move_resize(s_lbSideTitle, SC(16), SC(10), side_w - SC(32), SC(28));
@@ -8790,6 +11183,31 @@ static ret_t zoom_test_timer(const timer_info_t* timer) {
 }
 #endif /* PIGUI_ENABLE_TEST_HOOKS (zoom) */
 
+#ifdef PIGUI_ENABLE_TEST_HOOKS
+/* 开发用：测试准备关窗时，往 PIGUI_QUIT_TRIGGER 指向的文件写点东西，
+ * 定时器看到后走真实关窗事件 EVT_REQUEST_QUIT_APP（验证退出保留服务提示）。 */
+static char s_quit_trigger_fired = 0;
+static ret_t quit_trigger_timer(const timer_info_t* timer) {
+  char* p = platform_get_env("PIGUI_QUIT_TRIGGER");
+  bool_t exists = FALSE;
+  (void)timer;
+  if (p == NULL || p[0] == '\0') {
+    TKMEM_FREE(p);
+    return RET_REMOVE;
+  }
+  exists = path_exists(p);
+  TKMEM_FREE(p);
+  if (!exists) return RET_REPEAT;
+  if (s_quit_trigger_fired) return RET_REMOVE;
+  s_quit_trigger_fired = 1;
+  {
+    event_t e = event_init(EVT_REQUEST_QUIT_APP, NULL);
+    widget_dispatch(window_manager(), &e);
+  }
+  return RET_REMOVE;
+}
+#endif /* PIGUI_ENABLE_TEST_HOOKS (quit trigger) */
+
 /* 主输入框获得焦点时主动把输入法目标指过来（Linux 的 SDL_TEXTINPUT / 中文输入法
  * 依赖 SDL_StartTextInput；AWTK 的 open_im_when_focused 只会延迟到 idle 里请求）。 */
 static ret_t on_input_focus_im(void* ctx, event_t* e) {
@@ -8859,6 +11277,8 @@ ret_t app_open(int argc, char* argv[]) {
   style_scale_set(s_scale);
   style_scale_apply_tree(a.win); /* 把样式里的行距按比例盖好（字号已由 AWTK 按 DPI 换算） */
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
+  widget_add_timer(a.win, remote_catalog_tick, 150);
+  widget_add_timer(a.win, remote_probe_tick, 100);
   relayout_window();
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);
@@ -8869,6 +11289,7 @@ ret_t app_open(int argc, char* argv[]) {
   chat_set_fork_hook(on_chat_fork);
   chat_set_width(&(a.chat), a.sv_chat == NULL ? 600 : a.sv_chat->w);
 
+  widget_on(window_manager(), EVT_REQUEST_QUIT_APP, on_request_quit_app, NULL);
   widget_on(a.win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_key_shortcut, NULL);
   widget_on(a.win, EVT_KEY_UP_BEFORE_CHILDREN, on_key_mod, NULL);
   widget_on(a.win, EVT_WINDOW_TO_BACKGROUND, on_win_bg, NULL);
@@ -8897,6 +11318,11 @@ ret_t app_open(int argc, char* argv[]) {
   sv_wire(a.sv_chat);
   sv_wire(a.sv_sessions);
 #ifdef PIGUI_ENABLE_TEST_HOOKS
+  {
+    char* qt = platform_get_env("PIGUI_QUIT_TRIGGER");
+    if (qt != NULL && qt[0] != '\0') widget_add_timer(a.win, quit_trigger_timer, 200);
+    TKMEM_FREE(qt);
+  }
   if (platform_env_exist("PIGUI_BARDRAG")) {
     widget_add_timer(a.win, bar_drag_test_timer, 8000);
   }
@@ -8934,6 +11360,8 @@ ret_t app_open(int argc, char* argv[]) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_about, NULL);
     b = widget_lookup(a.win, "btn_lang", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_lang, NULL);
+    b = widget_lookup(a.win, "btn_remote", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_btn_remote, NULL);
   }
   /* 诊断用：PIGUI_FPS=1 打开 AWTK 自带 FPS 显示（右上角）；PIGUI_MAX_FPS=N 限制最大帧率 */
   {
@@ -9134,7 +11562,12 @@ ret_t app_open(int argc, char* argv[]) {
   }
 #endif /* PIGUI_ENABLE_TEST_HOOKS (about/click/del/sel/send2/paste/key/plus/attach/top/zoom 注册) */
 
+  remote_global_init();
+  updater_init();
+  local_service_load();
   catalog_scan(&(a.catalog));
+  catalog_merge_remote_cache(&(a.catalog));
+  remote_catalog_refresh_async();
   app_logf("步骤：会话目录 %s，找到 %d 个项目 / %d 个会话",
            a.catalog.root == NULL ? "(读不到用户目录)" : a.catalog.root, (int)a.catalog.n,
            (int)a.catalog.total);
@@ -9226,6 +11659,12 @@ ret_t app_open(int argc, char* argv[]) {
 
 void app_close(void) {
   mention_shutdown();
+  local_agent_stop_all();
+  remote_probe_shutdown();
+  remote_catalog_shutdown();
+  remote_disc_shutdown();
+  updater_shutdown();
+  remote_global_shutdown();
   if (s_pi_inst != NULL) {
     installer_close(s_pi_inst);
     s_pi_inst = NULL;
@@ -9251,6 +11690,7 @@ void app_close(void) {
   }
   TKMEM_FREE(a.cwd);
   TKMEM_FREE(a.session_path);
+  TKMEM_FREE(a.session_host);
   TKMEM_FREE(a.session_name);
   TKMEM_FREE(a.last_dir);
   TKMEM_FREE(a.state_text);

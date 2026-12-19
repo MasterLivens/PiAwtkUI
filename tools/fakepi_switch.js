@@ -150,6 +150,7 @@ function respond(req) {
     return;
   }
   if (cmd === "prompt" || cmd === "follow_up") {
+    logLine(`prompt ${cmd}`);
     streaming = true;
     send({ type: "response", id: req.id, command: cmd, success: true, data: { disposition: "started" } });
     send({ type: "agent_start" });
