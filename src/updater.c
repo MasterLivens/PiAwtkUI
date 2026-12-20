@@ -227,7 +227,15 @@ static char* ps_single_quote(const char* s) {
   }
 }
 
-static char* find_payload_dir(const char* staging, const char* exe_name) {
+static const char* updater_package_exe_name(void) {
+#ifdef _WIN32
+  return "pigui.exe";
+#else
+  return "pigui";
+#endif
+}
+
+static char* find_payload_dir_depth(const char* staging, const char* exe_name, int32_t depth) {
   char* probe = path_join(staging, exe_name);
   fs_dir_t* d;
   fs_item_t item;
@@ -237,26 +245,49 @@ static char* find_payload_dir(const char* staging, const char* exe_name) {
     return xstrdup(staging);
   }
   TKMEM_FREE(probe);
+  if (depth >= 2) return NULL;
   d = fs_open_dir(os_fs(), staging);
   if (d == NULL) return NULL;
   while (fs_dir_read(d, &item) == RET_OK) {
     char* child;
-    char* exe;
     if (!item.is_dir) continue;
     if (tk_str_eq(item.name, ".") || tk_str_eq(item.name, "..")) continue;
     child = path_join(staging, item.name);
-    exe = child == NULL ? NULL : path_join(child, exe_name);
-    if (exe != NULL && path_exists(exe)) {
-      found = child;
-      child = NULL;
-      TKMEM_FREE(exe);
-      break;
-    }
-    TKMEM_FREE(exe);
+    if (child != NULL) found = find_payload_dir_depth(child, exe_name, depth + 1);
     TKMEM_FREE(child);
+    if (found != NULL) break;
   }
   fs_dir_close(d);
   return found;
+}
+
+static char* find_payload_dir(const char* staging, const char* exe_name) {
+  return find_payload_dir_depth(staging, exe_name, 0);
+}
+
+/* 用户可能把 pigui.exe 改过名（如 piguiApp.exe）：升级包里仍叫 pigui.exe。
+ * 优先按当前 exe 名找；找不到就按包内标准名找，并在解压目录里补一份当前 exe 名。 */
+static bool_t prepare_payload_exe(const char* payload, const char* cur_exe, char** err_msg) {
+  const char* pkg_exe = updater_package_exe_name();
+  char* cur_path = path_join(payload, cur_exe);
+  char* pkg_path = path_join(payload, pkg_exe);
+  bool_t ok = TRUE;
+  if (cur_path != NULL && path_exists(cur_path)) {
+    /* 已是当前名字 */
+  } else if (pkg_path != NULL && path_exists(pkg_path)) {
+    size_t len = 0;
+    char* data = read_file_all(pkg_path, &len);
+    if (data == NULL || len == 0 || !write_file_all(cur_path, data, len)) {
+      if (err_msg != NULL) *err_msg = xstrdup(TR("Failed to copy update executable."));
+      ok = FALSE;
+    }
+    TKMEM_FREE(data);
+  } else {
+    ok = FALSE;
+  }
+  TKMEM_FREE(cur_path);
+  TKMEM_FREE(pkg_path);
+  return ok;
 }
 
 static bool_t updater_check_dir_writable(const char* dir) {
@@ -733,8 +764,14 @@ static void* updater_worker(void* args) {
     }
   }
   payload = find_payload_dir(staging, s_exe_name);
+  if (payload == NULL) payload = find_payload_dir(staging, updater_package_exe_name());
   if (payload == NULL) {
     err = xstrdup(TR("Update package does not contain piGui."));
+    worker_error_cleanup(err);
+    goto done;
+  }
+  if (!prepare_payload_exe(payload, s_exe_name, &err)) {
+    if (err == NULL) err = xstrdup(TR("Update package does not contain piGui."));
     worker_error_cleanup(err);
     goto done;
   }
