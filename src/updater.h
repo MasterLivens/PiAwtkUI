@@ -46,5 +46,7 @@ int32_t updater_count_other_instances(void);
 int32_t updater_compare_versions(const char* a, const char* b);
 /** platform: 0=Windows, 1=Linux, 2=macOS */
 bool_t updater_asset_matches(const char* asset_name, const char* version, int32_t platform);
+/** 升级包里拿标准 exe（pigui.exe / pigui）；如果当前 exe 被用户改名，则再复制成当前名字。 */
+bool_t updater_prepare_payload_exe(const char* payload, const char* cur_exe, char** err_msg);
 
 #endif /*PIGUI_UPDATER_H*/

@@ -267,7 +267,7 @@ static char* find_payload_dir(const char* staging, const char* exe_name) {
 
 /* 用户可能把 pigui.exe 改过名（如 piguiApp.exe）：升级包里仍叫 pigui.exe。
  * 优先按当前 exe 名找；找不到就按包内标准名找，并在解压目录里补一份当前 exe 名。 */
-static bool_t prepare_payload_exe(const char* payload, const char* cur_exe, char** err_msg) {
+bool_t updater_prepare_payload_exe(const char* payload, const char* cur_exe, char** err_msg) {
   const char* pkg_exe = updater_package_exe_name();
   char* cur_path = path_join(payload, cur_exe);
   char* pkg_path = path_join(payload, pkg_exe);
@@ -770,7 +770,7 @@ static void* updater_worker(void* args) {
     worker_error_cleanup(err);
     goto done;
   }
-  if (!prepare_payload_exe(payload, s_exe_name, &err)) {
+  if (!updater_prepare_payload_exe(payload, s_exe_name, &err)) {
     if (err == NULL) err = xstrdup(TR("Update package does not contain piGui."));
     worker_error_cleanup(err);
     goto done;
