@@ -1415,6 +1415,9 @@ static void on_message_start(cJSON* rec) {
   const char* role = jstr(msg, "role");
   if (role == NULL) return;
   if (tk_str_eq(role, "user")) {
+    /* 排队消息真正开始执行时，pi 会发 message_start(role=user)；
+       即使 queue_update 早于 queued 回执到达，这里也把“已排队”提示清掉 */
+    if (s_q_armed && !s_q_clear_pending) queue_undo_clear();
     item_t* it = add_item(IT_USER, NULL);
     if (it != NULL) {
       content_to_text(JGET(msg, "content"), &(it->text));
@@ -2701,6 +2704,7 @@ static void on_record(void* ctx, cJSON* rec) {
 
   if (tk_str_eq(type, "__process_exit")) {
     char buf[128];
+    if (s_q_armed && !s_q_clear_pending) queue_undo_clear();
     tk_snprintf(buf, sizeof(buf), TR("pi exited (code %d)"), (int)jnum(rec, "exitCode", 0));
     add_system_item(buf);
     q_cancel_for_pi(a.pi);
@@ -2723,6 +2727,7 @@ static void on_record(void* ctx, cJSON* rec) {
     chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
   } else if (tk_str_eq(type, "agent_settled")) {
     item_t* th = tr_last(&(a.tr), IT_THINKING);
+    if (s_q_armed && !s_q_clear_pending) queue_undo_clear();
     a.streaming = FALSE;
     a.run_started_ms = 0;
     worker_fg_sync();
@@ -6962,7 +6967,10 @@ static void queue_undo_clear(void) {
 static void queue_undo_on_disposition(const char* disp) {
   if (!s_q_sent_pending) return;
   if (disp != NULL && tk_str_eq(disp, "queued")) {
-    queue_undo_arm();
+    /* 极端时序：这条排队消息可能在 queued 回执到达前就已经跑完并 settled；
+       这时不要再把“已排队”提示挂回去 */
+    if (a.streaming || a.run_started_ms > 0) queue_undo_arm();
+    else queue_undo_clear();
   } else {
     /* started / handled / 空：没进队列，没有可撤回的 */
     queue_undo_clear();
