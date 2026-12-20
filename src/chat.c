@@ -104,7 +104,7 @@ static int32_t s_layout_debug = -1; /* -1 = 还没读环境变量 */
 
 /* 开发用：PIGUI_LAYOUT_DEBUG=1 时挨个打 label 的位置/尺寸，查排版错位 */
 static bool_t layout_debug_on(void) {
-  if (s_layout_debug < 0) s_layout_debug = env_get("PIGUI_LAYOUT_DEBUG") != NULL ? 1 : 0;
+  if (s_layout_debug < 0) s_layout_debug = env_get_bool("PIGUI_LAYOUT_DEBUG") ? 1 : 0;
   return s_layout_debug == 1;
 }
 
@@ -145,6 +145,12 @@ static void append_capped(sb_t* out, const char* text, int32_t max_chars) {
     if (b >= 0xF0) len = 4;
     else if (b >= 0xE0) len = 3;
     else if (b >= 0xC0) len = 2;
+    /* 只按首字节推长度就跨过 \0：逐字节确认续字节存在且合法，否则按 1 字节步进 */
+    if (len > 1 && (p[len - 1] == '\0' ||
+                    ((unsigned char)p[1] & 0xC0) != 0x80 ||
+                    (len > 2 && ((unsigned char)p[2] & 0xC0) != 0x80) ||
+                    (len > 3 && ((unsigned char)p[3] & 0xC0) != 0x80)))
+      len = 1;
     sb_append_n(out, p, (size_t)len);
     p += len;
     chars++;
@@ -266,12 +272,12 @@ typedef struct _md_state {
 
 static int32_t s_piece_debug = -1;
 static bool_t piece_debug_on(void) {
-  if (s_piece_debug < 0) s_piece_debug = env_get("PIGUI_PIECE_DEBUG") != NULL ? 1 : 0;
+  if (s_piece_debug < 0) s_piece_debug = env_get_bool("PIGUI_PIECE_DEBUG") ? 1 : 0;
   return s_piece_debug == 1;
 }
 
 static const char* md_code_style(void) {
-  return env_get("PIGUI_CODE_FONT_DEFAULT") != NULL ? "t_code_default" : "t_code";
+  return env_get_bool("PIGUI_CODE_FONT_DEFAULT") ? "t_code_default" : "t_code";
 }
 
 static void md_emit(md_state_t* st, const char* style, int32_t indent_px) {
@@ -332,20 +338,41 @@ static const char* md_run_style(const char* base, int32_t rs) {
   }
 }
 
-static int32_t mdu8_len(uint32_t cp) {
-  return cp < 0x80 ? 1 : (cp < 0x800 ? 2 : (cp < 0x10000 ? 3 : 4));
-}
-
-static uint32_t mdu8_cp(const char* s, uint32_t n, uint32_t i) {
-  uint8_t c = (uint8_t)s[i];
+/* 解码 s[i] 处的一个 UTF-8 序列：*out_len 给出实际消耗的字节数。
+ * 续字节必须满足 (b & 0xC0) == 0x80 且不越过 n；截断/非法序列一律返回
+ * U+FFFD 并只消耗 1 字节——调用方据此前进，永远不会 j > n 越界读。
+ * （旧版漏 & 0x3F：'中' 解成 0x6EAD；截断字节回退返回 >=0x80 又让 mdu8_len
+ *  返回 2，memcpy 读到堆外。） */
+static uint32_t mdu8_cp(const char* s, uint32_t n, uint32_t i, uint32_t* out_len) {
+  uint8_t c;
+  if (out_len != NULL) *out_len = 1;
+  if (i >= n) return 0;
+  c = (uint8_t)s[i];
   if (c < 0x80) return c;
-  if ((c & 0xE0) == 0xC0 && i + 1 < n) return ((uint32_t)(c & 0x1F) << 6) | (uint8_t)s[i + 1];
-  if ((c & 0xF0) == 0xE0 && i + 2 < n)
-    return ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(uint8_t)s[i + 1] << 6) | (uint8_t)s[i + 2];
-  if ((c & 0xF8) == 0xF0 && i + 3 < n)
-    return ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(uint8_t)s[i + 1] << 12) |
-           ((uint32_t)(uint8_t)s[i + 2] << 6) | (uint8_t)s[i + 3];
-  return c;
+  if ((c & 0xE0) == 0xC0 && i + 1 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80) {
+    uint32_t cp = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)((uint8_t)s[i + 1] & 0x3F);
+    if (cp >= 0x80) {
+      if (out_len != NULL) *out_len = 2;
+      return cp;
+    }
+  } else if ((c & 0xF0) == 0xE0 && i + 2 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
+             ((uint8_t)s[i + 2] & 0xC0) == 0x80) {
+    uint32_t cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 6) |
+                  (uint32_t)((uint8_t)s[i + 2] & 0x3F);
+    if (cp >= 0x800) {
+      if (out_len != NULL) *out_len = 3;
+      return cp;
+    }
+  } else if ((c & 0xF8) == 0xF0 && i + 3 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 &&
+             ((uint8_t)s[i + 2] & 0xC0) == 0x80 && ((uint8_t)s[i + 3] & 0xC0) == 0x80) {
+    uint32_t cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)((uint8_t)s[i + 1] & 0x3F) << 12) |
+                  ((uint32_t)((uint8_t)s[i + 2] & 0x3F) << 6) | (uint32_t)((uint8_t)s[i + 3] & 0x3F);
+    if (cp >= 0x10000 && cp <= 0x10FFFF) {
+      if (out_len != NULL) *out_len = 4;
+      return cp;
+    }
+  }
+  return 0xFFFD;
 }
 
 /* 中日韩 / 全角标点 / emoji：一个字就是一个换行单位；英文单词才整块换行 */
@@ -494,7 +521,8 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
     if (txt == NULL) continue;
     while (i < n) {
       uint32_t j = 0;
-      uint32_t cp = mdu8_cp(txt, n, i);
+      uint32_t used = 1;
+      uint32_t cp = mdu8_cp(txt, n, i, &used);
       bool_t space = FALSE;
       if (cp == '\n') {
         md_trim_tail(st, pc, &np, &cur_w);
@@ -513,15 +541,17 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
         while (j < n && (txt[j] == ' ' || txt[j] == '\t')) j++;
         space = TRUE;
       } else if (md_wide(cp)) {
-        j = i + (uint32_t)mdu8_len(cp);
+        j = i + used;
       } else {
         j = i;
         while (j < n) {
-          uint32_t c2 = mdu8_cp(txt, n, j);
+          uint32_t c2used = 1;
+          uint32_t c2 = mdu8_cp(txt, n, j, &c2used);
           if (c2 == ' ' || c2 == '\t' || c2 == '\n' || md_wide(c2)) break;
-          j += (uint32_t)mdu8_len(c2);
+          j += c2used;
         }
       }
+      if (j <= i) j = i + 1; /* 防御：保证每轮前进至少 1 字节 */
       {
         char* tmp = (char*)TKMEM_ALLOC((size_t)(j - i) + 1);
         int32_t w = 0;
@@ -545,6 +575,15 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
           i = j;
           continue;
         }
+        if (np >= MD_MAX_PIECE) {
+          /* 满了就先落行再加——以前直接丢掉这段，宽屏中文长行会静默少字 */
+          md_trim_tail(st, pc, &np, &cur_w);
+          if (np > 0) {
+            md_line_flush(st, style, x, maxw, pc, np);
+            np = 0;
+            cur_w = 0;
+          }
+        }
         if (np < MD_MAX_PIECE) {
           pc[np].run = r;
           pc[np].off = (int32_t)i;
@@ -552,8 +591,6 @@ static void md_emit_inline(md_state_t* st, const char* style, int32_t indent_px)
           pc[np].w = w;
           pc[np].space = space;
           np++;
-          cur_w += w;
-        } else {
           cur_w += w;
         }
       }
@@ -746,10 +783,11 @@ static char* md_cut_cell(const char* s, int32_t maxw, int32_t space_px) {
   int32_t limit = space_px > 0 ? (int32_t)(maxw / space_px) : 0;
   char* out;
   while (*p != '\0' && cells < limit) {
-    int32_t cw = utf8_disp_width(p);
-    int32_t step = ((*p & 0xF0) == 0xE0) ? 3 : (((*p & 0xF0) == 0xF0) ? 4 : (((*p & 0xC0) == 0xC0) ? 2 : 1));
-    p += step;
-    cells += cw > 1 ? 2 : 1;
+    uint32_t used = 1;
+    uint32_t cp = mdu8_cp(p, (uint32_t)strlen(p), 0, &used);
+    int32_t cw = md_wide(cp) ? 2 : 1;
+    p += used;
+    cells += cw;
   }
   out = (char*)TKMEM_ALLOC((uint32_t)(p - s) + 1);
   if (out == NULL) return NULL;

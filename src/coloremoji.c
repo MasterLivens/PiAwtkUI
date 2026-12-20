@@ -22,7 +22,7 @@
 
 #define CE_CACHE_MAX 700  /* 缓存多少个（码点,字号）组合 */
 #define CE_MAX_LAYER 40   /* 单个 emoji 最多合成多少个图层 */
-#define CE_MAX_SIDE 400   /* 合成位图边长上限，防病态字体 */
+#define CE_MAX_SIDE 255   /* 合成位图边长上限：g->pitch 是 uint8_t，>255 会截断回绕 */
 
 typedef struct _ce_layer {
   uint8_t* buf; /* 覆盖位图（8bit，256 级灰度） */
@@ -175,15 +175,25 @@ static bool_t ce_layer_render(uint32_t gid, FT_Color color, ce_layer_t* out) {
   rows = (int32_t)bm->rows;
   pitch = (int32_t)bm->pitch;
   src = bm->buffer;
-  if (pitch < 0) {
-    src += (rows - 1) * pitch;
-    pitch = -pitch;
-  }
-  if ((uint32_t)pitch * (uint32_t)rows > CE_MAX_SIDE * CE_MAX_SIDE) return FALSE;
-  size = pitch * rows;
+  if (pitch == 0) return FALSE;
+  if ((uint64_t)(uint32_t)(pitch < 0 ? -pitch : pitch) * (uint32_t)rows >
+      (uint64_t)CE_MAX_SIDE * CE_MAX_SIDE)
+    return FALSE;
+  size = (pitch < 0 ? -pitch : pitch) * rows;
   buf = (uint8_t*)TKMEM_ALLOC((uint32_t)size);
   if (buf == NULL) return FALSE;
-  memcpy(buf, src, (uint32_t)size);
+  if (pitch < 0) {
+    /* pitch<0 时 bm->buffer 指向最后一行：必须按 -pitch 逐行倒序拷，
+     * 不能像正 pitch 那样一次 memcpy（旧版把 src 前移后仍按正向拷会越界读）。 */
+    int32_t r = 0;
+    for (r = 0; r < rows; r++) {
+      memcpy(buf + (size_t)r * (size_t)(-pitch), bm->buffer + (size_t)(rows - 1 - r) * (size_t)(-pitch),
+             (size_t)(-pitch));
+    }
+    pitch = -pitch;
+  } else {
+    memcpy(buf, src, (uint32_t)size);
+  }
 
   out->buf = buf;
   out->pitch = pitch;
@@ -302,7 +312,7 @@ static uint8_t* ce_compose(uint32_t cp, int32_t* io_w, int32_t* io_h, int32_t* i
 /* 开发用：把合成的 RGBA 存成 BMP（PIGUI_CE_DUMP=<目录>），用来看合成对不对 */
 static void ce_dump(const ce_item_t* it, uint32_t cp) {
   char path[MAX_PATH + 1] = {0};
-  const char* dir = env_get("PIGUI_CE_DUMP");
+  char* dir = env_get("PIGUI_CE_DUMP");
   FILE* fp = NULL;
   uint8_t* row = NULL;
   int32_t y = 0, x = 0;
@@ -311,8 +321,12 @@ static void ce_dump(const ce_item_t* it, uint32_t cp) {
   int32_t imgsize = stride * it->h;
   uint8_t hdr[14] = {'B', 'M', 0, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0};
   uint8_t info[40];
-  if (dir == NULL || it->rgba == NULL) return;
+  if (dir == NULL || it->rgba == NULL) {
+    TKMEM_FREE(dir);
+    return;
+  }
   tk_snprintf(path, sizeof(path), "%s/ce_dump_%04X_%d.bmp", dir, (unsigned)cp, (int)it->size);
+  TKMEM_FREE(dir);
   row = (uint8_t*)TKMEM_ALLOC((uint32_t)stride);
   if (row == NULL) return;
   fp = fopen(path, "wb");
@@ -386,8 +400,19 @@ static ce_item_t* ce_find_or_build(uint32_t cp, int32_t font_size) {
   return slot->rgba != NULL ? slot : NULL;
 }
 
+/* glyphs_t 的 destroy_glyph：释放 ce_fill_glyph 拷出来的那份位图。
+ * 缓存里的 it->rgba 不归 glyphs 管，淘汰时只放缓存那份。 */
+static ret_t ce_destroy_glyph(void* data) {
+  glyph_t* g = (glyph_t*)data;
+  if (g != NULL && g->data != NULL) {
+    TKMEM_FREE(g->data);
+    g->data = NULL;
+  }
+  return RET_OK;
+}
+
 static void ce_fill_glyph(glyph_t* g, ce_item_t* it, uint32_t cp, uint16_t first_unit,
-                          uint16_t str_count, uint32_t gid) {
+                          uint16_t str_count, uint32_t gid, bool_t own_copy) {
   memset(g, 0, sizeof(glyph_t));
   g->glyph_index = gid;
   g->chr = first_unit;
@@ -398,7 +423,18 @@ static void ce_fill_glyph(glyph_t* g, ce_item_t* it, uint32_t cp, uint16_t first
     g->x = (int16_t)it->x;
     g->y = (int16_t)it->y;
     g->advance = (int16_t)it->advance;
-    g->data = it->rgba;
+    if (own_copy) {
+      /* init_glyphs 路径：拷一份自己的。直接借用缓存指针时，缓存满 700
+       * 淘汰会 TKMEM_FREE(it->rgba)，渲染中的旧 glyph 就成了 UAF。 */
+      g->data = (uint8_t*)TKMEM_ALLOC((size_t)it->w * (size_t)it->h * 4);
+      if (g->data != NULL) memcpy((void*)g->data, it->rgba, (size_t)it->w * (size_t)it->h * 4);
+      else {
+        g->w = g->h = 0;
+        g->pitch = 0;
+      }
+    } else {
+      g->data = it->rgba; /* get_glyph 单个瞬时用：调用方用完即弃，不触发淘汰 */
+    }
   } else {
     g->data = NULL;
     g->w = g->h = 0;
@@ -422,7 +458,10 @@ static font_vmetrics_t ce_get_vmetrics(font_t* f, font_size_t font_size) {
   height = FT_MulFix(s_face->height, s_face->size->metrics.y_scale);
   v.ascent = (int16_t)(FT_MulFix(s_face->ascender, s_face->size->metrics.y_scale) >> 6);
   v.descent = (int16_t)(FT_MulFix(s_face->descender, s_face->size->metrics.y_scale) >> 6);
-  v.line_gap = (int16_t)((height - (v.ascent - v.descent)) >> 6);
+  /* height 是 26.6 定点数，必须先 >>6 换成像素再减 ascent-descent（旧版直接
+   * 把定点 height 和像素相减，line_gap 虚高约 64 倍） */
+  height = FT_MulFix(s_face->height, s_face->size->metrics.y_scale) >> 6;
+  v.line_gap = (int16_t)(height - (v.ascent - v.descent));
   v.font_ascender = (int16_t)s_face->ascender;
   v.font_descender = (int16_t)s_face->descender;
   v.units_per_em = (uint16_t)s_face->units_per_EM;
@@ -440,7 +479,7 @@ static ret_t ce_get_glyph(font_t* f, wchar_t chr, font_size_t font_size, glyph_t
   return_value_if_fail(f != NULL && g != NULL, RET_BAD_PARAMS);
   it = ce_find_or_build(cp, (int32_t)font_size);
   if (it == NULL) return RET_NOT_FOUND;
-  ce_fill_glyph(g, it, cp, (uint16_t)chr, 1, FT_Get_Char_Index(s_face, (FT_Long)cp));
+  ce_fill_glyph(g, it, cp, (uint16_t)chr, 1, FT_Get_Char_Index(s_face, (FT_Long)cp), FALSE);
   return RET_OK;
 }
 
@@ -457,7 +496,7 @@ static ret_t ce_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
   if (ncp == 0) return RET_FAIL;
   if (glyphs_init(glyphs, (wchar_t*)str, ncp, len, TRUE, font_size, &vm) != RET_OK) return RET_FAIL;
   glyphs->font = f;
-  glyphs->destroy_glyph = NULL; /* 位图归本模块缓存管，glyphs 不拥有 */
+  glyphs->destroy_glyph = ce_destroy_glyph; /* 位图是拷出来的，归 glyphs 管 */
 
   i = 0;
   while (i < len && gi < ncp) {
@@ -467,7 +506,7 @@ static ret_t ce_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
     glyph_t* g = glyphs->glyphs + gi;
     uint32_t q = 0;
     ce_fill_glyph(g, it, cp, (uint16_t)(uint16_t)str[i], (uint16_t)used,
-                  FT_Get_Char_Index(s_face, (FT_Long)cp));
+                  FT_Get_Char_Index(s_face, (FT_Long)cp), TRUE);
     if (it == NULL) g->advance = (int16_t)(font_size / 2);
     if (glyphs->v2l_maps != NULL) glyphs->v2l_maps[gi] = (int32_t)i;
     if (glyphs->l2v_maps != NULL) {

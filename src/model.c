@@ -37,8 +37,19 @@ void tr_clear(transcript_t* tr) {
 
 static void tr_push(transcript_t* tr, item_t* it) {
   if (tr->n == tr->cap) {
-    tr->cap = tr->cap == 0 ? 32 : tr->cap * 2;
-    tr->v = (item_t**)TKMEM_REALLOC(tr->v, sizeof(item_t*) * (size_t)tr->cap);
+    int32_t new_cap = tr->cap == 0 ? 32 : tr->cap * 2;
+    item_t** grown;
+    if (new_cap < tr->cap) {
+      item_free(it); /* cap 溢出，丢弃这一条也不写越界 */
+      return;
+    }
+    grown = (item_t**)TKMEM_REALLOC(tr->v, sizeof(item_t*) * (size_t)new_cap);
+    if (grown == NULL) {
+      item_free(it); /* 扩容失败：丢弃新项，保留旧数组 */
+      return;
+    }
+    tr->v = grown;
+    tr->cap = new_cap;
   }
   tr->v[tr->n++] = it;
 }

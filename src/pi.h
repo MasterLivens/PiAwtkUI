@@ -23,10 +23,11 @@ void pi_destroy(pi_t* pi);
 
 /**
  * 在 cwd 下启动 pi --mode rpc。
- * @param extra_args 追加到命令行的参数（可为 NULL），如 "--no-session"。
+ * @param session_path 要绑定的会话文件（可为 NULL = 新会话）；由本模块按
+ *        Windows 命令行规则转义后拼成 --session 参数，调用方不要自己加引号。
  */
-bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_t cb, void* cb_ctx,
-                char** err_msg);
+bool_t pi_start(pi_t* pi, const char* cwd, const char* session_path, pi_record_cb_t cb,
+                void* cb_ctx, char** err_msg);
 
 bool_t pi_is_alive(pi_t* pi);
 

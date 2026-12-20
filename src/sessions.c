@@ -92,8 +92,10 @@ void catalog_init(catalog_t* c) {
 
 void catalog_free(catalog_t* c) {
   int32_t i;
+  if (c == NULL) return;
   for (i = 0; i < c->n; i++) project_free(c->v[i]);
   TKMEM_FREE(c->v);
+  TKMEM_FREE(c->root); /* catalog_init 会把指针清 NULL，必须先释放 */
   catalog_init(c);
 }
 
@@ -132,8 +134,13 @@ project_t* catalog_find_project(catalog_t* c, const char* dir) {
 
 static void catalog_push(catalog_t* c, project_t* p) {
   if (c->n == c->cap) {
-    c->cap = c->cap == 0 ? 8 : c->cap * 2;
-    c->v = (project_t**)TKMEM_REALLOC(c->v, sizeof(project_t*) * (size_t)c->cap);
+    int32_t new_cap = c->cap == 0 ? 8 : c->cap * 2;
+    project_t** grown;
+    if (new_cap < c->cap) return; /* cap 溢出：丢弃这一项，保留旧数组 */
+    grown = (project_t**)TKMEM_REALLOC(c->v, sizeof(project_t*) * (size_t)new_cap);
+    if (grown == NULL) return; /* 扩容失败：丢弃这一项，保留旧数组和计数 */
+    c->v = grown;
+    c->cap = new_cap;
   }
   c->v[c->n++] = p;
 }
@@ -155,15 +162,20 @@ project_t* catalog_add_project(catalog_t* c, const char* dir) {
 
 static void project_push(project_t* p, session_info_t* s) {
   if (p->n == p->cap) {
-    p->cap = p->cap == 0 ? 8 : p->cap * 2;
-    p->items = (session_info_t**)TKMEM_REALLOC(p->items, sizeof(session_info_t*) * (size_t)p->cap);
+    int32_t new_cap = p->cap == 0 ? 8 : p->cap * 2;
+    session_info_t** grown;
+    if (new_cap < p->cap) return; /* 溢出 */
+    grown = (session_info_t**)TKMEM_REALLOC(p->items, sizeof(session_info_t*) * (size_t)new_cap);
+    if (grown == NULL) return; /* 保留旧数组和计数，调用方仍可用 */
+    p->items = grown;
+    p->cap = new_cap;
   }
   p->items[p->n++] = s;
 }
 
 /* 只读取文件开头，解析会话头与首条用户消息作为标题。 */
 static void parse_session_head(const char* path, session_info_t* out) {
-  FILE* f = fopen(path, "rb");
+  FILE* f = wfopen_utf8(path, "rb");
   char* buf;
   size_t got;
   char* p;
@@ -230,6 +242,12 @@ static void parse_session_head(const char* path, session_info_t* out) {
                   if (b >= 0xF0) len = 4;
                   else if (b >= 0xE0) len = 3;
                   else if (b >= 0xC0) len = 2;
+                  /* 首字节推长度会跨过 \0：续字节不合法就按 1 字节步进 */
+                  if (len > 1 && (t[i + (size_t)len - 1] == '\0' ||
+                                  ((unsigned char)t[i + 1] & 0xC0) != 0x80 ||
+                                  (len > 2 && ((unsigned char)t[i + 2] & 0xC0) != 0x80) ||
+                                  (len > 3 && ((unsigned char)t[i + 3] & 0xC0) != 0x80)))
+                    len = 1;
                   i += (size_t)len;
                   chars++;
                 }
@@ -483,7 +501,7 @@ static bool_t win_move_file(const char* src, const char* dst) {
      同名的情况由 move_named 另起一个名字解决。 */
   ok = MoveFileExW((const wchar_t*)sw, (const wchar_t*)dw, 0);
   if (!ok && GetLastError() == ERROR_NOT_SAME_DEVICE) {
-    ok = CopyFileW((const wchar_t*)sw, (const wchar_t*)dw, FALSE);
+    ok = CopyFileW((const wchar_t*)sw, (const wchar_t*)dw, TRUE); /* 不覆盖目标 */
     if (ok) DeleteFileW((const wchar_t*)sw);
   }
   if (!ok) log_warn("piGui: 挪文件失败 %s -> %s（gle=%lu）\n", src, dst, GetLastError());
@@ -524,7 +542,9 @@ static bool_t move_named(const char* src, const char* dstDir, const char* fname,
     const char* ext = dot == NULL ? (char*)"" : dot;
     int32_t n = 2;
     for (;;) {
-      char* t = xstrdupf("%.*s~%d%s", (int)base_len, fname, (int)n, ext);
+      char* alt = xstrdupf("%.*s~%d%s", (int)base_len, fname, (int)n, ext);
+      char* t = alt == NULL ? NULL : path_join(dstDir, alt);
+      TKMEM_FREE(alt);
       if (t == NULL) break;
       if (!file_exists_local(t)) {
         TKMEM_FREE(dst);
@@ -571,7 +591,8 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
   }
 
   parent = path_parent(path); /* <会话目录>/<项目名> */
-  proj = parent == NULL ? (char*)"?" : dir_basename(parent);
+  /* path_parent 失败时用中性名（"?" 是 Windows 非法路径字符，拼进回收目录会失败） */
+  proj = parent == NULL ? (char*)"unknown" : dir_basename(parent);
   fname = dir_basename(path);
   {
     SYSTEMTIME st;

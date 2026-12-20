@@ -90,6 +90,44 @@ static char* unescape_line(const char* s) {
   return out;
 }
 
+/* 提取格式串的占位符签名（如 "%d/%s/%.0f" -> "dfs"），%% 不计。
+ * 译文一旦误含 %（如 “100%”）或占位符个数/类型对不上，拿它当 printf
+ * 格式串就会崩/读栈——所以加载时就比对签名，不一致就丢弃该条、回退英文。 */
+static void fmt_sig(const char* s, char* out, size_t cap) {
+  size_t o = 0;
+  const char* p = s;
+  if (cap == 0) return;
+  out[0] = '\0';
+  while (*p != '\0' && o + 1 < cap) {
+    if (*p != '%') {
+      p++;
+      continue;
+    }
+    p++;
+    if (*p == '%') {
+      p++;
+      continue;
+    }
+    while (*p == '-' || *p == '+' || *p == '#' || *p == ' ' || *p == '0') p++;
+    while ((*p >= '0' && *p <= '9') || *p == '*') p++;
+    if (*p == '.') {
+      p++;
+      while ((*p >= '0' && *p <= '9') || *p == '*') p++;
+    }
+    while (*p == 'h' || *p == 'l' || *p == 'j' || *p == 't' || *p == 'z' || *p == 'L') p++;
+    if (*p != '\0') out[o++] = *p++;
+  }
+  out[o] = '\0';
+}
+
+static bool_t fmt_sig_matches(const char* key, const char* val) {
+  char sk[32];
+  char sv[32];
+  fmt_sig(key, sk, sizeof(sk));
+  fmt_sig(val, sv, sizeof(sv));
+  return strcmp(sk, sv) == 0;
+}
+
 static void entry_add(const char* key, const char* val) {
   tr_entry_t* e;
   if (s_entries_n >= s_entries_cap) {
@@ -130,39 +168,59 @@ static bool_t load_table(const char* path) {
   int32_t loaded = 0;
 
   if (text == NULL) return FALSE;
-  entries_clear();
-  line = text;
-  /* 去掉 UTF-8 BOM（有些编辑器会加，加了第一条 key 就对不上） */
-  if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
-      (unsigned char)line[2] == 0xBF) {
-    line += 3;
-  }
-  while (line != NULL && *line != '\0') {
-    char* next = strchr(line, '\n');
-    if (next != NULL) *next++ = '\0';
-    {
-      char* eq = find_sep(line);
-      if (*line != '#' && eq != NULL && eq != line) {
-        char* key = line;
-        char* val = eq + 1;
-        char* tail;
-        /* key 不 trim 前导空格：“  Enter sends ...” 这种行首缩进是文案的一部分 */
-        *eq = '\0';
-        tail = val + strlen(val);
-        while (tail > val && (tail[-1] == '\r' || tail[-1] == ' ' || tail[-1] == '\t')) *--tail =
-            '\0';
-        if (*key != '\0' && *val != '\0') {
-          entry_add(key, val);
-          loaded++;
+  /* 先把旧表暂存、清空后重新解析；解析出 0 条（文件坏/空）就把旧表恢复，
+   * 不然一次坏加载会把当前语言的全部翻译清空。 */
+  {
+    tr_entry_t* old_entries = s_entries;
+    int32_t old_n = s_entries_n;
+    int32_t old_cap = s_entries_cap;
+    s_entries = NULL;
+    s_entries_n = 0;
+    s_entries_cap = 0;
+    line = text;
+    /* 去掉 UTF-8 BOM（有些编辑器会加，加了第一条 key 就对不上） */
+    if ((unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
+        (unsigned char)line[2] == 0xBF) {
+      line += 3;
+    }
+    while (line != NULL && *line != '\0') {
+      char* next = strchr(line, '\n');
+      if (next != NULL) *next++ = '\0';
+      {
+        char* eq = find_sep(line);
+        if (*line != '#' && eq != NULL && eq != line) {
+          char* key = line;
+          char* val = eq + 1;
+          char* tail;
+          /* key 不 trim 前导空格：“  Enter sends ...” 这种行首缩进是文案的一部分 */
+          *eq = '\0';
+          tail = val + strlen(val);
+          while (tail > val && (tail[-1] == 0x0d || tail[-1] == ' ' || tail[-1] == '\t')) *--tail =
+              '\0';
+          if (*key != '\0' && *val != '\0') {
+            if (!fmt_sig_matches(key, val)) {
+              log_debug("piGui: 译文格式占位符与英文原串不符，丢弃：%s\n", key);
+            } else {
+              entry_add(key, val);
+              loaded++;
+            }
+          }
         }
       }
+      line = next;
     }
-    line = next;
+    TKMEM_FREE(text);
+    if (loaded <= 0) {
+      entries_clear();
+      s_entries = old_entries;
+      s_entries_n = old_n;
+      s_entries_cap = old_cap;
+      return FALSE;
+    }
+    if (s_entries_n > 1) qsort(s_entries, (size_t)s_entries_n, sizeof(tr_entry_t), entry_cmp);
+    log_debug("piGui: 语言表 %s：读到 %d 条\n", path, loaded);
+    return TRUE;
   }
-  TKMEM_FREE(text);
-  if (s_entries_n > 1) qsort(s_entries, (size_t)s_entries_n, sizeof(tr_entry_t), entry_cmp);
-  log_debug("piGui: 语言表 %s：读到 %d 条\n", path, loaded);
-  return loaded > 0;
 }
 
 const lang_info_t* i18n_langs(int32_t* n) {
@@ -189,7 +247,11 @@ const char* i18n_lang_label(const lang_info_t* l) {
 }
 
 const char* i18n_current_label(void) {
-  return i18n_lang_label(i18n_lang_info(s_lang));
+  const lang_info_t* l = i18n_lang_info(s_lang);
+  static char buf[96]; /* 独立于 i18n_lang_label 的缓冲，避免两边互踩 */
+  if (l == NULL) return "";
+  tk_snprintf(buf, sizeof(buf), "%s (%s)", l->native, l->code);
+  return buf;
 }
 
 const lang_info_t* i18n_lang_by_label(const char* label) {
@@ -306,7 +368,7 @@ const char* i18n_system_lang(void) {
       return "es";
     case LANG_RUSSIAN:
       return "ru";
-    case 0x47 /* LANG_VIENAMESE，MinGW 各版本名字不一样，直接写号 */:
+    case 0x2a /* LANG_VIETNAMESE（0x47 是古吉拉特语 LANG_GUJARATI，写错了会认不出越南语系统） */:
       return "vi";
     default:
       break;
@@ -317,14 +379,17 @@ const char* i18n_system_lang(void) {
 
 void i18n_init(const char* res_root) {
   char* env = env_get("PIGUI_LANG");
-  const char* code;
+  char env_code[32] = {0};
+  const char* code = NULL;
 
   if (res_root != NULL) tk_strncpy(s_res_root, res_root, sizeof(s_res_root) - 1);
   if (env != NULL && env[0] != '\0') {
-    code = env;
+    tk_strncpy(env_code, env, sizeof(env_code) - 1);
+    code = env_code;
   } else {
     code = lang_file_read();
   }
+  TKMEM_FREE(env);
   if (code == NULL) code = i18n_system_lang();
   if (!i18n_set_lang(code)) {
     code = i18n_system_lang();

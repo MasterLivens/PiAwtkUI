@@ -17,6 +17,7 @@
 
 #define READ_CHUNK 16384
 #define MAX_QUEUED 50000
+#define MAX_LINE_LEN (16 * 1024 * 1024) /* 单行上限：超了丢弃，避免畸形输出无限 realloc */
 
 typedef struct _line_node {
   struct _line_node* next;
@@ -30,6 +31,7 @@ struct _pi_t {
   HANDLE h_stdin_write;
   HANDLE h_stdout_read;
   HANDLE h_thread;
+  HANDLE h_job; /* JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE：连同孙子进程一起清理 */
   PROCESS_INFORMATION proc_info;
 #endif
   CRITICAL_SECTION cs_write;
@@ -60,23 +62,113 @@ static bool_t file_exists_utf8(const char* path) {
   return win_file_exists(path);
 }
 
+/* 按 CommandLineToArgvW 规则给一个参数加引号：含空格/引号/尾反斜杠时才需要，
+ * 反斜杠只在引号或结尾前加倍。返回 TKMEM_ALLOC 的串。 */
+static char* win_quote_arg(const char* s) {
+  size_t n, i, out_len = 0;
+  bool_t need_quote = (s == NULL || *s == '\0');
+  char* out;
+  if (s == NULL) s = "";
+  for (i = 0; s[i] != '\0'; i++) {
+    if (s[i] == ' ' || s[i] == '\t' || s[i] == '"' || s[i] == '\n' || s[i] == '\r') need_quote = TRUE;
+  }
+  if (!need_quote) return xstrdup(s);
+  n = strlen(s);
+  out_len = n + 3; /* 两边引号 + 余量 */
+  for (i = 0; i < n; i++) {
+    if (s[i] == '\\') {
+      size_t j = i;
+      while (s[j] == '\\') j++;
+      if (s[j] == '"' || s[j] == '\0') out_len += (j - i);
+      i = j - 1;
+    }
+  }
+  out = (char*)TKMEM_ALLOC(out_len + 1);
+  if (out == NULL) return NULL;
+  out_len = 0;
+  out[out_len++] = '"';
+  for (i = 0; s[i] != '\0'; i++) {
+    if (s[i] == '\\') {
+      size_t j = i, run = 0;
+      while (s[j] == '\\') { j++; run++; }
+      if (s[j] == '"') {
+        memset(out + out_len, '\\', (size_t)run * 2);
+        out_len += (size_t)run * 2;
+        out[out_len++] = '\\';
+        out[out_len++] = '"';
+      } else if (s[j] == '\0') {
+        memset(out + out_len, '\\', (size_t)run * 2);
+        out_len += (size_t)run * 2;
+      } else {
+        memset(out + out_len, '\\', (size_t)run);
+        out_len += (size_t)run;
+      }
+      i = j - 1;
+    } else if (s[i] == '"') {
+      out[out_len++] = '\\';
+      out[out_len++] = '"';
+    } else {
+      out[out_len++] = s[i];
+    }
+  }
+  out[out_len++] = '"';
+  out[out_len] = '\0';
+  return out;
+}
+
+/* 给 cmd.exe 的参数：% 先于引号解析，必须加倍；引号/换行在 cmd 语境下无法
+ * 安全转义（且对 pi 的路径毫无意义），直接拒绝。返回 NULL 表示不可用。 */
+static char* cmd_quote_arg(const char* s) {
+  size_t n, i, out_len = 0;
+  char* out;
+  if (s == NULL) return xstrdup("\"\"");
+  for (i = 0; s[i] != '\0'; i++) {
+    if (s[i] == '"' || s[i] == '\n' || s[i] == '\r') return NULL;
+    if (s[i] == '%') out_len++;
+  }
+  n = strlen(s);
+  out = (char*)TKMEM_ALLOC(n + out_len + 3);
+  if (out == NULL) return NULL;
+  out[out_len++] = '"';
+  for (i = 0; s[i] != '\0'; i++) {
+    if (s[i] == '%') out[out_len++] = '%';
+    out[out_len++] = s[i];
+  }
+  out[out_len++] = '"';
+  out[out_len] = '\0';
+  return out;
+}
+
 /* 解析 pi 启动方式：优先 node + pi-launcher.js（只有一个子进程，管道干净），
- * 其次 cmd.exe /c pi.cmd，最后交给用户配置的命令。 */
-static char* build_command_line(const char* extra_args, char** exe_path, char** describe) {
+ * 其次 cmd.exe /c pi.cmd，最后交给用户配置的命令。
+ * session_path 由本函数用 win_quote_arg / cmd_quote_arg 转义后拼成 --session，
+ * 绝不直接把调用方给的路径插进命令行（路径里的空格/元字符以前会直接截断或注入）。 */
+static char* build_command_line(const char* session_path, char** exe_path, char** describe) {
   char* profile = user_profile_dir();
   char* launcher = NULL;
   char* node = NULL;
+  char* result = NULL;
 
   *exe_path = NULL;
   *describe = NULL;
 
-  /* 1. 用户显式配置：PIGUI_PI_CMD（整条命令，参数会追加在后面） */
+  /* 1. 用户显式配置：PIGUI_PI_CMD（整条命令，参数会追加在后面）。
+   *    这是用户自己的环境变量，属可信配置；追加的 --session 仍按规则转义。 */
   {
     char* custom = env_get("PIGUI_PI_CMD");
     if (custom != NULL && *custom != '\0') {
       *describe = xstrdup(custom);
-      return xstrdupf("%s%s%s", custom, extra_args == NULL ? "" : " ",
-                      extra_args == NULL ? "" : extra_args);
+      if (session_path != NULL) {
+        char* q = win_quote_arg(session_path);
+        if (q != NULL) {
+          result = xstrdupf("%s --session %s", custom, q);
+          TKMEM_FREE(q);
+        }
+      } else {
+        result = xstrdup(custom);
+      }
+      TKMEM_FREE(custom);
+      goto done;
     }
     TKMEM_FREE(custom);
   }
@@ -106,49 +198,74 @@ static char* build_command_line(const char* extra_args, char** exe_path, char** 
     node = find_in_path("node");
     if (node == NULL) node = find_in_path("node.exe");
     if (node != NULL) {
-      *exe_path = node;
-      *describe = xstrdupf("node %s", launcher);
-      {
-        char* cmdline = xstrdupf("\"%s\" \"%s\" --mode rpc%s%s", node, launcher,
-                                 extra_args == NULL ? "" : " ", extra_args == NULL ? "" : extra_args);
-        TKMEM_FREE(launcher);
-        return cmdline;
+      char* qn = win_quote_arg(node);
+      char* ql = win_quote_arg(launcher);
+      char* qs = session_path != NULL ? win_quote_arg(session_path) : NULL;
+      if (qn != NULL && ql != NULL && (session_path == NULL || qs != NULL)) {
+        *exe_path = node; node = NULL;
+        *describe = xstrdupf("node %s", launcher);
+        result = xstrdupf("%s %s --mode rpc%s%s", qn, ql,
+                          session_path != NULL ? " --session " : "",
+                          session_path != NULL ? qs : "");
       }
+      TKMEM_FREE(qn);
+      TKMEM_FREE(ql);
+      TKMEM_FREE(qs);
+      TKMEM_FREE(node);
+      TKMEM_FREE(launcher);
+      goto done;
     }
     /* 托管安装的启动脚本在，但机器上没有 node：这个原因要说清楚，不然界面里只看到“启动失败” */
     log_warn("piGui: 找到 %s，但 PATH 里找不到 node（装 Node.js，或把 node 所在目录加进 PATH）\n",
              launcher);
     app_logf("步骤：找 pi：有启动脚本 %s，但没找到 node", launcher);
-    TKMEM_FREE(node);
     TKMEM_FREE(launcher);
+    goto done;
   }
 
-  /* 3. 通过 cmd.exe 调用 pi */
+  /* 3. 通过 cmd.exe 调用 pi：用 /s /c ""..."" 包裹，外层引号被 cmd 剥掉一对、
+   *    内层参数引号保留，带引号的路径才不会被截断。 */
   {
     char* pi_cmd = find_in_path("pi");
+    char* sys = NULL;
+    char* cmd_exe = NULL;
     if (pi_cmd == NULL) {
       log_warn("piGui: 没找到 pi：~\\.pi\\agent\\bin\\pi-launcher.js 不在，PATH 里也没有 pi。"
                "先装 pi（或设置 PIGUI_PI_CMD 指定启动命令）\n");
       app_logf("步骤：找 pi：PATH 里没有 pi，~\\.pi\\agent\\bin 里也没有启动脚本 —— 这台机器没装 pi");
-      return NULL;
+      goto done;
+    }
+    sys = env_get("SystemRoot");
+    cmd_exe = path_join(sys == NULL ? "C:\\Windows\\System32" : sys, "cmd.exe");
+    if (!file_exists_utf8(cmd_exe)) {
+      TKMEM_FREE(cmd_exe);
+      cmd_exe = xstrdup("cmd.exe");
     }
     {
-      char* sys = env_get("SystemRoot");
-      char* cmd_exe = path_join(sys == NULL ? "C:\\Windows\\System32" : sys, "cmd.exe");
-      char* cmdline;
-      if (!file_exists_utf8(cmd_exe)) {
-        TKMEM_FREE(cmd_exe);
-        cmd_exe = xstrdup("cmd.exe");
+      char* qe = win_quote_arg(cmd_exe);
+      char* qp = cmd_quote_arg(pi_cmd);
+      char* qs = session_path != NULL ? cmd_quote_arg(session_path) : NULL;
+      if (qe != NULL && qp != NULL && (session_path == NULL || qs != NULL)) {
+        *exe_path = cmd_exe; cmd_exe = NULL;
+        *describe = xstrdupf("cmd /c %s", pi_cmd);
+        /* exe 名也写进命令行首位（CreateProcess 的 lpCommandLine 对 cmd 仍按
+         * 完整命令行解析）；/s /c ""..."" 的外层一对引号由 cmd 剥除。 */
+        result = xstrdupf("%s /s /c \"\"%s --mode rpc%s%s\"\"", qe, qp,
+                          session_path != NULL ? " --session " : "",
+                          session_path != NULL ? qs : "");
       }
-      *describe = xstrdupf("cmd /c %s", pi_cmd);
-      cmdline = xstrdupf("\"%s\" /c \"%s\" --mode rpc%s%s", cmd_exe, pi_cmd,
-                         extra_args == NULL ? "" : " ", extra_args == NULL ? "" : extra_args);
-      *exe_path = cmd_exe;
-      TKMEM_FREE(pi_cmd);
-      TKMEM_FREE(sys);
-      return cmdline;
+      TKMEM_FREE(qe);
+      TKMEM_FREE(qp);
+      TKMEM_FREE(qs);
     }
+    TKMEM_FREE(pi_cmd);
+    TKMEM_FREE(sys);
+    TKMEM_FREE(cmd_exe);
   }
+
+done:
+  TKMEM_FREE(profile);
+  return result;
 }
 #endif /*_WIN32*/
 
@@ -162,6 +279,7 @@ pi_t* pi_create(void) {
   pi->h_stdin_write = NULL;
   pi->h_stdout_read = NULL;
   pi->h_thread = NULL;
+  pi->h_job = NULL;
   memset(&(pi->proc_info), 0, sizeof(pi->proc_info));
   pi->proc_info.hProcess = NULL;
 #endif
@@ -171,10 +289,6 @@ pi_t* pi_create(void) {
 
 static void queue_push(pi_t* pi, char* text) {
   line_node_t* node;
-  if (pi->q_count >= MAX_QUEUED) {
-    TKMEM_FREE(text);
-    return;
-  }
   node = TKMEM_ZALLOC(line_node_t);
   if (node == NULL) {
     TKMEM_FREE(text);
@@ -182,6 +296,12 @@ static void queue_push(pi_t* pi, char* text) {
   }
   node->text = text;
   EnterCriticalSection(&(pi->cs_queue));
+  if (pi->q_count >= MAX_QUEUED) {
+    LeaveCriticalSection(&(pi->cs_queue));
+    TKMEM_FREE(node);
+    TKMEM_FREE(text);
+    return;
+  }
   if (pi->q_tail == NULL) {
     pi->q_head = pi->q_tail = node;
   } else {
@@ -228,12 +348,21 @@ static wchar_t* build_child_env_block(void) {
     if (entry[0] == L'=') continue; /* 跳过隐藏的工作目录映射项 */
     if (entry_len >= 3 && entry[0] == L'P' && entry[1] == L'I' && entry[2] == L'_') continue;
     if (out_len + entry_len + 2 > out_cap) {
-      out_cap = (out_len + entry_len + 2) * 2;
-      out = (wchar_t*)TKMEM_REALLOC(out, sizeof(wchar_t) * out_cap);
-      if (out == NULL) {
+      size_t want = (out_len + entry_len + 2) * 2;
+      wchar_t* grown;
+      if (out_len + entry_len + 2 > (size_t)-1 / 2) {
         FreeEnvironmentStringsW(raw);
+        TKMEM_FREE(out);
         return NULL;
       }
+      grown = (wchar_t*)TKMEM_REALLOC(out, sizeof(wchar_t) * want);
+      if (grown == NULL) {
+        FreeEnvironmentStringsW(raw);
+        TKMEM_FREE(out);
+        return NULL;
+      }
+      out = grown;
+      out_cap = want;
     }
     memcpy(out + out_len, entry, sizeof(wchar_t) * (entry_len + 1));
     out_len += entry_len + 1;
@@ -258,16 +387,44 @@ static DWORD WINAPI reader_thread(LPVOID param) {
     while (i < got) {
       if (chunk[i] == '\n') {
         size_t line_len = i - start;
+        if (line_len > sizeof(chunk)) {
+          start = i + 1;
+          continue; /* 不可能出现（i < got <= sizeof(chunk)）；防御编译器误报 */
+        }
         if (acc_len > 0) {
-          acc = (char*)TKMEM_REALLOC(acc, acc_len + line_len + 1);
+          if (acc_len + line_len + 1 > MAX_LINE_LEN + sizeof(chunk)) {
+            TKMEM_FREE(acc);
+            acc = NULL;
+            acc_len = 0;
+            acc_cap = 0;
+            start = i + 1;
+            continue;
+          }
+          char* grown = (char*)TKMEM_REALLOC(acc, acc_len + line_len + 1);
+          if (grown == NULL) {
+            TKMEM_FREE(acc);
+            acc = NULL;
+            acc_len = 0;
+            acc_cap = 0;
+            start = i + 1;
+            continue;
+          }
+          acc = grown;
           memcpy(acc + acc_len, chunk + start, line_len);
           acc_len += line_len;
           acc[acc_len] = '\0';
-          if (acc_len > 0 && acc[acc_len - 1] == '\r') acc[--acc_len] = '\0';
-          queue_push(pi, acc);
-          acc = NULL;
-          acc_len = 0;
-          acc_cap = 0;
+          if (acc_len > MAX_LINE_LEN) {
+            TKMEM_FREE(acc);
+            acc = NULL;
+            acc_len = 0;
+            acc_cap = 0;
+          } else {
+            if (acc_len > 0 && acc[acc_len - 1] == 0x0d) acc[--acc_len] = '\0';
+            queue_push(pi, acc);
+            acc = NULL;
+            acc_len = 0;
+            acc_cap = 0;
+          }
         } else {
           char* line = (char*)TKMEM_ALLOC(line_len + 1);
           if (line != NULL) {
@@ -283,13 +440,31 @@ static DWORD WINAPI reader_thread(LPVOID param) {
     }
     if (start < got) {
       size_t rest = got - start;
-      if (acc_len + rest + 1 > acc_cap) {
-        acc_cap = (acc_len + rest + 1) * 2;
-        acc = (char*)TKMEM_REALLOC(acc, acc_cap);
+      if (acc_len + rest > MAX_LINE_LEN) {
+        TKMEM_FREE(acc);
+        acc = NULL;
+        acc_len = 0;
+        acc_cap = 0;
+      } else if (acc_len + rest + 1 > acc_cap) {
+        size_t want = (acc_len + rest + 1) * 2;
+        char* grown = (char*)TKMEM_REALLOC(acc, want);
+        if (grown == NULL) {
+          TKMEM_FREE(acc);
+          acc = NULL;
+          acc_len = 0;
+          acc_cap = 0;
+        } else {
+          acc = grown;
+          acc_cap = want;
+          memcpy(acc + acc_len, chunk + start, rest);
+          acc_len += rest;
+          acc[acc_len] = '\0';
+        }
+      } else {
+        memcpy(acc + acc_len, chunk + start, rest);
+        acc_len += rest;
+        acc[acc_len] = '\0';
       }
-      memcpy(acc + acc_len, chunk + start, rest);
-      acc_len += rest;
-      acc[acc_len] = '\0';
     }
   }
 
@@ -305,7 +480,7 @@ static DWORD WINAPI reader_thread(LPVOID param) {
 }
 #endif /*_WIN32*/
 
-bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_t cb, void* cb_ctx,
+bool_t pi_start(pi_t* pi, const char* cwd, const char* session_path, pi_record_cb_t cb, void* cb_ctx,
                 char** err_msg) {
 #ifdef _WIN32
   SECURITY_ATTRIBUTES sa;
@@ -326,7 +501,7 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   pi_stop(pi);
 
   pi->started_ms = time_now_ms();
-  cmdline = build_command_line(extra_args, &exe_path, &describe);
+  cmdline = build_command_line(session_path, &exe_path, &describe);
   if (cmdline == NULL) {
     if (err_msg != NULL)
       *err_msg = xstrdup(TR("pi not found. Install Pi (https://pi.dev), or set PIGUI_PI_CMD to the command to start."));
@@ -411,6 +586,25 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   h_stderr_write = NULL;
   if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
   h_log = INVALID_HANDLE_VALUE;
+  TKMEM_FREE(log_path);
+  log_path = NULL;
+
+  /* 作业对象：关掉它就连同 pi 派生的孙子进程一起杀掉，stdout 管道随即 EOF，
+   * 读取线程才能退出——以前孙子进程握着管道句柄时 pi_stop 等 2 秒就放手释放。 */
+  {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+    pi->h_job = CreateJobObjectW(NULL, NULL);
+    if (pi->h_job != NULL) {
+      memset(&jeli, 0, sizeof(jeli));
+      jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if (!SetInformationJobObject(pi->h_job, JobObjectExtendedLimitInformation, &jeli,
+                                   sizeof(jeli)) ||
+          !AssignProcessToJobObject(pi->h_job, pi->h_proc)) {
+        CloseHandle(pi->h_job);
+        pi->h_job = NULL;
+      }
+    }
+  }
 
   pi->cb = cb;
   pi->cb_ctx = cb_ctx;
@@ -428,6 +622,12 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   TKMEM_FREE(w_cwd);
 
   pi->h_thread = CreateThread(NULL, 0, reader_thread, pi, 0, NULL);
+  if (pi->h_thread == NULL) {
+    log_warn("piGui: 创建 pi 读取线程失败\n");
+    pi->alive = FALSE;
+    pi_stop(pi);
+    return FALSE;
+  }
   return TRUE;
 
 fail:
@@ -436,7 +636,17 @@ fail:
     CloseHandle(pi->h_stdin_read);
     pi->h_stdin_read = NULL;
   }
+  if (pi->h_stdin_write != NULL) {
+    CloseHandle(pi->h_stdin_write);
+    pi->h_stdin_write = NULL;
+  }
+  if (pi->h_stdout_read != NULL) {
+    CloseHandle(pi->h_stdout_read);
+    pi->h_stdout_read = NULL;
+  }
+  if (h_stderr_write != NULL && h_stderr_write != h_log) CloseHandle(h_stderr_write);
   if (h_log != INVALID_HANDLE_VALUE) CloseHandle(h_log);
+  TKMEM_FREE(log_path);
   TKMEM_FREE(exe_path);
   TKMEM_FREE(cmdline);
   TKMEM_FREE(w_exe);
@@ -449,15 +659,16 @@ fail:
 #endif
 }
 
-char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
+static bool_t pi_send_impl(pi_t* pi, cJSON* command, const char* id_prefix, char** out_id) {
   char* text;
   char* id = NULL;
   size_t len;
   bool_t ok = FALSE;
 
+  if (out_id != NULL) *out_id = NULL;
   if (pi == NULL || command == NULL) {
     if (command != NULL) cJSON_Delete(command);
-    return NULL;
+    return FALSE;
   }
 
   if (id_prefix != NULL) {
@@ -468,7 +679,10 @@ char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
 
   text = cJSON_PrintUnformatted(command);
   cJSON_Delete(command);
-  if (text == NULL) return NULL;
+  if (text == NULL) {
+    TKMEM_FREE(id);
+    return FALSE;
+  }
 
   /* 开发用：发出去的命令打出来（附件有没有把路径递到 pi 就靠这个看），截断到 500 字 */
   {
@@ -488,23 +702,41 @@ char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
   len = strlen(text);
 #ifdef _WIN32
   if (pi->h_stdin_write != NULL) {
-    DWORD written = 0;
     char* buf = (char*)TKMEM_ALLOC(len + 1);
     if (buf != NULL) {
+      size_t sent = 0;
       memcpy(buf, text, len);
       buf[len] = '\n';
       EnterCriticalSection(&(pi->cs_write));
-      ok = WriteFile(pi->h_stdin_write, buf, (DWORD)(len + 1), &written, NULL) ? TRUE : FALSE;
+      /* 循环写完：单次 WriteFile 不保证写满，带大附件的帧会被截断 */
+      while (sent < len + 1) {
+        DWORD written = 0;
+        if (!WriteFile(pi->h_stdin_write, buf + sent, (DWORD)(len + 1 - sent), &written, NULL) ||
+            written == 0) {
+          ok = FALSE;
+          break;
+        }
+        sent += written;
+      }
+      if (sent == len + 1) ok = TRUE;
       LeaveCriticalSection(&(pi->cs_write));
       TKMEM_FREE(buf);
     }
   }
 #endif
-  TKMEM_FREE(text);
+  cJSON_free(text);
   if (!ok) {
     TKMEM_FREE(id);
-    return NULL;
+    return FALSE;
   }
+  if (out_id != NULL) *out_id = id;
+  else TKMEM_FREE(id);
+  return TRUE;
+}
+
+char* pi_send(pi_t* pi, cJSON* command, const char* id_prefix) {
+  char* id = NULL;
+  if (!pi_send_impl(pi, command, id_prefix, &id)) return NULL;
   return id;
 }
 
@@ -512,7 +744,15 @@ bool_t pi_send_simple(pi_t* pi, const char* type) {
   cJSON* cmd = cJSON_CreateObject();
   if (cmd == NULL) return FALSE;
   cJSON_AddStringToObject(cmd, "type", type);
-  return pi_send(pi, cmd, NULL) != NULL;
+  return pi_send_impl(pi, cmd, NULL, NULL);
+}
+
+static bool_t queue_is_empty(pi_t* pi) {
+  bool_t empty;
+  EnterCriticalSection(&(pi->cs_queue));
+  empty = (pi->q_head == NULL);
+  LeaveCriticalSection(&(pi->cs_queue));
+  return empty;
 }
 
 int32_t pi_pump(pi_t* pi, int32_t max) {
@@ -535,7 +775,9 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
     TKMEM_FREE(line);
   }
 
-  if (!pi->alive && !pi->exit_reported) {
+  /* 只在队列真正排空时才报退出：一次泵最多 max 条，若还有残留就提前报，
+   * 下一轮泵再报也会晚一轮；先排空再报，顺序才对。 */
+  if (!pi->alive && !pi->exit_reported && queue_is_empty(pi)) {
     cJSON* rec;
     pi->exit_reported = TRUE;
 #ifdef _WIN32
@@ -559,9 +801,13 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
 void pi_stop(pi_t* pi) {
   if (pi == NULL) return;
 #ifdef _WIN32
+  /* 先在 cs_write 下关 stdin：pi_send 的 WriteFile 也持这把锁，关句柄时
+   * 不会有写入在飞行中。 */
   if (pi->h_stdin_write != NULL) {
+    EnterCriticalSection(&(pi->cs_write));
     CloseHandle(pi->h_stdin_write);
     pi->h_stdin_write = NULL;
+    LeaveCriticalSection(&(pi->cs_write));
   }
   if (pi->h_proc != NULL) {
     if (WaitForSingleObject(pi->h_proc, 3000) != WAIT_OBJECT_0) {
@@ -571,8 +817,16 @@ void pi_stop(pi_t* pi) {
     CloseHandle(pi->h_proc);
     pi->h_proc = NULL;
   }
+  /* 关作业对象：杀掉仍握着 stdout 管道的孙子进程，管道随即 EOF。 */
+  if (pi->h_job != NULL) {
+    CloseHandle(pi->h_job);
+    pi->h_job = NULL;
+  }
   if (pi->h_thread != NULL) {
-    WaitForSingleObject(pi->h_thread, 2000);
+    /* 取消阻塞中的 ReadFile，然后无超时等线程退出——只有它退出后，
+     * 下面关句柄、销毁临界区、释放 pi 才安全（以前只等 2 秒就放手）。 */
+    if (pi->h_stdout_read != NULL) CancelIoEx(pi->h_stdout_read, NULL);
+    WaitForSingleObject(pi->h_thread, INFINITE);
     CloseHandle(pi->h_thread);
     pi->h_thread = NULL;
   }

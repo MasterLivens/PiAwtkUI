@@ -78,14 +78,26 @@ const char* clip_temp_dir(void) {
   static char dir[MAX_PATH * 2] = {0};
   if (dir[0] != '\0') return dir;
   {
-    const char* env = getenv("PIGUI_PASTE_DIR");
+    /* 宽字符版 env_get：getenv 是 ANSI，中文用户名下 TEMP 路径会损坏 */
+    char* env = env_get("PIGUI_PASTE_DIR");
+    char* t = NULL;
     if (env != NULL && env[0] != '\0') {
       tk_strncpy(dir, env, sizeof(dir) - 1);
+      TKMEM_FREE(env);
     } else {
-      const char* t = getenv("TEMP");
-      if (t == NULL) t = getenv("TMP");
-      if (t == NULL) t = ".";
-      tk_snprintf(dir, sizeof(dir), "%s\\piGui", t);
+      TKMEM_FREE(env);
+      t = env_get("TEMP");
+      if (t == NULL || t[0] == '\0') {
+        TKMEM_FREE(t);
+        t = env_get("TMP");
+      }
+      if (t == NULL || t[0] == '\0') {
+        TKMEM_FREE(t);
+        tk_snprintf(dir, sizeof(dir), ".\\piGui");
+      } else {
+        tk_snprintf(dir, sizeof(dir), "%s\\piGui", t);
+        TKMEM_FREE(t);
+      }
     }
     mkdirs_u8(dir);
   }
@@ -176,10 +188,18 @@ static uint8_t palette_at(const uint8_t* colors, uint32_t idx, int32_t which) {
   return which == 0 ? e[2] : (which == 1 ? e[1] : e[0]);
 }
 
+/* 调色板边界：idx 超出 colors 实际字节数时返回 0，避免越界读。
+ * colors 为 NULL 时（biClrUsed==0 的低色深 DIB 本该带表，缺表就当黑）。 */
+static uint8_t palette_safe(const uint8_t* colors, size_t colors_bytes, uint32_t idx,
+                            int32_t which) {
+  if (colors == NULL || (size_t)idx * 4 + 4 > colors_bytes) return 0;
+  return palette_at(colors, idx, which);
+}
+
 /* 把一行像素转成 RGBA8888（行序由调用方决定上下） */
 static void dib_row(const uint8_t* row, int32_t w, uint16_t bpp, uint32_t comp,
-                    const uint8_t* colors, uint32_t rm, uint32_t gm, uint32_t bm, uint32_t am,
-                    uint8_t* dst) {
+                    const uint8_t* colors, size_t colors_bytes, uint32_t rm, uint32_t gm,
+                    uint32_t bm, uint32_t am, uint8_t* dst) {
   int32_t x;
   for (x = 0; x < w; x++) {
     uint8_t* p = dst + (size_t)x * 4; /* AWTK 的 RGBA8888 内存里就是 R,G,B,A */
@@ -215,9 +235,9 @@ static void dib_row(const uint8_t* row, int32_t w, uint16_t bpp, uint32_t comp,
       } else {
         idx = (row[x >> 3] >> (7 - (x & 7))) & 1;
       }
-      p[0] = palette_at(colors, idx, 0);
-      p[1] = palette_at(colors, idx, 1);
-      p[2] = palette_at(colors, idx, 2);
+      p[0] = palette_safe(colors, colors_bytes, idx, 0);
+      p[1] = palette_safe(colors, colors_bytes, idx, 1);
+      p[2] = palette_safe(colors, colors_bytes, idx, 2);
       p[3] = 0xff;
     }
   }
@@ -234,6 +254,7 @@ static bitmap_t* bitmap_from_dib(const uint8_t* mem, size_t n) {
   const uint8_t* colors;
   const uint8_t* pixels;
   uint32_t rm = 0, gm = 0, bm = 0, am = 0;
+  size_t dib_row_colors_bytes = 0;
   bitmap_t* b;
   uint8_t* dst;
 
@@ -260,18 +281,40 @@ static bitmap_t* bitmap_from_dib(const uint8_t* mem, size_t n) {
   stride = ((size_t)w * bpp + 31) / 32 * 4;
   colors = mem + hdr;
   if (comp == BI_BITFIELDS && (bpp == 16 || bpp == 32)) {
-    if ((size_t)hdr + 12 > n) return NULL;
-    rm = *(const uint32_t*)(mem + hdr + 0);
-    gm = *(const uint32_t*)(mem + hdr + 4);
-    bm = *(const uint32_t*)(mem + hdr + 8);
-    if (bpp == 32) am = 0xff000000u;
+    if (hdr >= 108) {
+      /* BITMAPV4/V5：掩码在头内偏移 40（biMaskField），调色板紧跟在头之后 */
+      if ((size_t)hdr > n || (size_t)40 + 12 > n) return NULL;
+      rm = *(const uint32_t*)(mem + 40 + 0);
+      gm = *(const uint32_t*)(mem + 40 + 4);
+      bm = *(const uint32_t*)(mem + 40 + 8);
+      if (bpp == 32) am = *(const uint32_t*)(mem + 40 + 12);
+    } else {
+      /* BITMAPINFOHEADER：掩码紧跟在头之后，像素要再跳过这 12 字节 */
+      if ((size_t)hdr + 12 > n) return NULL;
+      rm = *(const uint32_t*)(mem + hdr + 0);
+      gm = *(const uint32_t*)(mem + hdr + 4);
+      bm = *(const uint32_t*)(mem + hdr + 8);
+      if (bpp == 32) am = 0xff000000u;
+      colors += 12;
+    }
   } else if (bpp == 16) {
     rm = 0x7C00u;
-    gm = 0x003Eu;
+    gm = 0x03E0u;
     bm = 0x001Fu;
   }
-  pixels = colors + (bpp <= 8 ? (size_t)(h->biClrUsed != 0 ? h->biClrUsed : (1u << bpp)) * 4 : 0);
-  if ((size_t)(pixels - mem) + stride * (size_t)hh > n) {
+  {
+    size_t pal_entries = bpp <= 8 ? (size_t)(h->biClrUsed != 0 ? h->biClrUsed : (1u << bpp)) : 0;
+    size_t pal_bytes = pal_entries * 4;
+    size_t pal_off = (size_t)(colors - mem);
+    if (pal_off > n || pal_bytes > n - pal_off) return NULL;
+    pixels = colors + pal_bytes;
+    if (bpp <= 8) {
+      /* 调色板字节数要传给 dib_row 做 idx 边界检查；用局部变量传递 */
+      dib_row_colors_bytes = pal_bytes;
+    }
+  }
+  if ((size_t)(pixels - mem) + stride * (size_t)hh > n ||
+      stride * (size_t)hh / (size_t)hh != stride) {
     log_debug("piGui: 剪贴板图片数据不完整：要 %u 只有 %u\n", (uint32_t)(stride * (size_t)hh),
               (uint32_t)n);
     return NULL;
@@ -286,12 +329,12 @@ static bitmap_t* bitmap_from_dib(const uint8_t* mem, size_t n) {
   }
   for (y = 0; y < hh; y++) {
     const uint8_t* row = pixels + (size_t)(topdown ? y : (hh - 1 - y)) * stride;
-    dib_row(row, w, bpp, comp, colors, rm, gm, bm, am, dst + (size_t)y * b->line_length);
+    dib_row(row, w, bpp, comp, colors, dib_row_colors_bytes, rm, gm, bm, am,
+            dst + (size_t)y * b->line_length);
   }
-  bitmap_unlock_buffer(b);
 
   /* GDI 位图的 alpha 全是 0（不是真透明）。全 0 就当不透明，否则截图存出来一片空白。
-     真带透明的（CF_DIBV5）里面有非 0 alpha，走原值。 */
+     真带透明的（CF_DIBV5）里面有非 0 alpha，走原值。必须在 unlock 之前改。 */
   if (bpp == 32) {
     bool_t any = FALSE;
     int32_t i, y2;
@@ -311,6 +354,7 @@ static bitmap_t* bitmap_from_dib(const uint8_t* mem, size_t n) {
       }
     }
   }
+  bitmap_unlock_buffer(b);
   return b;
 }
 
@@ -324,12 +368,15 @@ static bitmap_t* bitmap_from_hbitmap(HBITMAP hbmp) {
   bitmap_t* out = NULL;
   if (hbmp == NULL) return NULL;
   if (GetObjectW(hbmp, sizeof(bm), &bm) == 0) return NULL;
-  if (bm.bmWidth <= 0 || bm.bmHeight <= 0) return NULL;
-  stride = (size_t)((bm.bmWidth + 3) / 4) * 4;
+  if (bm.bmWidth <= 0 || bm.bmHeight <= 0 || bm.bmWidth > 16384 || bm.bmHeight > 16384)
+    return NULL;
+  /* 32bpp：GetDIBits 每像素写 4 字节，行宽 = bmWidth * 4（以前按 1 字节/像素
+   * 算，只分了约 1/4 的空间，必然堆溢出）。 */
+  stride = (size_t)bm.bmWidth * 4;
   pix = stride * (size_t)bm.bmHeight;
   buf = (uint8_t*)TKMEM_ALLOC(sizeof(BITMAPINFOHEADER) + pix);
   if (buf == NULL) return NULL;
-  memset(buf, 0, sizeof(BITMAPINFOHEADER));
+  memset(&bi, 0, sizeof(bi));
   bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   bi.bmiHeader.biWidth = bm.bmWidth;
   bi.bmiHeader.biHeight = -bm.bmHeight; /* top-down */
@@ -337,6 +384,12 @@ static bitmap_t* bitmap_from_hbitmap(HBITMAP hbmp) {
   bi.bmiHeader.biBitCount = 32;
   bi.bmiHeader.biCompression = BI_RGB;
   dc = GetDC(NULL);
+  if (dc == NULL) {
+    TKMEM_FREE(buf);
+    return NULL;
+  }
+  /* buf 头就是 BITMAPINFOHEADER：把 bi 拷进去，bitmap_from_dib 才能读到 biSize */
+  memcpy(buf, &(bi.bmiHeader), sizeof(BITMAPINFOHEADER));
   if (GetDIBits(dc, hbmp, 0, (UINT)bm.bmHeight, buf + sizeof(BITMAPINFOHEADER), &bi,
                 DIB_RGB_COLORS) == 0) {
     ReleaseDC(NULL, dc);
@@ -420,15 +473,19 @@ static int32_t grab_image(char*** out, int32_t n, int32_t* cap) {
   h = GetClipboardData(CF_DIBV5);
   if (h != NULL) {
     uint8_t* mem = (uint8_t*)GlobalLock(h);
-    b = bitmap_from_dib(mem, (size_t)GlobalSize(h));
-    GlobalUnlock(h);
+    if (mem != NULL) {
+      b = bitmap_from_dib(mem, (size_t)GlobalSize(h));
+      GlobalUnlock(h);
+    }
   }
   if (b == NULL) {
     h = GetClipboardData(CF_DIB);
     if (h != NULL) {
       uint8_t* mem = (uint8_t*)GlobalLock(h);
-      b = bitmap_from_dib(mem, (size_t)GlobalSize(h));
-      GlobalUnlock(h);
+      if (mem != NULL) {
+        b = bitmap_from_dib(mem, (size_t)GlobalSize(h));
+        GlobalUnlock(h);
+      }
     }
   }
   if (b == NULL && fmt_available(CF_BITMAP)) {
@@ -498,7 +555,9 @@ int32_t clip_pick(const char* init_dir, char*** out) {
   /* 多选时格式是 "目录\0文件1\0文件2\0\0"；单选时是 "目录\文件\0\0" */
   first_end = buf + wcslen(buf);
   if (first_end[1] == L'\0') {
-    list = push(list, &n, &cap, w_to_u8(buf));
+    char* s = w_to_u8(buf);
+    if (s != NULL) list = push(list, &n, &cap, s);
+    else if (out != NULL) *out = NULL;
   } else {
     p = first_end + 1;
     while (*p != L'\0') {
@@ -506,9 +565,10 @@ int32_t clip_pick(const char* init_dir, char*** out) {
       size_t fn = wcslen(p);
       wchar_t* full = (wchar_t*)TKMEM_ALLOC(sizeof(wchar_t) * (dn + fn + 2));
       if (full != NULL) {
+        size_t sep = (dn > 0 && buf[dn - 1] == L'\\') ? 0 : 1; /* 根目录 C:\ 不再加第二个 */
         memcpy(full, buf, sizeof(wchar_t) * dn);
-        full[dn] = L'\\';
-        memcpy(full + dn + 1, p, sizeof(wchar_t) * (fn + 1));
+        if (sep) full[dn] = L'\\';
+        memcpy(full + dn + sep, p, sizeof(wchar_t) * (fn + 1));
         list = push(list, &n, &cap, w_to_u8(full));
         TKMEM_FREE(full);
       }

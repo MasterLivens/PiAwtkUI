@@ -76,7 +76,8 @@ static const uint8_t* cov_find_table(const uint8_t* dir, const uint8_t* rel, con
     }
     off = be32(rec + 8);
     len = be32(rec + 12);
-    if (rel + off + len > end || len == 0) return NULL;
+    /* uint64 累加：off+len 在 uint32 里回绕会绕过边界检查 */
+    if (len == 0 || (uint64_t)off + (uint64_t)len > (uint64_t)(end - rel)) return NULL;
     *out_len = len;
     return rel + off;
   }
@@ -128,9 +129,13 @@ static void cov_parse_cmap(font_cov_t* fc, const uint8_t* cmap, uint32_t len) {
 }
 
 static const uint8_t* cov_sfnt(font_cov_t* fc, const uint8_t* data, uint32_t size) {
-  if (size >= 12 && data[0] == 't' && data[1] == 't' && data[2] == 'c' && data[3] == 'f') {
+  if (size >= 16 && data[0] == 't' && data[1] == 't' && data[2] == 'c' && data[3] == 'f') {
     /* TTC 集合：取第一个字体（stb_truetype 也是取 index 0） */
-    uint32_t off = be32(data + 12);
+    uint32_t num = be32(data + 8);
+    uint32_t off;
+    if (num == 0 || num > 1024) return NULL;
+    if ((uint64_t)12 + (uint64_t)num * 4 > (uint64_t)size) return NULL;
+    off = be32(data + 12);
     if (off == 0 || off >= size) return NULL;
     return data + off;
   }
@@ -444,33 +449,47 @@ void font_cov_shrink(font_cov_t* fc) {
 static uint32_t cov_gid(font_cov_t* fc, uint32_t cp) {
   if (fc->fmt12 != NULL) {
     const uint8_t* s = fc->fmt12;
-    uint32_t n = be32(s + 12);
-    uint32_t lo = 0;
-    uint32_t hi = n;
-    while (lo < hi) {
-      uint32_t mid = lo + (hi - lo) / 2;
-      const uint8_t* g = s + 16 + mid * 12;
-      uint32_t start = be32(g);
-      uint32_t endCp = be32(g + 4);
-      if (cp < start) {
-        hi = mid;
-      } else if (cp > endCp) {
-        lo = mid + 1;
-      } else {
-        return be32(g + 8) + (cp - start);
+    uint32_t n;
+    if (s + 16 > fc->end) return 0;
+    n = be32(s + 12);
+    if ((uint64_t)n * 12 + 16 > (uint64_t)(fc->end - s)) return 0;
+    {
+      uint32_t lo = 0;
+      uint32_t hi = n;
+      while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const uint8_t* g = s + 16 + mid * 12;
+        uint32_t start = be32(g);
+        uint32_t endCp = be32(g + 4);
+        if (cp < start) {
+          hi = mid;
+        } else if (cp > endCp) {
+          lo = mid + 1;
+        } else {
+          return be32(g + 8) + (cp - start);
+        }
       }
     }
   }
   if (fc->fmt4 != NULL && cp <= 0xFFFF) {
     const uint8_t* s = fc->fmt4;
-    uint32_t segx2 = be16(s + 6);
-    uint32_t seg = segx2 / 2;
-    const uint8_t* ends = s + 14;
-    const uint8_t* starts = ends + segx2 + 2;
-    const uint8_t* deltas = starts + segx2;
-    const uint8_t* ranges = deltas + segx2;
+    uint32_t segx2;
+    uint32_t seg;
+    const uint8_t* ends;
+    const uint8_t* starts;
+    const uint8_t* deltas;
+    const uint8_t* ranges;
     uint32_t lo = 0;
-    uint32_t hi = seg;
+    uint32_t hi;
+    if (s + 14 > fc->end) return 0;
+    segx2 = be16(s + 6);
+    seg = segx2 / 2;
+    if (segx2 % 2 != 0 || (uint64_t)s + 14 + (uint64_t)segx2 * 3 + 2 > (uint64_t)fc->end) return 0;
+    hi = seg;
+    ends = s + 14;
+    starts = ends + segx2 + 2;
+    deltas = starts + segx2;
+    ranges = deltas + segx2;
     while (lo < hi) {
       uint32_t mid = lo + (hi - lo) / 2;
       if (be16(ends + mid * 2) < cp) {
@@ -738,7 +757,7 @@ static int32_t cp_count(const char* s) {
 }
 
 static bool_t file_exists(const char* path) {
-  FILE* fp = fopen(path, "rb");
+  FILE* fp = wfopen_utf8(path, "rb");
   if (fp == NULL) return FALSE;
   fclose(fp);
   return TRUE;
@@ -746,13 +765,14 @@ static bool_t file_exists(const char* path) {
 
 /* 字体搜索目录：C:/Windows/Fonts + 用户字体目录 */
 static int32_t font_dirs(const char* dirs[3], char* local, int32_t local_size) {
-  const char* env = getenv("LOCALAPPDATA");
+  char* env = env_get("LOCALAPPDATA");
   int32_t n = 0;
   dirs[n++] = "C:/Windows/Fonts";
   if (env != NULL && *env != '\0') {
     tk_snprintf(local, local_size, "%s/Microsoft/Windows/Fonts", env);
     dirs[n++] = local;
   }
+  TKMEM_FREE(env);
   return n;
 }
 
@@ -804,7 +824,7 @@ static bool_t cov_is_mono(font_cov_t* fc) {
 #define SYM_MAX_BYTES (8 * 1024 * 1024)
 
 static bool_t file_small_enough(const char* path, int32_t max_bytes) {
-  FILE* fp = fopen(path, "rb");
+  FILE* fp = wfopen_utf8(path, "rb");
   long sz = 0;
   if (fp == NULL) return FALSE;
   fseek(fp, 0, SEEK_END);
@@ -952,9 +972,18 @@ static uint8_t* sfnt_extract(const uint8_t* data, uint32_t size, uint32_t index,
   if (base_off + 12 + num_tables * 16 > size) return NULL;
 
   dir_size = 12 + num_tables * 16;
-  total = dir_size;
-  for (i = 0; i < num_tables; i++) {
-    total += ((be32(base + 12 + i * 16 + 12) + 3) / 4) * 4;
+  {
+    uint64_t total64 = dir_size;
+    for (i = 0; i < num_tables; i++) {
+      uint32_t toff = be32(base + 12 + i * 16 + 8);
+      uint32_t tlen = be32(base + 12 + i * 16 + 12);
+      if ((uint64_t)toff + (uint64_t)tlen > (uint64_t)size) {
+        return NULL;
+      }
+      total64 += ((uint64_t)tlen + 3) / 4 * 4;
+      if (total64 > 0xFFFFFFFFu) return NULL;
+    }
+    total = (uint32_t)total64;
   }
 
   out = (uint8_t*)TKMEM_ALLOC(total);
@@ -1335,6 +1364,10 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
     }
   }
   if (total == 0) {
+    uint32_t k;
+    for (k = 0; k < nr; k++) {
+      if (runs[k].member >= 0) glyphs_deinit(&(runs[k].g));
+    }
     TKMEM_FREE(runs);
     return RET_FAIL;
   }
@@ -1439,6 +1472,9 @@ static ret_t fb_init_glyphs(font_t* f, glyphs_t* glyphs, const wchar_t* str, uin
        * 内存从几百 MB 涨到几个 G 然后崩——实测就是这个（点开某个历史会话必现）。
        * 只有“同一个字符的后续字模”（next_glyph 链上的）才允许 0，其余一律至少占 1 个单元。 */
       if (sc == 0 && g->next_glyph == NULL) sc = 1;
+      /* 必须写回 g->str_count：以前只改局部 sc，sp+sc<=str_length 时
+       * g->str_count 仍为 0，行解析器原地不动直至 OOM。 */
+      g->str_count = (uint16_t)sc;
       sum += sc;
       if (sp + sc > glyphs->str_length) {
         sc = sp < glyphs->str_length ? glyphs->str_length - sp : 0;
@@ -1632,8 +1668,8 @@ const fonts_info_t* fonts_install(const char* res_root) {
   font_t* chain_mono = NULL;
   int32_t text_total = cp_count(s_probe_text);
   int64_t t0 = now_ms();
-  bool_t no_chain = env_get("PIGUI_NO_FALLBACK") != NULL;
-  s_glyph_check = env_get("PIGUI_GLYPH_CHECK") != NULL ? 1 : 0;
+  bool_t no_chain = env_get_bool("PIGUI_NO_FALLBACK");
+  s_glyph_check = env_get_bool("PIGUI_GLYPH_CHECK") ? 1 : 0;
 
   if (g_installed) return &g_info;
   g_installed = TRUE;
@@ -1868,7 +1904,7 @@ const fonts_info_t* fonts_install(const char* res_root) {
    *     字体“没用了”而不装，非 emoji 的 BMP 外字符就没字形了。 */
   font_t* cemoji = NULL;
   font_cov_t* cemoji_cov = NULL;
-  if (!no_chain && ce_supported() && env_get("PIGUI_NO_COLOR_EMOJI") == NULL &&
+  if (!no_chain && ce_supported() && !env_get_bool("PIGUI_NO_COLOR_EMOJI") &&
       ce_init(cemoji_path)) {
     cemoji = ce_font();
     cemoji_cov = ce_cov();
@@ -2145,7 +2181,7 @@ static void fb_debug_report(void) {
   /* 一条混排样本，跑完整的“切段 -> 成员整形 -> 合并”流程，看每个字模是不是真出了位图。
    * 注意：这会真的把链上每张 face 读进来，所以只在 PIGUI_FONT_DEBUG=1 时跑，
    * 否则“用到才读”就白做了（启动就把所有字体读光）。 */
-  if (env_get("PIGUI_FONT_DEBUG") == NULL) return;
+  if (!env_get_bool("PIGUI_FONT_DEBUG")) return;
   static const wchar_t s_w[] = {0x4E2D, L' ',  0x2713, L' ',  0x2605, L' ',
                                 0x2500, L' ',  0x2460, L' ',  0xD83D, 0xDE00, 0}; /* 中 ✓ ★ ─ ① 😀 */
   int32_t c = 0;

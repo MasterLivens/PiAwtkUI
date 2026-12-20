@@ -22,8 +22,10 @@ set(AWTK_BUILD "${AWTK_DIR}/build_be" CACHE PATH "AWTK cmake build dir")
 #     -DAWTK_BUILD_DEMOS=OFF -DAWTK_BUILD_TESTS=OFF -DAWTK_BUILD_TOOLS=OFF -DDIRECTX=OFF
 # 然后 pigui 这边：-DAWTK_DIR=.../third_party/awtk -DAWTK_BUILD=.../build_be \
 #   -DAWTK_FONT_LOADER=freetype -DAWTK_TEXT_SHAPING=harfbuzz
-set(AWTK_FONT_LOADER "stb" CACHE STRING "AWTK font loader used in that build: stb|freetype|bitmap")
-set(AWTK_TEXT_SHAPING "no_text_shaping" CACHE STRING "AWTK text shaping used in that build: no_text_shaping|harfbuzz|harfbuzz_data")
+# 默认与 README 推荐构建一致（freetype + harfbuzz）；与 AWTK 实际用的开关
+# 不一致时结构体布局/可用 API 会错位，务必显式传参对齐。
+set(AWTK_FONT_LOADER "freetype" CACHE STRING "AWTK font loader used in that build: stb|freetype|bitmap")
+set(AWTK_TEXT_SHAPING "harfbuzz" CACHE STRING "AWTK text shaping used in that build: no_text_shaping|harfbuzz|harfbuzz_data")
 
 if(NOT EXISTS "${AWTK_BUILD}/libawtk.dll.a")
   message(FATAL_ERROR "AWTK import library not found in ${AWTK_BUILD}. Build AWTK first:
@@ -92,6 +94,8 @@ if(NOT EXISTS "${FREETYPE_BUILD}/libfreetype.a")
 endif()
 
 option(PIGUI_DEMO "Enable PIGUI_DEMO=1 / --demo synthetic transcript for UI debugging" ON)
+# 开发测试钩子（自动点击/自动删会话的 PIGUI_*TEST 定时器）：发布构建必须 OFF。
+option(PIGUI_ENABLE_TEST_HOOKS "Compile in PIGUI_*TEST auto-click/auto-delete test hooks" OFF)
 # ON 就保留控制台子系统（在终端里启动能看到日志）；默认 OFF = GUI 子系统，不开黑框。
 option(PIGUI_CONSOLE "Link as a console-subsystem app so stdout logs show in a terminal" OFF)
 
@@ -161,6 +165,9 @@ function(pigui_target name awtk_lib out_name)
   endif()
   if(PIGUI_DEMO)
     target_compile_definitions(${name} PRIVATE PIGUI_DEMO_BUILT)
+  endif()
+  if(PIGUI_ENABLE_TEST_HOOKS)
+    target_compile_definitions(${name} PRIVATE PIGUI_ENABLE_TEST_HOOKS)
   endif()
 endfunction()
 

@@ -7,6 +7,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include "awtk.h"
 
 typedef struct _sb_t {
@@ -33,6 +34,8 @@ char* xstrdupf(const char* fmt, ...);
 /* 读文件全部内容，返回 malloc 的缓冲区（失败返回 NULL）。 */
 char* read_file_all(const char* path, size_t* out_len);
 bool_t write_file_all(const char* path, const char* data, size_t len);
+/* fopen 的 UTF-8 版：Windows 上走 _wfopen，中文路径不被 ANSI 码页损坏。 */
+FILE* wfopen_utf8(const char* path, const char* mode);
 
 const char* dir_basename(const char* path);
 char* path_parent(const char* path);
