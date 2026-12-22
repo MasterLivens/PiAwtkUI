@@ -5,6 +5,7 @@
 #include "imgview.h"
 #include "base/assets_manager.h"
 #include "base/image_loader.h"
+#include "base/idle.h"
 #include <cJSON.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,9 +13,9 @@
 /* ---------------------------------------------------------------- 读图缓存 */
 
 #define IMG_CACHE_MAX 32
-/* 缓存按像素总量限额（约 48MB @4B/px），不能只看张数：32 张 4000x3000 的照片
+/* 缓存按像素总量限额（约 96MB @4B/px），不能只看张数：32 张 4000x3000 的照片
    解出来是 1.5GB。超过预算就从最久没用的开始丢，直到装得下。 */
-#define IMG_CACHE_BUDGET_PIXELS (12 * 1024 * 1024)
+#define IMG_CACHE_BUDGET_PIXELS (24 * 1024 * 1024)
 typedef struct _img_cache_entry {
   char* path;
   bitmap_t bmp;
@@ -25,6 +26,52 @@ static img_cache_entry_t s_cache[IMG_CACHE_MAX];
 static int32_t s_cache_n = 0;
 static int64_t s_seq = 0;
 static int64_t s_cache_pixels = 0;
+
+/* 被淘汰的 bitmap 不能立刻 bitmap_destroy：GPU 后端（nanovg_plus）在画一帧时
+   只是把贴图引用排进命令缓冲，帧末才提交；如果画第一张缩略图时触发了淘汰，
+   把后面还要用（或当前帧已引用）的 bitmap 的 GL 贴图立刻删掉，帧末就找不到
+   贴图了，表现为某个缩略图整块变黑。先攒到 idle（下一帧绘制之前、上一帧已经
+   swap 之后）再真正释放。 */
+static bitmap_t* s_pending = NULL;
+static int32_t s_pending_n = 0;
+static int32_t s_pending_cap = 0;
+static bool_t s_pending_scheduled = FALSE;
+
+static ret_t img_pending_destroy_idle(const idle_info_t* info) {
+  int32_t i;
+  (void)info;
+  s_pending_scheduled = FALSE;
+  for (i = 0; i < s_pending_n; i++) {
+    bitmap_destroy(&(s_pending[i]));
+  }
+  s_pending_n = 0;
+  s_pending_cap = 0;
+  TKMEM_FREE(s_pending);
+  s_pending = NULL;
+  return RET_REMOVE;
+}
+
+static void img_cache_defer_destroy(bitmap_t* bmp) {
+  if (bmp == NULL) return;
+  if (s_pending_n >= s_pending_cap) {
+    int32_t ncap = s_pending_cap > 0 ? s_pending_cap * 2 : 8;
+    bitmap_t* np = (bitmap_t*)TKMEM_REALLOC(s_pending, sizeof(bitmap_t) * (size_t)ncap);
+    if (np == NULL) {
+      bitmap_destroy(bmp);
+      return;
+    }
+    s_pending = np;
+    s_pending_cap = ncap;
+  }
+  s_pending[s_pending_n++] = *bmp;
+  memset(bmp, 0, sizeof(*bmp));
+  if (!s_pending_scheduled) {
+    s_pending_scheduled = idle_add(img_pending_destroy_idle, NULL) != 0;
+    if (!s_pending_scheduled) {
+      img_pending_destroy_idle(NULL);
+    }
+  }
+}
 
 static bool_t img_load_bitmap_file(const char* path, bitmap_t* out) {
   assets_manager_t* am = assets_manager();
@@ -63,7 +110,7 @@ static void img_cache_evict_index(int32_t idx) {
   if (idx < 0 || idx >= s_cache_n) return;
   s_cache_pixels -= (int64_t)s_cache[idx].bmp.w * (int64_t)s_cache[idx].bmp.h;
   TKMEM_FREE(s_cache[idx].path);
-  bitmap_destroy(&(s_cache[idx].bmp));
+  img_cache_defer_destroy(&(s_cache[idx].bmp));
   for (k = idx; k + 1 < s_cache_n; k++) s_cache[k] = s_cache[k + 1];
   s_cache_n--;
   memset(&(s_cache[s_cache_n]), 0, sizeof(s_cache[0]));
@@ -233,10 +280,11 @@ static void img_try_candidate(const char* cand, const char* base_dir, sb_t* out,
     return;
   }
   if (base_dir != NULL && *base_dir != '\0') {
+    int32_t before = *added;
     joined = path_join(base_dir, cand);
     img_try_file(joined, out, added, max_add);
     TKMEM_FREE(joined);
-    if (*added > 0) return;
+    if (*added > before) return;
   }
   img_try_file(cand, out, added, max_add);
 }
@@ -316,20 +364,25 @@ int32_t img_collect_from_text(const char* text, const char* base_dir, sb_t* out,
     /* 1) 整个 token（支持带中文/符号的目录） */
     {
       const char* cand = token;
+      int32_t before = added;
+      bool_t cand_abs;
       if (img_ci_prefix(cand, "file://")) cand += 7;
+      cand_abs = img_is_abs_path(cand);
       img_try_candidate(cand, base_dir, out, &added, max_add);
-    }
-    /* 2) 前面粘了句子里别的字（如 "路径：/tmp/a.png"）：从第一个 / 或 \\ 开始再试 */
-    {
-      const char* sl = NULL;
-      const char* q;
-      for (q = token + 1; *q != '\0'; q++) {
-        if (*q == '/' || *q == '\\') {
-          sl = q;
-          break;
+      /* 2) 前面粘了句子里别的字（如 "路径：/tmp/a.png"）：从第一个 / 或 \\ 开始再试。
+         第一候选已经成功就不要再试，否则 Windows 上 "/Work/..." 会被当成盘根路径
+         再收一张同一个文件的重复缩略图。 */
+      if (added == before && !cand_abs) {
+        const char* sl = NULL;
+        const char* q;
+        for (q = token + 1; *q != '\0'; q++) {
+          if (*q == '/' || *q == '\\') {
+            sl = q;
+            break;
+          }
         }
+        if (sl != NULL) img_try_candidate(sl, base_dir, out, &added, max_add);
       }
-      if (sl != NULL) img_try_candidate(sl, base_dir, out, &added, max_add);
     }
     TKMEM_FREE(token);
     p = end - 1;
