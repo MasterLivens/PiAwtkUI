@@ -672,6 +672,12 @@
   </style>
 </combo_box_item>
 
+<image>
+  <style name="rail_icon">
+    <normal bg_color="#00000000"/>
+  </style>
+</image>
+
 <list_item>
   <style name="default" text_color="#D8D8D8" font_name="default" font_size="14">
     <normal bg_color="#00000000"/>

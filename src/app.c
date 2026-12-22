@@ -990,37 +990,31 @@ static void i18n_apply_tree(widget_t* root) {
   if (root != NULL) widget_foreach(root, i18n_tree_visit, NULL);
 }
 
-/* 左侧竖栏全用通用图标，不写字：
+/* 左侧竖栏全用图标，不写字：
  *   1）图标不跟着语言走 —— 万一换成了看不懂的语言，还能认得出入口换回来；
  *   2）竖栏不用为拉丁/西里尔字母拉长。
- * 写成 \x 转义的 UTF-8，免得编辑器改了源文件编码就把图标弄坏（彩色 emoji 走 Twemoji 回退）。
- * main.xml 里也写了同样的图标，这边再设一次是保险。 */
-static const struct {
-  const char* name;
-  const char* icon;
-} s_rail_icons[] = {
-    {"btn_folder", "\xf0\x9f\x93\x82"}, /* 📂 选项目文件夹 */
-    {"btn_refresh", "\xf0\x9f\x94\x84"}, /* 🔄 重扫会话 */
-    {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
-    {"btn_remote", "\xf0\x9f\x96\xa5"}, /* 🖥 远端主机 */
-    {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
+ * 图标改用 res 里内置的 PNG 贴图（自然配色：黄色文件夹、蓝绿地球、灰蓝显示器），
+ * 不再用 Twemoji 彩色 emoji 字模——Twemoji 的蓝色文件夹等颜色和实际图标观感不符，
+ * 截图粘贴到聊天里也会把这些颜色一起带过去。main.xml 的按钮里只放 image 子控件。 */
+static const char* s_rail_icon_names[] = {
+    "btn_folder", "btn_refresh", "btn_lang", "btn_remote", "btn_about",
 };
-#define RAIL_ICON_FONT 18 /* 图标比文字大一号才看得清（100% 基准像素，字身 EM） */
+#define RAIL_ICON_FONT 18 /* 图标已改为 PNG，常量仅保留兼容旧代码 */
 
 static void rail_apply_icons(widget_t* win) {
   int32_t i = 0;
   if (win == NULL) return;
-  for (i = 0; i < (int32_t)(sizeof(s_rail_icons) / sizeof(s_rail_icons[0])); i++) {
-    widget_t* w = widget_lookup(win, s_rail_icons[i].name, TRUE);
-    if (w != NULL) widget_set_text_utf8(w, s_rail_icons[i].icon);
+  for (i = 0; i < (int32_t)(sizeof(s_rail_icon_names) / sizeof(s_rail_icon_names[0])); i++) {
+    widget_t* w = widget_lookup(win, s_rail_icon_names[i], TRUE);
+    if (w != NULL) widget_set_text_utf8(w, "");
   }
 }
 
 static void rail_icon_fonts(widget_t* win) {
   int32_t i = 0;
   if (win == NULL) return;
-  for (i = 0; i < (int32_t)(sizeof(s_rail_icons) / sizeof(s_rail_icons[0])); i++) {
-    widget_t* w = widget_lookup(win, s_rail_icons[i].name, TRUE);
+  for (i = 0; i < (int32_t)(sizeof(s_rail_icon_names) / sizeof(s_rail_icon_names[0])); i++) {
+    widget_t* w = widget_lookup(win, s_rail_icon_names[i], TRUE);
     if (w != NULL) widget_set_style_int(w, "font_size", RAIL_ICON_FONT);
   }
 }

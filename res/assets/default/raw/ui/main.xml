@@ -10,13 +10,23 @@
          🌐 界面语言
          ℹ️ 关于
        在一个已打开的项目里新建会话用侧栏项目行右边的「+」（src/app.c 里动态建）。
-       图标和字号以 src/app.c 的 s_rail_icons 为准，那边会再设一次。 -->
+       图标用 res 内置 PNG（自然配色；黄色文件夹等），按钮本身不写字；见 src/app.c 的 s_rail_icon_names。 -->
   <view name="rail" x="0" y="0" w="56" h="100%" style="rail">
-    <button name="btn_folder" x="8" y="14" w="40" h="32" style="rail" text="📂" focusable="false"/>
-    <button name="btn_refresh" x="8" y="52" w="40" h="32" style="rail" text="🔄" focusable="false"/>
-    <button name="btn_lang" x="8" y="90" w="40" h="32" style="rail" text="🌐" focusable="false"/>
-    <button name="btn_remote" x="8" y="128" w="40" h="32" style="rail" text="🖥" focusable="false"/>
-    <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="ℹ️" focusable="false"/>
+    <button name="btn_folder" x="8" y="14" w="40" h="32" style="rail" text="" focusable="false">
+      <image name="img_folder" x="8" y="4" w="24" h="24" style="rail_icon" image="rail_folder" draw_type="scale" sensitive="false"/>
+    </button>
+    <button name="btn_refresh" x="8" y="52" w="40" h="32" style="rail" text="" focusable="false">
+      <image name="img_refresh" x="8" y="4" w="24" h="24" style="rail_icon" image="rail_refresh" draw_type="scale" sensitive="false"/>
+    </button>
+    <button name="btn_lang" x="8" y="90" w="40" h="32" style="rail" text="" focusable="false">
+      <image name="img_lang" x="8" y="4" w="24" h="24" style="rail_icon" image="rail_lang" draw_type="scale" sensitive="false"/>
+    </button>
+    <button name="btn_remote" x="8" y="128" w="40" h="32" style="rail" text="" focusable="false">
+      <image name="img_remote" x="8" y="4" w="24" h="24" style="rail_icon" image="rail_remote" draw_type="scale" sensitive="false"/>
+    </button>
+    <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="" focusable="false">
+      <image name="img_about" x="8" y="4" w="24" h="24" style="rail_icon" image="rail_about" draw_type="scale" sensitive="false"/>
+    </button>
   </view>
 
   <!-- 项目 / 会话列表 -->

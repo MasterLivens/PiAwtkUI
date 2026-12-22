@@ -29,6 +29,7 @@ AWTK 里被本仓库改过并推 upstream 到 fork 的地方：CMake 暴露字�
 | --- | --- | --- |
 | `res/assets/default/raw/fonts/default.ttf`、`default_full.ttf` | AWTK 自带（`third_party/awtk`） | Apache-2.0 |
 | `res/assets/default/raw/fonts/twemoji.ttf` | Twemoji Mozilla（COLRv0 + CPAL），<https://github.com/mozilla/twemoji-colr> | 图形素材 **Twemoji © X Inc.，CC-BY 4.0** |
+| `res/assets/default/raw/images/xx/rail_*.png` | Microsoft Fluent Emoji（3D PNG 裁切缩放），<https://github.com/microsoft/fluentui-emoji> | MIT |
 
 用彩色 emoji 时请在你的项目里保留这条署名：`Twemoji © X Inc. (https://github.com/mozilla/twemoji-colr), licensed under CC-BY 4.0`。
 
