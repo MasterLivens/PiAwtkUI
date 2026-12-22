@@ -746,8 +746,19 @@ static void cmd_get_thinking_levels(void) {
   if (a.pi != NULL) pi_send_simple(a.pi, "get_available_thinking_levels");
 }
 
-static void cmd_get_messages(void) {
+static void cmd_get_messages_legacy(void) {
   if (a.pi != NULL) pi_send_simple(a.pi, "get_messages");
+}
+
+/* 优先用 get_entries 拿完整会话入口（含压缩前的旧消息），失败/老版本 pi 再退回 get_messages。
+ * get_messages 返回的是压缩后的有效模型上下文，压缩后重开会话会看不到摘要之前的历史。 */
+static void cmd_get_messages(void) {
+  cJSON* cmd;
+  if (a.pi == NULL) return;
+  cmd = cJSON_CreateObject();
+  if (cmd == NULL) return;
+  cJSON_AddStringToObject(cmd, "type", "get_entries");
+  pi_send(a.pi, cmd, "get_entries");
 }
 
 /* ------------------------------------------------------------ 内容解析 */
@@ -1655,6 +1666,63 @@ static void load_earlier(void) {
   }
 }
 
+/* 把 pi get_entries 返回的 entries 还原成完整消息数组：从 leafId 沿 parentId 走当前分支，
+ * 只取 type=message 的原始消息（跳过 compaction 摘要本身，但保留压缩前的旧消息）。
+ * 这样 UI 展示的是完整历史，同时 pi 发给模型的上下文仍按它自己的压缩结果。 */
+static cJSON* messages_from_entries(cJSON* entries, const char* leaf_id) {
+  int32_t n, i;
+  int32_t np = 0;
+  int32_t guard = 0;
+  cJSON** path = NULL;
+  cJSON* messages = NULL;
+  const char* cur = leaf_id;
+  if (!cJSON_IsArray(entries)) return NULL;
+  n = cJSON_GetArraySize(entries);
+  if (n <= 0) return NULL;
+  if (cur == NULL || *cur == '\0') {
+    cJSON* last = cJSON_GetArrayItem(entries, n - 1);
+    cur = jstr(last, "id");
+    if (cur == NULL || *cur == '\0') return NULL;
+  }
+  path = (cJSON**)TKMEM_ALLOC(sizeof(cJSON*) * (size_t)n);
+  if (path == NULL) return NULL;
+  while (cur != NULL && *cur != '\0' && guard < n) {
+    cJSON* found = NULL;
+    cJSON* e = NULL;
+    cJSON_ArrayForEach(e, entries) {
+      if (tk_str_eq(jstr(e, "id"), cur)) {
+        found = e;
+        break;
+      }
+    }
+    if (found == NULL) break;
+    path[np++] = found;
+    cur = jstr(found, "parentId");
+    guard++;
+  }
+  if (np <= 0) {
+    TKMEM_FREE(path);
+    return NULL;
+  }
+  messages = cJSON_CreateArray();
+  if (messages == NULL) {
+    TKMEM_FREE(path);
+    return NULL;
+  }
+  for (i = np - 1; i >= 0; i--) {
+    cJSON* e = path[i];
+    if (tk_str_eq(jstr(e, "type"), "message")) {
+      cJSON* msg = JGET(e, "message");
+      if (cJSON_IsObject(msg)) {
+        cJSON* copy = cJSON_Duplicate(msg, 1);
+        if (copy != NULL) cJSON_AddItemToArray(messages, copy);
+      }
+    }
+  }
+  TKMEM_FREE(path);
+  return messages;
+}
+
 static void show_ext_ui(pi_t* pi, cJSON* rec);
 
 /* ------------------------------------------------------------ 多进程：后台会话继续跑
@@ -2515,6 +2583,11 @@ static void on_record(void* ctx, cJSON* rec) {
     cJSON* data = JGET(rec, "data");
     if (!ok) {
       const char* err = jstr(rec, "error");
+      if (command != NULL && tk_str_eq(command, "get_entries")) {
+        /* 老版本 pi / 远程旧 agent 不认识 get_entries：静默退回 get_messages */
+        cmd_get_messages_legacy();
+        return;
+      }
       if (err != NULL) add_system_item(err);
       if (command != NULL) {
         if (tk_str_eq(command, "set_model")) {
@@ -2640,6 +2713,23 @@ static void on_record(void* ctx, cJSON* rec) {
       cJSON* cmds = JGET(data, "commands");
       a.n_commands = cJSON_IsArray(cmds) ? cJSON_GetArraySize(cmds) : 0;
       update_header();
+    } else if (tk_str_eq(command, "get_entries")) {
+      cJSON* entries = data == NULL ? NULL : JGET(data, "entries");
+      cJSON* msgs = NULL;
+      if (cJSON_IsArray(entries)) {
+        msgs = messages_from_entries(entries, data == NULL ? NULL : jstr(data, "leafId"));
+      }
+      if (msgs != NULL) {
+        log_debug("piGui: get_entries 还原完整历史 %d 条\n", cJSON_GetArraySize(msgs));
+        load_messages(msgs);
+        cJSON_Delete(msgs);
+        if (s_fork_note_pending) {
+          s_fork_note_pending = FALSE;
+          add_system_item(TR("Forked into a new session."));
+        }
+      } else {
+        cmd_get_messages_legacy();
+      }
     } else if (tk_str_eq(command, "get_messages")) {
       load_messages(JGET(data, "messages"));
       if (s_fork_note_pending) {
