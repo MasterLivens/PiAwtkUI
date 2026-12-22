@@ -7093,6 +7093,34 @@ static void send_current_text(const char* text) {
   attach_clear();
 }
 
+/* 回车/点发送不立刻读输入框，而是延后 20ms 到下一轮事件循环：
+ * Windows 中文输入法确认候选时，回车 keydown 可能先于 IME 提交的文字
+ * (SDL_TEXTINPUT) 到达；立刻 get_input_text() 会读到空文字，只把附件发出去，
+ * 随后提交的文字留在输入框里，再按回车就变成上一条任务还在跑时的排队消息。
+ * 等一个短定时器，让同一批/紧随的输入法提交事件先进入 edit，再统一读取发送。 */
+static bool_t s_input_send_pending = FALSE;
+static void send_input_text_now(void) {
+  sb_t text;
+  sb_init(&text);
+  get_input_text(&text);
+  send_current_text(sb_str(&text));
+  sb_free(&text);
+}
+static ret_t send_input_timer(const timer_info_t* info) {
+  (void)info;
+  s_input_send_pending = FALSE;
+  send_input_text_now();
+  return RET_REMOVE;
+}
+static void schedule_send_input(void) {
+  if (s_input_send_pending || a.input == NULL) return;
+  s_input_send_pending = TRUE;
+  if (timer_add(send_input_timer, NULL, 20) == 0) {
+    s_input_send_pending = FALSE;
+    send_input_text_now();
+  }
+}
+
 static void stop_run(void) {
   if (!pi_is_alive(a.pi)) return;
   if (a.queue_count > 0) {
@@ -7106,13 +7134,9 @@ static void stop_run(void) {
 }
 
 static ret_t on_send_click(void* ctx, event_t* e) {
-  sb_t text;
   (void)ctx;
   (void)e;
-  sb_init(&text);
-  get_input_text(&text);
-  send_current_text(sb_str(&text));
-  sb_free(&text);
+  schedule_send_input();
   return RET_OK;
 }
 
@@ -7127,13 +7151,7 @@ static ret_t on_input_key(void* ctx, event_t* e) {
 
   if (evt->key == TK_KEY_RETURN) {
     if (evt->shift) return RET_OK; /* 插入换行 */
-    {
-      sb_t text;
-      sb_init(&text);
-      get_input_text(&text);
-      send_current_text(sb_str(&text));
-      sb_free(&text);
-    }
+    schedule_send_input();
     return RET_STOP;
   }
   if (evt->key == TK_KEY_ESCAPE) {
