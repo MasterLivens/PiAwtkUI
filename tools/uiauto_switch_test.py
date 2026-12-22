@@ -185,7 +185,7 @@ def starts(log_text):
 
 class App:
     def __init__(self, args, workdir, sessions_root, project, fake_log,
-                 fail_substr=None, busy=False):
+                 fail_substr=None, busy=False, extra_env=None):
         self.base = "http://127.0.0.1:%d" % args.port
         self.log_path = os.path.join(workdir, "pigui.log")
         env = dict(os.environ)
@@ -202,6 +202,8 @@ class App:
         node = shutil.which("node") or "node"
         fake_js = os.path.join(ROOT, "tools", "fakepi_switch.js")
         env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             [args.bin, project], env=env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

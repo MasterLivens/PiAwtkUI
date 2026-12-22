@@ -33,6 +33,16 @@ function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
 }
 function messagesFor(session) {
+  const imagePath = (process.env.FAKEPI_IMAGE_PATH || "").replace(/\\/g, "/");
+  if (imagePath) {
+    return [
+      { role: "user", content: [{ type: "text", text: "show image" }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "![color_test](" + imagePath + ")" }],
+      },
+    ];
+  }
   if (!session) return [];
   const label = path.basename(session);
   return [
