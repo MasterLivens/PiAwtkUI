@@ -4326,9 +4326,14 @@ static void sel_refresh(void) {
   if (s_wSelBar != NULL) widget_set_visible(s_wSelBar, s_sel_mode);
   sel_bar_text();
   if (s_btnSelStop != NULL) widget_set_enable(s_btnSelStop, sel_open() > 0);
-  /* 只有那条工具条露出来/收回去才要重排（它占 34 像素，会话列表的 y 要挪）；
-     单纯勾一条不用重排，也不用重建列表。 */
-  if (bar_was != s_sel_mode) relayout_window();
+  /* 进入/退出多选：工具条要重排（占 34 像素，会话列表 y 要挪），并且侧栏行要重建一次：
+     正常模式的行没有新建 cbx（勾选槽）控件，只重画 cbx 根本找不到控件，界面看起来就
+     跟普通模式一样、没有勾选框。用 mark_sidebar_dirty 延后一拍重建，避免正在派发
+     点击的行被当场销毁；单纯在某一行勾/取消勾不用重建，sel_paint_marks 改字即可。 */
+  if (bar_was != s_sel_mode) {
+    relayout_window();
+    mark_sidebar_dirty();
+  }
   sel_paint_marks();
 }
 
