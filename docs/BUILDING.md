@@ -207,7 +207,9 @@ current session and the two interfere. Use another directory, e.g.
   session); `tools/uiauto_mention_test.py` tests the composer `@` file completion popup (filtering, Enter/Tab/mouse,
   continuing into directories, quoted paths with spaces); `tools/uiauto_remote_test.py` starts the local service from the
   Remote hosts dialog, verifies mDNS discovery -> add host -> remote session open/prompt, checks the keep-service-on-quit prompt,
-  and verifies local services are filtered from LAN discovery by default; `tools/uiauto_update_test.py` uses a local fake release
+  and verifies local services are filtered from LAN discovery by default; `tools/uiauto_remote_folder_test.py` tests the remote folder picker
+  (menu, directory scroll, new folder, select folder, delayed session file refresh, collapse persistence);
+  `tools/uiauto_remote_delete_test.py` tests remote session deletion and undo via remote trash; `tools/uiauto_update_test.py` uses a local fake release
   feed to verify the About dialog Upgrade button (check/download/extract/ready and up-to-date states).
   Linux CI (Xvfb virtual display), macOS CI and Windows CI all run these UI automation tests automatically.
 - **About updates & local discovery filter**: the About dialog has a Version & updates card; clicking Upgrade checks GitHub Releases,
