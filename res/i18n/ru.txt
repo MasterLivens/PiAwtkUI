@@ -3,6 +3,8 @@
 # 缺 key 就显示英文原文，不会出空白。key 里的 = 写成 \=；key 开头的空格是文案的一部分，别删。
 Stop=Стоп
 Send=Отправить
+Queue=В очередь
+Steer=Вклиниться
 Attach=Файл
 Clear=Очистить
 Model=Модель
@@ -58,6 +60,7 @@ At most 8 attachments=Не больше 8 вложений
 pi is not running; cannot send=pi не запущен; отправка невозможна
 Send failed=Отправка не удалась
 Queued: starts after the current turn=В очереди: начнётся после текущего хода
+Steering: starts before the next model call=Вклинилось: вставится перед следующим вызовом модели
 Session switch cancelled by an extension=Переключение сессий отменено расширением
 Compacting context…=Сжимаю контекст…
 Compaction cancelled=Сжатие отменено
@@ -89,6 +92,7 @@ Fork cancelled by an extension=Ответвление отменено расш�
 Wait until the current turn finishes before forking=Дождитесь завершения текущего хода, затем ответвляйте
 Cannot fork here=Здесь нельзя ответвить
 Queued: %s  ·  Alt+Q to withdraw and edit=В очереди: %s  ·  Alt+Q — вернуть и отредактировать
+Steering: %s  ·  Alt+Q to withdraw and edit=Вклинилось: %s  ·  Alt+Q — вернуть и отредактировать
 Withdrawn from queue=Возвращено из очереди
 pi is not running; cannot fork=pi не запущен; ответвление невозможно
 Started pi in %s=pi запущен в %s

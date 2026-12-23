@@ -157,7 +157,7 @@ void app_set_res_root(const char* root) {
 }
 
 #define SIDEBAR_ROW_H ((int32_t)(32 * app_scale()))
-#define SIDEBAR_HEAD_H ((int32_t)(34 * app_scale()))
+#define SIDEBAR_HEAD_H ((int32_t)(36 * app_scale()))
 
 typedef struct _model_entry {
   char* label;
@@ -172,7 +172,7 @@ static void queue_undo_arm(void);
 static void queue_undo_clear(void);
 static void queue_undo_on_queue_update(cJSON* rec);
 static bool_t queue_undo_withdraw(void);
-static void queue_undo_prepare(const char* raw_text);
+static void queue_undo_prepare(const char* raw_text, bool_t steer);
 static void queue_undo_on_disposition(const char* disp);
 static void queue_undo_restore_then_clear(void);
 static char* s_q_sent_msg = NULL;
@@ -182,7 +182,9 @@ static int32_t s_q_attach_n = 0;
 static bool_t s_q_sent_pending = FALSE;
 static bool_t s_q_armed = FALSE;
 static bool_t s_q_clear_pending = FALSE;
+static bool_t s_q_steer = FALSE;
 static widget_t* s_lbQueued = NULL;
+static widget_t* s_btnSteer = NULL;
 #define MAX_LOAD_ITEMS 120
 typedef struct _attach {
   char* path;
@@ -693,6 +695,19 @@ static void update_header(void) {
     widget_set_text_utf8(a.lb_mode, sb_str(&s));
     sb_free(&s);
   }
+  /* 运行中：Send 变「排队」，旁边出现「插队」按钮；空闲时隐藏插队并恢复「发送」 */
+  if (s_btnSteer != NULL) {
+    bool_t was = s_btnSteer->visible ? TRUE : FALSE;
+    bool_t want = a.streaming ? TRUE : FALSE;
+    if (was != want) {
+      widget_set_visible(s_btnSteer, want);
+      relayout_window();
+    }
+    widget_set_text_utf8(s_btnSteer, TR("Steer"));
+  }
+  if (a.btn_send != NULL) {
+    widget_set_text_utf8(a.btn_send, a.streaming ? TR("Queue") : TR("Send"));
+  }
 }
 
 static void set_state(const char* text) {
@@ -1033,7 +1048,8 @@ static const struct {
 } s_static_texts[] = {
     {"lb_side_title", "Sessions"}, {"btn_clip", "Attach"},
     {"btn_clip_x", "Clear"},      {"btn_stop", "Stop"},
-    {"btn_send", "Send"},         {"lb_jump", "Back to bottom"},
+    {"btn_steer", "Steer"},       {"btn_send", "Send"},
+    {"lb_jump", "Back to bottom"},
 };
 
 static void i18n_refresh_ui(void) {
@@ -2765,9 +2781,11 @@ static void on_record(void* ctx, cJSON* rec) {
          queued=确实在跑、排着队，handled=被扩展命令/输入处理器直接吃掉了（不起新轮）。
          只在 pi 说 queued 时提醒一句（这句文案是真的“当前这轮结束后自动开始”，不是本地猜的）。 */
       const char* disp = data == NULL ? NULL : jstr(data, "disposition");
+      bool_t was_steer = s_q_steer;
       queue_undo_on_disposition(disp);
       if (disp != NULL && tk_str_eq(disp, "queued")) {
-        add_system_item(TR("Queued: starts after the current turn"));
+        add_system_item(was_steer ? TR("Steering: starts before the next model call")
+                                  : TR("Queued: starts after the current turn"));
       } else if (disp != NULL && tk_str_eq(disp, "handled")) {
         /* 扩展命令（如 /pick）当场处理完，不会来 agent_start/agent_settled：
            把发送时亮起的“等回复”行收掉，否则会一直转下去 */
@@ -4015,25 +4033,33 @@ static void sidebar_add_section_label(widget_t* sv, int32_t* y, const char* text
 }
 
 static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool_t remote) {
-  int32_t row_w = remote ? sv->w - SC(20) : sv->w - 12;
-  int32_t row_x = remote ? SC(16) : 10;
+  int32_t row_x = remote ? SC(18) : SC(10);
+  int32_t row_w = sv->w - row_x - SC(10);
   int32_t btn = SC(24);
   widget_t* row = list_item_create(sv, row_x, *y, row_w, SIDEBAR_HEAD_H);
+  widget_t* chev;
   widget_t* lb;
   widget_t* plus;
   char head[256];
 
   if (row == NULL) return;
-  tk_snprintf(head, sizeof(head), "%s %s%s", project_mark(p->collapsed),
-              p->name == NULL ? "?" : p->name, p->n == 0 ? TR("(no sessions)") : "");
-  lb = label_create(row, SC(6), 0, row_w - btn - SC(12), SIDEBAR_HEAD_H);
+  chev = label_create(row, SC(5), 0, SC(16), SIDEBAR_HEAD_H);
+  if (chev != NULL) {
+    widget_use_style(chev, remote ? "side_remote_chev" : "side_project_chev");
+    set_text_safe(chev, project_mark(p->collapsed));
+  }
+  tk_snprintf(head, sizeof(head), "%s%s", p->name == NULL ? "?" : p->name,
+              p->n == 0 ? TR("(no sessions)") : "");
+  lb = label_create(row, SC(22), 0, row_w - btn - SC(30), SIDEBAR_HEAD_H);
   widget_set_name(row, "prow");
   if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
   if (p->host_id != NULL && p->host_id[0] != '\0') widget_set_prop_str(row, "phost", p->host_id);
-  widget_use_style(row, "default");
-  widget_use_style(lb, remote ? "side_remote_project" : "side_project");
-  widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
-  set_text_safe(lb, head);
+  widget_use_style(row, "side_project_row");
+  if (lb != NULL) {
+    widget_use_style(lb, remote ? "side_remote_project" : "side_project");
+    widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+    set_text_safe(lb, head);
+  }
   widget_on(row, EVT_CLICK, on_project_row_click, p);
   widget_on(row, EVT_CONTEXT_MENU, on_project_context, p);
 
@@ -4050,10 +4076,11 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
 
 /* 远程主机分组标题：可点击折叠，深蓝卡片 + 左侧强调条，不再用大 emoji */
 static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char* host_id) {
-  int32_t row_w = sv->w - 12;
-  int32_t h = SC(32);
+  int32_t row_x = SC(10);
+  int32_t row_w = sv->w - row_x - SC(10);
+  int32_t h = SC(36);
   bool_t collapsed = remote_host_is_collapsed(host_id);
-  widget_t* row = list_item_create(sv, 10, *y, row_w, h);
+  widget_t* row = list_item_create(sv, row_x, *y, row_w, h);
   widget_t* bar;
   widget_t* chev;
   widget_t* name;
@@ -4063,26 +4090,26 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
   widget_set_prop_str(row, "phost", host_id);
   widget_use_style(row, "side_remote_head");
   widget_on(row, EVT_CLICK, on_remote_host_row_click, NULL);
-  bar = view_create(row, 0, SC(5), SC(3), h - SC(10));
+  bar = view_create(row, 0, SC(6), SC(3), h - SC(12));
   if (bar != NULL) widget_use_style(bar, "side_remote_accent");
-  chev = label_create(row, SC(8), 0, SC(16), h);
+  chev = label_create(row, SC(9), 0, SC(16), h);
   if (chev != NULL) {
     widget_use_style(chev, "side_remote_chev");
     set_text_safe(chev, project_mark(collapsed));
   }
-  name = label_create(row, SC(26), 0, row_w - SC(26) - SC(54), h);
+  name = label_create(row, SC(28), 0, row_w - SC(28) - SC(58), h);
   if (name != NULL) {
     widget_set_name(name, "phost_name");
     widget_use_style(name, "side_remote_host_name");
     widget_set_prop_bool(name, WIDGET_PROP_ELLIPSES, TRUE);
     set_text_safe(name, host_id);
   }
-  badge = label_create(row, row_w - SC(52), 0, SC(44), h);
+  badge = label_create(row, row_w - SC(56), 0, SC(48), h);
   if (badge != NULL) {
     widget_use_style(badge, "side_remote_badge");
     set_text_safe(badge, TR("Remote"));
   }
-  *y += h + SC(4);
+  *y += h + SC(6);
 }
 
 static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_no, project_t* p,
@@ -4093,7 +4120,10 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     log_debug("piGui: 侧栏行 %d = 项目 %s%s 会话数=%d 目录=%s%s\n", (*row_no)++, p->name,
               remote ? TR(" (remote)") : "", p->n, p->dir == NULL ? "?" : p->dir,
               p->added ? TR("(added)") : "");
-  if (p->collapsed) return;
+  if (p->collapsed) {
+    *y += SC(4);
+    return;
+  }
   for (j = 0; j < p->n; j++) {
     session_info_t* s = p->items[j];
     char label[512];
@@ -4124,8 +4154,8 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
               host_same_id(a.session_host, s->host_id))
                  ? TRUE
                  : FALSE;
-    rx = remote ? SC(18) : SC(12);
-    rw = remote ? sv->w - SC(22) : sv->w - SC(16);
+    rx = remote ? SC(32) : SC(24);
+    rw = sv->w - rx - SC(10);
     h = SIDEBAR_ROW_H;
     show_sel = s_sel_mode ? TRUE : FALSE;
     show_focus = (!show_sel && s_focus_path[0] != '\0' && path_same(s_focus_path, s->path))
@@ -4135,8 +4165,8 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     dot_x = SC(8) + left_w;
     dot_w = SC(14);
     xt = dot_x + dot_w;
-    tw = SC(84);
-    bar = SC(10);
+    tw = SC(76);
+    bar = SC(8);
     title_w = tk_max(SC(30), rw - xt - tw - bar);
 
     row = list_item_create(sv, rx, *y, rw, h);
@@ -4165,7 +4195,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
     if (s->host_id != NULL && s->host_id[0] != '\0') widget_set_prop_str(row, "shost", s->host_id);
     if (is_cur) {
-      widget_t* cur = view_create(row, 0, SC(6), SC(2), h - SC(12));
+      widget_t* cur = view_create(row, 0, SC(6), SC(3), h - SC(12));
       if (cur != NULL) {
         widget_set_name(cur, "curmark");
         widget_use_style(cur, "side_active_bar");
@@ -4179,7 +4209,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
       set_text_safe(lbdot, session_dot_mark(st));
     }
     if (lb != NULL) {
-      widget_use_style(lb, remote ? "side_remote_session"
+      widget_use_style(lb, remote ? (is_cur ? "side_remote_session_active" : "side_remote_session")
                                   : (is_cur ? "side_session_active" : "side_session"));
       widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
       set_text_safe(lb, label);
@@ -4202,6 +4232,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
                 remote ? TR(" (remote)") : "", session_state_word(st), when);
     *y += h;
   }
+  *y += SC(4);
 }
 
 /* ---------- 那条多选工具条 ---------- */
@@ -6995,7 +7026,12 @@ static void queue_bar_update(void) {
       else
         tk_snprintf(first, sizeof(first), "%s", TR("(empty message)"));
     }
-    tk_snprintf(buf, sizeof(buf), TR("Queued: %s  ·  Alt+Q to withdraw and edit"), first);
+    widget_use_style(s_lbQueued, s_q_steer ? "t_steer" : "t_queued");
+    if (s_q_steer) {
+      tk_snprintf(buf, sizeof(buf), TR("Steering: %s  ·  Alt+Q to withdraw and edit"), first);
+    } else {
+      tk_snprintf(buf, sizeof(buf), TR("Queued: %s  ·  Alt+Q to withdraw and edit"), first);
+    }
     widget_set_text_utf8(s_lbQueued, buf);
     widget_set_sensitive(s_lbQueued, FALSE);
     widget_set_visible(s_lbQueued, TRUE);
@@ -7015,13 +7051,14 @@ static void queue_undo_free_snapshot(void) {
   s_q_attach_n = 0;
 }
 
-static void queue_undo_prepare(const char* raw_text) {
+static void queue_undo_prepare(const char* raw_text, bool_t steer) {
   int32_t i;
   /* 新发一条：旧的排队撤回机会作废（队列里现在有新的这条） */
   queue_undo_free_snapshot();
   s_q_sent_pending = TRUE;
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
+  s_q_steer = steer;
   s_q_sent_msg = xstrdup(raw_text == NULL ? "" : raw_text); /* 先占位，后面换成完整 msg */
   s_q_raw_text = xstrdup(raw_text == NULL ? "" : raw_text);
   for (i = 0; i < a.n_attach && i < MAX_ATTACH; i++) {
@@ -7053,6 +7090,7 @@ static void queue_undo_clear(void) {
   s_q_sent_pending = FALSE;
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
+  s_q_steer = FALSE;
   if (had_ui || (s_lbQueued != NULL && s_lbQueued->visible)) {
     if (s_lbQueued != NULL) widget_set_visible(s_lbQueued, FALSE);
     relayout_window();
@@ -7120,7 +7158,7 @@ static void queue_undo_on_queue_update(cJSON* rec) {
   queue_undo_clear();
 }
 
-static void send_current_text(const char* text) {
+static void send_current_text_ex(const char* text, bool_t steer) {
   cJSON* cmd;
   sb_t msg;
   int32_t i;
@@ -7167,13 +7205,13 @@ static void send_current_text(const char* text) {
    * 只回 disposition=queued 就把消息攒在队列里永远不动，界面就一句“已排队：当前这轮结束后
    * 自动开始”。人那边就是“我回它的话，发出去只提示正在排队，永远没反应”。 */
   cJSON_AddStringToObject(cmd, "type", "prompt");
-  cJSON_AddStringToObject(cmd, "streamingBehavior", "followUp");
+  cJSON_AddStringToObject(cmd, "streamingBehavior", steer ? "steer" : "followUp");
   cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
-  queue_undo_prepare(text);
+  queue_undo_prepare(text, steer);
   queue_undo_set_sent_msg(sb_str(&msg));
   {
     bool_t was_streaming = a.streaming;
-    char* id = pi_send(a.pi, cmd, was_streaming ? "followup" : "prompt");
+    char* id = pi_send(a.pi, cmd, was_streaming ? (steer ? "steer" : "followup") : "prompt");
     if (id == NULL) {
       queue_undo_clear();
       add_system_item(TR("Send failed"));
@@ -7188,31 +7226,40 @@ static void send_current_text(const char* text) {
   attach_clear();
 }
 
+static void send_current_text(const char* text) {
+  send_current_text_ex(text, FALSE);
+}
+
 /* 回车/点发送不立刻读输入框，而是延后 20ms 到下一轮事件循环：
  * Windows 中文输入法确认候选时，回车 keydown 可能先于 IME 提交的文字
  * (SDL_TEXTINPUT) 到达；立刻 get_input_text() 会读到空文字，只把附件发出去，
  * 随后提交的文字留在输入框里，再按回车就变成上一条任务还在跑时的排队消息。
  * 等一个短定时器，让同一批/紧随的输入法提交事件先进入 edit，再统一读取发送。 */
 static bool_t s_input_send_pending = FALSE;
-static void send_input_text_now(void) {
+static bool_t s_input_send_steer = FALSE;
+static void send_input_text_now(bool_t steer) {
   sb_t text;
   sb_init(&text);
   get_input_text(&text);
-  send_current_text(sb_str(&text));
+  send_current_text_ex(sb_str(&text), steer);
   sb_free(&text);
 }
 static ret_t send_input_timer(const timer_info_t* info) {
+  bool_t steer = s_input_send_steer;
   (void)info;
   s_input_send_pending = FALSE;
-  send_input_text_now();
+  s_input_send_steer = FALSE;
+  send_input_text_now(steer);
   return RET_REMOVE;
 }
-static void schedule_send_input(void) {
+static void schedule_send_input(bool_t steer) {
   if (s_input_send_pending || a.input == NULL) return;
   s_input_send_pending = TRUE;
+  s_input_send_steer = steer;
   if (timer_add(send_input_timer, NULL, 20) == 0) {
     s_input_send_pending = FALSE;
-    send_input_text_now();
+    s_input_send_steer = FALSE;
+    send_input_text_now(steer);
   }
 }
 
@@ -7231,7 +7278,14 @@ static void stop_run(void) {
 static ret_t on_send_click(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
-  schedule_send_input();
+  schedule_send_input(FALSE);
+  return RET_OK;
+}
+
+static ret_t on_btn_steer_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  schedule_send_input(TRUE);
   return RET_OK;
 }
 
@@ -7246,7 +7300,7 @@ static ret_t on_input_key(void* ctx, event_t* e) {
 
   if (evt->key == TK_KEY_RETURN) {
     if (evt->shift) return RET_OK; /* 插入换行 */
-    schedule_send_input();
+    schedule_send_input(evt->ctrl ? TRUE : FALSE);
     return RET_STOP;
   }
   if (evt->key == TK_KEY_ESCAPE) {
@@ -9715,6 +9769,7 @@ static void cache_layout_widgets(void) {
     widget_on(a.sv_sessions, EVT_CONTEXT_MENU, on_side_context, NULL);
   }
   s_btnStop = widget_lookup(a.win, "btn_stop", TRUE);
+  s_btnSteer = widget_lookup(a.win, "btn_steer", TRUE);
   s_btnClip = widget_lookup(a.win, "btn_clip", TRUE);
   s_btnClipX = widget_lookup(a.win, "btn_clip_x", TRUE);
   s_lbAttach = widget_lookup(a.win, "lb_attach", TRUE);
@@ -9889,6 +9944,8 @@ static void relayout_window(void) {
   int32_t model_w;
   int32_t send_x;
   int32_t stop_x;
+  int32_t steer_x;
+  int32_t steer_w = 0;
   int32_t btn_w;
   int32_t btn_h;
   int32_t state_w = SC(110);
@@ -10000,7 +10057,9 @@ static void relayout_window(void) {
      附件那一排和停止/发送同排；composer 按排数加高，输入框高度不变。 */
   {
     int32_t btn_w0 = SC(76);
-    int32_t limit0 = comp_w - SC(12) - btn_w0 - (SC(8) + btn_w0) - SC(22);
+    int32_t steer_w0 = (s_btnSteer != NULL && s_btnSteer->visible) ? SC(68) : 0;
+    int32_t steer_gap0 = steer_w0 > 0 ? SC(8) : 0;
+    int32_t limit0 = comp_w - SC(12) - btn_w0 - (SC(8) + btn_w0) - steer_gap0 - steer_w0 - SC(22);
     int32_t think_w0 = tk_max(SC(70), tk_min(SC(120), in_w / 8));
     int32_t model_w0 = tk_min(SC(300), in_w / 3);
     int32_t need = model_w0 + SC(8) + think_w0 + SC(8) + SC(64) + SC(6) + SC(64);
@@ -10061,6 +10120,13 @@ static void relayout_window(void) {
   btn_h = SC(38);
   send_x = comp_w - SC(12) - btn_w;
   stop_x = send_x - SC(8) - btn_w;
+  if (s_btnSteer != NULL && s_btnSteer->visible) {
+    steer_w = SC(68);
+    steer_x = stop_x - SC(8) - steer_w;
+    widget_move_resize(s_btnSteer, steer_x, row_y, steer_w, btn_h);
+  } else {
+    steer_x = stop_x;
+  }
   if (a.btn_send != NULL) widget_move_resize(a.btn_send, send_x, row_y, btn_w, btn_h);
   if (s_btnStop != NULL) widget_move_resize(s_btnStop, stop_x, row_y, btn_w, btn_h);
 
@@ -10095,7 +10161,7 @@ static void relayout_window(void) {
 
   {
     /* a_*：模型/思考那一排；b_*：和停止/发送同排的附件那一排 */
-    int32_t b_limit = stop_x - SC(22);
+    int32_t b_limit = (s_btnSteer != NULL && s_btnSteer->visible) ? (steer_x - SC(22)) : (stop_x - SC(22));
     int32_t a_limit = s_comp_two_row ? (comp_w - SC(12)) : b_limit;
     int32_t chip_y = s_comp_two_row ? (row_y - s_comp_lines_a * SC(38)) : (row_y + SC(4));
     int32_t think_w = tk_max(SC(70), tk_min(SC(120), in_w / 8));
@@ -11429,6 +11495,7 @@ ret_t app_open(int argc, char* argv[]) {
     if (a.input->focused) input_method_request(input_method(), a.input);
   }
   if (a.btn_send != NULL) widget_on(a.btn_send, EVT_CLICK, on_send_click, NULL);
+  if (s_btnSteer != NULL) widget_on(s_btnSteer, EVT_CLICK, on_btn_steer_click, NULL);
   if (a.cb_model != NULL) widget_on(a.cb_model, EVT_CLICK, on_btn_model, NULL);
   if (a.cb_thinking != NULL) widget_on(a.cb_thinking, EVT_CLICK, on_btn_thinking, NULL);
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_SCROLL, on_chat_scroll, NULL);

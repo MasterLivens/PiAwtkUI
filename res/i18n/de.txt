@@ -3,6 +3,8 @@
 # 缺 key 就显示英文原文，不会出空白。key 里的 = 写成 \=；key 开头的空格是文案的一部分，别删。
 Stop=Stopp
 Send=Senden
+Queue=Einreihen
+Steer=Vorschieben
 Attach=Anhang
 Clear=Löschen
 Model=Modell
@@ -58,6 +60,7 @@ At most 8 attachments=Höchstens 8 Anhänge
 pi is not running; cannot send=pi läuft nicht; Senden nicht möglich
 Send failed=Senden fehlgeschlagen
 Queued: starts after the current turn=Eingereiht: startet nach dem laufenden Durchgang
+Steering: starts before the next model call=Vorgeschoben: wird vor dem nächsten Modellaufruf eingefügt
 Session switch cancelled by an extension=Sitzungswechsel von einer Extension abgebrochen
 Compacting context…=Kontext wird verdichtet…
 Compaction cancelled=Verdichtung abgebrochen
@@ -89,6 +92,7 @@ Fork cancelled by an extension=Abzweigen wurde von einer Erweiterung abgebrochen
 Wait until the current turn finishes before forking=Bitte warten, bis der aktuelle Zug abgeschlossen ist
 Cannot fork here=Hier kann nicht abgezweigt werden
 Queued: %s  ·  Alt+Q to withdraw and edit=In Warteschlange: %s  ·  Alt+Q zum Zurückholen und Bearbeiten
+Steering: %s  ·  Alt+Q to withdraw and edit=Vorgeschoben: %s  ·  Alt+Q zum Zurückholen und Bearbeiten
 Withdrawn from queue=Aus der Warteschlange zurückgeholt
 pi is not running; cannot fork=pi läuft nicht; Abzweigen nicht möglich
 Started pi in %s=pi in %s gestartet

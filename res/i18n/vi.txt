@@ -3,6 +3,8 @@
 # 缺 key 就显示英文原文，不会出空白。key 里的 = 写成 \=；key 开头的空格是文案的一部分，别删。
 Stop=Dừng
 Send=Gửi
+Queue=Xếp hàng
+Steer=Chen ngang
 Attach=Đính kèm
 Clear=Xoá
 Model=Mô hình
@@ -58,6 +60,7 @@ At most 8 attachments=Tối đa 8 tệp đính kèm
 pi is not running; cannot send=pi không chạy; không gửi được
 Send failed=Gửi thất bại
 Queued: starts after the current turn=Đã xếp hàng: chạy sau lượt hiện tại
+Steering: starts before the next model call=Đã chen ngang: chèn trước lời gọi mô hình tiếp theo
 Session switch cancelled by an extension=Việc chuyển phiên bị tiện ích mở rộng huỷ
 Compacting context…=Đang nén ngữ cảnh…
 Compaction cancelled=Đã huỷ nén
@@ -89,6 +92,7 @@ Fork cancelled by an extension=Phân nhánh đã bị tiện ích hủy
 Wait until the current turn finishes before forking=Hãy đợi lượt hiện tại kết thúc rồi mới phân nhánh
 Cannot fork here=Không thể phân nhánh ở đây
 Queued: %s  ·  Alt+Q to withdraw and edit=Đang xếp hàng: %s  ·  Alt+Q để rút lại và sửa
+Steering: %s  ·  Alt+Q to withdraw and edit=Đã chen ngang: %s  ·  Alt+Q để rút lại và sửa
 Withdrawn from queue=Đã rút khỏi hàng đợi
 pi is not running; cannot fork=pi chưa chạy; không thể phân nhánh
 Started pi in %s=Đã khởi động pi trong %s

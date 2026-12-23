@@ -3,6 +3,8 @@
 # 缺 key 就显示英文原文，不会出空白。key 里的 = 写成 \=；key 开头的空格是文案的一部分，别删。
 Stop=停止
 Send=送信
+Queue=キュー
+Steer=割り込み
 Attach=添付
 Clear=クリア
 Model=モデル
@@ -58,6 +60,7 @@ At most 8 attachments=添付は最大 8 件
 pi is not running; cannot send=pi が起動していないため送信できません
 Send failed=送信に失敗しました
 Queued: starts after the current turn=キューに入りました：現在のターンの後に自動開始
+Steering: starts before the next model call=割り込みました：次のモデル呼び出しの前に挿入
 Session switch cancelled by an extension=拡張によりセッション切り替えが取り消されました
 Compacting context…=コンテキストを圧縮中…
 Compaction cancelled=圧縮は取り消されました
@@ -89,6 +92,7 @@ Fork cancelled by an extension=フォークは拡張機能にキャンセルさ�
 Wait until the current turn finishes before forking=現在のターンが終わるまでお待ちください
 Cannot fork here=ここではフォークできません
 Queued: %s  ·  Alt+Q to withdraw and edit=キュー待ち：%s  ·  Alt+Q で取り消して再編集
+Steering: %s  ·  Alt+Q to withdraw and edit=割り込み：%s  ·  Alt+Q で取り消して再編集
 Withdrawn from queue=キューから取り消しました
 pi is not running; cannot fork=pi が起動していないためフォークできません
 Started pi in %s=%s で pi を起動しました

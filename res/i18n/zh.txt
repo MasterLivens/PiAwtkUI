@@ -393,3 +393,7 @@ To start a service on a remote machine, use SSH format user@host, or run pigui-a
 Remote=远程
 Local=本机
 Failed to copy update executable.=复制升级包可执行文件失败。
+Queue=排队
+Steer=插队
+Steering: starts before the next model call=已插队：下一步模型调用前立即插入
+Steering: %s  ·  Alt+Q to withdraw and edit=已插队：%s  ·  按 Alt+Q 撤回重新编辑

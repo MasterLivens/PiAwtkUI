@@ -3,6 +3,8 @@
 # 缺 key 就显示英文原文，不会出空白。key 里的 = 写成 \=；key 开头的空格是文案的一部分，别删。
 Stop=중지
 Send=전송
+Queue=대기
+Steer=새치기
 Attach=첨부
 Clear=지우기
 Model=모델
@@ -58,6 +60,7 @@ At most 8 attachments=첨부는 최대 8개
 pi is not running; cannot send=pi 가 실행 중이 아니라 전송할 수 없습니다
 Send failed=전송 실패
 Queued: starts after the current turn=대기열에 추가됨: 현재 턴이 끝나면 자동 시작
+Steering: starts before the next model call=새치기됨: 다음 모델 호출 전에 삽입
 Session switch cancelled by an extension=확장 프로그램이 세션 전환을 취소했습니다
 Compacting context…=컨텍스트 압축 중…
 Compaction cancelled=압축이 취소되었습니다
@@ -89,6 +92,7 @@ Fork cancelled by an extension=포크가 확장에 의해 취소되었습니다
 Wait until the current turn finishes before forking=현재 턴이 끝난 뒤에 포크하세요
 Cannot fork here=여기서는 포크할 수 없습니다
 Queued: %s  ·  Alt+Q to withdraw and edit=대기 중: %s  ·  Alt+Q로 취소 후 다시 편집
+Steering: %s  ·  Alt+Q to withdraw and edit=새치기: %s  ·  Alt+Q로 취소 후 다시 편집
 Withdrawn from queue=대기열에서 취소했습니다
 pi is not running; cannot fork=pi가 실행 중이 아니어서 포크할 수 없습니다
 Started pi in %s=%s 에서 pi 를 시작했습니다

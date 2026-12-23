@@ -4,61 +4,129 @@
   "started": "2026-12-11",
   "scope": "只动侧栏会话列表上的 删除/停止/多选/撤销；打开文件夹、发消息、模型/思考档不动",
   "phases": {
-    "1_context":       { "status": "done", "file": "phase1-context.md" },
-    "2_architecture":  { "status": "done", "file": "phase2-architecture.md" },
-    "3_userflows":     { "status": "done", "file": "phase3-userflows.md" },
-    "4_page_specs":    { "status": "done", "files": [
+    "1_context": {
+      "status": "done",
+      "file": "phase1-context.md"
+    },
+    "2_architecture": {
+      "status": "done",
+      "file": "phase2-architecture.md"
+    },
+    "3_userflows": {
+      "status": "done",
+      "file": "phase3-userflows.md"
+    },
+    "4_page_specs": {
+      "status": "done",
+      "files": [
         "phase4-page-specs/page-S01.md",
         "phase4-page-specs/page-M01.md",
         "phase4-page-specs/page-M02.md",
         "phase4-page-specs/page-M03.md",
         "phase4-page-specs/page-F01.md",
-        "phase4-page-specs/page-F02.md" ] },
-    "5_components":    { "status": "done", "file": "phase5-components.md" },
-    "6_visual":        { "status": "done", "file": "phase6-visual.md", "note": "取值已对齐 res/assets/default/raw/styles/default.xml" },
-    "7_prototype":     { "status": "done", "file": "phase7-prototype-desktop.html",
-                         "demo_params": ["?demo=menu", "?demo=dialog", "?demo=stop", "?demo=undo", "?demo=selftest", "?dots=A|B|C"],
-                         "selftest": "26/26 全过（headless Chrome 真走处理函数）",
-                         "shots": ["shots/proto_main.png", "shots/proto_menu.png", "shots/proto_dialog.png",
-                                   "shots/proto_stop_confirm.png", "shots/proto_undo.png",
-                                   "shots/proto_dots_A.png", "shots/proto_dots_B.png", "shots/proto_dots_C.png"] },
-    "8_ux_check":      { "status": "done", "file": "phase8-ux-check.md",
-                         "decided": ["停「运行中」要确认 → 新增 M03；停「已打开」直接停",
-                                     "一次操作只确认一次（M02 里「只停止」不叠 M03）",
-                                     "M02 的 Enter 不映射删除；M03 的 Enter = 停止"],
-                         "decided_palette": "B 设备指示灯：绿 #5FB27A 运行中 / 黄 #D9A05B 已打开 / 灰空心 #6E6E6E 未打开（用户定）" },
-    "9_implementation": { "status": "implemented", "file": "phase9-implementation-map.md",
-                          "note": "已按映射落到 C 代码（配色用 B 方案）；见该文件末尾「实现记录」" },
-    "10_menu_redesign":  { "status": "done", "tool": "design-md skill → Linear.app DESIGN.md",
-                           "tokens_in": "res/assets/default/raw/styles/default.xml",
-                           "spec": "phase4-page-specs/page-M01.md 第 11 节（样式名 → 令牌对照）",
-                           "shot": "../../.tmptest/dlgfit/de_menu.png（德语，故意挑最长语言看溢出）",
-                           "changed": ["菜单项不再用 chip 按钮 → menuitem 满宽扁平行",
-                                       "去掉图标列（Linear 只给分类/状态用图标）",
-                                       "快捷键提示右对齐 mono 12px",
-                                       "顶上那行 = 会话标题（没标题用「(untitled session)」，跟侧栏一致）",
-                                       "危险项 muted red、禁用项留着 + 点了说原因",
-                                       "高度按内容算（以前 popup 撑出一大块空白，最像对话框）"] }
+        "phase4-page-specs/page-F02.md"
+      ]
+    },
+    "5_components": {
+      "status": "done",
+      "file": "phase5-components.md"
+    },
+    "6_visual": {
+      "status": "done",
+      "file": "phase6-visual.md",
+      "note": "取值已对齐 res/assets/default/raw/styles/default.xml"
+    },
+    "7_prototype": {
+      "status": "done",
+      "file": "phase7-prototype-desktop.html",
+      "demo_params": [
+        "?demo=menu",
+        "?demo=dialog",
+        "?demo=stop",
+        "?demo=undo",
+        "?demo=selftest",
+        "?dots=A|B|C"
+      ],
+      "selftest": "26/26 全过（headless Chrome 真走处理函数）",
+      "shots": [
+        "shots/proto_main.png",
+        "shots/proto_menu.png",
+        "shots/proto_dialog.png",
+        "shots/proto_stop_confirm.png",
+        "shots/proto_undo.png",
+        "shots/proto_dots_A.png",
+        "shots/proto_dots_B.png",
+        "shots/proto_dots_C.png"
+      ]
+    },
+    "8_ux_check": {
+      "status": "done",
+      "file": "phase8-ux-check.md",
+      "decided": [
+        "停「运行中」要确认 → 新增 M03；停「已打开」直接停",
+        "一次操作只确认一次（M02 里「只停止」不叠 M03）",
+        "M02 的 Enter 不映射删除；M03 的 Enter = 停止"
+      ],
+      "decided_palette": "B 设备指示灯：绿 #5FB27A 运行中 / 黄 #D9A05B 已打开 / 灰空心 #6E6E6E 未打开（用户定）"
+    },
+    "9_implementation": {
+      "status": "implemented",
+      "file": "phase9-implementation-map.md",
+      "note": "已按映射落到 C 代码（配色用 B 方案）；见该文件末尾「实现记录」"
+    },
+    "10_menu_redesign": {
+      "status": "done",
+      "tool": "design-md skill → Linear.app DESIGN.md",
+      "tokens_in": "res/assets/default/raw/styles/default.xml",
+      "spec": "phase4-page-specs/page-M01.md 第 11 节（样式名 → 令牌对照）",
+      "shot": "../../.tmptest/dlgfit/de_menu.png（德语，故意挑最长语言看溢出）",
+      "changed": [
+        "菜单项不再用 chip 按钮 → menuitem 满宽扁平行",
+        "去掉图标列（Linear 只给分类/状态用图标）",
+        "快捷键提示右对齐 mono 12px",
+        "顶上那行 = 会话标题（没标题用「(untitled session)」，跟侧栏一致）",
+        "危险项 muted red、禁用项留着 + 点了说原因",
+        "高度按内容算（以前 popup 撑出一大块空白，最像对话框）"
+      ]
+    },
+    "11_sidebar_selection_hierarchy": {
+      "status": "done",
+      "file": "sidebar-selection-hierarchy.md",
+      "summary": "侧栏选中态改中性底+白条，远程头保留蓝色卡片；项目文件夹 16px 粗体并加深缩进"
+    },
+    "12_steer_message": {
+      "status": "done",
+      "file": "steer-message-design.md",
+      "summary": "运行中新增插队按钮（steer），普通发送保持排队（followUp）；插队支持 Alt+Q 撤回"
+    }
   },
   "code_changed": true,
-  "implemented": ["三态状态点（绿/黄/灰空心，B 方案）+ 悬停显状态词",
-                  "单条非运行中会话：删 = 直接进回收，不弹确认；撤销条 10s + Ctrl+Z",
-                  "批量 / 含运行中：M02 确认（取消 / 只停止 / 挪到回收），Enter 不删",
-                  "停「运行中」：M03 确认，Enter = 停；停「已打开」直接停；停止不删文件、不弹撤销条",
-                  "多选：复选框热区（真控件，不再猜坐标）、Ctrl+点、Shift+点、Ctrl+A、Esc、Del、Space、↑↓ 焦点行",
-                  "右键菜单：dlg_menu 真菜单（无过滤框、Esc/↑↓/Enter、越界翻转、点外面关）+ 侧栏空白处加了「刷新列表 / 选项目文件夹」"],
+  "implemented": [
+    "三态状态点（绿/黄/灰空心，B 方案）+ 悬停显状态词",
+    "单条非运行中会话：删 = 直接进回收，不弹确认；撤销条 10s + Ctrl+Z",
+    "批量 / 含运行中：M02 确认（取消 / 只停止 / 挪到回收），Enter 不删",
+    "停「运行中」：M03 确认，Enter = 停；停「已打开」直接停；停止不删文件、不弹撤销条",
+    "多选：复选框热区（真控件，不再猜坐标）、Ctrl+点、Shift+点、Ctrl+A、Esc、Del、Space、↑↓ 焦点行",
+    "右键菜单：dlg_menu 真菜单（无过滤框、Esc/↑↓/Enter、越界翻转、点外面关）+ 侧栏空白处加了「刷新列表 / 选项目文件夹」"
+  ],
   "bugs_found_while_testing": [
-      "session_state / do_stop 只查后台 worker 数组，前台那个 pi 不在里面 → 当前打开的会话被读成「没打开」（修：先查 a.pi + a.session_path）",
-      "catalog_scan 是往表里追加的，不先清空 → 每删一条 / 停一个都会触发重扫，侧栏反而多出重复行、项目上的会话数虚涨（修：scan 前先清表并保留手动加的项目）",
-      "pos_visit 日志少了可见= → 测试里“那颗按钮不该可见”变成空断言（假通过）",
-      "开窗那段 AWTK 会给原来悬停的控件补发 EVT_POINTER_LEAVE → 右键一按行上的悬停高亮就没了（修：菜单开/关时 hover_reapply 重跑 input_device_status_on_pointer_enter）" ],
-  "tests": { "del_v2": "tools/test_del_v2.sh 全过（5 用例：直接删 / 撤销条 / Ctrl+Z / 运行中停止要确认 / 已打开直接停）",
-             "del_session": "tools/test_del_session.sh 全过（菜单删一条+菜单撤销 / 批量删 / 项目行菜单 / 撤销条）",
-             "dlg_fit": "tools/test_dlg_fit.sh 全过（关于框 / 右键菜单 / M02）",
-             "hover": "tools/test_hover.sh 全过（悬停 / 菜单开着 / 关掉后 / 换行）——把 hover_reapply 注掉跑就红，断言不空",
-             "side_times": "全过", "lang": "全过", "new_folder": "全过",
-             "font_pt": "tools/test_font_pt.sh 全过（16 磅 = 16/21/32 像素 @DPI 72/96/144；用户倍数算进 DPI；DPI 取自系统 GetDpiForWindow）",
-             "i18n": "python tools/gen_i18n.py --check 无缺键（另有 2 条信息性未用键）" },
+    "session_state / do_stop 只查后台 worker 数组，前台那个 pi 不在里面 → 当前打开的会话被读成「没打开」（修：先查 a.pi + a.session_path）",
+    "catalog_scan 是往表里追加的，不先清空 → 每删一条 / 停一个都会触发重扫，侧栏反而多出重复行、项目上的会话数虚涨（修：scan 前先清表并保留手动加的项目）",
+    "pos_visit 日志少了可见= → 测试里“那颗按钮不该可见”变成空断言（假通过）",
+    "开窗那段 AWTK 会给原来悬停的控件补发 EVT_POINTER_LEAVE → 右键一按行上的悬停高亮就没了（修：菜单开/关时 hover_reapply 重跑 input_device_status_on_pointer_enter）"
+  ],
+  "tests": {
+    "del_v2": "tools/test_del_v2.sh 全过（5 用例：直接删 / 撤销条 / Ctrl+Z / 运行中停止要确认 / 已打开直接停）",
+    "del_session": "tools/test_del_session.sh 全过（菜单删一条+菜单撤销 / 批量删 / 项目行菜单 / 撤销条）",
+    "dlg_fit": "tools/test_dlg_fit.sh 全过（关于框 / 右键菜单 / M02）",
+    "hover": "tools/test_hover.sh 全过（悬停 / 菜单开着 / 关掉后 / 换行）——把 hover_reapply 注掉跑就红，断言不空",
+    "side_times": "全过",
+    "lang": "全过",
+    "new_folder": "全过",
+    "font_pt": "tools/test_font_pt.sh 全过（16 磅 = 16/21/32 像素 @DPI 72/96/144；用户倍数算进 DPI；DPI 取自系统 GetDpiForWindow）",
+    "i18n": "python tools/gen_i18n.py --check 无缺键（另有 2 条信息性未用键）"
+  },
   "font_unit": "字号单位改成磅（point）：awtk fork 里 font_set_dpi()/font_pointf_to_pixel()/font_*_px；样式与公开 API 用磅，canvas/glyphs/lcd 用设备像素；piGui 递 font_set_dpi(系统DPI×用户倍数)，style_scale.c 只管 line_gap，XML 字号按 96dpi 换成磅；TK_DEFAULT_FONT_SIZE 18→16",
-  "next": "发布前再跑一轮全量；菜单动效（淡入/位移）本轮没做 —— 现在链接的 awtk.dll 取不到 widget_animator_*"
+  "next": "发布前再跑一轮全量；菜单动效（淡入/位移）本轮没做 —— 现在链接的 awtk.dll 取不到 widget_animator_*",
+  "lastUpdated": "2026-12-23T11:11:13"
 }
