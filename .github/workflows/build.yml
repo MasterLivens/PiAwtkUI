@@ -549,7 +549,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-macos, build-windows]
+    # macOS runner 暂时抢不到时不要阻塞 Linux/Windows 发布；macOS 包可在 runner 恢复后重跑补传
+    needs: [build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
