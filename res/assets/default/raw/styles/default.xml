@@ -7,7 +7,7 @@
        （= 屏幕 DPI÷96 × 用户倍数 × 系统“文本大小”倍数），AWTK 在 canvas_set_font 里换算。
        行距 line_gap 不走 font_scale，由 src/style_scale.c 按同一比例覆盖。 -->
   <style name="default">
-    <normal bg_color="#181818"/>
+    <normal bg_color="#0C111A"/>
   </style>
 </window>
 
@@ -17,23 +17,26 @@
   </style>
 
   <style name="rail">
-    <normal bg_color="#0F1011"/>
+    <normal bg_color="#0B1018"/>
   </style>
 
   <style name="sidebar">
-    <normal bg_color="#141516"/>
+    <normal bg_color="#0D121A"/>
   </style>
 
   <style name="content">
-    <normal bg_color="#181818"/>
+    <normal bg_color="#0C111A"/>
   </style>
 
   <style name="header">
-    <normal bg_color="#181818" border="b" border_color="#3C3C3C"/>
+    <normal bg_color="#0E121A" border="b" border_color="#1B2435"/>
+  </style>
+  <style name="header_remote">
+    <normal bg_color="#131A28" border="b" border_color="#3A468F"/>
   </style>
 
   <style name="hairline">
-    <normal bg_color="#3C3C3C"/>
+    <normal bg_color="#1B2435"/>
   </style>
 
   <style name="row_plain">
@@ -41,11 +44,11 @@
   </style>
 
   <style name="row_user">
-    <normal bg_color="#2F2F2F" round_radius="10"/>
+    <normal bg_color="#1D2A44" round_radius="10"/>
   </style>
 
   <style name="row_tool">
-    <normal bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+    <normal bg_color="#131B2C" round_radius="6" border="l" border_color="#2A3B59"/>
   </style>
 
   <style name="row_system">
@@ -53,139 +56,145 @@
   </style>
 
   <!-- 输入框里的附件图标（一个附件一个，悬停出右上角 ×） -->
-  <style name="att_chip" border_color="#4A4A4A">
-    <normal bg_color="#2B2B2B" round_radius="8"/>
-    <over bg_color="#333333" round_radius="8" border_color="#6A6A6A"/>
-    <pressed bg_color="#3A3A3A" round_radius="8" border_color="#6A6A6A"/>
+  <style name="att_chip" border_color="#2E3B54">
+    <normal bg_color="#20283C" round_radius="8"/>
+    <over bg_color="#28334A" round_radius="8" border_color="#4A6088"/>
+    <pressed bg_color="#303C56" round_radius="8" border_color="#4A6088"/>
   </style>
 
   <!-- 聊天里的图片缩略图（view：自绘 bitmap，点开看大图） -->
-  <style name="img_thumb" border_color="#3A3A3A">
-    <normal bg_color="#121212" round_radius="6"/>
-    <over bg_color="#1A1A1A" round_radius="6" border_color="#5A6068"/>
-    <pressed bg_color="#202020" round_radius="6" border_color="#5A6068"/>
+  <style name="img_thumb" border_color="#2A3650">
+    <normal bg_color="#101725" round_radius="6"/>
+    <over bg_color="#182033" round_radius="6" border_color="#3E5B82"/>
+    <pressed bg_color="#1D2840" round_radius="6" border_color="#3E5B82"/>
   </style>
   <!-- 图片查看器里的画布区域 -->
   <style name="img_well">
-    <normal bg_color="#101010" round_radius="8"/>
-    <over bg_color="#101010" round_radius="8"/>
-    <pressed bg_color="#101010" round_radius="8"/>
+    <normal bg_color="#0B111B" round_radius="8"/>
+    <over bg_color="#0B111B" round_radius="8"/>
+    <pressed bg_color="#0B111B" round_radius="8"/>
   </style>
 
   <style name="code_well">
-    <normal bg_color="#121212" round_radius="6"/>
+    <normal bg_color="#101725" round_radius="6"/>
   </style>
 
   <style name="composer">
-    <normal bg_color="#343434" round_radius="10"/>
+    <normal bg_color="#161C2C" border="all" border_color="#232F45" border_width="1" round_radius="10"/>
   </style>
 
   <style name="side_head">
     <normal/>
   </style>
 
-  <!-- 侧栏远程主机分组：Linear token — surface-1 #0F1011 + hairline #34343A + 单一强调色 #5E6AD2 -->
+  <!-- 侧栏远程工作区：整组蓝灰容器 + 左强调条，让远程身份在滚动中始终可见 -->
+  <style name="side_remote_panel">
+    <normal bg_color="#131A28" border="all" border_color="#3B468F" border_width="1" round_radius="8"/>
+  </style>
+  <style name="side_remote_panel_bar">
+    <normal bg_color="#5657ED" round_radius="2"/>
+  </style>
   <style name="side_remote_head">
-    <normal bg_color="#0F1011" border="all" border_color="#34343A" border_width="1" round_radius="8"/>
-    <over bg_color="#1F2124" border="all" border_color="#5E6AD2" border_width="1" round_radius="8"/>
-    <pressed bg_color="#23252A" border="all" border_color="#828FFF" border_width="1" round_radius="8"/>
+    <normal bg_color="#1B2645" border="all" border_color="#2C4A6B" border_width="1" round_radius="6"/>
+    <over bg_color="#223257" border="all" border_color="#3F6A99" border_width="1" round_radius="6"/>
+    <pressed bg_color="#293B63" border="all" border_color="#4B83B0" border_width="1" round_radius="6"/>
   </style>
   <style name="side_remote_accent">
-    <normal bg_color="#5E6AD2" round_radius="2"/>
+    <normal bg_color="#5657ED" round_radius="2"/>
   </style>
   <style name="side_active_bar">
-    <normal bg_color="#F7F8F8" round_radius="1"/>
+    <normal bg_color="#F2F8FF" round_radius="1"/>
   </style>
 
   <!-- 刚删完飘那条「撤销」（F02）：浮在输入框上方，比会话流亮一档 -->
-  <style name="undo" border_color="#4A4A4A">
-    <normal bg_color="#2A2A2A" round_radius="6"/>
+  <style name="undo" border_color="#334A6B">
+    <normal bg_color="#1D2A44" round_radius="6"/>
   </style>
 
   <!-- 远端主机管理对话框：Linear 风格深色卡片 / 行 / 分隔线 -->
-  <style name="remote_card" border_color="#23252A">
-    <normal bg_color="#141516" round_radius="10"/>
+  <style name="remote_card" border_color="#2A3952">
+    <normal bg_color="#121A29" round_radius="10"/>
   </style>
-  <style name="remote_well" border_color="#23252A">
-    <normal bg_color="#0F1011" round_radius="8"/>
+  <style name="remote_well" border_color="#22304A">
+    <normal bg_color="#0D1420" round_radius="8"/>
   </style>
-  <style name="remote_row" border_color="#23252A">
-    <normal bg_color="#18191A" round_radius="8"/>
-    <over bg_color="#1F2124" round_radius="8" border_color="#34343A"/>
-    <pressed bg_color="#23252A" round_radius="8"/>
+  <style name="remote_row" border_color="#2C3850">
+    <normal bg_color="#1D2335" round_radius="8"/>
+    <over bg_color="#24304A" round_radius="8" border_color="#3A4B6E"/>
+    <pressed bg_color="#2A3650" round_radius="8"/>
   </style>
   <style name="remote_rule">
-    <normal bg_color="#23252A"/>
+    <normal bg_color="#24314A"/>
   </style>
 
   <!-- 输入框 @ 文件补全弹层：不透明深色底，盖住聊天内容；选中行用 button 的 menuitem_hl -->
-  <style name="mention_menu" border_color="#34343A">
-    <normal bg_color="#18191A" round_radius="8"/>
+  <style name="mention_menu" border_color="#2E405C">
+    <normal bg_color="#131B2C" round_radius="8"/>
   </style>
 
-  <!-- 右键菜单的分隔线：1px hairline（Linear `hairline` #23252A）。
+  <!-- 右键菜单的分隔线：1px hairline（Linear `hairline` #24314A）。
        菜单靠这种细线分区，不靠宽间距——间距一宽就又像对话框了。 -->
   <style name="msep">
-    <normal bg_color="#23252A"/>
+    <normal bg_color="#24314A"/>
   </style>
 
   <!-- Markdown 表格的网格线（按列坐标画真实控件，不再用等宽空格/─┼─凑对齐） -->
   <style name="tbl_rule">
-    <normal bg_color="#4C4C4C"/>
+    <normal bg_color="#31415C"/>
   </style>
   <style name="tbl_rule_head">
-    <normal bg_color="#6E6E6E"/>
+    <normal bg_color="#4C5F7D"/>
   </style>
   <style name="tbl_head_bg">
-    <normal bg_color="#1E2128"/>
+    <normal bg_color="#172033"/>
   </style>
   <!-- 引用块左侧竖条 -->
   <style name="quote_bar">
-    <normal bg_color="#61AFEF"/>
+    <normal bg_color="#5B9BF0"/>
   </style>
 </view>
 
 <label>
   <style name="default">
-    <normal text_color="#D8D8D8" font_name="default" font_size="17"/>
+    <normal text_color="#D9E4F2" font_name="default" font_size="17"/>
   </style>
 
-  <!-- 右键菜单顶上那行小标题：12px ink-subtle（Linear `caption` + #8A8F98）。
+  <!-- 右键菜单顶上那行小标题：12px ink-subtle（Linear `caption` + #7E92AE）。
        不画框、不画底线、不加粗——画了就像对话框的标题栏。 -->
-  <style name="mhead" text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+  <style name="mhead" text_color="#7E92AE" font_name="default" font_size="12" text_align_h="left"
          margin_left="12" ellipses="true">
     <normal/>
   </style>
 
   <!-- 菜单项右边的快捷键提示（Del / Ctrl+Z / Enter）：等宽 12px ink-subtle。
        Linear 的 mono 用在 status / ID token 上，快捷键算同一类机读信息。 -->
-  <style name="mkbd" text_color="#8A8F98" font_name="default" font_size="12" text_align_h="right"
+  <style name="mkbd" text_color="#7E92AE" font_name="default" font_size="12" text_align_h="right"
          margin_right="12">
     <normal/>
   </style>
 
   <!-- 排查用：代码块走正文字体（判断是等宽链的问题还是绘制的问题） -->
   <style name="t_code_default">
-    <normal text_color="#DCDCDC" font_name="default" font_size="15" text_align_h="left"
+    <normal text_color="#D7E3F0" font_name="default" font_size="15" text_align_h="left"
             text_align_v="top" line_gap="2"/>
   </style>
   <style name="t_md">
-    <normal text_color="#D8D8D8" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#D9E4F2" font_name="default" font_size="17" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_head">
-    <normal text_color="#F5F5F5" font_name="default_bold" font_size="18" text_align_h="left"
+    <normal text_color="#F1F7FE" font_name="default_bold" font_size="18" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_user">
-    <normal text_color="#EDEDED" font_name="default" font_size="17" text_align_h="left"
+    <normal text_color="#ECF3FB" font_name="default" font_size="17" text_align_h="left"
             text_align_v="top" line_gap="7"/>
   </style>
 
   <style name="t_code">
-    <normal text_color="#DCDCDC" font_name="default" font_size="15" text_align_h="left"
+    <normal text_color="#D7E3F0" font_name="default" font_size="15" text_align_h="left"
             text_align_v="top" line_gap="4"/>
   </style>
 
@@ -207,11 +216,11 @@
 
   <!-- Markdown 表格单元格：垂直居中 + 紧凑行距，避免单行/多行内容偏上 -->
   <style name="t_table">
-    <normal text_color="#DCDCDC" font_name="default" font_size="15" text_align_h="left"
+    <normal text_color="#D7E3F0" font_name="default" font_size="15" text_align_h="left"
             text_align_v="middle" line_gap="2"/>
   </style>
   <style name="t_table_head">
-    <normal text_color="#F5F5F5" font_name="default_bold" font_size="15" text_align_h="left"
+    <normal text_color="#F1F7FE" font_name="default_bold" font_size="15" text_align_h="left"
             text_align_v="middle" line_gap="2"/>
   </style>
 
@@ -275,43 +284,43 @@
   <!-- 保留样式名：字体回退已由运行时“回退链”逐字做（mono/default 都是链），
        所以这里直接指向链名即可。 -->
   <style name="t_code_cjk">
-    <normal text_color="#DCDCDC" font_name="default" font_size="15" text_align_h="left"
+    <normal text_color="#D7E3F0" font_name="default" font_size="15" text_align_h="left"
             text_align_v="top" line_gap="2"/>
   </style>
 
   <!-- 符号补兵：正文字体缺 ✓ ● ★ → 这类字形时，短标签改用这个（src/chat.c 按覆盖选） -->
   <style name="t_sym">
-    <normal text_color="#C4C4C4" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#C1D0E4" font_name="default" font_size="16" text_align_h="left"
             text_align_v="top"/>
   </style>
 
   <style name="t_tool">
-    <normal text_color="#C4C4C4" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#C1D0E4" font_name="default" font_size="16" text_align_h="left"
             text_align_v="top"/>
   </style>
 
   <!-- 扩展提问卡片（IT_QUESTION）：标题大一点、正文和提示也放大一档，别看着费劲 -->
   <style name="t_qtitle">
-    <normal text_color="#F5F5F5" font_name="default_bold" font_size="21" text_align_h="left"
+    <normal text_color="#F1F7FE" font_name="default_bold" font_size="21" text_align_h="left"
             text_align_v="top" line_gap="8"/>
   </style>
   <style name="t_qbody">
-    <normal text_color="#C6C6C6" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#C4D3E6" font_name="default" font_size="16" text_align_h="left"
             text_align_v="top" line_gap="6"/>
   </style>
   <!-- 附件图标（非图片文件走这个；emoji 字形由字体回退链补） -->
   <style name="att_icon">
-    <normal text_color="#E2E2E2" font_name="default" font_size="20" text_align_h="center"
+    <normal text_color="#E0EAF6" font_name="default" font_size="20" text_align_h="center"
             text_align_v="middle"/>
   </style>
   <!-- 提问卡片里每个选项的字（可折行，选项里带换行/长文本也不截断） -->
   <style name="q_opt_text">
-    <normal text_color="#EAEAEA" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#EBF3FC" font_name="default" font_size="16" text_align_h="left"
             text_align_v="top" line_gap="5"/>
   </style>
 
   <style name="t_dim">
-    <normal text_color="#AFAFAF" font_name="default" font_size="14" text_align_h="left"
+    <normal text_color="#9CAEC6" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top"/>
   </style>
 
@@ -319,64 +328,73 @@
     <normal text_color="#9C9C9C" font_name="default" font_size="14" text_align_h="left"
             text_align_v="top"/>
   </style>
-  <!-- 排队消息撤回条：输入框顶部一行小字（排队内容首行 + Alt+Q 提示） -->
+  <!-- 排队/插队提示条：字号 14，比原来 12 更易读 -->
   <style name="t_queued">
-    <normal text_color="#8FB4E8" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#8FC8FF" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="t_steer">
-    <normal text_color="#C3CCFF" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#C3CCFF" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle" ellipses="true"/>
   </style>
 
   <style name="brand">
-    <normal text_color="#EAEAEA" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#EFF5F9" font_name="default" font_size="16" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="brand_remote">
+    <normal text_color="#A8B8FF" font_name="default" font_size="16" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="status">
-    <normal text_color="#AFAFAF" font_name="default" font_size="14" text_align_h="right"
+    <normal text_color="#93A4BC" font_name="default" font_size="14" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
+  <!-- 本机区域：低饱和蓝灰（slate），与远程的靛蓝强调形成同色系层级而不是撞色 -->
   <style name="side_section">
-    <normal text_color="#8A8F98" font_name="default" font_size="11" text_align_h="left"
+    <normal text_color="#4FB6C7" font_name="default" font_size="11" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="side_section_remote">
+    <normal text_color="#5AC8D7" font_name="default" font_size="11" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_project_chev">
-    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="center"
+    <normal text_color="#4FC3D4" font_name="default" font_size="12" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
   <style name="side_project">
-    <normal text_color="#F7F8F8" font_name="default_bold" font_size="16" text_align_h="left"
+    <normal text_color="#F1F7FE" font_name="default_bold" font_size="16" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_session">
-    <normal text_color="#D0D6E0" font_name="default" font_size="14" text_align_h="left"
+    <normal text_color="#C7D6E8" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_session_active">
-    <normal text_color="#F7F8F8" font_name="default_bold" font_size="14" text_align_h="left"
+    <normal text_color="#FFFFFF" font_name="default_bold" font_size="14" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_time">
-    <normal text_color="#8A8F98" font_name="default" font_size="11" text_align_h="right"
+    <normal text_color="#7A8CA8" font_name="default" font_size="11" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
   <style name="side_time_active">
-    <normal text_color="#D0D6E0" font_name="default" font_size="11" text_align_h="right"
+    <normal text_color="#D0DFEF" font_name="default" font_size="11" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
   <!-- 会话行首的勾选槽（悬停才画框，见 app.c on_row_enter） -->
   <style name="side_cbox">
-    <normal text_color="#C8C8C8" font_name="default" font_size="13" text_align_h="center"
+    <normal text_color="#C7D5E8" font_name="default" font_size="13" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
@@ -393,68 +411,78 @@
   </style>
 
   <style name="dot_idle">
-    <normal text_color="#6E6E6E" font_name="default" font_size="13" text_align_h="center"
+    <normal text_color="#6F829C" font_name="default" font_size="13" text_align_h="center"
             text_align_v="middle"/>
   </style>
 
   <style name="side_action">
-    <normal text_color="#F7F8F8" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#F1F7FE" font_name="default" font_size="16" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <style name="side_remote_chev">
-    <normal text_color="#828FFF" font_name="default" font_size="12" text_align_h="center"
+    <normal text_color="#DCEBFA" font_name="default" font_size="12" text_align_h="center"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_host_name">
-    <normal text_color="#F7F8F8" font_name="default_bold" font_size="15" text_align_h="left"
+    <normal text_color="#EFF5F9" font_name="default_bold" font_size="15" text_align_h="left"
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="side_remote_badge">
-    <normal text_color="#828FFF" font_name="default" font_size="11" text_align_h="right"
-            text_align_v="middle"/>
+    <normal bg_color="#1C9CC4" text_color="#EAFFFF" font_name="default_bold" font_size="11"
+            text_align_h="center" text_align_v="middle" round_radius="4"/>
   </style>
   <style name="side_remote_project">
-    <normal text_color="#F7F8F8" font_name="default_bold" font_size="16" text_align_h="left"
+    <normal text_color="#EFF5F9" font_name="default_bold" font_size="16" text_align_h="left"
             text_align_v="middle"/>
   </style>
+  <style name="side_remote_plus">
+    <normal bg_color="#243456" text_color="#BFE9F2" font_name="default" font_size="14"
+            text_align_h="center" text_align_v="middle" round_radius="4" border="all" border_color="#365A7A"/>
+    <over bg_color="#2C4265" text_color="#FFFFFF" round_radius="4" border="all" border_color="#3F6A99"/>
+    <pressed bg_color="#345070" text_color="#FFFFFF" round_radius="4" border="all" border_color="#4B83B0"/>
+  </style>
   <style name="side_remote_session">
-    <normal text_color="#D0D6E0" font_name="default" font_size="14" text_align_h="left"
+    <normal text_color="#C9DCF2" font_name="default" font_size="14" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_session_active">
-    <normal text_color="#F7F8F8" font_name="default_bold" font_size="14" text_align_h="left"
+    <normal text_color="#FFFFFF" font_name="default_bold" font_size="14" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="side_remote_time">
-    <normal text_color="#8A8F98" font_name="default" font_size="11" text_align_h="right"
+    <normal text_color="#7E97B8" font_name="default" font_size="11" text_align_h="right"
+            text_align_v="middle"/>
+  </style>
+  <style name="side_remote_time_active">
+    <normal text_color="#CFE1F5" font_name="default" font_size="11" text_align_h="right"
             text_align_v="middle"/>
   </style>
 
   <style name="foot">
-    <normal text_color="#6E6E6E" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#6F829E" font_name="default" font_size="12" text_align_h="left"
             text_align_v="middle"/>
   </style>
 
   <!-- 远端主机管理对话框：Linear 风格信息层级 -->
   <style name="remote_section">
-    <normal text_color="#8A8F98" font_name="default" font_size="13" text_align_h="left"
+    <normal text_color="#7E92AE" font_name="default" font_size="13" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="remote_label">
-    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#7E92AE" font_name="default" font_size="12" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="remote_sub">
-    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#7E92AE" font_name="default" font_size="12" text_align_h="left"
             text_align_v="top" line_gap="3"/>
   </style>
   <style name="remote_card_title">
-    <normal text_color="#F7F8F8" font_name="default" font_size="16" text_align_h="left"
+    <normal text_color="#F1F7FE" font_name="default" font_size="16" text_align_h="left"
             text_align_v="middle"/>
   </style>
   <style name="remote_status_off">
-    <normal text_color="#8A8F98" font_name="default" font_size="13" text_align_h="right"
+    <normal text_color="#7E92AE" font_name="default" font_size="13" text_align_h="right"
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="remote_status_on">
@@ -470,11 +498,11 @@
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="remote_row_addr">
-    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#7E92AE" font_name="default" font_size="12" text_align_h="left"
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="remote_row_status">
-    <normal text_color="#8A8F98" font_name="default" font_size="12" text_align_h="left"
+    <normal text_color="#7E92AE" font_name="default" font_size="12" text_align_h="left"
             text_align_v="middle" ellipses="true"/>
   </style>
   <style name="remote_empty_title">
@@ -488,45 +516,46 @@
 </label>
 
 <button>
-  <style name="default" border_color="#4A4A4A" text_color="#D8D8D8" font_name="default" font_size="16">
-    <normal bg_color="#2E2E2E" round_radius="6"/>
-    <pressed bg_color="#3A3A3A" round_radius="6"/>
+  <style name="default" border_color="#2E3B54" text_color="#D9E4F2" font_name="default" font_size="16">
+    <normal bg_color="#20283C" round_radius="6"/>
+    <pressed bg_color="#303C56" round_radius="6"/>
     <over bg_color="#353535" round_radius="6"/>
     <focused bg_color="#353535" round_radius="6"/>
-    <disable bg_color="#242424" text_color="#666666"/>
+    <disable bg_color="#131B2C" text_color="#394760"/>
   </style>
 
-  <style name="flat" border_color="#00000000" text_color="#C8C8C8" font_name="default" font_size="14">
+  <style name="flat" border_color="#00000000" text_color="#C9D7E9" font_name="default" font_size="14">
     <normal bg_color="#00000000" round_radius="6"/>
-    <pressed bg_color="#3C3C3C" round_radius="6"/>
-    <over bg_color="#333333" round_radius="6"/>
+    <pressed bg_color="#26344E" round_radius="6"/>
+    <over bg_color="#1D2940" round_radius="6"/>
   </style>
 
-  <style name="rail" border_color="#00000000" text_color="#C4C4C4" font_name="default" font_size="14">
+  <style name="rail" border_color="#00000000" text_color="#C1D0E4" font_name="default" font_size="14">
     <normal bg_color="#00000000" round_radius="8"/>
-    <pressed bg_color="#444444" round_radius="8"/>
-    <over bg_color="#3A3A3A" round_radius="8"/>
+    <pressed bg_color="#26344E" round_radius="8"/>
+    <over bg_color="#1D2940" round_radius="8"/>
   </style>
 
-  <style name="send" border_color="#00000000" text_color="#141414" font_name="default" font_size="16">
-    <normal bg_color="#E8E8E8" round_radius="8"/>
-    <pressed bg_color="#C8C8C8" round_radius="8"/>
-    <over bg_color="#FFFFFF" round_radius="8"/>
-    <disable bg_color="#4A4A4A" text_color="#8A8A8A"/>
+  <style name="send" border_color="#00000000" text_color="#F4F6FF" font_name="default" font_size="16">
+    <normal bg_color="#5657ED" round_radius="8"/>
+    <pressed bg_color="#4647D0" round_radius="8"/>
+    <over bg_color="#6A6BFF" round_radius="8"/>
+    <disable bg_color="#2B3152" text_color="#6B7390"/>
   </style>
 
-  <style name="stop" border_color="#6A4141" text_color="#E8B4B4" font_name="default" font_size="16">
-    <normal bg_color="#3A2626" round_radius="8"/>
-    <pressed bg_color="#4A3030" round_radius="8"/>
-    <over bg_color="#452B2B" round_radius="8"/>
+  <style name="stop" border_color="#9B3A3A" text_color="#FFE0E0" font_name="default" font_size="16">
+    <normal bg_color="#751C1C" round_radius="8"/>
+    <pressed bg_color="#5E1616" round_radius="8"/>
+    <over bg_color="#852222" round_radius="8"/>
   </style>
 
-  <!-- 运行中插队（steer）：Linear 单一强调色 #5E6AD2 的轻量次级按钮 -->
-  <style name="steer" border_color="#5E6AD2" text_color="#DCE0FF" font_name="default" font_size="15">
-    <normal bg_color="#232744" round_radius="8"/>
-    <over bg_color="#2C3560" round_radius="8"/>
-    <pressed bg_color="#3A457A" round_radius="8"/>
-    <disable bg_color="#1E2030" text_color="#62666D"/>
+  <!-- 排队提示后面的小图标按钮：点一下把这条排队消息改为插队 -->
+  <style name="qsteer" border_color="#7C8CFF" text_color="#DDE3FF" font_name="default"
+         font_size="15" text_align_h="center" text_align_v="middle">
+    <normal bg_color="#2A316C" round_radius="4"/>
+    <over bg_color="#38418A" border_color="#8F9BFF" round_radius="4"/>
+    <pressed bg_color="#464FA6" round_radius="4"/>
+    <disable bg_color="#1E2440" text_color="#5F708A"/>
   </style>
 
   <!-- 破坏性主按钮（M02 的「挪到回收」）。红实心只用在真不可逆的那一步；
@@ -549,62 +578,68 @@
     <over bg_color="#E0503F" round_radius="8"/>
     <pressed bg_color="#A93226" round_radius="8"/>
   </style>
-  <style name="chip" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="12"
+  <style name="chip" border_color="#303E58" text_color="#C9D6E8" font_name="default" font_size="12"
          text_align_h="center" margin_left="8" margin_right="8" ellipses="true">
-    <normal bg_color="#242424" round_radius="6"/>
-    <pressed bg_color="#3A3A3A" round_radius="6"/>
-    <over bg_color="#333333" round_radius="6"/>
+    <normal bg_color="#20283C" round_radius="6"/>
+    <pressed bg_color="#303C56" round_radius="6"/>
+    <over bg_color="#28334A" round_radius="6"/>
   </style>
 
-  <style name="remote_btn" border_color="#2E3036" text_color="#D0D6E0" font_name="default"
+  <style name="remote_btn" border_color="#2E405C" text_color="#C9D7E9" font_name="default"
          font_size="12" text_align_h="center" margin_left="6" margin_right="6" ellipses="true">
-    <normal bg_color="#18191A" round_radius="6"/>
-    <pressed bg_color="#23252A" round_radius="6"/>
-    <over bg_color="#1F2124" round_radius="6"/>
-    <disable bg_color="#141516" text_color="#62666D"/>
+    <normal bg_color="#1D2335" round_radius="6"/>
+    <pressed bg_color="#2A3650" round_radius="6"/>
+    <over bg_color="#24304A" round_radius="6" border_color="#3A4B6E"/>
+    <disable bg_color="#121A29" text_color="#5F708A"/>
   </style>
-  <style name="remote_btn_danger" border_color="#3A2626" text_color="#E8B4B4" font_name="default"
+  <style name="remote_btn_danger" border_color="#6A3535" text_color="#FFE0E0" font_name="default"
          font_size="12" text_align_h="center" margin_left="6" margin_right="6" ellipses="true">
-    <normal bg_color="#241B1B" round_radius="6"/>
-    <pressed bg_color="#3A2626" round_radius="6"/>
-    <over bg_color="#2E2020" round_radius="6"/>
-    <disable bg_color="#141516" text_color="#62666D"/>
+    <normal bg_color="#3A2323" round_radius="6"/>
+    <pressed bg_color="#4A2A2A" round_radius="6"/>
+    <over bg_color="#4A2828" round_radius="6" border_color="#8E4A4A"/>
+    <disable bg_color="#121A29" text_color="#5F708A"/>
   </style>
 
 
   <!-- 选择框（dlg_select）里那种整行条目：左对齐、能省略 -->
-  <style name="plist" border_color="#4A4A4A" text_color="#CBCBCB" font_name="default" font_size="12"
+  <style name="plist" border_color="#303E58" text_color="#C9D7E9" font_name="default" font_size="12"
          text_align_h="left" margin_left="10" margin_right="8" ellipses="true">
-    <normal bg_color="#242424" round_radius="6"/>
-    <pressed bg_color="#3A3A3A" round_radius="6"/>
-    <over bg_color="#333333" round_radius="6"/>
+    <normal bg_color="#20283C" round_radius="6"/>
+    <pressed bg_color="#303C56" round_radius="6"/>
+    <over bg_color="#28334A" round_radius="6"/>
   </style>
 
-  <style name="side" border_color="#00000000" text_color="#CBCBCB" font_name="default" font_size="14">
+  <style name="side">
     <normal bg_color="#00000000" round_radius="6"/>
-    <pressed bg_color="#3C3C3C" round_radius="6"/>
-    <over bg_color="#2E2E2E" round_radius="6"/>
+    <pressed bg_color="#303C56" round_radius="6"/>
+    <over bg_color="#20283C" round_radius="6"/>
+  </style>
+  <style name="side_plus" border_color="#334663">
+    <normal bg_color="#24314C" text_color="#62D3E0" font_name="default" font_size="14"
+            text_align_h="center" text_align_v="middle" round_radius="4"/>
+    <over bg_color="#2D3D5C" text_color="#FFFFFF" round_radius="4" border_color="#4A668B"/>
+    <pressed bg_color="#35496B" text_color="#FFFFFF" round_radius="4" border_color="#5A7CA6"/>
   </style>
 
-  <!-- 右键菜单项（M01），按 Linear.app 的 DESIGN.md：项文字 = ink #F7F8F8 / 14px；
-       悬停 = hairline #23252A 当底色 + rounded.xs 4px；禁用 = ink-tertiary #62666D。
+  <!-- 右键菜单项（M01），按 Linear.app 的 DESIGN.md：项文字 = ink #F1F7FE / 14px；
+       悬停 = hairline #24314A 当底色 + rounded.xs 4px；禁用 = ink-tertiary #62666D。
        左对齐、满宽、项与项不留缝——缝一宽就像对话框里的按钮（之前用的 chip 就是这样）。
        字号 13 = 本界面正文档（side_session / 按钮都是 13 像素，字身 EM）；
        Linear 表里那 13-14px 是网页 CSS 像素，跟这里的口径一致，直接用。
        改字号要同时改 src/app.c 的 MENU_FS（那边算菜单宽），两处都是基准像素。 -->
-  <style name="menuitem" text_color="#F7F8F8" font_name="default" font_size="16" text_align_h="left"
+  <style name="menuitem" text_color="#F1F7FE" font_name="default" font_size="16" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
     <normal bg_color="#00000000"/>
-    <over bg_color="#23252A" round_radius="4"/>
+    <over bg_color="#24314A" round_radius="4"/>
     <pressed bg_color="#2C2E34" round_radius="4"/>
     <disable bg_color="#00000000" text_color="#62666D"/>
   </style>
 
   <!-- 键盘 ↑↓ 选中那项的高亮（AWTK 的 button 不吃焦点态，只能换个样式名画） -->
-  <style name="menuitem_hl" text_color="#F7F8F8" font_name="default" font_size="16" text_align_h="left"
+  <style name="menuitem_hl" text_color="#F1F7FE" font_name="default" font_size="16" text_align_h="left"
          margin_left="12" margin_right="12" ellipses="true">
-    <normal bg_color="#23252A" round_radius="4"/>
-    <over bg_color="#23252A" round_radius="4"/>
+    <normal bg_color="#24314A" round_radius="4"/>
+    <over bg_color="#24314A" round_radius="4"/>
     <pressed bg_color="#2C2E34" round_radius="4"/>
     <disable bg_color="#00000000" text_color="#62666D"/>
   </style>
@@ -638,90 +673,101 @@
 </button>
 
 <edit>
-  <style name="default" text_color="#D8D8D8" font_name="default" font_size="16" margin_left="8"
-         bg_color="#141414" border_color="#3C3C3C" round_radius="6">
+  <style name="default" text_color="#E0EAF6" font_name="default" font_size="16" margin_left="8"
+         bg_color="#121A29" border_color="#2A3952" round_radius="6">
     <normal/>
-    <over border_color="#4A4A4A"/>
-    <focused border_color="#6A6A6A"/>
-    <empty text_color="#6E6E6E"/>
-    <empty_focus text_color="#6E6E6E" border_color="#6A6A6A"/>
-    <disable bg_color="#1A1A1A" text_color="#666666"/>
+    <over border_color="#3A4A66"/>
+    <focused border_color="#5657ED"/>
+    <empty text_color="#7C8FA9"/>
+    <empty_focus text_color="#7C8FA9" border_color="#5657ED"/>
+    <disable bg_color="#101725" text_color="#5F708A"/>
   </style>
 </edit>
 
 <mledit>
-  <style name="default" text_color="#EDEDED" font_name="default" font_size="17" margin_left="6"
+  <style name="default" text_color="#ECF3FB" font_name="default" font_size="17" margin_left="6"
          margin_top="4" line_gap="3" text_align_h="left" text_align_v="top">
     <normal bg_color="#00000000"/>
     <focused bg_color="#00000000"/>
-    <empty text_color="#6E6E6E"/>
+    <empty text_color="#6B7E99"/>
   </style>
   <style name="about_info" text_color="#AEB4BE" font_name="default" font_size="13" margin_left="4"
          margin_top="2" line_gap="4" text_align_h="left" text_align_v="top">
     <normal bg_color="#00000000"/>
     <focused bg_color="#00000000"/>
-    <empty text_color="#6E6E6E"/>
+    <empty text_color="#6B7E99"/>
   </style>
 </mledit>
 
 <combo_box>
-  <style name="default" text_color="#C8C8C8" font_name="default" font_size="14" border_color="#4A4A4A"
-         bg_color="#2A2A2A" round_radius="6" margin_left="8">
+  <style name="default" text_color="#C9D6E8" font_name="default" font_size="14" border_color="#303E58"
+         bg_color="#20283C" round_radius="6" margin_left="8">
     <normal/>
-    <pressed bg_color="#383838"/>
-    <over bg_color="#333333"/>
-    <focused border_color="#6A6A6A"/>
+    <pressed bg_color="#303C56"/>
+    <over bg_color="#28334A"/>
+    <focused border_color="#5657ED"/>
   </style>
 </combo_box>
 
 <combo_box_ex>
-  <style name="default" text_color="#C8C8C8" font_name="default" font_size="14" border_color="#4A4A4A"
-         bg_color="#2A2A2A" round_radius="6" margin_left="8">
+  <style name="default" text_color="#C9D6E8" font_name="default" font_size="14" border_color="#303E58"
+         bg_color="#20283C" round_radius="6" margin_left="8">
     <normal/>
-    <pressed bg_color="#383838"/>
-    <over bg_color="#333333"/>
-    <focused border_color="#6A6A6A"/>
+    <pressed bg_color="#303C56"/>
+    <over bg_color="#28334A"/>
+    <focused border_color="#5657ED"/>
   </style>
 </combo_box_ex>
 
 <combo_box_item>
-  <style name="default" text_color="#D8D8D8" font_name="default" font_size="14">
-    <normal bg_color="#242424"/>
-    <over bg_color="#333333"/>
-    <pressed bg_color="#3C3C3C"/>
+  <style name="default" text_color="#D9E4F2" font_name="default" font_size="14">
+    <normal bg_color="#131B2C"/>
+    <over bg_color="#28334A"/>
+    <pressed bg_color="#1E283A"/>
     <checked_with bg_color="#334155" text_color="#FFFFFF"/>
   </style>
 </combo_box_item>
 
 <list_item>
-  <style name="default" text_color="#D8D8D8" font_name="default" font_size="14">
+  <style name="default" text_color="#D9E4F2" font_name="default" font_size="14">
     <normal bg_color="#00000000"/>
-    <over bg_color="#2E2E2E" round_radius="6"/>
-    <pressed bg_color="#3A3A3A" round_radius="6"/>
-    <checked bg_color="#3C3C3C" round_radius="6"/>
-    <checked_with bg_color="#3C3C3C" round_radius="6"/>
+    <over bg_color="#20283C" round_radius="6"/>
+    <pressed bg_color="#303C56" round_radius="6"/>
+    <checked bg_color="#1E283A" round_radius="6"/>
+    <checked_with bg_color="#1E283A" round_radius="6"/>
   </style>
-  <!-- 项目文件夹行：Linear surface-3 #18191A + hairline #23252A，比会话行更醒目 -->
+  <!-- 项目文件夹行：Linear surface-3 #131A28 + hairline #24314A，比会话行更醒目 -->
   <style name="side_project_row">
-    <normal bg_color="#18191A" border="all" border_color="#23252A" border_width="1" round_radius="6"/>
-    <over bg_color="#1F2124" border="all" border_color="#34343A" border_width="1" round_radius="6"/>
-    <pressed bg_color="#23252A" border="all" border_color="#34343A" border_width="1" round_radius="6"/>
+    <normal bg_color="#1D2335" border="all" border_color="#2C3850" border_width="1" round_radius="6"/>
+    <over bg_color="#24304A" border="all" border_color="#3A4B6E" border_width="1" round_radius="6"/>
+    <pressed bg_color="#2A3650" border="all" border_color="#495E80" border_width="1" round_radius="6"/>
+  </style>
+  <!-- 远程项目文件夹：蓝灰扁平块（面板本身已有边框，避免层层套框） -->
+  <style name="side_project_row_remote">
+    <normal bg_color="#1B2645" border="all" border_color="#2E567A" border_width="1" round_radius="6"/>
+    <over bg_color="#223257" border="all" border_color="#3F6A99" border_width="1" round_radius="6"/>
+    <pressed bg_color="#293B63" border="all" border_color="#4B83B0" border_width="1" round_radius="6"/>
   </style>
   <!-- 侧栏当前会话 / 远程会话行 -->
+  <style name="side_item">
+    <normal bg_color="#00000000"/>
+    <over bg_color="#1A2438" round_radius="5"/>
+    <pressed bg_color="#22304A" round_radius="5"/>
+  </style>
   <style name="side_item_active">
-    <normal bg_color="#23252A" round_radius="6"/>
-    <over bg_color="#34343A" round_radius="6"/>
-    <pressed bg_color="#3E3E44" round_radius="6"/>
+    <normal bg_color="#233451" round_radius="5"/>
+    <over bg_color="#2C3F62" round_radius="5"/>
+    <pressed bg_color="#344A70" round_radius="5"/>
   </style>
   <style name="side_remote_item">
-    <normal bg_color="#00000000" border="l" border_color="#23252A"/>
-    <over bg_color="#18191A" round_radius="5" border="l" border_color="#34343A"/>
-    <pressed bg_color="#23252A" round_radius="5" border="l" border_color="#5E6AD2"/>
+    <normal bg_color="#00000000"/>
+    <over bg_color="#1A2740" round_radius="5"/>
+    <pressed bg_color="#233352" round_radius="5"/>
   </style>
   <style name="side_remote_item_active">
-    <normal bg_color="#23252A" round_radius="6"/>
-    <over bg_color="#34343A" round_radius="6"/>
-    <pressed bg_color="#3E3E44" round_radius="6"/>
+    <normal bg_color="#2D3B6B" round_radius="5"/>
+    <over bg_color="#36477E" round_radius="5"/>
+    <pressed bg_color="#3E5190" round_radius="5"/>
   </style>
   <!-- 聊天区消息行（list_item）：悬停/按下时不要画灰底，保持纯黑底以免干扰选字 -->
   <style name="row_plain">
@@ -735,14 +781,14 @@
     <pressed bg_color="#00000000"/>
   </style>
   <style name="row_user">
-    <normal bg_color="#2F2F2F" round_radius="10"/>
-    <over bg_color="#2F2F2F" round_radius="10"/>
-    <pressed bg_color="#2F2F2F" round_radius="10"/>
+    <normal bg_color="#1D2A44" round_radius="10"/>
+    <over bg_color="#1D2A44" round_radius="10"/>
+    <pressed bg_color="#1D2A44" round_radius="10"/>
   </style>
   <style name="row_tool">
-    <normal bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
-    <over bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
-    <pressed bg_color="#1F1F1F" round_radius="6" border="l" border_color="#333333"/>
+    <normal bg_color="#131B2C" round_radius="6" border="l" border_color="#28334A"/>
+    <over bg_color="#131B2C" round_radius="6" border="l" border_color="#28334A"/>
+    <pressed bg_color="#131B2C" round_radius="6" border="l" border_color="#28334A"/>
   </style>
   <!-- LLM 回复末尾的 Fork 图标按钮：暖橙色对比色 + 分叉/切换 emoji 图标 -->
   <style name="fork_btn" border_color="#B87B22" text_color="#1A1206" font_name="default" font_size="15">
@@ -751,24 +797,24 @@
     <pressed bg_color="#C98A2B" round_radius="6"/>
   </style>
   <!-- 提问卡片里的单个选项（整行可点、可多行） -->
-  <style name="q_option" border_color="#5A6068">
-    <normal bg_color="#2B323D" round_radius="8"/>
-    <over bg_color="#38414F" round_radius="8"/>
-    <pressed bg_color="#3E4756" round_radius="8"/>
+  <style name="q_option" border_color="#33425E">
+    <normal bg_color="#20283C" round_radius="8"/>
+    <over bg_color="#28334A" round_radius="8" border_color="#4A6088"/>
+    <pressed bg_color="#303C56" round_radius="8" border_color="#4A6088"/>
   </style>
   <!-- 扩展提问卡片（聊天区里的 select/confirm/input/editor 题） -->
   <style name="row_question">
-    <normal bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
-    <over bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
-    <pressed bg_color="#1E232B" round_radius="10" border="l" border_color="#4C8DF6"/>
+    <normal bg_color="#162238" round_radius="10" border="l" border_color="#5B6BFF"/>
+    <over bg_color="#162238" round_radius="10" border="l" border_color="#5B6BFF"/>
+    <pressed bg_color="#162238" round_radius="10" border="l" border_color="#5B6BFF"/>
   </style>
 </list_item>
 
 <progress_bar>
-  <style name="default" bg_color="#23252A" fg_color="#E8E8E8" border_color="#23252A"
-         round_radius="4" text_color="#8A8F98" font_size="11" show_text="false">
+  <style name="default" bg_color="#24314A" fg_color="#EFF5FC" border_color="#24314A"
+         round_radius="4" text_color="#7E92AE" font_size="11" show_text="false">
     <normal/>
-    <disable bg_color="#18191A" fg_color="#4A4A4A" border_color="#23252A"/>
+    <disable bg_color="#131A28" fg_color="#2E3B54" border_color="#24314A"/>
   </style>
 </progress_bar>
 
@@ -785,48 +831,48 @@
      track 自己不画（实测 scroll_bar_d 的 bg 没绘出来），只画滑块，贴现在这套深色界面。 -->
 <dragger>
   <style name="scroll_bar">
-    <normal bg_color="#5C5C5C" round_radius="4"/>
-    <over bg_color="#707070" round_radius="4"/>
-    <pressed bg_color="#828282" round_radius="4"/>
+    <normal bg_color="#3E4A62" round_radius="4"/>
+    <over bg_color="#4B5A75" round_radius="4"/>
+    <pressed bg_color="#5B6C8B" round_radius="4"/>
   </style>
 </dragger>
 
 <scroll_bar_d>
   <style name="default">
-    <normal bg_color="#232323"/>
-    <over bg_color="#585858"/>
-    <pressed bg_color="#6A6A6A"/>
+    <normal bg_color="#0E1522"/>
+    <over bg_color="#2B3850"/>
+    <pressed bg_color="#4B5E7D"/>
   </style>
 </scroll_bar_d>
 
 <scroll_bar_m>
   <style name="default">
-    <normal bg_color="#4A4A4A"/>
-    <over bg_color="#5A5A5A"/>
-    <pressed bg_color="#666666"/>
+    <normal bg_color="#2E3B54"/>
+    <over bg_color="#2B3850"/>
+    <pressed bg_color="#394760"/>
   </style>
 </scroll_bar_m>
 
 <popup>
   <style name="default">
-    <normal bg_color="#242424" border_color="#3C3C3C"/>
+    <normal bg_color="#131B2C" border_color="#2A3952"/>
   </style>
 
   <!-- 右键菜单容器（M01）。Linear 的高度阶里菜单是 level 3「surface-3 lift」：
-       #18191A 底 + 1px hairline-strong #34343A + rounded.md 8px。没投影（该品牌不用）。 -->
-  <style name="menu" border_color="#34343A">
-    <normal bg_color="#18191A" round_radius="8"/>
+       #131A28 底 + 1px hairline-strong #2E405C + rounded.md 8px。没投影（该品牌不用）。 -->
+  <style name="menu" border_color="#2E405C">
+    <normal bg_color="#131B2C" round_radius="8"/>
   </style>
 </popup>
 
 <dialog>
   <style name="default">
-    <normal bg_color="#242424" border_color="#3C3C3C" round_radius="10"/>
+    <normal bg_color="#131B2C" border_color="#2A3952" round_radius="10"/>
   </style>
 </dialog>
 
 <check_button>
-  <style name="default" text_color="#C8C8C8" font_name="default" font_size="14">
+  <style name="default" text_color="#C7D5E8" font_name="default" font_size="14">
     <normal bg_color="#00000000"/>
     <checked bg_color="#00000000"/>
   </style>

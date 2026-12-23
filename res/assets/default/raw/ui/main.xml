@@ -62,7 +62,6 @@
              ellipses="true"/>
       <label name="lb_mode" x="436" y="94" w="120" h="26" style="t_meta" text="idle" ellipses="true"/>
       <button name="btn_stop" x="620" y="88" w="76" h="38" style="stop" text="Stop" focusable="false"/>
-      <button name="btn_steer" x="544" y="88" w="68" h="38" style="steer" text="Steer" focusable="false" visible="false"/>
       <button name="btn_send" x="704" y="88" w="76" h="38" style="send" text="Send" focusable="false"/>
     </view>
   </view>

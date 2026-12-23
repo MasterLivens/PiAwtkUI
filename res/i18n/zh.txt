@@ -397,3 +397,4 @@ Queue=排队
 Steer=插队
 Steering: starts before the next model call=已插队：下一步模型调用前立即插入
 Steering: %s  ·  Alt+Q to withdraw and edit=已插队：%s  ·  按 Alt+Q 撤回重新编辑
+Queued: %s  ·  Alt+Q withdraw  ·  Alt+I steer=已排队：%s  ·  Alt+Q 撤销排队  ·  Alt+I 插队

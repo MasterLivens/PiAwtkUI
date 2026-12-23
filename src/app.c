@@ -173,6 +173,9 @@ static void queue_undo_clear(void);
 static void queue_undo_on_queue_update(cJSON* rec);
 static bool_t queue_undo_withdraw(void);
 static void queue_undo_prepare(const char* raw_text, bool_t steer);
+static bool_t queue_undo_promote(void);
+static void queue_bar_update(void);
+static void queue_undo_finish_promote(void);
 static void queue_undo_on_disposition(const char* disp);
 static void queue_undo_restore_then_clear(void);
 static char* s_q_sent_msg = NULL;
@@ -183,8 +186,9 @@ static bool_t s_q_sent_pending = FALSE;
 static bool_t s_q_armed = FALSE;
 static bool_t s_q_clear_pending = FALSE;
 static bool_t s_q_steer = FALSE;
+static bool_t s_q_promote_pending = FALSE;
 static widget_t* s_lbQueued = NULL;
-static widget_t* s_btnSteer = NULL;
+static widget_t* s_btnQueuedSteer = NULL;
 #define MAX_LOAD_ITEMS 120
 typedef struct _attach {
   char* path;
@@ -663,14 +667,26 @@ static void q_cancel_for_pi(pi_t* pi) {
 }
 
 static void update_header(void) {
+  bool_t remote = (a.session_host != NULL && a.session_host[0] != '\0') ? TRUE : FALSE;
+  widget_t* header = (a.win != NULL) ? widget_lookup(a.win, "header", TRUE) : NULL;
+  if (header != NULL) widget_use_style(header, remote ? "header_remote" : "header");
   if (a.lb_project != NULL) {
     widget_set_text_utf8(a.lb_project,
                          a.cwd == NULL ? TR("No session open") : dir_basename(a.cwd));
+    widget_use_style(a.lb_project, remote ? "brand_remote" : "brand");
   }
   if (a.lb_session != NULL) {
     sb_t s;
     sb_init(&s);
-    if (a.session_name != NULL) sb_append(&s, a.session_name);
+    if (remote) {
+      sb_append(&s, a.session_host);
+      if (a.session_name != NULL && a.session_name[0] != '\0') {
+        sb_append(&s, "  ·  ");
+        sb_append(&s, a.session_name);
+      }
+    } else if (a.session_name != NULL) {
+      sb_append(&s, a.session_name);
+    }
     if (a.pi != NULL && pi_is_alive(a.pi)) {
       if (s.len > 0) sb_append(&s, "  ");
       sb_append(&s, "");
@@ -694,19 +710,6 @@ static void update_header(void) {
     }
     widget_set_text_utf8(a.lb_mode, sb_str(&s));
     sb_free(&s);
-  }
-  /* 运行中：Send 变「排队」，旁边出现「插队」按钮；空闲时隐藏插队并恢复「发送」 */
-  if (s_btnSteer != NULL) {
-    bool_t was = s_btnSteer->visible ? TRUE : FALSE;
-    bool_t want = a.streaming ? TRUE : FALSE;
-    if (was != want) {
-      widget_set_visible(s_btnSteer, want);
-      relayout_window();
-    }
-    widget_set_text_utf8(s_btnSteer, TR("Steer"));
-  }
-  if (a.btn_send != NULL) {
-    widget_set_text_utf8(a.btn_send, a.streaming ? TR("Queue") : TR("Send"));
   }
 }
 
@@ -1048,8 +1051,7 @@ static const struct {
 } s_static_texts[] = {
     {"lb_side_title", "Sessions"}, {"btn_clip", "Attach"},
     {"btn_clip_x", "Clear"},      {"btn_stop", "Stop"},
-    {"btn_steer", "Steer"},       {"btn_send", "Send"},
-    {"lb_jump", "Back to bottom"},
+    {"btn_send", "Send"},         {"lb_jump", "Back to bottom"},
 };
 
 static void i18n_refresh_ui(void) {
@@ -2599,6 +2601,10 @@ static void on_record(void* ctx, cJSON* rec) {
     cJSON* data = JGET(rec, "data");
     if (!ok) {
       const char* err = jstr(rec, "error");
+      if (command != NULL && tk_str_eq(command, "clear_queue") && s_q_promote_pending) {
+        s_q_promote_pending = FALSE;
+        queue_bar_update();
+      }
       if (command != NULL && tk_str_eq(command, "get_entries")) {
         /* 老版本 pi / 远程旧 agent 不认识 get_entries：静默退回 get_messages */
         cmd_get_messages_legacy();
@@ -2757,7 +2763,8 @@ static void on_record(void* ctx, cJSON* rec) {
     } else if (tk_str_eq(command, "fork") || tk_str_eq(command, "clone")) {
       fork_handle_response(data);
     } else if (tk_str_eq(command, "clear_queue")) {
-      if (s_q_clear_pending) queue_undo_restore_then_clear();
+      if (s_q_promote_pending) queue_undo_finish_promote();
+      else if (s_q_clear_pending) queue_undo_restore_then_clear();
       else queue_undo_clear();
     } else if (tk_str_eq(command, "switch_session") || tk_str_eq(command, "new_session")) {
       queue_undo_clear();
@@ -4022,19 +4029,50 @@ static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static void sidebar_add_section_label(widget_t* sv, int32_t* y, const char* text) {
+static void sidebar_add_section_label_style(widget_t* sv, int32_t* y, const char* text,
+                                              const char* style) {
   int32_t h = SC(22);
   widget_t* lb = label_create(sv, SC(12), *y, sv->w - SC(24), h);
   if (lb != NULL) {
-    widget_use_style(lb, "side_section");
+    widget_use_style(lb, style);
     set_text_safe(lb, text);
   }
   *y += h + SC(2);
 }
 
+static void sidebar_add_section_label(widget_t* sv, int32_t* y, const char* text) {
+  sidebar_add_section_label_style(sv, y, text, "side_section");
+}
+
+static widget_t* sidebar_add_remote_panel(widget_t* sv, int32_t y) {
+  int32_t x = SC(8);
+  int32_t w = sv->w - SC(16);
+  widget_t* panel = view_create(sv, x, y, w, SC(44));
+  widget_t* bar;
+  if (panel == NULL) return NULL;
+  widget_set_name(panel, "phost_panel");
+  widget_use_style(panel, "side_remote_panel");
+  widget_set_sensitive(panel, FALSE); /* 纯背景，不要挡住上面行的点击 */
+  bar = view_create(panel, 0, SC(6), SC(3), SC(20));
+  if (bar != NULL) {
+    widget_set_name(bar, "phost_bar");
+    widget_use_style(bar, "side_remote_panel_bar");
+  }
+  return panel;
+}
+
+static void sidebar_finish_remote_panel(widget_t* panel, int32_t y, int32_t h) {
+  widget_t* bar;
+  if (panel == NULL) return;
+  if (h < SC(36)) h = SC(36);
+  widget_move_resize(panel, SC(8), y, panel->parent == NULL ? panel->w : panel->parent->w - SC(16), h);
+  bar = widget_lookup(panel, "phost_bar", TRUE);
+  if (bar != NULL) widget_move_resize(bar, 0, SC(6), SC(3), tk_max(SC(8), h - SC(12)));
+}
+
 static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool_t remote) {
-  int32_t row_x = remote ? SC(18) : SC(10);
-  int32_t row_w = sv->w - row_x - SC(10);
+  int32_t row_x = remote ? SC(20) : SC(10);
+  int32_t row_w = sv->w - row_x - SC(remote ? 14 : 10);
   int32_t btn = SC(24);
   widget_t* row = list_item_create(sv, row_x, *y, row_w, SIDEBAR_HEAD_H);
   widget_t* chev;
@@ -4054,7 +4092,7 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
   widget_set_name(row, "prow");
   if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
   if (p->host_id != NULL && p->host_id[0] != '\0') widget_set_prop_str(row, "phost", p->host_id);
-  widget_use_style(row, "side_project_row");
+  widget_use_style(row, remote ? "side_project_row_remote" : "side_project_row");
   if (lb != NULL) {
     widget_use_style(lb, remote ? "side_remote_project" : "side_project");
     widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
@@ -4066,7 +4104,7 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
   plus = button_create(row, row_w - btn - SC(2), (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
   if (plus != NULL) {
     widget_set_name(plus, "pnew");
-    widget_use_style(plus, "side");
+    widget_use_style(plus, remote ? "side_remote_plus" : "side_plus");
     widget_set_prop_bool(plus, WIDGET_PROP_FOCUSABLE, FALSE);
     widget_set_text_utf8(plus, "+");
     widget_on(plus, EVT_CLICK, on_project_row_new, p);
@@ -4074,14 +4112,13 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
   *y += SIDEBAR_HEAD_H;
 }
 
-/* 远程主机分组标题：可点击折叠，深蓝卡片 + 左侧强调条，不再用大 emoji */
+/* 远程主机分组标题：放在远程工作区容器内，可点击折叠 */
 static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char* host_id) {
-  int32_t row_x = SC(10);
-  int32_t row_w = sv->w - row_x - SC(10);
+  int32_t row_x = SC(14);
+  int32_t row_w = sv->w - row_x - SC(14);
   int32_t h = SC(36);
   bool_t collapsed = remote_host_is_collapsed(host_id);
   widget_t* row = list_item_create(sv, row_x, *y, row_w, h);
-  widget_t* bar;
   widget_t* chev;
   widget_t* name;
   widget_t* badge;
@@ -4090,26 +4127,25 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
   widget_set_prop_str(row, "phost", host_id);
   widget_use_style(row, "side_remote_head");
   widget_on(row, EVT_CLICK, on_remote_host_row_click, NULL);
-  bar = view_create(row, 0, SC(6), SC(3), h - SC(12));
-  if (bar != NULL) widget_use_style(bar, "side_remote_accent");
   chev = label_create(row, SC(9), 0, SC(16), h);
   if (chev != NULL) {
     widget_use_style(chev, "side_remote_chev");
     set_text_safe(chev, project_mark(collapsed));
   }
-  name = label_create(row, SC(28), 0, row_w - SC(28) - SC(58), h);
+  name = label_create(row, SC(28), 0, row_w - SC(28) - SC(64), h);
   if (name != NULL) {
     widget_set_name(name, "phost_name");
     widget_use_style(name, "side_remote_host_name");
     widget_set_prop_bool(name, WIDGET_PROP_ELLIPSES, TRUE);
     set_text_safe(name, host_id);
   }
-  badge = label_create(row, row_w - SC(56), 0, SC(48), h);
+  badge = label_create(row, row_w - SC(60), (h - SC(20)) / 2, SC(54), SC(20));
   if (badge != NULL) {
+    widget_set_name(badge, "phost_badge");
     widget_use_style(badge, "side_remote_badge");
     set_text_safe(badge, TR("Remote"));
   }
-  *y += h + SC(6);
+  *y += h + SC(4);
 }
 
 static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_no, project_t* p,
@@ -4155,7 +4191,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
                  ? TRUE
                  : FALSE;
     rx = remote ? SC(32) : SC(24);
-    rw = sv->w - rx - SC(10);
+    rw = sv->w - rx - SC(remote ? 14 : 10);
     h = SIDEBAR_ROW_H;
     show_sel = s_sel_mode ? TRUE : FALSE;
     show_focus = (!show_sel && s_focus_path[0] != '\0' && path_same(s_focus_path, s->path))
@@ -4202,7 +4238,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
       }
     }
     widget_use_style(row, remote ? (is_cur ? "side_remote_item_active" : "side_remote_item")
-                                 : (is_cur ? "side_item_active" : "default"));
+                                 : (is_cur ? "side_item_active" : "side_item"));
     if (lbdot != NULL) {
       widget_set_name(lbdot, "dot");
       widget_use_style(lbdot, session_dot_style(st));
@@ -4217,7 +4253,8 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     }
     if (lb2 != NULL) {
       widget_set_name(lb2, "time");
-      widget_use_style(lb2, remote ? "side_remote_time" : (is_cur ? "side_time_active" : "side_time"));
+      widget_use_style(lb2, remote ? (is_cur ? "side_remote_time_active" : "side_remote_time")
+                                   : (is_cur ? "side_time_active" : "side_time"));
       widget_set_prop_bool(lb2, WIDGET_PROP_ELLIPSES, TRUE);
       widget_set_text_utf8(lb2, when);
     }
@@ -6053,7 +6090,7 @@ static void refresh_sidebar_now(void) {
     if (p->host_id != NULL && p->host_id[0] != '\0') continue;
     sidebar_add_project_entries(sv, &y, &row_no, p, &cur_row, FALSE);
   }
-  /* 再按远端主机分组：每组一个可折叠标题 + 该主机的项目/会话 */
+  /* 再按远端主机分组：每个主机一个独立工作区容器（底色/边框/左强调条），内部标题 + 项目/会话 */
   {
     bool_t any_remote = FALSE;
     int32_t first_group = TRUE;
@@ -6064,7 +6101,9 @@ static void refresh_sidebar_now(void) {
       if (p->host_id == NULL || p->host_id[0] == '\0') continue;
       if (!any_remote) {
         any_remote = TRUE;
-        y += SC(10);
+        y += SC(8);
+        sidebar_add_section_label_style(sv, &y, TR("Remote hosts"), "side_section_remote");
+        y += SC(2);
       }
       for (k = 0; k < i; k++) {
         project_t* prev = a.catalog.v[k];
@@ -6076,12 +6115,19 @@ static void refresh_sidebar_now(void) {
       if (seen) continue;
       if (!first_group) y += SC(8);
       first_group = FALSE;
-      sidebar_add_remote_host_header(sv, &y, p->host_id);
-      if (remote_host_is_collapsed(p->host_id)) continue;
-      for (k = 0; k < a.catalog.n; k++) {
-        project_t* q = a.catalog.v[k];
-        if (q->host_id == NULL || !tk_str_eq(q->host_id, p->host_id)) continue;
-        sidebar_add_project_entries(sv, &y, &row_no, q, &cur_row, TRUE);
+      {
+        int32_t gy = y;
+        widget_t* panel = sidebar_add_remote_panel(sv, gy);
+        y += SC(4); /* 容器顶部内边距 */
+        sidebar_add_remote_host_header(sv, &y, p->host_id);
+        if (!remote_host_is_collapsed(p->host_id)) {
+          for (k = 0; k < a.catalog.n; k++) {
+            project_t* q = a.catalog.v[k];
+            if (q->host_id == NULL || !tk_str_eq(q->host_id, p->host_id)) continue;
+            sidebar_add_project_entries(sv, &y, &row_no, q, &cur_row, TRUE);
+          }
+        }
+        sidebar_finish_remote_panel(panel, gy, y - gy);
       }
     }
   }
@@ -6987,9 +7033,16 @@ static ret_t on_drop_file(void* ctx, event_t* e) {
  * 消息发出去后 pi 回 disposition=queued：除了聊天区那条提示，输入框顶部用小字
  * 显示排队消息的首行 + “Alt+Q 撤回重新编辑”。按 Alt+Q 发 clear_queue，回执到了
  * 把原始输入（文本 + 附件）放回输入框。消息离开队列（开始执行/切会话）就撤掉这次机会。 */
+static ret_t on_queue_steer_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  queue_undo_promote();
+  return RET_STOP;
+}
+
 static void queue_bar_ensure(void) {
   if (s_lbQueued != NULL || s_wComposer == NULL) return;
-  s_lbQueued = label_create(s_wComposer, SC(12), SC(4), SC(200), SC(20));
+  s_lbQueued = label_create(s_wComposer, SC(12), SC(4), SC(200), SC(22));
   if (s_lbQueued == NULL) return;
   widget_set_name(s_lbQueued, "lb_queued");
   widget_use_style(s_lbQueued, "t_queued");
@@ -6998,16 +7051,28 @@ static void queue_bar_ensure(void) {
   widget_set_prop_bool(s_lbQueued, WIDGET_PROP_WORD_WRAP, FALSE);
   widget_set_sensitive(s_lbQueued, FALSE); /* 纯显示，别挡住输入框点击 */
   widget_set_visible(s_lbQueued, FALSE);
+  s_btnQueuedSteer = button_create(s_wComposer, SC(220), SC(3), SC(26), SC(22));
+  if (s_btnQueuedSteer != NULL) {
+    widget_set_name(s_btnQueuedSteer, "btn_queue_steer");
+    widget_use_style(s_btnQueuedSteer, "qsteer");
+    style_scale_visit(s_btnQueuedSteer);
+    widget_set_prop_bool(s_btnQueuedSteer, WIDGET_PROP_FOCUSABLE, FALSE);
+    widget_set_text_utf8(s_btnQueuedSteer, "\xe2\x86\x91"); /* ↑：点它把排队改成插队 */
+    widget_on(s_btnQueuedSteer, EVT_CLICK, on_queue_steer_click, NULL);
+    widget_set_visible(s_btnQueuedSteer, FALSE);
+    widget_set_sensitive(s_btnQueuedSteer, FALSE);
+  }
 }
 
 static void queue_bar_update(void) {
-  widget_t* to_hide = NULL;
+  bool_t icon_on = FALSE;
   queue_bar_ensure();
   if (s_lbQueued == NULL) return;
   if (!s_q_armed) {
-    if (s_lbQueued->visible) {
-      widget_set_visible(s_lbQueued, FALSE);
-      to_hide = s_lbQueued;
+    if (s_lbQueued->visible) widget_set_visible(s_lbQueued, FALSE);
+    if (s_btnQueuedSteer != NULL) {
+      widget_set_visible(s_btnQueuedSteer, FALSE);
+      widget_set_sensitive(s_btnQueuedSteer, FALSE);
     }
   } else {
     char first[180];
@@ -7030,13 +7095,17 @@ static void queue_bar_update(void) {
     if (s_q_steer) {
       tk_snprintf(buf, sizeof(buf), TR("Steering: %s  ·  Alt+Q to withdraw and edit"), first);
     } else {
-      tk_snprintf(buf, sizeof(buf), TR("Queued: %s  ·  Alt+Q to withdraw and edit"), first);
+      tk_snprintf(buf, sizeof(buf), TR("Queued: %s  ·  Alt+Q withdraw  ·  Alt+I steer"), first);
+      icon_on = TRUE;
     }
     widget_set_text_utf8(s_lbQueued, buf);
     widget_set_sensitive(s_lbQueued, FALSE);
     widget_set_visible(s_lbQueued, TRUE);
+    if (s_btnQueuedSteer != NULL) {
+      widget_set_visible(s_btnQueuedSteer, icon_on);
+      widget_set_sensitive(s_btnQueuedSteer, icon_on);
+    }
   }
-  (void)to_hide;
   relayout_window();
 }
 
@@ -7058,6 +7127,7 @@ static void queue_undo_prepare(const char* raw_text, bool_t steer) {
   s_q_sent_pending = TRUE;
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
+  s_q_promote_pending = FALSE;
   s_q_steer = steer;
   s_q_sent_msg = xstrdup(raw_text == NULL ? "" : raw_text); /* 先占位，后面换成完整 msg */
   s_q_raw_text = xstrdup(raw_text == NULL ? "" : raw_text);
@@ -7081,6 +7151,7 @@ static void queue_undo_arm(void) {
   s_q_sent_pending = FALSE;
   s_q_armed = TRUE;
   s_q_clear_pending = FALSE;
+  s_q_promote_pending = FALSE;
   queue_bar_update();
 }
 
@@ -7090,6 +7161,7 @@ static void queue_undo_clear(void) {
   s_q_sent_pending = FALSE;
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
+  s_q_promote_pending = FALSE;
   s_q_steer = FALSE;
   if (had_ui || (s_lbQueued != NULL && s_lbQueued->visible)) {
     if (s_lbQueued != NULL) widget_set_visible(s_lbQueued, FALSE);
@@ -7124,6 +7196,55 @@ static bool_t queue_undo_withdraw(void) {
   return TRUE;
 }
 
+/* 把当前这条排队消息改成插队：clear_queue 清掉 pi 的两个队列，再把快照按 steer 重发。
+ * 这是 pi 现有 RPC 能做的原子替代（没有单独的 move-to-steer 命令）。 */
+static bool_t queue_undo_promote(void) {
+  cJSON* cmd;
+  if (!s_q_armed || s_q_steer || s_q_clear_pending || s_q_promote_pending) return FALSE;
+  if (a.pi == NULL || !pi_is_alive(a.pi) || s_q_sent_msg == NULL) return FALSE;
+  cmd = cJSON_CreateObject();
+  if (cmd == NULL) return FALSE;
+  cJSON_AddStringToObject(cmd, "type", "clear_queue");
+  pi_send(a.pi, cmd, "clear_queue");
+  s_q_promote_pending = TRUE;
+  s_q_armed = FALSE;
+  queue_bar_update();
+  log_debug("piGui: Alt+I / 点排队图标：把排队消息改为插队\n");
+  return TRUE;
+}
+
+static void queue_undo_finish_promote(void) {
+  cJSON* cmd;
+  if (!s_q_promote_pending) return;
+  s_q_promote_pending = FALSE;
+  if (s_q_sent_msg == NULL || a.pi == NULL || !pi_is_alive(a.pi)) {
+    queue_undo_clear();
+    return;
+  }
+  cmd = cJSON_CreateObject();
+  if (cmd == NULL) {
+    queue_undo_clear();
+    return;
+  }
+  cJSON_AddStringToObject(cmd, "type", "prompt");
+  cJSON_AddStringToObject(cmd, "streamingBehavior", "steer");
+  cJSON_AddStringToObject(cmd, "message", s_q_sent_msg);
+  s_q_steer = TRUE;
+  s_q_sent_pending = TRUE;
+  s_q_armed = FALSE;
+  s_q_clear_pending = FALSE;
+  {
+    char* id = pi_send(a.pi, cmd, "steer");
+    if (id == NULL) {
+      queue_undo_clear();
+      add_system_item(TR("Send failed"));
+    } else {
+      TKMEM_FREE(id);
+    }
+  }
+  queue_bar_update();
+}
+
 static void queue_undo_restore_then_clear(void) {
   int32_t i;
   char* raw = s_q_raw_text;
@@ -7142,7 +7263,7 @@ static void queue_undo_restore_then_clear(void) {
 static void queue_undo_on_queue_update(cJSON* rec) {
   cJSON* lists[2];
   int32_t li;
-  if (!s_q_armed || s_q_clear_pending) return;
+  if (!s_q_armed || s_q_clear_pending || s_q_promote_pending) return;
   if (s_q_sent_msg == NULL) return;
   lists[0] = JGET(rec, "followUp");
   lists[1] = JGET(rec, "steering");
@@ -7282,13 +7403,6 @@ static ret_t on_send_click(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static ret_t on_btn_steer_click(void* ctx, event_t* e) {
-  (void)ctx;
-  (void)e;
-  schedule_send_input(TRUE);
-  return RET_OK;
-}
-
 static ret_t on_input_key(void* ctx, event_t* e) {
   key_event_t* evt = key_event_cast(e);
   (void)ctx;
@@ -7300,7 +7414,7 @@ static ret_t on_input_key(void* ctx, event_t* e) {
 
   if (evt->key == TK_KEY_RETURN) {
     if (evt->shift) return RET_OK; /* 插入换行 */
-    schedule_send_input(evt->ctrl ? TRUE : FALSE);
+    schedule_send_input(FALSE);
     return RET_STOP;
   }
   if (evt->key == TK_KEY_ESCAPE) {
@@ -9432,6 +9546,10 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
     if (queue_undo_withdraw()) return RET_STOP;
     return RET_OK;
   }
+  if (evt->alt && !evt->ctrl && evt->key == TK_KEY_i) {
+    if (queue_undo_promote()) return RET_STOP;
+    return RET_OK;
+  }
   if (evt->ctrl) {
     if (platform_env_get_bool("PIGUI_KEYDEBUG")) {
       widget_t* t = ui_focus_widget();
@@ -9769,7 +9887,6 @@ static void cache_layout_widgets(void) {
     widget_on(a.sv_sessions, EVT_CONTEXT_MENU, on_side_context, NULL);
   }
   s_btnStop = widget_lookup(a.win, "btn_stop", TRUE);
-  s_btnSteer = widget_lookup(a.win, "btn_steer", TRUE);
   s_btnClip = widget_lookup(a.win, "btn_clip", TRUE);
   s_btnClipX = widget_lookup(a.win, "btn_clip_x", TRUE);
   s_lbAttach = widget_lookup(a.win, "lb_attach", TRUE);
@@ -9944,8 +10061,6 @@ static void relayout_window(void) {
   int32_t model_w;
   int32_t send_x;
   int32_t stop_x;
-  int32_t steer_x;
-  int32_t steer_w = 0;
   int32_t btn_w;
   int32_t btn_h;
   int32_t state_w = SC(110);
@@ -10057,9 +10172,7 @@ static void relayout_window(void) {
      附件那一排和停止/发送同排；composer 按排数加高，输入框高度不变。 */
   {
     int32_t btn_w0 = SC(76);
-    int32_t steer_w0 = (s_btnSteer != NULL && s_btnSteer->visible) ? SC(68) : 0;
-    int32_t steer_gap0 = steer_w0 > 0 ? SC(8) : 0;
-    int32_t limit0 = comp_w - SC(12) - btn_w0 - (SC(8) + btn_w0) - steer_gap0 - steer_w0 - SC(22);
+    int32_t limit0 = comp_w - SC(12) - btn_w0 - (SC(8) + btn_w0) - SC(22);
     int32_t think_w0 = tk_max(SC(70), tk_min(SC(120), in_w / 8));
     int32_t model_w0 = tk_min(SC(300), in_w / 3);
     int32_t need = model_w0 + SC(8) + think_w0 + SC(8) + SC(64) + SC(6) + SC(64);
@@ -10074,7 +10187,7 @@ static void relayout_window(void) {
     s_comp_lines_a = lines;
   }
   {
-    int32_t queued_h = (s_q_armed) ? SC(22) : 0;
+    int32_t queued_h = (s_q_armed) ? SC(28) : 0;
     int32_t att_h = (a.n_attach > 0) ? (SC(ATT_CHIP_BASE) + SC(10)) : 0;
     comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h + queued_h;
     comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
@@ -10087,9 +10200,21 @@ static void relayout_window(void) {
     queue_bar_ensure();
     if (s_lbQueued != NULL) {
       if (queued_h > 0) {
-        widget_move_resize(s_lbQueued, SC(12), SC(4), in_w, SC(20));
+        bool_t icon_on = (s_btnQueuedSteer != NULL && s_btnQueuedSteer->visible);
+        int32_t icon_w = icon_on ? SC(26) : 0;
+        int32_t gap = icon_on ? SC(4) : 0;
+        int32_t max_lw = tk_max(SC(40), in_w - icon_w - gap);
+        int32_t lw = max_lw;
+        if (s_lbQueued->text.str != NULL) {
+          float_t tw = widget_measure_text(s_lbQueued, s_lbQueued->text.str);
+          if (tw > 0 && tw < (float_t)max_lw) lw = (int32_t)tw + SC(2);
+        }
+        widget_move_resize(s_lbQueued, SC(12), SC(3), lw, SC(22));
         widget_set_sensitive(s_lbQueued, FALSE);
         widget_set_visible(s_lbQueued, TRUE);
+        if (icon_on) {
+          widget_move_resize(s_btnQueuedSteer, SC(12) + lw + gap, SC(3), icon_w, SC(22));
+        }
       } else {
         widget_set_visible(s_lbQueued, FALSE);
         widget_set_sensitive(s_lbQueued, FALSE);
@@ -10120,13 +10245,6 @@ static void relayout_window(void) {
   btn_h = SC(38);
   send_x = comp_w - SC(12) - btn_w;
   stop_x = send_x - SC(8) - btn_w;
-  if (s_btnSteer != NULL && s_btnSteer->visible) {
-    steer_w = SC(68);
-    steer_x = stop_x - SC(8) - steer_w;
-    widget_move_resize(s_btnSteer, steer_x, row_y, steer_w, btn_h);
-  } else {
-    steer_x = stop_x;
-  }
   if (a.btn_send != NULL) widget_move_resize(a.btn_send, send_x, row_y, btn_w, btn_h);
   if (s_btnStop != NULL) widget_move_resize(s_btnStop, stop_x, row_y, btn_w, btn_h);
 
@@ -10161,7 +10279,7 @@ static void relayout_window(void) {
 
   {
     /* a_*：模型/思考那一排；b_*：和停止/发送同排的附件那一排 */
-    int32_t b_limit = (s_btnSteer != NULL && s_btnSteer->visible) ? (steer_x - SC(22)) : (stop_x - SC(22));
+    int32_t b_limit = stop_x - SC(22);
     int32_t a_limit = s_comp_two_row ? (comp_w - SC(12)) : b_limit;
     int32_t chip_y = s_comp_two_row ? (row_y - s_comp_lines_a * SC(38)) : (row_y + SC(4));
     int32_t think_w = tk_max(SC(70), tk_min(SC(120), in_w / 8));
@@ -11495,7 +11613,6 @@ ret_t app_open(int argc, char* argv[]) {
     if (a.input->focused) input_method_request(input_method(), a.input);
   }
   if (a.btn_send != NULL) widget_on(a.btn_send, EVT_CLICK, on_send_click, NULL);
-  if (s_btnSteer != NULL) widget_on(s_btnSteer, EVT_CLICK, on_btn_steer_click, NULL);
   if (a.cb_model != NULL) widget_on(a.cb_model, EVT_CLICK, on_btn_model, NULL);
   if (a.cb_thinking != NULL) widget_on(a.cb_thinking, EVT_CLICK, on_btn_thinking, NULL);
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_SCROLL, on_chat_scroll, NULL);
