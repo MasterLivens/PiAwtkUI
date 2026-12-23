@@ -512,8 +512,13 @@ function handleOpen(conn, req, leftover) {
     return;
   }
   const spec = buildPiSpawnArgs(cwd, sessionPath);
+  const childEnv = Object.assign({}, process.env, {
+    PYTHONIOENCODING: "utf-8",
+    PYTHONUTF8: "1",
+  });
   const child = spawn(spec.cmd, spec.args, {
     cwd,
+    env: childEnv,
     shell: spec.shell === true,
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],

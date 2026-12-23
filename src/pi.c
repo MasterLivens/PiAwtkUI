@@ -240,6 +240,53 @@ pi_t* pi_create(void) {
   return pi;
 }
 
+/* 给子进程环境设一个键值（大小写不敏感替换旧值，Windows 环境变量名不区分大小写）。
+ * 工具输出经 pi 的 stdout 按 UTF-8 读取；Windows 上 Python/tqdm 重定向输出默认按
+ * GBK(cp936) 写，进度条的 '█' 等字符会变成非法 UTF-8，被 pi 替换成 U+FFFD 存进会话。
+ * 启动 pi 时强制 PYTHONIOENCODING=utf-8 / PYTHONUTF8=1，所有派生的 Python 工具都继承。 */
+static char** pi_env_set(char** env, const char* key, const char* value) {
+  size_t klen = strlen(key);
+  int32_t n = 0;
+  int32_t i = 0;
+  char* item = NULL;
+  char** ne = NULL;
+  if (env != NULL) {
+    while (env[n] != NULL) n++;
+    for (i = 0; i < n;) {
+      const char* e = env[i];
+      bool_t match = TRUE;
+      size_t j;
+      for (j = 0; j < klen; j++) {
+        char a = e[j];
+        char b = key[j];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) {
+          match = FALSE;
+          break;
+        }
+      }
+      if (match && e[klen] == '=') {
+        TKMEM_FREE(env[i]);
+        memmove(&env[i], &env[i + 1], sizeof(char*) * (size_t)(n - i));
+        n--;
+      } else {
+        i++;
+      }
+    }
+  }
+  item = xstrdupf("%s=%s", key, value);
+  if (item == NULL) return env;
+  ne = (char**)TKMEM_REALLOC(env, sizeof(char*) * (size_t)(n + 2));
+  if (ne == NULL) {
+    TKMEM_FREE(item);
+    return env;
+  }
+  ne[n] = item;
+  ne[n + 1] = NULL;
+  return ne;
+}
+
 bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_t cb, void* cb_ctx,
                 char** err_msg) {
   char** argv = NULL;
@@ -278,6 +325,8 @@ bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_
   node = pi_find_node_bin();
   node_dir = node != NULL ? path_parent(node) : NULL;
   env = platform_create_child_env(node_dir);
+  env = pi_env_set(env, "PYTHONIOENCODING", "utf-8");
+  env = pi_env_set(env, "PYTHONUTF8", "1");
 
   pi->proc = tk_process_create();
   if (pi->proc == NULL ||
