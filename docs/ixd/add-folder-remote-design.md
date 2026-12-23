@@ -99,3 +99,64 @@ linux-pi
 - 可浏览子目录、上一级、新建文件夹、选择当前文件夹；
 - 选择后侧栏出现对应远程项目并启动会话；
 - 现有远程会话/切换/更新等测试保持通过。
+
+## 7. 迭代修复（用户反馈截图 + 自动化覆盖）
+
+- **远端目录没显示全**：`rf_list` 原只创建了 content，没接滚轮/滚动条；现改用对话框外置的 `bar_rf`（`scroll_bar_d`）并调用
+  `sv_wire` / `sv_sync_bar`，同时把 `rf_list` 接上 `EVT_WHEEL_BEFORE_CHILDREN → on_scroll_view_wheel`；
+  列表超过一屏时可滚轮/拖滑块，滚动后能点到最后一行的目录。
+- **新建远端文件夹后侧栏没有新会话**：
+  - `catalog_rescan` 之前只保留手动添加的本机项目，远端缓存刷新会把手动选的空远端项目删掉；
+    现在本机/远端手动项目都保留（仅在主机仍存在时），且 `catalog_copy_project_into` 不再把远端缓存项目误标 `added`；
+  - 远端 `get_state` 发现/新建会话文件时，调用限流的 `remote_catalog_refresh_soon()` 重新拉远端 `list_sessions`，
+    缓存合并后侧栏出现 `fresh` 项目及新会话。
+- **自动化 UI 测试**：新增 `tools/uiauto_remote_folder_test.py`（CI 三平台 `--port 8006`）：
+  位置菜单（本机 + gpu-box）→ 远端 home 全部 12 目录 → `yoffset` 滚到底并进入 `zz_last` → `Up` →
+  进入 `aa_projects` → 新建 `fresh`（自动进入并落盘）→ 选择文件夹 → 侧栏出现 `fresh` 项目和 `Remote new session` 会话；
+  测试使用真实加密协议 agent + 假 pi，不连模型。
+
+## 8. 文件夹选择画面改版（用户提供设计稿 `paste-20261223-124317-01.png`）
+
+- 标题行：文件夹图标 + `Choose a folder`（20px 粗体），右上角 `×` 关闭按钮；
+- 主机胶囊：`Remote host: <host>` 单独的圆角 chip（icon + 灰色前缀 + 靛蓝主机名），宽度按文案实测自适应；
+- 路径条：外置圆角路径栏，左侧文件夹图标 + 面包屑 `/ home / livens`，右侧刷新按钮；
+- 目录列表：
+  - 每行 44px，左侧 Twemoji 文件夹图标，中间名称，行间 1px 分隔线；
+  - 单击选中：整行靛蓝高亮 + 左侧 3px 强调条 + 右侧 `✓`（48px 圆角）；双击（或 600ms 内再次点击已选中行）进入目录；
+  - 滚轮 / 外置滚动条 `bar_rf` 可查看超过一屏的全部目录；
+- 底栏：`↑ Up`、`+ New folder` 左侧，`Cancel`、`Select folder`（主按钮）右侧；
+  `Select folder` 选择当前选中的目录；未选中时选择当前所在目录。
+- 视觉继续使用深海军蓝主题：路径栏 `#131C2E` + `#2A3952`，选中行 `#232E63` + 左条 `#7C8CFF`，
+  文件夹图标蓝色 Twemoji，主机名 `#8FA0FF`。
+
+## 9. 发送消息后仍显示 `(no sessions)` 修复（真实 pi 延迟落盘）
+
+- 真实 pi 启动新会话时 `get_state` 会返回 `sessionFile` 路径，但会话文件要等第一条消息才真正写盘；
+  之前只在 `get_state` 时刷新一次远端目录，扫不到文件，之后发消息也没有再刷新，所以项目一直是 `(no sessions)`。
+- 修复：
+  - 远端会话收到 `prompt` 回执、`agent_start`、`message_start`、`agent_settled`（及后台会话对应事件）时调用
+    `remote_catalog_refresh_soon()`；
+  - 限流窗口内的刷新请求不再丢弃：记 `s_rcat_soon_want` 待办，由 `remote_catalog_tick` 在 1.5s 窗口结束后补刷一次；
+  - 远端 `list_sessions` 扫到新会话后合并缓存，保留手动远端项目并挂上新会话行。
+- `tools/uiauto_remote_folder_test.py` 改用 `FAKEPI_AUTO_SESSION_ON_PROMPT=1` 模拟真实 pi：
+  选择文件夹后先断言项目显示 `(no sessions)`，发送消息后等待侧栏自动出现新会话行。
+
+## 10. 新远端文件夹未输入内容时无法折叠其他文件夹
+
+- 原因：远端新会话的 `sessionFile` 路径在 `get_state` 里已返回，但文件要等第一条消息才落盘；
+  `pump_timer` 里的 `catalog_ensure_session` 每 3 秒发现“侧栏里没有这个会话”就做一次全量 `catalog_rescan`。
+  重扫/远端缓存合并会重建 catalog，把其他项目刚刚设置的 `collapsed` 重置为展开，表现为折叠没反应/很快弹回。
+- 修复：
+  - `catalog_ensure_session` 遇到“远端会话路径且 catalog 里还没有”时不再触发全量重扫（交给
+    `remote_catalog_refresh_soon` 拉 `list_sessions` 后合并）；
+  - `catalog_rescan` 重建 catalog 时保留所有项目的 `collapsed` 折叠状态（本机/远端），以及手动添加项的 `added`；
+  - `tools/uiauto_remote_folder_test.py` 增加断言：选择新远端文件夹后（还未发消息），折叠本机项目、
+    等待跨过 3 秒补扫周期仍保持折叠，再展开恢复。
+
+## 11. 折叠状态集中记录并持久化
+
+- 之前折叠状态只存在 `project_t.collapsed`（随 catalog 重建而丢），远端刷新/删除/停止/撤销等 `catalog_rescan`/`catalog_scan` 后全部项目会展开，重启也不保留。
+- 现在按 `host + 目录` 单独记录折叠项目，写入应用数据目录 `sidebar-collapsed.json`（只存已折叠项），启动时加载；
+  侧栏渲染/点击统一走 `project_is_collapsed` / `project_toggle_collapsed`，任何刷新和重启都保持折叠状态。
+- 删除/停止/撤销后的重扫统一走 `catalog_rescan()`，不再直接 `catalog_scan()` 丢状态。
+- `tools/uiauto_remote_folder_test.py` 断言折叠状态写入 `sidebar-collapsed.json` 且跨过刷新周期保持折叠。

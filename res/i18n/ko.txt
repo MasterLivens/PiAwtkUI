@@ -280,3 +280,4 @@ New folder failed: %s=새 폴더 만들기 실패: %s
 New folder created: %s=새 폴더 생성됨: %s
 remote host not found=원격 호스트를 찾을 수 없음
 Remote folder=원격 폴더
+Remote host:=원격 호스트:

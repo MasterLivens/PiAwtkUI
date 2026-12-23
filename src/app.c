@@ -86,6 +86,10 @@ static void refresh_sidebar_now(void);
 static void catalog_rescan(void);
 static void catalog_merge_remote_cache(catalog_t* c);
 static void remote_catalog_refresh_async(void);
+static void remote_catalog_refresh_soon(void);
+static void sv_sync_bar(widget_t* sv, int32_t virtual_h);
+static widget_t* sv_bar_of(widget_t* sv);
+static void sv_wire(widget_t* sv);
 static void update_side_foot(void);
 static void update_header(void);
 static void refresh_sidebar_now(void);
@@ -1979,10 +1983,13 @@ static bool_t s_rcat_cache_valid = FALSE;
 
 static void catalog_copy_project_into(catalog_t* dst, const project_t* sp) {
   project_t* dp;
+  bool_t existed;
   int32_t j;
   if (dst == NULL || sp == NULL) return;
+  existed = catalog_find_project_host(dst, sp->dir, sp->host_id) != NULL ? TRUE : FALSE;
   dp = catalog_add_project_host(dst, sp->dir, sp->host_id);
   if (dp == NULL) return;
+  if (!existed) dp->added = FALSE; /* 远端缓存带回来的项目不算用户手动添加（除非本来就在） */
   for (j = 0; j < sp->n; j++) {
     const session_info_t* ss = sp->items[j];
     if (ss == NULL) continue;
@@ -2097,6 +2104,19 @@ static void remote_catalog_refresh_async(void) {
   }
 }
 
+static uint64_t s_rcat_soon_at = 0;
+static bool_t s_rcat_soon_want = FALSE;
+/* 远端新建/发现会话后稍后刷一次远端目录（限流 1.5s，避免 get_state/消息事件高频回包反复连；
+   限流窗口内的请求不丢，标记待办，由 remote_catalog_tick 在窗口结束后补刷一次）。 */
+static void remote_catalog_refresh_soon(void) {
+  uint64_t now = get_time_ms64();
+  s_rcat_soon_want = TRUE;
+  if (now < s_rcat_soon_at) return;
+  s_rcat_soon_at = now + 1500;
+  s_rcat_soon_want = FALSE;
+  remote_catalog_refresh_async();
+}
+
 static ret_t remote_catalog_tick(const timer_info_t* timer) {
   bool_t got = FALSE;
   (void)timer;
@@ -2123,6 +2143,14 @@ static ret_t remote_catalog_tick(const timer_info_t* timer) {
     s_rcat_pending = FALSE;
     remote_catalog_refresh_async();
   }
+  if (s_rcat_soon_want && !s_rcat_scanning) {
+    uint64_t now = get_time_ms64();
+    if (now >= s_rcat_soon_at) {
+      s_rcat_soon_want = FALSE;
+      s_rcat_soon_at = now + 1500;
+      remote_catalog_refresh_async();
+    }
+  }
   return RET_REPEAT;
 }
 
@@ -2144,9 +2172,163 @@ static void remote_catalog_shutdown(void) {
   }
 }
 
+/* ==================== 项目文件夹折叠状态 ====================
+ * 折叠状态单独记录在 app 级表里（按 host + 目录，持久化到 sidebar-collapsed.json），
+ * 不再依赖每次 catalog_rescan/catalog_scan 重建出来的临时 project_t.collapsed；
+ * 这样任何刷新（远端目录刷新、删除/停止/撤销后的重扫、重启）都不会把所有文件夹展开。 */
+#define MAX_PROJ_COLLAPSE 512
+typedef struct _proj_collapse_t {
+  char* dir;
+  char* host;
+} proj_collapse_t;
+static proj_collapse_t s_proj_collapse[MAX_PROJ_COLLAPSE];
+static int32_t s_proj_collapse_n = 0;
+static bool_t s_proj_collapse_loaded = FALSE;
+
+static int32_t proj_collapse_find(const char* dir, const char* host) {
+  int32_t i;
+  if (dir == NULL) return -1;
+  for (i = 0; i < s_proj_collapse_n; i++) {
+    if (s_proj_collapse[i].dir != NULL && host_same_id(s_proj_collapse[i].host, host) &&
+        path_same(s_proj_collapse[i].dir, dir))
+      return i;
+  }
+  return -1;
+}
+
+static void proj_collapse_save(void) {
+  char* base = app_state_dir();
+  char* path = NULL;
+  cJSON* arr;
+  char* text;
+  int32_t i;
+  if (base == NULL) return;
+  path = path_join(base, "sidebar-collapsed.json");
+  TKMEM_FREE(base);
+  if (path == NULL) return;
+  arr = cJSON_CreateArray();
+  if (arr == NULL) {
+    TKMEM_FREE(path);
+    return;
+  }
+  for (i = 0; i < s_proj_collapse_n; i++) {
+    cJSON* it = cJSON_CreateObject();
+    if (it == NULL) continue;
+    cJSON_AddStringToObject(it, "dir", s_proj_collapse[i].dir == NULL ? "" : s_proj_collapse[i].dir);
+    cJSON_AddStringToObject(it, "host",
+                            s_proj_collapse[i].host == NULL ? "" : s_proj_collapse[i].host);
+    cJSON_AddItemToArray(arr, it);
+  }
+  text = cJSON_PrintUnformatted(arr);
+  cJSON_Delete(arr);
+  if (text != NULL) {
+    char* parent = path_parent(path);
+    if (parent != NULL) {
+      path_ensure_dir(parent);
+      TKMEM_FREE(parent);
+    }
+    write_file_all(path, text, strlen(text));
+    cJSON_free(text);
+  }
+  TKMEM_FREE(path);
+}
+
+static void proj_collapse_load(void) {
+  char* base;
+  char* path;
+  char* text;
+  cJSON* root;
+  if (s_proj_collapse_loaded) return;
+  s_proj_collapse_loaded = TRUE;
+  base = app_state_dir();
+  if (base == NULL) return;
+  path = path_join(base, "sidebar-collapsed.json");
+  TKMEM_FREE(base);
+  if (path == NULL) return;
+  text = read_file_all(path, NULL);
+  TKMEM_FREE(path);
+  if (text == NULL) return;
+  root = cJSON_Parse(text);
+  TKMEM_FREE(text);
+  if (root == NULL) return;
+  {
+    cJSON* arr = cJSON_IsArray(root) ? root : cJSON_GetObjectItemCaseSensitive(root, "projects");
+    if (cJSON_IsArray(arr)) {
+      cJSON* it = NULL;
+      cJSON_ArrayForEach(it, arr) {
+        cJSON* dv;
+        cJSON* hv;
+        const char* dir;
+        const char* host;
+        if (s_proj_collapse_n >= MAX_PROJ_COLLAPSE || !cJSON_IsObject(it)) continue;
+        dv = cJSON_GetObjectItemCaseSensitive(it, "dir");
+        hv = cJSON_GetObjectItemCaseSensitive(it, "host");
+        dir = cJSON_IsString(dv) ? dv->valuestring : NULL;
+        host = cJSON_IsString(hv) ? hv->valuestring : NULL;
+        if (dir == NULL || dir[0] == '\0') continue;
+        if (proj_collapse_find(dir, host) >= 0) continue;
+        s_proj_collapse[s_proj_collapse_n].dir = xstrdup(dir);
+        s_proj_collapse[s_proj_collapse_n].host =
+            (host != NULL && host[0] != '\0') ? xstrdup(host) : NULL;
+        s_proj_collapse_n++;
+      }
+    }
+  }
+  cJSON_Delete(root);
+}
+
+static bool_t project_is_collapsed(const project_t* p) {
+  if (p == NULL || p->dir == NULL) return FALSE;
+  if (!s_proj_collapse_loaded) proj_collapse_load();
+  return proj_collapse_find(p->dir, p->host_id) >= 0 ? TRUE : FALSE;
+}
+
+static void project_toggle_collapsed(project_t* p) {
+  bool_t next;
+  int32_t idx;
+  if (p == NULL || p->dir == NULL) return;
+  if (!s_proj_collapse_loaded) proj_collapse_load();
+  next = project_is_collapsed(p) ? FALSE : TRUE;
+  idx = proj_collapse_find(p->dir, p->host_id);
+  if (next) {
+    if (idx < 0 && s_proj_collapse_n < MAX_PROJ_COLLAPSE) {
+      s_proj_collapse[s_proj_collapse_n].dir = xstrdup(p->dir);
+      s_proj_collapse[s_proj_collapse_n].host =
+          (p->host_id != NULL && p->host_id[0] != '\0') ? xstrdup(p->host_id) : NULL;
+      s_proj_collapse_n++;
+    }
+  } else if (idx >= 0) {
+    int32_t i;
+    TKMEM_FREE(s_proj_collapse[idx].dir);
+    TKMEM_FREE(s_proj_collapse[idx].host);
+    for (i = idx; i + 1 < s_proj_collapse_n; i++) s_proj_collapse[i] = s_proj_collapse[i + 1];
+    s_proj_collapse_n--;
+    memset(&s_proj_collapse[s_proj_collapse_n], 0, sizeof(s_proj_collapse[0]));
+  }
+  p->collapsed = next;
+  proj_collapse_save();
+}
+
 /* pi 刚新建的会话文件在磁盘扫描里还没有 → 侧栏里看不到也就点不回去，补扫一次 */
 static uint64_t s_enscan_at = 0;
 static uint64_t s_encheck_at = 0;
+
+/* 这个路径是不是某个远端会话（前台或后台进程）的会话文件：
+ * 远端新会话的文件要等第一条消息才落盘，没落盘前本地 catalog 永远查不到，
+ * 不能每 3 秒全量 catalog_rescan（会把用户刚点的折叠状态/滚动位置冲掉），等远端缓存刷新即可。 */
+static bool_t session_path_is_remote(const char* path) {
+  int32_t i;
+  if (path == NULL) return FALSE;
+  if (a.session_host != NULL && a.session_host[0] != '\0' && a.session_path != NULL &&
+      path_same(a.session_path, path))
+    return TRUE;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].host_id != NULL && s_wk[i].host_id[0] != '\0' && s_wk[i].session_path != NULL &&
+        path_same(s_wk[i].session_path, path))
+      return TRUE;
+  }
+  return FALSE;
+}
 
 static void catalog_ensure_session(const char* path) {
   uint64_t now = get_time_ms64();
@@ -2154,6 +2336,7 @@ static void catalog_ensure_session(const char* path) {
   bool_t have = catalog_find_session(path, &got);
   bool_t need_title = have && (got == NULL || got->title == NULL || got->title[0] == '\0');
   if (path == NULL || (have && !need_title)) return;
+  if (!have && session_path_is_remote(path)) return; /* 远端会话等 list_sessions 缓存合并 */
   if (need_title && !a.streaming && bg_running() == 0) return; /* 没在跑就别一直扫盘 */
   if (now < s_encheck_at) return; /* 检查也限流：一秒最多一次 */
   s_encheck_at = now + 1000;
@@ -2322,7 +2505,9 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
   }
   if (tk_str_eq(type, "agent_start")) {
     w->streaming = TRUE;
+    if (w->host_id != NULL && w->host_id[0] != '\0') remote_catalog_refresh_soon();
   } else if (tk_str_eq(type, "agent_settled")) {
+    if (w->host_id != NULL && w->host_id[0] != '\0') remote_catalog_refresh_soon();
     if (w->streaming) {
       char tip[300];
       tk_snprintf(tip, sizeof(tip), TR("Background session finished: %s"), bg_session_label(w));
@@ -2349,6 +2534,8 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
           w->session_path = xstrdup(file);
           dirty = TRUE;
         }
+        if (file != NULL && w->host_id != NULL && w->host_id[0] != '\0')
+          remote_catalog_refresh_soon();
         /* 新建的会话文件刚出生时磁盘上还没有，侧栏就看不到这一行（也就点不回去）；
            这里反复检查，函数自己限流（3 秒最多一次全量重扫） */
         catalog_ensure_session(w->session_path);
@@ -2659,6 +2846,8 @@ static void on_record(void* ctx, cJSON* rec) {
         if (file != NULL) {
           TKMEM_FREE(a.session_path);
           a.session_path = xstrdup(file);
+          if (a.session_host != NULL && a.session_host[0] != '\0')
+            remote_catalog_refresh_soon();
           catalog_ensure_session(a.session_path);
           if (s_fork_name_pending != NULL) {
             session_info_t* fs = NULL;
@@ -2803,6 +2992,7 @@ static void on_record(void* ctx, cJSON* rec) {
          只在 pi 说 queued 时提醒一句（这句文案是真的“当前这轮结束后自动开始”，不是本地猜的）。 */
       const char* disp = data == NULL ? NULL : jstr(data, "disposition");
       bool_t was_steer = s_q_steer;
+      if (a.session_host != NULL && a.session_host[0] != '\0') remote_catalog_refresh_soon();
       queue_undo_on_disposition(disp);
       if (disp != NULL && tk_str_eq(disp, "queued")) {
         add_system_item(was_steer ? TR("Steering: starts before the next model call")
@@ -2848,6 +3038,7 @@ static void on_record(void* ctx, cJSON* rec) {
   /* 会话事件 */
   if (tk_str_eq(type, "agent_start")) {
     /* 新一轮开始：之前排队的那条要么已开始执行、要么已经不在队列里，撤回机会作废 */
+    if (a.session_host != NULL && a.session_host[0] != '\0') remote_catalog_refresh_soon();
     queue_undo_clear();
     a.streaming = TRUE;
     worker_fg_sync();
@@ -2856,6 +3047,7 @@ static void on_record(void* ctx, cJSON* rec) {
     chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
   } else if (tk_str_eq(type, "agent_settled")) {
     item_t* th = tr_last(&(a.tr), IT_THINKING);
+    if (a.session_host != NULL && a.session_host[0] != '\0') remote_catalog_refresh_soon();
     if (s_q_armed && !s_q_clear_pending) queue_undo_clear();
     a.streaming = FALSE;
     a.run_started_ms = 0;
@@ -2876,6 +3068,7 @@ static void on_record(void* ctx, cJSON* rec) {
     set_state(jbool(rec, "aborted") ? TR("· stopped") : TR("· ready"));
     cmd_get_stats();
   } else if (tk_str_eq(type, "message_start")) {
+    if (a.session_host != NULL && a.session_host[0] != '\0') remote_catalog_refresh_soon();
     {
       char* raw = cJSON_PrintUnformatted(rec);
       log_debug("piGui: message_start 原始 %.400s\n", NZ(raw));
@@ -3496,7 +3689,7 @@ static ret_t on_project_row_click(void* ctx, event_t* e) {
   project_t* p = ev_project(e); /* 不用 ctx：重扫后那是废指针 */
   (void)ctx;
   if (p == NULL) return RET_OK;
-  p->collapsed = p->collapsed ? FALSE : TRUE;
+  project_toggle_collapsed(p);
   log_debug("piGui: 点了项目名 %s：折叠=%d\n", p->name, (int)p->collapsed);
   mark_sidebar_dirty(); /* 下一拍再重建，别在行点击事件里销毁正在派发的控件 */
   return RET_OK;
@@ -4167,6 +4360,7 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
 static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_no, project_t* p,
                                         widget_t** cur_row, bool_t remote) {
   int32_t j;
+  if (p != NULL) p->collapsed = project_is_collapsed(p);
   sidebar_add_project_row(sv, y, p, remote);
   if (platform_env_get_bool("PIGUI_ROWS"))
     log_debug("piGui: 侧栏行 %d = 项目 %s%s 会话数=%d 目录=%s%s\n", (*row_no)++, p->name,
@@ -4863,10 +5057,8 @@ static int32_t undo_last_delete(void) {
   }
   undo_clear();
   undo_bar_hide();
-  catalog_scan(&(a.catalog));
-  catalog_merge_remote_cache(&(a.catalog));
-  refresh_sidebar_now(); /* 会话回来了：行要重建（sel_refresh 只重画勾） */
-  sel_refresh();         /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
+  catalog_rescan(); /* 保留手动添加项目/文件夹折叠状态；内部会 refresh_sidebar_now */
+  sel_refresh();    /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
   update_side_foot();
   log_debug("piGui: 撤销删除 回=%d 败=%d\n", (int)back, (int)fail);
   if (back > 0) add_system_item_f(TR("Restored %d session(s)."), (int)back);
@@ -5077,12 +5269,8 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
   app_logf("步骤：停会话进程 停=%d 本来没开=%d", (int)stopped, (int)was_idle);
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
-  catalog_scan(&(a.catalog));
-  catalog_merge_remote_cache(&(a.catalog));
-  /* 不管勾不勾都要重建行：上面 catalog_scan 把老的 session_info_t 全 free 了，
-     旧行上的 ctx 是废指针（勾选状态存的是路径，重建后照样在）。 */
+  catalog_rescan(); /* 保留折叠状态；内部会 refresh_sidebar_now 重建行 */
   (void)keep_sel;
-  refresh_sidebar_now();
   sel_refresh(); /* 同步多选条：计数/停止按钮禁用态/工具条显隐 */
   update_side_foot();
   if (stopped > 0) {
@@ -5228,10 +5416,8 @@ static void do_delete(char** paths, int32_t n) {
   if (moved == 0) undo_clear(); /* 一个都没挪走就别给“撤销”（菜单里那项会是空的） */
   sel_clear();
   s_sel_mode = FALSE;
-  catalog_scan(&(a.catalog));
-  catalog_merge_remote_cache(&(a.catalog));
-  refresh_sidebar_now(); /* 删掉的会话要从列表里消失：得重建行 */
-  sel_refresh();         /* 隐藏多选条、回收它占的 34px、还原「Sessions」标题 */
+  catalog_rescan(); /* 删掉的会话从列表消失；保留折叠状态并内部重建行 */
+  sel_refresh();    /* 隐藏多选条、回收它占的 34px、还原「Sessions」标题 */
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   update_side_foot();
@@ -6219,22 +6405,37 @@ static void refresh_sidebar_now(void) {
 }
 
 static void catalog_rescan(void) {
+  typedef struct _kept_proj_t {
+    char* dir;
+    char* host;
+    bool_t added;
+    bool_t collapsed;
+  } kept_proj_t;
   int32_t i;
-  char** kept = NULL;
+  kept_proj_t* kept = NULL;
   int32_t n_kept = 0;
 
-  /* 保留用户手动添加的本机项目（远程项目由远端缓存重新合并，别当成本机 added 项目复制） */
+  /* 保留用户手动添加的项目 + 所有项目的折叠状态（本机/远端）：
+     - 刚选的新远程文件夹还没有会话，远端缓存里暂时没有它，不保留就会掉出侧栏；
+     - 重扫时把 collapsed 也带上：否则点了折叠还没等下一次刷新（远端会话未落盘时的补扫等）
+       状态就被重置成展开，表现为“其他文件夹折叠不了”。已删除的远端主机不再保留。 */
   for (i = 0; i < a.catalog.n; i++) {
-    if (a.catalog.v[i]->added &&
-        (a.catalog.v[i]->host_id == NULL || a.catalog.v[i]->host_id[0] == '\0'))
-      n_kept++;
+    project_t* p = a.catalog.v[i];
+    bool_t remote = (p->host_id != NULL && p->host_id[0] != '\0') ? TRUE : FALSE;
+    if ((p->added || p->collapsed) && (!remote || remote_host_find(p->host_id) != NULL)) n_kept++;
   }
   if (n_kept > 0) {
-    kept = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)n_kept);
+    kept = (kept_proj_t*)TKMEM_ZALLOCN(kept_proj_t, n_kept);
     for (i = 0, n_kept = 0; i < a.catalog.n; i++) {
-      if (a.catalog.v[i]->added &&
-          (a.catalog.v[i]->host_id == NULL || a.catalog.v[i]->host_id[0] == '\0'))
-        kept[n_kept++] = xstrdup(a.catalog.v[i]->dir);
+      project_t* p = a.catalog.v[i];
+      bool_t remote = (p->host_id != NULL && p->host_id[0] != '\0') ? TRUE : FALSE;
+      if ((p->added || p->collapsed) && (!remote || remote_host_find(p->host_id) != NULL)) {
+        kept[n_kept].dir = xstrdup(p->dir);
+        kept[n_kept].host = remote ? xstrdup(p->host_id) : NULL;
+        kept[n_kept].added = p->added;
+        kept[n_kept].collapsed = p->collapsed;
+        n_kept++;
+      }
     }
   }
 
@@ -6245,8 +6446,15 @@ static void catalog_rescan(void) {
   catalog_scan(&(a.catalog));
   catalog_merge_remote_cache(&(a.catalog));
   for (i = 0; i < n_kept; i++) {
-    catalog_add_project(&(a.catalog), kept[i]);
-    TKMEM_FREE(kept[i]);
+    project_t* p = catalog_find_project_host(&(a.catalog), kept[i].dir, kept[i].host);
+    if (p == NULL && kept[i].added)
+      p = catalog_add_project_host(&(a.catalog), kept[i].dir, kept[i].host);
+    if (p != NULL) {
+      if (kept[i].added) p->added = TRUE;
+      if (kept[i].collapsed) p->collapsed = TRUE;
+    }
+    TKMEM_FREE(kept[i].dir);
+    TKMEM_FREE(kept[i].host);
   }
   TKMEM_FREE(kept);
   refresh_sidebar_now();
@@ -7549,11 +7757,14 @@ typedef struct _rf_state_t {
   char path[1024];
   char parent[1024];
   char home[1024];
+  char sel[1024]; /* 当前选中目录（空 = 未选，Select folder 用当前目录） */
+  uint64_t last_click_ms;
   remote_dir_t* dirs;
   int32_t n;
 } rf_state_t;
 static rf_state_t s_rf;
 static ret_t on_rf_dir_click(void* ctx, event_t* e);
+static void rf_apply_row_sel(widget_t* row, bool_t sel);
 
 static void rf_free_dirs(void) {
   remote_dirs_free(s_rf.dirs, s_rf.n);
@@ -7567,22 +7778,84 @@ static void rf_clear_state(void) {
   s_rf.path[0] = '\0';
   s_rf.parent[0] = '\0';
   s_rf.home[0] = '\0';
+  s_rf.sel[0] = '\0';
+  s_rf.last_click_ms = 0;
+}
+
+static void rf_buf_append(char* out, size_t cap, size_t* n, const char* s, size_t len) {
+  size_t room;
+  if (out == NULL || cap == 0 || s == NULL) return;
+  if (*n >= cap - 1) return;
+  room = cap - 1 - *n;
+  if (len > room) len = room;
+  memcpy(out + *n, s, len);
+  *n += len;
+  out[*n] = '\0';
+}
+
+/* 路径转面包屑：/home/livens -> "/ home / livens"；C:\Users\HP -> "C: / Users / HP" */
+static void rf_format_breadcrumb(const char* path, char* out, size_t cap) {
+  const char* p = path == NULL ? "" : path;
+  bool_t unix_abs = (p[0] == '/') ? TRUE : FALSE;
+  bool_t first = TRUE;
+  size_t n = 0;
+  if (out == NULL || cap == 0) return;
+  out[0] = '\0';
+  if (*p == '\0') {
+    tk_strncpy(out, "/", cap - 1);
+    return;
+  }
+  if (unix_abs) rf_buf_append(out, cap, &n, "/ ", 2);
+  while (*p != '\0') {
+    const char* s;
+    size_t len;
+    while (*p == '/' || *p == '\\') p++;
+    if (*p == '\0') break;
+    s = p;
+    while (*p != '\0' && *p != '/' && *p != '\\') p++;
+    len = (size_t)(p - s);
+    if (!first) rf_buf_append(out, cap, &n, " / ", 3);
+    rf_buf_append(out, cap, &n, s, len);
+    first = FALSE;
+  }
+  if (first) tk_strncpy(out, unix_abs ? "/" : "", cap - 1);
 }
 
 static void rf_update_ui(void) {
   widget_t* dlg = s_rf.dlg;
   widget_t* host_lb;
+  widget_t* prefix_lb;
+  widget_t* chip;
   widget_t* path_lb;
   widget_t* up_btn;
-  char hb[256];
+  char crumb[1400];
   if (dlg == NULL) return;
   host_lb = widget_lookup(dlg, "lb_rf_host", TRUE);
-  if (host_lb != NULL) {
-    tk_snprintf(hb, sizeof(hb), TR("Remote host: %s"), s_rf.host);
-    widget_set_text_utf8(host_lb, hb);
+  prefix_lb = widget_lookup(dlg, "lb_rf_host_prefix", TRUE);
+  chip = widget_lookup(dlg, "rf_host_chip", TRUE);
+  if (prefix_lb != NULL) widget_set_text_utf8(prefix_lb, TR("Remote host:"));
+  if (host_lb != NULL) widget_set_text_utf8(host_lb, s_rf.host);
+  if (chip != NULL && prefix_lb != NULL && host_lb != NULL) {
+    int32_t pw = 0, hw = 0, max_host = SC(300);
+    int32_t chip_w;
+    float_t mw;
+    mw = widget_measure_text(prefix_lb, prefix_lb->text.str);
+    if (mw > 0.5f) pw = (int32_t)(mw + 0.5f) + SC(2);
+    mw = widget_measure_text(host_lb, host_lb->text.str);
+    if (mw > 0.5f) hw = (int32_t)(mw + 0.5f) + SC(2);
+    if (hw > max_host) hw = max_host;
+    if (pw < SC(40)) pw = SC(40);
+    chip_w = SC(30) + pw + SC(6) + hw + SC(12);
+    if (chip_w > dlg->w - SC(48)) chip_w = dlg->w - SC(48);
+    dlg_pin(chip, SC(24), SC(58), chip_w, SC(30));
+    dlg_pin(prefix_lb, SC(30), 0, pw, SC(30));
+    dlg_pin(host_lb, SC(30) + pw + SC(6), 0, tk_max(SC(20), hw), SC(30));
   }
   path_lb = widget_lookup(dlg, "lb_rf_path", TRUE);
-  if (path_lb != NULL) widget_set_text_utf8(path_lb, s_rf.path);
+  if (path_lb != NULL) {
+    rf_format_breadcrumb(s_rf.path, crumb, sizeof(crumb));
+    widget_set_text_utf8(path_lb, crumb);
+  }
   up_btn = widget_lookup(dlg, "btn_rf_up", TRUE);
   if (up_btn != NULL) {
     bool_t can_up = (s_rf.parent[0] != '\0' && !tk_str_eq(s_rf.parent, s_rf.path)) ? TRUE : FALSE;
@@ -7598,42 +7871,96 @@ static void rf_set_status(const char* text) {
   if (lb != NULL) widget_set_text_utf8(lb, text == NULL ? "" : text);
 }
 
+static void rf_apply_row_sel(widget_t* row, bool_t sel) {
+  widget_t* icon;
+  widget_t* check;
+  widget_t* sep;
+  widget_t* bar;
+  if (row == NULL) return;
+  widget_use_style(row, sel ? "rf_row_sel" : "rf_row");
+  icon = widget_lookup(row, "rf_ficon", TRUE);
+  check = widget_lookup(row, "rf_check", TRUE);
+  sep = widget_lookup(row, "rf_sep", TRUE);
+  bar = widget_lookup(row, "rf_selbar", TRUE);
+  if (icon != NULL) set_text_safe(icon, sel ? "\xf0\x9f\x93\x82" : "\xf0\x9f\x93\x81");
+  if (check != NULL) widget_set_visible(check, sel);
+  if (sep != NULL) widget_set_visible(sep, sel ? FALSE : TRUE);
+  if (bar != NULL) widget_set_visible(bar, sel);
+}
+
 static void rf_populate_list(void) {
   widget_t* dlg = s_rf.dlg;
   widget_t* sv;
   widget_t* sb;
   int32_t i, y = 0;
+  int32_t row_h = SC(44);
   if (dlg == NULL) return;
   sv = widget_lookup(dlg, "rf_list", TRUE);
   if (sv == NULL) return;
   chat_destroy_rows(sv);
   if (s_rf.n <= 0) {
-    widget_t* lb = label_create(sv, SC(8), SC(10), sv->w - SC(16), SC(24));
+    widget_t* lb = label_create(sv, SC(34), SC(12), sv->w - SC(68), SC(24));
     if (lb != NULL) {
       widget_set_name(lb, "rf_empty");
       widget_use_style(lb, "t_meta");
       set_text_safe(lb, TR("No subfolders"));
     }
-    y = SC(44);
+    y = SC(50);
   } else {
     for (i = 0; i < s_rf.n; i++) {
       remote_dir_t* d = &(s_rf.dirs[i]);
       widget_t* btn;
+      widget_t* icon;
+      widget_t* check;
+      widget_t* sep;
+      widget_t* bar;
+      bool_t sel;
       if (d->name == NULL || d->name[0] == '\0') continue;
-      btn = button_create(sv, 0, y, sv->w, SC(38));
+      btn = button_create(sv, 0, y, sv->w, row_h);
       if (btn == NULL) continue;
       widget_set_name(btn, "rf_dir");
       widget_use_style(btn, "rf_row");
       widget_set_text_utf8(btn, d->name);
       widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
       if (d->path != NULL) widget_set_prop_str(btn, "rfpath", d->path);
+      sel = (s_rf.sel[0] != '\0' && d->path != NULL && tk_str_eq(s_rf.sel, d->path)) ? TRUE : FALSE;
+      icon = label_create(btn, SC(14), 0, SC(24), row_h);
+      if (icon != NULL) {
+        widget_set_name(icon, "rf_ficon");
+        widget_use_style(icon, "rf_folder_icon");
+        widget_set_sensitive(icon, FALSE);
+        set_text_safe(icon, "\xf0\x9f\x93\x81");
+      }
+      check = label_create(btn, btn->w - SC(38), 0, SC(24), row_h);
+      if (check != NULL) {
+        widget_set_name(check, "rf_check");
+        widget_use_style(check, "rf_check");
+        widget_set_sensitive(check, FALSE);
+        set_text_safe(check, "\xe2\x9c\x93");
+        widget_set_visible(check, FALSE);
+      }
+      sep = view_create(btn, SC(18), row_h - SC(1), tk_max(SC(10), btn->w - SC(36)), SC(1));
+      if (sep != NULL) {
+        widget_set_name(sep, "rf_sep");
+        widget_use_style(sep, "rf_sep");
+        widget_set_sensitive(sep, FALSE);
+      }
+      bar = view_create(btn, 0, SC(8), SC(3), row_h - SC(16));
+      if (bar != NULL) {
+        widget_set_name(bar, "rf_selbar");
+        widget_use_style(bar, "rf_selbar");
+        widget_set_sensitive(bar, FALSE);
+        widget_set_visible(bar, FALSE);
+      }
+      rf_apply_row_sel(btn, sel);
       widget_on(btn, EVT_CLICK, on_rf_dir_click, NULL);
-      y += SC(38);
+      y += row_h;
     }
   }
   scroll_view_set_virtual_h(sv, y + SC(6));
   scroll_view_set_offset(sv, 0, 0);
-  sb = widget_lookup(sv, "scroll_bar", FALSE);
+  sv_sync_bar(sv, y + SC(6));
+  sb = sv_bar_of(sv);
   if (sb != NULL) widget_set_visible(sb, (y + SC(6) > sv->h) ? TRUE : FALSE);
 }
 
@@ -7675,6 +8002,24 @@ static bool_t rf_fetch(const char* want_path, char** out_err) {
   return TRUE;
 }
 
+static ret_t rf_restyle_visit(void* ctx, const void* data) {
+  widget_t* w = WIDGET(data);
+  const char* path;
+  (void)ctx;
+  if (w == NULL || w->name == NULL || !tk_str_eq(w->name, "rf_dir")) return RET_OK;
+  path = widget_get_prop_str(w, "rfpath", NULL);
+  rf_apply_row_sel(w, (path != NULL && s_rf.sel[0] != '\0' && tk_str_eq(path, s_rf.sel)) ? TRUE : FALSE);
+  return RET_OK;
+}
+
+static void rf_restyle_rows(void) {
+  widget_t* sv = NULL;
+  if (s_rf.dlg == NULL) return;
+  sv = widget_lookup(s_rf.dlg, "rf_list", TRUE);
+  if (sv != NULL) widget_foreach(sv, rf_restyle_visit, NULL);
+  widget_invalidate_force(s_rf.dlg, NULL);
+}
+
 static void rf_navigate(const char* want_path) {
   char* err = NULL;
   if (!rf_fetch(want_path, &err)) {
@@ -7690,6 +8035,8 @@ static void rf_navigate(const char* want_path) {
     }
     return;
   }
+  s_rf.sel[0] = '\0';
+  s_rf.last_click_ms = 0;
   if (s_rf.dlg != NULL) {
     rf_populate_list();
     rf_update_ui();
@@ -7715,22 +8062,41 @@ static ret_t on_rf_dlg_destroy(void* ctx, event_t* e) {
 static ret_t on_rf_dlg_key(void* ctx, event_t* e) {
   key_event_t* ke = key_event_cast(e);
   (void)ctx;
-  if (ke != NULL && ke->key == TK_KEY_ESCAPE) {
+  if (ke == NULL) return RET_OK;
+  if (ke->key == TK_KEY_ESCAPE) {
     rf_close_dialog();
     return RET_STOP;
   }
   return RET_OK;
 }
 
+static widget_t* rf_row_widget(widget_t* w) {
+  while (w != NULL) {
+    if (w->name != NULL && tk_str_eq(w->name, "rf_dir")) return w;
+    w = w->parent;
+  }
+  return NULL;
+}
+
 static ret_t on_rf_dir_click(void* ctx, event_t* e) {
-  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
-  const char* path = w == NULL ? NULL : widget_get_prop_str(w, "rfpath", NULL);
-  char want[1024];
+  widget_t* row = e == NULL ? NULL : rf_row_widget(WIDGET(e->target));
+  const char* path = row == NULL ? NULL : widget_get_prop_str(row, "rfpath", NULL);
+  uint64_t now;
   (void)ctx;
   if (path == NULL || path[0] == '\0') return RET_STOP;
-  tk_strncpy(want, path, sizeof(want) - 1);
-  want[sizeof(want) - 1] = '\0';
-  rf_navigate(want);
+  now = now_ms();
+  if (s_rf.sel[0] != '\0' && tk_str_eq(s_rf.sel, path) && now >= s_rf.last_click_ms &&
+      now - s_rf.last_click_ms <= 600) {
+    char want[1024];
+    tk_strncpy(want, path, sizeof(want) - 1);
+    want[sizeof(want) - 1] = '\0';
+    rf_navigate(want);
+    return RET_STOP;
+  }
+  tk_strncpy(s_rf.sel, path, sizeof(s_rf.sel) - 1);
+  s_rf.sel[sizeof(s_rf.sel) - 1] = '\0';
+  s_rf.last_click_ms = now;
+  rf_restyle_rows();
   return RET_STOP;
 }
 
@@ -7740,6 +8106,17 @@ static ret_t on_rf_up_click(void* ctx, event_t* e) {
   (void)e;
   if (s_rf.parent[0] == '\0' || tk_str_eq(s_rf.parent, s_rf.path)) return RET_OK;
   tk_strncpy(want, s_rf.parent, sizeof(want) - 1);
+  want[sizeof(want) - 1] = '\0';
+  rf_navigate(want);
+  return RET_OK;
+}
+
+static ret_t on_rf_refresh_click(void* ctx, event_t* e) {
+  char want[1024];
+  (void)ctx;
+  (void)e;
+  if (s_rf.path[0] == '\0') return RET_OK;
+  tk_strncpy(want, s_rf.path, sizeof(want) - 1);
   want[sizeof(want) - 1] = '\0';
   rf_navigate(want);
   return RET_OK;
@@ -7788,6 +8165,8 @@ static void rf_new_commit(void) {
     if (s_rf.dlg != NULL) rf_set_status(msg);
     return;
   }
+  s_rf.sel[0] = '\0';
+  s_rf.last_click_ms = 0;
   if (s_rf.dlg != NULL) {
     char msg[1100];
     tk_snprintf(msg, sizeof(msg), TR("New folder created: %s"), created);
@@ -7858,10 +8237,11 @@ static ret_t on_rf_new_click(void* ctx, event_t* e) {
 static ret_t on_rf_select_click(void* ctx, event_t* e) {
   char dir[1024];
   char host[128];
+  const char* chosen = (s_rf.sel[0] != '\0') ? s_rf.sel : s_rf.path;
   (void)ctx;
   (void)e;
-  if (s_rf.path[0] == '\0' || s_rf.host[0] == '\0') return RET_OK;
-  tk_strncpy(dir, s_rf.path, sizeof(dir) - 1);
+  if (chosen[0] == '\0' || s_rf.host[0] == '\0') return RET_OK;
+  tk_strncpy(dir, chosen, sizeof(dir) - 1);
   dir[sizeof(dir) - 1] = '\0';
   tk_strncpy(host, s_rf.host, sizeof(host) - 1);
   host[sizeof(host) - 1] = '\0';
@@ -7905,13 +8285,34 @@ static void remote_folder_open(const char* host_name) {
   s_rf.dlg = dlg;
   set_dialog_text(dlg, "lb_title", TR("Choose a folder"));
   btn = widget_lookup(dlg, "btn_rf_up", TRUE);
-  if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_up_click, NULL);
+  if (btn != NULL) {
+    char buf[128];
+    tk_snprintf(buf, sizeof(buf), "\xe2\x86\x91  %s", TR("Up"));
+    widget_set_text_utf8(btn, buf);
+    widget_on(btn, EVT_CLICK, on_rf_up_click, NULL);
+  }
   btn = widget_lookup(dlg, "btn_rf_new", TRUE);
-  if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_new_click, NULL);
+  if (btn != NULL) {
+    char buf[128];
+    tk_snprintf(buf, sizeof(buf), "+  %s", TR("New folder"));
+    widget_set_text_utf8(btn, buf);
+    widget_on(btn, EVT_CLICK, on_rf_new_click, NULL);
+  }
   btn = widget_lookup(dlg, "btn_rf_cancel", TRUE);
   if (btn != NULL) widget_on(btn, EVT_CLICK, on_close_dialog, NULL);
   btn = widget_lookup(dlg, "btn_rf_ok", TRUE);
   if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_select_click, NULL);
+  btn = widget_lookup(dlg, "btn_rf_close", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_close_dialog, NULL);
+  btn = widget_lookup(dlg, "btn_rf_refresh", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_refresh_click, NULL);
+  {
+    widget_t* sv = widget_lookup(dlg, "rf_list", TRUE);
+    if (sv != NULL) {
+      widget_on(sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, sv);
+      sv_wire(sv);
+    }
+  }
   widget_on(dlg, EVT_KEY_DOWN, on_rf_dlg_key, NULL);
   widget_on(dlg, EVT_DESTROY, on_rf_dlg_destroy, NULL);
   rf_populate_list();
@@ -9317,6 +9718,90 @@ static void remote_dlg_populate_disc(widget_t* dlg) {
   widget_invalidate_force(sv, NULL);
 }
 
+static int32_t s_remote_row_bw = 0;
+static int32_t s_remote_row_bws = 0;
+
+/* 按实际文案宽度算按钮宽（CJK/拉丁/西里尔都按字体现测），避免长翻译把文字挤出按钮边界。 */
+static int32_t remote_btn_pref_w(widget_t* parent, const char* style, const char* text,
+                                 int32_t min_w, int32_t hpad) {
+  widget_t* tmp = parent == NULL ? NULL : button_create(parent, 0, 0, SC(10), SC(10));
+  int32_t w = min_w;
+  if (tmp != NULL) {
+    float_t tw;
+    widget_set_visible(tmp, FALSE);
+    widget_use_style(tmp, style);
+    if (tmp->need_update_style) widget_update_style(tmp);
+    widget_set_text_utf8(tmp, text == NULL ? "" : text);
+    tw = widget_measure_text(tmp, tmp->text.str);
+    widget_destroy(tmp);
+    if (tw > 0.5f) {
+      int32_t need = (int32_t)(tw + 0.5f) + SC(hpad);
+      if (need > w) w = need;
+    }
+  }
+  return w;
+}
+
+/* 底栏一排按钮：从左边开始流式排，Close 固定在右下；文案太长时先减内边距/间距，再不够才截断。 */
+static void remote_dlg_layout_bottom(widget_t* dlg) {
+  static const char* names[4] = {"btn_remote_scan", "btn_remote_refresh", "btn_remote_add",
+                                 "btn_remote_copy"};
+  widget_t* btns[4] = {NULL, NULL, NULL, NULL};
+  widget_t* close_btn;
+  int32_t i;
+  int32_t x = SC(28);
+  int32_t end;
+  int32_t avail;
+  int32_t widths[4];
+  int32_t tw[4];
+  int32_t gap, pad;
+  int32_t total = 0;
+  if (dlg == NULL) return;
+  close_btn = widget_lookup(dlg, "btn_remote_close", TRUE);
+  end = close_btn != NULL ? close_btn->x - SC(12) : dlg->w - SC(28);
+  avail = end - x;
+  for (i = 0; i < 4; i++) {
+    btns[i] = widget_lookup(dlg, names[i], TRUE);
+    widths[i] = btns[i] == NULL ? 0 : btns[i]->w;
+    tw[i] = 0;
+    if (btns[i] != NULL) {
+      float_t mw = widget_measure_text(btns[i], btns[i]->text.str);
+      if (mw > 0.5f) tw[i] = (int32_t)(mw + 0.5f);
+    }
+  }
+  /* 先试宽松内边距（左右各 12）+ 间距 12；放不下再收紧 */
+  for (int pass = 0; pass < 2; pass++) {
+    gap = (pass == 0) ? SC(12) : SC(8);
+    pad = (pass == 0) ? SC(24) : SC(16);
+    total = gap * 3;
+    for (i = 0; i < 4; i++) {
+      int32_t minw = btns[i] == NULL ? 0 : (pass == 0 ? btns[i]->w : widths[i]);
+      widths[i] = minw;
+      if (tw[i] > 0) {
+        int32_t need = tw[i] + pad;
+        if (need > widths[i]) widths[i] = need;
+      }
+      total += widths[i];
+    }
+    if (total <= avail) break;
+  }
+  if (total > avail) {
+    /* 极端长翻译：按比例压到可用宽度内（文字会由按钮自身椭圆裁切，但不会压到 Close）。 */
+    int32_t over = total - avail;
+    for (i = 3; i >= 0 && over > 0; i--) {
+      int32_t minw = SC(56);
+      int32_t cut = tk_min(over, tk_max(0, widths[i] - minw));
+      widths[i] -= cut;
+      over -= cut;
+    }
+  }
+  for (i = 0; i < 4; i++) {
+    if (btns[i] == NULL) continue;
+    dlg_pin(btns[i], x, btns[i]->y, widths[i], btns[i]->h);
+    x += widths[i] + gap;
+  }
+}
+
 static void remote_dlg_populate(widget_t* dlg) {
   widget_t* sv = widget_lookup(dlg, "hosts", TRUE);
   int32_t n = remote_hosts_count();
@@ -9325,6 +9810,18 @@ static void remote_dlg_populate(widget_t* dlg) {
   if (sv == NULL) return;
   chat_destroy_rows(sv);
   scroll_view_set_offset(sv, 0, 0);
+  {
+    int32_t bw0 = SC(48), bw1, bw2, bw3, bws0;
+    bw1 = remote_btn_pref_w(sv, "remote_btn", TR("Edit"), SC(48), 18);
+    bw2 = remote_btn_pref_w(sv, "remote_btn", TR("Test"), SC(48), 18);
+    bw3 = remote_btn_pref_w(sv, "remote_btn", TR("Delete"), SC(48), 18);
+    bws0 = remote_btn_pref_w(sv, "remote_btn", TR("Start service"), SC(84), 18);
+    if (bw1 > bw0) bw0 = bw1;
+    if (bw2 > bw0) bw0 = bw2;
+    if (bw3 > bw0) bw0 = bw3;
+    s_remote_row_bw = bw0;
+    s_remote_row_bws = bws0;
+  }
   for (i = 0; i < n; i++) {
     const remote_host_t* h = remote_host_at(i);
     widget_t* row;
@@ -9335,7 +9832,7 @@ static void remote_dlg_populate(widget_t* dlg) {
     char addr[256];
     char namebuf[160];
     remote_status_t* rstat;
-    int32_t bw = SC(44), bws = SC(84), gap = SC(6);
+    int32_t bw = s_remote_row_bw, bws = s_remote_row_bws, gap = SC(6);
     int32_t total = bw * 3 + bws + gap * 3;
     int32_t bx = sv->w - total - SC(8);
     int32_t text_w = bx - SC(22);
@@ -9350,10 +9847,12 @@ static void remote_dlg_populate(widget_t* dlg) {
     lb_name = label_create(row, SC(12), SC(7), text_w, SC(22));
     widget_set_name(lb_name, "rname");
     widget_use_style(lb_name, "remote_row_name");
+    widget_set_prop_bool(lb_name, WIDGET_PROP_ELLIPSES, TRUE);
     set_text_safe(lb_name, namebuf);
     lb_addr = label_create(row, SC(12), SC(29), text_w, SC(18));
     widget_set_name(lb_addr, "raddr");
     widget_use_style(lb_addr, "remote_row_addr");
+    widget_set_prop_bool(lb_addr, WIDGET_PROP_ELLIPSES, TRUE);
     set_text_safe(lb_addr, addr);
     lb_status = label_create(row, SC(12), SC(50), text_w, SC(18));
     widget_set_name(lb_status, "rstatus");
@@ -9515,6 +10014,7 @@ static ret_t on_btn_remote(void* ctx, event_t* e) {
   dlg = open_dialog_no_fit("dlg_remote");
   if (dlg == NULL) return RET_OK;
   s_remote_dlg = dlg;
+  remote_dlg_layout_bottom(dlg);
   widget_on(dlg, EVT_DESTROY, on_remote_dlg_destroy, NULL);
   remote_edit_set(dlg, "ed_local_port", s_local_port);
   remote_edit_set(dlg, "ed_local_token", s_local_token);
@@ -10386,6 +10886,7 @@ static widget_t* sv_bar_of(widget_t* sv) {
   if (sv == NULL) return NULL;
   if (sv == a.sv_chat) name = "bar_chat";
   else if (sv == a.sv_sessions) name = "bar_sessions";
+  else if (sv->name != NULL && tk_str_eq(sv->name, "rf_list")) name = "bar_rf";
   if (name != NULL && sv->parent != NULL) {
     widget_t* bar = widget_child(sv->parent, name);
     if (bar != NULL) return bar;
@@ -12310,6 +12811,7 @@ ret_t app_open(int argc, char* argv[]) {
   remote_global_init();
   updater_init();
   local_service_load();
+  proj_collapse_load();
   catalog_scan(&(a.catalog));
   catalog_merge_remote_cache(&(a.catalog));
   remote_catalog_refresh_async();

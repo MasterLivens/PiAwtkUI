@@ -83,6 +83,20 @@
     <normal bg_color="#161C2C" border="all" border_color="#232F45" border_width="1" round_radius="10"/>
   </style>
 
+  <!-- 远程文件夹选择器（设计稿：标题/主机胶囊/路径条/目录列表） -->
+  <style name="rf_sep">
+    <normal bg_color="#22304A"/>
+  </style>
+  <style name="rf_selbar">
+    <normal bg_color="#7C8CFF" round_radius="2"/>
+  </style>
+  <style name="rf_chip" border_color="#2C3E5E">
+    <normal bg_color="#182337" round_radius="8"/>
+  </style>
+  <style name="rf_pathbar" border_color="#2A3952">
+    <normal bg_color="#131C2E" round_radius="8"/>
+  </style>
+
   <style name="side_head">
     <normal/>
   </style>
@@ -186,6 +200,39 @@
   <style name="t_head">
     <normal text_color="#F1F7FE" font_name="default_bold" font_size="18" text_align_h="left"
             text_align_v="top" line_gap="7"/>
+  </style>
+
+  <style name="rf_title">
+    <normal text_color="#F1F7FE" font_name="default_bold" font_size="21" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="rf_icon">
+    <normal text_color="#DCE7F5" font_name="default" font_size="18" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+  <style name="rf_chip_icon">
+    <normal text_color="#7FA8D8" font_name="default" font_size="15" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+  <style name="rf_chip_prefix">
+    <normal text_color="#A9B8CE" font_name="default" font_size="13" text_align_h="left"
+            text_align_v="middle"/>
+  </style>
+  <style name="rf_chip_host">
+    <normal text_color="#8FA0FF" font_name="default_bold" font_size="13" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="rf_path">
+    <normal text_color="#E1EAF7" font_name="default" font_size="14" text_align_h="left"
+            text_align_v="middle" ellipses="true"/>
+  </style>
+  <style name="rf_folder_icon">
+    <normal text_color="#AFC4E0" font_name="default" font_size="16" text_align_h="center"
+            text_align_v="middle"/>
+  </style>
+  <style name="rf_check">
+    <normal text_color="#B7C3FF" font_name="default_bold" font_size="16" text_align_h="center"
+            text_align_v="middle"/>
   </style>
 
   <style name="t_user">
@@ -602,12 +649,31 @@
 
 
   <!-- 选择框（dlg_select）里那种整行条目：左对齐、能省略 -->
-  <style name="rf_row" border_color="#00000000" text_color="#C9D7E9" font_name="default" font_size="14"
-         text_align_h="left" margin_left="10" margin_right="8" ellipses="true">
-    <normal bg_color="#00000000" round_radius="4"/>
-    <over bg_color="#1D2A44" round_radius="4"/>
-    <pressed bg_color="#26344E" round_radius="4"/>
+  <style name="rf_close" border_color="#00000000" text_color="#8FA2BC" font_name="default"
+         font_size="20" text_align_h="center" text_align_v="middle">
+    <normal bg_color="#00000000" round_radius="6"/>
+    <over bg_color="#1D2A44" text_color="#EFF5F9" round_radius="6"/>
+    <pressed bg_color="#26344E" text_color="#FFFFFF" round_radius="6"/>
+  </style>
+  <style name="rf_iconbtn" border_color="#00000000" text_color="#9FB2CC" font_name="default"
+         font_size="16" text_align_h="center" text_align_v="middle">
+    <normal bg_color="#00000000" round_radius="6"/>
+    <over bg_color="#1D2A44" text_color="#EFF5F9" round_radius="6"/>
+    <pressed bg_color="#26344E" text_color="#FFFFFF" round_radius="6"/>
+  </style>
+  <style name="rf_row" border_color="#00000000" text_color="#DCE6F5" font_name="default" font_size="15"
+         text_align_h="left" margin_left="44" margin_right="44" ellipses="true">
+    <normal bg_color="#00000000" round_radius="8"/>
+    <over bg_color="#162136" round_radius="8"/>
+    <pressed bg_color="#1C2942" round_radius="8"/>
     <disable bg_color="#00000000" text_color="#5F708A"/>
+  </style>
+  <style name="rf_row_sel" border_color="#00000000" text_color="#F4F7FF" font_name="default_bold"
+         font_size="15" text_align_h="left" margin_left="44" margin_right="44" ellipses="true">
+    <normal bg_color="#232E63" round_radius="8"/>
+    <over bg_color="#2A3773" round_radius="8"/>
+    <pressed bg_color="#303E80" round_radius="8"/>
+    <disable bg_color="#1B2447" text_color="#8F97B8"/>
   </style>
   <style name="plist" border_color="#303E58" text_color="#C9D7E9" font_name="default" font_size="12"
          text_align_h="left" margin_left="10" margin_right="8" ellipses="true">

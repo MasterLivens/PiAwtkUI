@@ -280,3 +280,4 @@ New folder failed: %s=Tạo thư mục thất bại: %s
 New folder created: %s=Đã tạo thư mục: %s
 remote host not found=Không tìm thấy máy chủ từ xa
 Remote folder=Thư mục từ xa
+Remote host:=Máy chủ từ xa:

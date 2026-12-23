@@ -412,3 +412,4 @@ New folder failed: %s=新建文件夹失败：%s
 New folder created: %s=已新建：%s
 remote host not found=找不到远程主机
 Remote folder=远程文件夹
+Remote host:=远程主机：

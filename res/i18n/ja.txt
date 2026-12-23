@@ -280,3 +280,4 @@ New folder failed: %s=新しいフォルダーの作成に失敗：%s
 New folder created: %s=新しいフォルダーを作成しました：%s
 remote host not found=リモートホストが見つかりません
 Remote folder=リモートフォルダー
+Remote host:=リモートホスト：

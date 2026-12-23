@@ -280,3 +280,4 @@ New folder failed: %s=Не удалось создать папку: %s
 New folder created: %s=Папка создана: %s
 remote host not found=Удалённый хост не найден
 Remote folder=Удалённая папка
+Remote host:=Удалённый хост:

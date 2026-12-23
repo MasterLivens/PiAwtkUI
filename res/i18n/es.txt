@@ -280,3 +280,4 @@ New folder failed: %s=Error al crear la carpeta: %s
 New folder created: %s=Carpeta creada: %s
 remote host not found=Host remoto no encontrado
 Remote folder=Carpeta remota
+Remote host:=Host remoto:

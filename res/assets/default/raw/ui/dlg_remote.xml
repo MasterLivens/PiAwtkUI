@@ -26,7 +26,7 @@
     <label name="lb_local_title" x="20" y="18" w="130" h="26" style="remote_card_title" text="Local service"/>
     <label name="lb_local_status" x="132" y="19" w="164" h="24" style="remote_status_off" text=""/>
     <label name="lb_local_desc" x="20" y="50" w="276" h="34" style="remote_sub" line_wrap="true"
-           text="Share sessions on this computer with other devices."/>
+           word_wrap="true" text="Share sessions on this computer with other devices."/>
     <view name="rule1" x="20" y="96" w="276" h="1" style="remote_rule"/>
     <label name="lb_local_port" x="20" y="112" w="100" h="18" style="remote_label" text="Port"/>
     <edit name="ed_local_port" x="20" y="132" w="276" h="38" style="default" open_im_when_focused="false"/>
@@ -36,7 +36,8 @@
     <button name="btn_local_copy" x="20" y="308" w="132" h="36" style="default" text="Copy token"/>
     <button name="btn_local_stop" x="164" y="308" w="132" h="36" style="default" text="Stop"/>
     <view name="local_info_box" x="20" y="358" w="276" h="54" style="remote_well">
-      <label name="lb_local_info" x="12" y="8" w="-24" h="-16" style="remote_sub" line_wrap="true" text=""/>
+      <label name="lb_local_info" x="12" y="8" w="-24" h="-16" style="remote_sub" line_wrap="true"
+             word_wrap="true" text=""/>
     </view>
   </view>
 

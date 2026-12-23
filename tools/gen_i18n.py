@@ -49,6 +49,8 @@ KEYS = [
                          "Dossier local…", "Carpeta local…", "Локальная папка…", "Thư mục cục bộ…"),
     ("Remote folder", "远程文件夹", "リモートフォルダー", "원격 폴더", "Remote-Ordner", "Dossier distant",
                       "Carpeta remota", "Удалённая папка", "Thư mục từ xa"),
+    ("Remote host:", "远程主机：", "リモートホスト：", "원격 호스트:", "Remote-Host:", "Hôte distant :",
+                    "Host remoto:", "Удалённый хост:", "Máy chủ từ xa:"),
     ("Remote host: %s", "远程主机：%s", "リモートホスト：%s", "원격 호스트: %s", "Remote-Host: %s",
                          "Hôte distant : %s", "Host remoto: %s", "Удалённый хост: %s", "Máy chủ từ xa: %s"),
     ("Up", "上一层", "上へ", "위로", "Nach oben", "Monter", "Subir", "Вверх", "Lên trên"),

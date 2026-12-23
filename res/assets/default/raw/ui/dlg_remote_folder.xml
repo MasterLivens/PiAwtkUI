@@ -1,14 +1,27 @@
 <dialog name="dlg_remote_folder" x="c" y="m" w="680" h="520" title="Remote folder" style="default" resize="false"
         highlight="default(alpha=90)">
-  <!-- 远程文件夹选择：浏览目录 / 上一层 / 新建文件夹 / 选择当前文件夹。
+  <!-- 远程文件夹选择（设计稿）：标题 + × / 主机胶囊 / 面包屑路径条 + 刷新 / 目录列表 / 底部操作。
        坐标由 open_dialog_no_fit 直接沿用 XML（open_dialog_ex 会按当前缩放整体放大）。 -->
-  <label name="lb_title" x="24" y="18" w="-48" h="30" style="t_head" text="Choose a folder"/>
-  <label name="lb_rf_host" x="24" y="52" w="-48" h="22" style="t_dim" text=""/>
-  <label name="lb_rf_path" x="24" y="76" w="-48" h="28" style="t_meta" text="" ellipses="true"/>
-  <scroll_view name="rf_list" x="24" y="112" w="-48" h="-206">
-    <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
-  </scroll_view>
-  <label name="lb_rf_status" x="24" y="432" w="-48" h="22" style="t_meta" text="" ellipses="true"/>
+  <label name="rf_title_icon" x="24" y="18" w="24" h="32" style="rf_icon" text="📁"/>
+  <label name="lb_title" x="56" y="16" w="-100" h="36" style="rf_title" text="Choose a folder"/>
+  <button name="btn_rf_close" x="632" y="18" w="28" h="28" style="rf_close" text="×" focusable="false"/>
+
+  <view name="rf_host_chip" x="24" y="58" w="230" h="30" style="rf_chip">
+    <label name="rf_host_icon" x="8" y="0" w="18" h="30" style="rf_chip_icon" text="🖥"/>
+    <label name="lb_rf_host_prefix" x="30" y="0" w="92" h="30" style="rf_chip_prefix" text="Remote host:"/>
+    <label name="lb_rf_host" x="126" y="0" w="92" h="30" style="rf_chip_host" text="" ellipses="true"/>
+  </view>
+
+  <view name="rf_pathbar" x="24" y="96" w="632" h="40" style="rf_pathbar">
+    <label name="rf_path_icon" x="12" y="0" w="22" h="40" style="rf_icon" text="📁"/>
+    <label name="lb_rf_path" x="38" y="0" w="546" h="40" style="rf_path" text="" ellipses="true"/>
+    <button name="btn_rf_refresh" x="588" y="2" w="40" h="36" style="rf_iconbtn" text="🔄" focusable="false"/>
+  </view>
+
+  <scroll_view name="rf_list" x="16" y="148" w="636" h="-238"/>
+  <scroll_bar_d name="bar_rf" x="658" y="148" w="8" h="-238" visible="false"/>
+
+  <label name="lb_rf_status" x="24" y="434" w="632" h="22" style="t_meta" text="" ellipses="true"/>
   <button name="btn_rf_up" x="24" y="466" w="112" h="38" style="default" text="Up" focusable="false"/>
   <button name="btn_rf_new" x="148" y="466" w="136" h="38" style="default" text="New folder" focusable="false"/>
   <button name="btn_rf_cancel" x="428" y="466" w="100" h="38" style="default" text="Cancel" focusable="false"/>
