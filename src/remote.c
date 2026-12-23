@@ -811,6 +811,177 @@ bool_t remote_ping(const remote_host_t* h, char** err_msg) {
   return ok;
 }
 
+void remote_dirs_free(remote_dir_t* dirs, int32_t n) {
+  int32_t i;
+  if (dirs == NULL) return;
+  for (i = 0; i < n; i++) {
+    TKMEM_FREE(dirs[i].name);
+    TKMEM_FREE(dirs[i].path);
+  }
+  TKMEM_FREE(dirs);
+}
+
+bool_t remote_list_dirs(const remote_host_t* h, const char* path, char** out_path,
+                        char** out_parent, char** out_home, remote_dir_t** out_dirs,
+                        int32_t* out_n, char** err_msg) {
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  char* rpath = NULL;
+  char* rparent = NULL;
+  char* rhome = NULL;
+  remote_dir_t* rdirs = NULL;
+  int32_t rn = 0;
+  if (out_path != NULL) *out_path = NULL;
+  if (out_parent != NULL) *out_parent = NULL;
+  if (out_home != NULL) *out_home = NULL;
+  if (out_dirs != NULL) *out_dirs = NULL;
+  if (out_n != NULL) *out_n = 0;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote host is empty");
+    return FALSE;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("out of memory");
+    return FALSE;
+  }
+  if (path != NULL && path[0] != '\0') cJSON_AddStringToObject(extra, "path", path);
+  if (!remote_request_obj(h, "list_dirs", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  {
+    cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+    if (!cJSON_IsTrue(okv)) {
+      cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+      if (err_msg != NULL)
+        *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                         : "remote list_dirs failed");
+      goto done;
+    }
+  }
+  {
+    cJSON* v;
+    cJSON* arr;
+    v = cJSON_GetObjectItemCaseSensitive(resp, "path");
+    if (cJSON_IsString(v) && v->valuestring != NULL) rpath = xstrdup(v->valuestring);
+    v = cJSON_GetObjectItemCaseSensitive(resp, "parent");
+    if (cJSON_IsString(v) && v->valuestring != NULL) rparent = xstrdup(v->valuestring);
+    v = cJSON_GetObjectItemCaseSensitive(resp, "home");
+    if (cJSON_IsString(v) && v->valuestring != NULL) rhome = xstrdup(v->valuestring);
+    arr = cJSON_GetObjectItemCaseSensitive(resp, "dirs");
+    if (cJSON_IsArray(arr)) {
+      int32_t cap = cJSON_GetArraySize(arr);
+      int32_t i = 0;
+      cJSON* it = NULL;
+      if (cap > 0) rdirs = (remote_dir_t*)TKMEM_ZALLOCN(remote_dir_t, cap);
+      cJSON_ArrayForEach(it, arr) {
+        cJSON* nv;
+        cJSON* pv;
+        if (rdirs == NULL || i >= cap || !cJSON_IsObject(it)) continue;
+        nv = cJSON_GetObjectItemCaseSensitive(it, "name");
+        pv = cJSON_GetObjectItemCaseSensitive(it, "path");
+        if (!cJSON_IsString(nv) || nv->valuestring == NULL || nv->valuestring[0] == '\0') continue;
+        if (!cJSON_IsString(pv) || pv->valuestring == NULL || pv->valuestring[0] == '\0') continue;
+        rdirs[i].name = xstrdup(nv->valuestring);
+        rdirs[i].path = xstrdup(pv->valuestring);
+        i++;
+      }
+      rn = i;
+    }
+  }
+  if (out_path != NULL) {
+    *out_path = rpath;
+    rpath = NULL;
+  }
+  if (out_parent != NULL) {
+    *out_parent = rparent;
+    rparent = NULL;
+  }
+  if (out_home != NULL) {
+    *out_home = rhome;
+    rhome = NULL;
+  }
+  if (out_dirs != NULL) {
+    *out_dirs = rdirs;
+    rdirs = NULL;
+  } else {
+    remote_dirs_free(rdirs, rn);
+    rdirs = NULL;
+  }
+  if (out_n != NULL) *out_n = rn;
+  ok = TRUE;
+
+done:
+  TKMEM_FREE(rpath);
+  TKMEM_FREE(rparent);
+  TKMEM_FREE(rhome);
+  remote_dirs_free(rdirs, rn);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
+bool_t remote_mkdir(const remote_host_t* h, const char* parent, const char* name,
+                    char** out_path, char** err_msg) {
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  char* rpath = NULL;
+  if (out_path != NULL) *out_path = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote host is empty");
+    return FALSE;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("out of memory");
+    return FALSE;
+  }
+  cJSON_AddStringToObject(extra, "path", parent == NULL ? "" : parent);
+  cJSON_AddStringToObject(extra, "name", name == NULL ? "" : name);
+  if (!remote_request_obj(h, "mkdir", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  {
+    cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+    if (!cJSON_IsTrue(okv)) {
+      cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+      if (err_msg != NULL)
+        *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                         : "remote mkdir failed");
+      goto done;
+    }
+  }
+  {
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(resp, "path");
+    if (cJSON_IsString(v) && v->valuestring != NULL) rpath = xstrdup(v->valuestring);
+  }
+  if (out_path != NULL) {
+    *out_path = rpath;
+    rpath = NULL;
+  }
+  ok = TRUE;
+
+done:
+  TKMEM_FREE(rpath);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
 bool_t remote_hosts_save(char** err_msg) {
   char* path;
   char* parent;

@@ -47,6 +47,20 @@ bool_t remote_ping(const remote_host_t* h, char** err_msg);
 /** 测试连通性，并填一段可读信息（agent 版本 / OS / 主机名等）。 */
 bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg);
 
+/** 远程目录项（list_dirs 返回）。 */
+typedef struct _remote_dir_t {
+  char* name;
+  char* path;
+} remote_dir_t;
+void remote_dirs_free(remote_dir_t* dirs, int32_t n);
+/** 列远程主机某个目录（path 为空表示 home）。输出均为新分配字符串/数组，用完释放。 */
+bool_t remote_list_dirs(const remote_host_t* h, const char* path, char** out_path,
+                        char** out_parent, char** out_home, remote_dir_t** out_dirs,
+                        int32_t* out_n, char** err_msg);
+/** 在远程主机 parent 下新建 name 文件夹，输出新目录完整路径。 */
+bool_t remote_mkdir(const remote_host_t* h, const char* parent, const char* name,
+                    char** out_path, char** err_msg);
+
 /** mDNS（_pigui-agent._tcp.local）在局域网发现 agent；返回数量，列表由 *out_list 返回。 */
 int32_t remote_discover_lan(int32_t timeout_ms, remote_disc_t** out_list);
 void remote_disc_list_free(remote_disc_t* list, int32_t n);

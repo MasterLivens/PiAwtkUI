@@ -602,6 +602,13 @@
 
 
   <!-- 选择框（dlg_select）里那种整行条目：左对齐、能省略 -->
+  <style name="rf_row" border_color="#00000000" text_color="#C9D7E9" font_name="default" font_size="14"
+         text_align_h="left" margin_left="10" margin_right="8" ellipses="true">
+    <normal bg_color="#00000000" round_radius="4"/>
+    <over bg_color="#1D2A44" round_radius="4"/>
+    <pressed bg_color="#26344E" round_radius="4"/>
+    <disable bg_color="#00000000" text_color="#5F708A"/>
+  </style>
   <style name="plist" border_color="#303E58" text_color="#C9D7E9" font_name="default" font_size="12"
          text_align_h="left" margin_left="10" margin_right="8" ellipses="true">
     <normal bg_color="#20283C" round_radius="6"/>

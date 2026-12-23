@@ -90,6 +90,8 @@ static void update_side_foot(void);
 static void update_header(void);
 static void refresh_sidebar_now(void);
 static void row_menu_act(const char* id);
+static void add_folder_start(void);
+static void remote_folder_open(const char* host_name);
 static void dlg_fit(widget_t* dlg);
 static void set_text_safe(widget_t* w, const char* text);
 static void do_stop(char** paths, int32_t n, bool_t keep_sel);
@@ -1084,6 +1086,7 @@ static void i18n_refresh_ui(void) {
 
 static ret_t on_pick_item(void* ctx, event_t* e) {
   pick_ctx_t* c = (pick_ctx_t*)ctx;
+  bool_t close_after = TRUE;
   (void)e;
   if (c == NULL) return RET_OK;
   switch (c->kind) {
@@ -1130,17 +1133,28 @@ static ret_t on_pick_item(void* ctx, event_t* e) {
           i18n_refresh_ui();
       }
     } break;
-    case PICK_ROW_MENU:
-      log_debug("piGui: 右键菜单选了 %s（id=%s）\n", c->text == NULL ? "?" : c->text, c->ext_id);
-      row_menu_act(c->ext_id);
-      break;
+    case PICK_ROW_MENU: {
+      char idbuf[80];
+      widget_t* old_dlg = s_pick_dlg;
+      tk_strncpy(idbuf, c->ext_id, sizeof(idbuf) - 1);
+      idbuf[sizeof(idbuf) - 1] = '\0';
+      log_debug("piGui: 右键菜单选了 %s（id=%s）\n", c->text == NULL ? "?" : c->text, idbuf);
+      /* 先关旧菜单再执行动作：动作本身可能再弹新菜单/对话框（如「打开项目文件夹」），
+         不能等执行完又把新弹出来的东西当成旧菜单关掉。 */
+      s_pick_dlg = NULL;
+      if (old_dlg != NULL) window_close(old_dlg);
+      close_after = FALSE;
+      row_menu_act(idbuf);
+    } break;
     case PICK_EXT:
     default:
       respond_value_to(a.pi, c->ext_id, c->text);
       break;
   }
-  if (s_pick_dlg != NULL) window_close(s_pick_dlg);
-  s_pick_dlg = NULL;
+  if (close_after && s_pick_dlg != NULL) {
+    window_close(s_pick_dlg);
+    s_pick_dlg = NULL;
+  }
   return RET_OK;
 }
 
@@ -3156,8 +3170,10 @@ static bool_t start_process_host(const char* dir, const char* host_id) {
     install_bar_hide();
     w->fg = TRUE;
     a.pi = w->pi;
-    TKMEM_FREE(a.last_dir);
-    a.last_dir = xstrdup(dir);
+    if (host_id == NULL || host_id[0] == '\0') {
+      TKMEM_FREE(a.last_dir);
+      a.last_dir = xstrdup(dir);
+    }
     TKMEM_FREE(a.session_path);
     a.session_path = NULL;
     TKMEM_FREE(a.session_host);
@@ -3510,7 +3526,7 @@ static ret_t on_project_row_new(void* ctx, event_t* e) {
  * 正在跑的会话先停掉它那个 pi 进程再删（确认框里也说清楚）。
  */
 #define MAX_SEL 128
-#define MAX_ROW_ACT 16 /* 菜单项 + 分区线（分区线也算一项），8 不够 */
+#define MAX_ROW_ACT 32 /* 菜单项 + 分区线（远程主机可能较多） */
 #define MAX_UNDO 64
 
 /* 上一次删掉的那批（撤销用）：from = 原来在会话目录里的路径，to = 回收里现在的路径。
@@ -5658,6 +5674,41 @@ static void dropdown_show(widget_t* anchor, char** items, int32_t n, pick_kind_t
   widget_invalidate_force(dlg, NULL);
 }
 
+/* 「打开项目文件夹」入口：没有远端主机时直接弹本机选文件夹框；
+ * 已配置远端主机时先弹一个右键菜单风格的位置菜单（本机 + 各主机）。 */
+static void add_folder_start(void) {
+  int32_t n = remote_hosts_count();
+  int32_t i;
+  if (n <= 0) {
+    pick_folder_and_open();
+    return;
+  }
+  row_acts_free();
+  menu_add("lf", TR("Local folder…"), NULL, NULL);
+  menu_sep();
+  for (i = 0; i < n; i++) {
+    const remote_host_t* h = remote_host_at(i);
+    char id[12];
+    if (h == NULL || h->name == NULL || h->name[0] == '\0') continue;
+    tk_snprintf(id, sizeof(id), "rh%d", (int)i);
+    menu_add(id, h->name, h->name, NULL);
+  }
+  for (i = 0; i < s_row_act_n; i++) s_menu_ids[i] = s_row_act[i].id;
+  {
+    point_t pt = {SC(20), SC(50)};
+    widget_t* btn = a.win == NULL ? NULL : widget_lookup(a.win, "btn_folder", TRUE);
+    if (btn != NULL) {
+      pt.x = btn->w;
+      pt.y = btn->h / 2;
+      widget_to_screen(btn, &pt);
+    }
+    s_menu_x = pt.x;
+    s_menu_y = pt.y;
+  }
+  log_debug("piGui: 打开文件夹：远端主机 %d 台，弹位置菜单\n", (int)n);
+  menu_show(TR("Open project folder"), s_row_act_n);
+}
+
 static void collect_project_sessions(const char* dir, char*** out_paths, int32_t* out_n) {
   project_t* p = NULL;
   int32_t i = 0;
@@ -5952,6 +6003,14 @@ static void row_menu_act(const char* id) {
     sel_refresh();
   } else if (tk_str_eq(act->id, "un")) {
     undo_last_delete();
+  } else if (tk_str_eq(act->id, "rf")) {
+    catalog_rescan();
+  } else if (tk_str_eq(act->id, "fo")) {
+    add_folder_start();
+  } else if (tk_str_eq(act->id, "lf")) {
+    pick_folder_and_open();
+  } else if (act->id[0] == 'r' && act->id[1] == 'h') {
+    remote_folder_open(act->path);
   } else if (tk_str_eq(act->id, "cc")) {
     /* 聊天区右键：复制拖选的那段 */
     if (chat_copy_selection(&a.chat)) state_flash(TR("Copied to clipboard"));
@@ -7481,13 +7540,394 @@ static ret_t on_filter_changed(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+/* ==================== 远程文件夹选择器 ====================
+ * 先在位置菜单里选远程主机，再在 dlg_remote_folder 里浏览/新建/选择目录；
+ * 选好后按跨机器会话流程启动远端 pi。协议动作见 pigui-agent.js 的 list_dirs/mkdir。 */
+typedef struct _rf_state_t {
+  widget_t* dlg;
+  char host[128];
+  char path[1024];
+  char parent[1024];
+  char home[1024];
+  remote_dir_t* dirs;
+  int32_t n;
+} rf_state_t;
+static rf_state_t s_rf;
+static ret_t on_rf_dir_click(void* ctx, event_t* e);
+
+static void rf_free_dirs(void) {
+  remote_dirs_free(s_rf.dirs, s_rf.n);
+  s_rf.dirs = NULL;
+  s_rf.n = 0;
+}
+
+static void rf_clear_state(void) {
+  rf_free_dirs();
+  s_rf.host[0] = '\0';
+  s_rf.path[0] = '\0';
+  s_rf.parent[0] = '\0';
+  s_rf.home[0] = '\0';
+}
+
+static void rf_update_ui(void) {
+  widget_t* dlg = s_rf.dlg;
+  widget_t* host_lb;
+  widget_t* path_lb;
+  widget_t* up_btn;
+  char hb[256];
+  if (dlg == NULL) return;
+  host_lb = widget_lookup(dlg, "lb_rf_host", TRUE);
+  if (host_lb != NULL) {
+    tk_snprintf(hb, sizeof(hb), TR("Remote host: %s"), s_rf.host);
+    widget_set_text_utf8(host_lb, hb);
+  }
+  path_lb = widget_lookup(dlg, "lb_rf_path", TRUE);
+  if (path_lb != NULL) widget_set_text_utf8(path_lb, s_rf.path);
+  up_btn = widget_lookup(dlg, "btn_rf_up", TRUE);
+  if (up_btn != NULL) {
+    bool_t can_up = (s_rf.parent[0] != '\0' && !tk_str_eq(s_rf.parent, s_rf.path)) ? TRUE : FALSE;
+    widget_set_enable(up_btn, can_up);
+    widget_set_sensitive(up_btn, can_up);
+  }
+}
+
+static void rf_set_status(const char* text) {
+  widget_t* lb = NULL;
+  if (s_rf.dlg == NULL) return;
+  lb = widget_lookup(s_rf.dlg, "lb_rf_status", TRUE);
+  if (lb != NULL) widget_set_text_utf8(lb, text == NULL ? "" : text);
+}
+
+static void rf_populate_list(void) {
+  widget_t* dlg = s_rf.dlg;
+  widget_t* sv;
+  widget_t* sb;
+  int32_t i, y = 0;
+  if (dlg == NULL) return;
+  sv = widget_lookup(dlg, "rf_list", TRUE);
+  if (sv == NULL) return;
+  chat_destroy_rows(sv);
+  if (s_rf.n <= 0) {
+    widget_t* lb = label_create(sv, SC(8), SC(10), sv->w - SC(16), SC(24));
+    if (lb != NULL) {
+      widget_set_name(lb, "rf_empty");
+      widget_use_style(lb, "t_meta");
+      set_text_safe(lb, TR("No subfolders"));
+    }
+    y = SC(44);
+  } else {
+    for (i = 0; i < s_rf.n; i++) {
+      remote_dir_t* d = &(s_rf.dirs[i]);
+      widget_t* btn;
+      if (d->name == NULL || d->name[0] == '\0') continue;
+      btn = button_create(sv, 0, y, sv->w, SC(38));
+      if (btn == NULL) continue;
+      widget_set_name(btn, "rf_dir");
+      widget_use_style(btn, "rf_row");
+      widget_set_text_utf8(btn, d->name);
+      widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
+      if (d->path != NULL) widget_set_prop_str(btn, "rfpath", d->path);
+      widget_on(btn, EVT_CLICK, on_rf_dir_click, NULL);
+      y += SC(38);
+    }
+  }
+  scroll_view_set_virtual_h(sv, y + SC(6));
+  scroll_view_set_offset(sv, 0, 0);
+  sb = widget_lookup(sv, "scroll_bar", FALSE);
+  if (sb != NULL) widget_set_visible(sb, (y + SC(6) > sv->h) ? TRUE : FALSE);
+}
+
+static bool_t rf_fetch(const char* want_path, char** out_err) {
+  const remote_host_t* h;
+  remote_dir_t* dirs = NULL;
+  int32_t n = 0;
+  char* p = NULL;
+  char* par = NULL;
+  char* home = NULL;
+  char* err = NULL;
+  if (out_err != NULL) *out_err = NULL;
+  h = remote_host_find(s_rf.host);
+  if (h == NULL) {
+    if (out_err != NULL) *out_err = xstrdup("remote host not found");
+    return FALSE;
+  }
+  if (!remote_list_dirs(h, want_path, &p, &par, &home, &dirs, &n, &err)) {
+    if (out_err != NULL) *out_err = xstrdup(err == NULL ? "failed to list folders" : err);
+    TKMEM_FREE(err);
+    TKMEM_FREE(p);
+    TKMEM_FREE(par);
+    TKMEM_FREE(home);
+    remote_dirs_free(dirs, n);
+    return FALSE;
+  }
+  rf_free_dirs();
+  s_rf.dirs = dirs;
+  s_rf.n = n;
+  tk_strncpy(s_rf.path, p == NULL ? "" : p, sizeof(s_rf.path) - 1);
+  tk_strncpy(s_rf.parent, par == NULL ? "" : par, sizeof(s_rf.parent) - 1);
+  tk_strncpy(s_rf.home, home == NULL ? "" : home, sizeof(s_rf.home) - 1);
+  s_rf.path[sizeof(s_rf.path) - 1] = '\0';
+  s_rf.parent[sizeof(s_rf.parent) - 1] = '\0';
+  s_rf.home[sizeof(s_rf.home) - 1] = '\0';
+  TKMEM_FREE(p);
+  TKMEM_FREE(par);
+  TKMEM_FREE(home);
+  return TRUE;
+}
+
+static void rf_navigate(const char* want_path) {
+  char* err = NULL;
+  if (!rf_fetch(want_path, &err)) {
+    char msg[1200];
+    tk_snprintf(msg, sizeof(msg), TR("Cannot open remote folder: %s"),
+                err == NULL ? "?" : err);
+    TKMEM_FREE(err);
+    if (s_rf.dlg != NULL)
+      rf_set_status(msg);
+    else {
+      add_system_item(msg);
+      dialog_toast(msg, 3000);
+    }
+    return;
+  }
+  if (s_rf.dlg != NULL) {
+    rf_populate_list();
+    rf_update_ui();
+    rf_set_status("");
+  }
+}
+
+static void rf_close_dialog(void) {
+  widget_t* dlg = s_rf.dlg;
+  s_rf.dlg = NULL;
+  if (dlg != NULL) window_close(dlg);
+  rf_clear_state();
+}
+
+static ret_t on_rf_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_rf.dlg = NULL;
+  rf_clear_state();
+  return RET_OK;
+}
+
+static ret_t on_rf_dlg_key(void* ctx, event_t* e) {
+  key_event_t* ke = key_event_cast(e);
+  (void)ctx;
+  if (ke != NULL && ke->key == TK_KEY_ESCAPE) {
+    rf_close_dialog();
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+static ret_t on_rf_dir_click(void* ctx, event_t* e) {
+  widget_t* w = e == NULL ? NULL : WIDGET(e->target);
+  const char* path = w == NULL ? NULL : widget_get_prop_str(w, "rfpath", NULL);
+  char want[1024];
+  (void)ctx;
+  if (path == NULL || path[0] == '\0') return RET_STOP;
+  tk_strncpy(want, path, sizeof(want) - 1);
+  want[sizeof(want) - 1] = '\0';
+  rf_navigate(want);
+  return RET_STOP;
+}
+
+static ret_t on_rf_up_click(void* ctx, event_t* e) {
+  char want[1024];
+  (void)ctx;
+  (void)e;
+  if (s_rf.parent[0] == '\0' || tk_str_eq(s_rf.parent, s_rf.path)) return RET_OK;
+  tk_strncpy(want, s_rf.parent, sizeof(want) - 1);
+  want[sizeof(want) - 1] = '\0';
+  rf_navigate(want);
+  return RET_OK;
+}
+
+static void rf_new_commit(void) {
+  widget_t* dlg = top_dialog("dlg_input");
+  widget_t* ed = dlg == NULL ? NULL : widget_lookup(dlg, "ed_value", TRUE);
+  char name[512] = {0};
+  char* s = name;
+  size_t len;
+  const remote_host_t* h = NULL;
+  char* newpath = NULL;
+  char* err = NULL;
+  char created[1024];
+  if (ed != NULL) widget_get_text_utf8(ed, name, sizeof(name));
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+  len = strlen(s);
+  while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+    s[--len] = '\0';
+  }
+  if (len == 0) {
+    dialog_toast(TR("Folder name cannot be empty"), 2500);
+    return;
+  }
+  if (dlg != NULL) window_close(dlg);
+  if (s_rf.host[0] == '\0' || s_rf.path[0] == '\0') return;
+  h = remote_host_find(s_rf.host);
+  if (h == NULL) return;
+  if (!remote_mkdir(h, s_rf.path, s, &newpath, &err)) {
+    char msg[1024];
+    tk_snprintf(msg, sizeof(msg), TR("New folder failed: %s"), err == NULL ? "?" : err);
+    TKMEM_FREE(err);
+    if (s_rf.dlg != NULL) rf_set_status(msg);
+    dialog_toast(msg, 3000);
+    return;
+  }
+  tk_strncpy(created, newpath == NULL ? "" : newpath, sizeof(created) - 1);
+  created[sizeof(created) - 1] = '\0';
+  TKMEM_FREE(newpath);
+  if (!rf_fetch(created, &err)) {
+    char msg[1200];
+    tk_snprintf(msg, sizeof(msg), TR("Cannot open remote folder: %s"),
+                err == NULL ? "?" : err);
+    TKMEM_FREE(err);
+    if (s_rf.dlg != NULL) rf_set_status(msg);
+    return;
+  }
+  if (s_rf.dlg != NULL) {
+    char msg[1100];
+    tk_snprintf(msg, sizeof(msg), TR("New folder created: %s"), created);
+    rf_populate_list();
+    rf_update_ui();
+    rf_set_status(msg);
+  }
+}
+
+static ret_t on_rf_new_ok(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  rf_new_commit();
+  return RET_STOP;
+}
+
+static ret_t on_rf_new_cancel(void* ctx, event_t* e) {
+  widget_t* dlg = top_dialog("dlg_input");
+  (void)ctx;
+  (void)e;
+  if (dlg != NULL) window_close(dlg);
+  return RET_OK;
+}
+
+static ret_t on_rf_new_key(void* ctx, event_t* e) {
+  key_event_t* ke = key_event_cast(e);
+  (void)ctx;
+  if (ke == NULL) return RET_OK;
+  if (ke->key == TK_KEY_RETURN || ke->key == TK_KEY_KP_ENTER) {
+    rf_new_commit();
+    return RET_STOP;
+  }
+  if (ke->key == TK_KEY_ESCAPE) {
+    widget_t* dlg = top_dialog("dlg_input");
+    if (dlg != NULL) window_close(dlg);
+    return RET_STOP;
+  }
+  return RET_OK;
+}
+
+static ret_t on_rf_new_click(void* ctx, event_t* e) {
+  widget_t* dlg;
+  widget_t* ed;
+  widget_t* ok_btn;
+  widget_t* cancel_btn;
+  (void)ctx;
+  (void)e;
+  if (s_rf.dlg == NULL || s_rf.path[0] == '\0') return RET_OK;
+  dlg = open_dialog("dlg_input");
+  if (dlg == NULL) return RET_OK;
+  disable_im_recursive(dlg);
+  set_dialog_text(dlg, "lb_title", TR("New folder"));
+  ed = widget_lookup(dlg, "ed_value", TRUE);
+  if (ed != NULL) {
+    widget_set_text_utf8(ed, "");
+    edit_set_tips(ed, TR("Folder name"));
+    widget_set_focused(ed, TRUE);
+    input_method_request(input_method(), ed);
+    widget_on(ed, EVT_KEY_DOWN, on_rf_new_key, NULL);
+  }
+  ok_btn = widget_lookup(dlg, "btn_ok", TRUE);
+  cancel_btn = widget_lookup(dlg, "btn_cancel", TRUE);
+  if (ok_btn != NULL) widget_on(ok_btn, EVT_CLICK, on_rf_new_ok, NULL);
+  if (cancel_btn != NULL) widget_on(cancel_btn, EVT_CLICK, on_rf_new_cancel, NULL);
+  return RET_OK;
+}
+
+static ret_t on_rf_select_click(void* ctx, event_t* e) {
+  char dir[1024];
+  char host[128];
+  (void)ctx;
+  (void)e;
+  if (s_rf.path[0] == '\0' || s_rf.host[0] == '\0') return RET_OK;
+  tk_strncpy(dir, s_rf.path, sizeof(dir) - 1);
+  dir[sizeof(dir) - 1] = '\0';
+  tk_strncpy(host, s_rf.host, sizeof(host) - 1);
+  host[sizeof(host) - 1] = '\0';
+  rf_close_dialog();
+  log_debug("piGui: 选择远程文件夹 host=%s dir=%s\n", host, dir);
+  catalog_add_project_host(&(a.catalog), dir, host);
+  start_process_host(dir, host);
+  refresh_sidebar_now();
+  return RET_OK;
+}
+
+static void remote_folder_open(const char* host_name) {
+  const remote_host_t* h;
+  widget_t* dlg;
+  widget_t* btn;
+  char* err = NULL;
+  if (host_name == NULL || host_name[0] == '\0') return;
+  if (s_rf.dlg != NULL) return;
+  h = remote_host_find(host_name);
+  if (h == NULL) {
+    add_system_item_f(TR("Cannot open remote folder: %s"), TR("remote host not found"));
+    return;
+  }
+  rf_clear_state();
+  tk_strncpy(s_rf.host, host_name, sizeof(s_rf.host) - 1);
+  if (!rf_fetch("", &err)) {
+    char msg[1200];
+    tk_snprintf(msg, sizeof(msg), TR("Cannot open remote folder: %s"), err == NULL ? "?" : err);
+    TKMEM_FREE(err);
+    add_system_item(msg);
+    dialog_toast(msg, 3000);
+    rf_clear_state();
+    return;
+  }
+  dlg = open_dialog_no_fit("dlg_remote_folder");
+  if (dlg == NULL) {
+    rf_clear_state();
+    return;
+  }
+  disable_im_recursive(dlg);
+  s_rf.dlg = dlg;
+  set_dialog_text(dlg, "lb_title", TR("Choose a folder"));
+  btn = widget_lookup(dlg, "btn_rf_up", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_up_click, NULL);
+  btn = widget_lookup(dlg, "btn_rf_new", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_new_click, NULL);
+  btn = widget_lookup(dlg, "btn_rf_cancel", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_close_dialog, NULL);
+  btn = widget_lookup(dlg, "btn_rf_ok", TRUE);
+  if (btn != NULL) widget_on(btn, EVT_CLICK, on_rf_select_click, NULL);
+  widget_on(dlg, EVT_KEY_DOWN, on_rf_dlg_key, NULL);
+  widget_on(dlg, EVT_DESTROY, on_rf_dlg_destroy, NULL);
+  rf_populate_list();
+  rf_update_ui();
+  rf_set_status("");
+  log_debug("piGui: 打开远程文件夹选择器 host=%s path=%s dirs=%d\n", s_rf.host, s_rf.path,
+            (int)s_rf.n);
+}
+
 /* 「打开」（左边竖栏最上）= 选一个新的文件夹，在那个文件夹里开会话。
  * 要在已经打开的项目里新建会话，用侧栏项目行右边的「+」（或 Ctrl+N）。 */
 static ret_t on_btn_folder(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
   log_debug("piGui: 按了「打开」（左边最上那个）：选一个文件夹，在那个文件夹里开 pi\n");
-  pick_folder_and_open();
+  add_folder_start();
   return RET_OK;
 }
 
@@ -9561,7 +10001,7 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
         new_chat();
         return RET_STOP;
       case TK_KEY_o:
-        pick_folder_and_open();
+        add_folder_start();
         return RET_STOP;
       case TK_KEY_k:
         if (pi_is_alive(a.pi)) pi_send_simple(a.pi, "compact");

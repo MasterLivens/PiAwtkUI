@@ -60,6 +60,81 @@ function expandHome(p) {
   return p;
 }
 
+function agentHome() {
+  const h = process.env.PIGUI_AGENT_HOME;
+  return h && String(h).trim() ? path.resolve(expandHome(String(h).trim())) : os.homedir();
+}
+
+function listDirs(reqPath) {
+  const home = agentHome();
+  let target = reqPath && String(reqPath).trim() ? expandHome(String(reqPath).trim()) : home;
+  if (!path.isAbsolute(target)) target = path.resolve(home, target);
+  target = path.resolve(target);
+  let st;
+  try {
+    st = fs.statSync(target);
+  } catch (e) {
+    return { ok: false, error: "folder not found: " + target };
+  }
+  if (!st.isDirectory()) return { ok: false, error: "not a folder: " + target };
+  let entries;
+  try {
+    entries = fs.readdirSync(target, { withFileTypes: true });
+  } catch (e) {
+    return { ok: false, error: "cannot read folder: " + String(e && e.message ? e.message : e) };
+  }
+  const dirs = [];
+  for (const ent of entries) {
+    if (!ent || !ent.name || ent.name.startsWith(".")) continue;
+    const full = path.join(target, ent.name);
+    let isDir = ent.isDirectory();
+    if (!isDir && ent.isSymbolicLink()) {
+      try {
+        isDir = fs.statSync(full).isDirectory();
+      } catch (e) {
+        isDir = false;
+      }
+    }
+    if (isDir) dirs.push({ name: ent.name, path: full });
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+  const par = path.dirname(target);
+  return {
+    ok: true,
+    path: target,
+    parent: par === target ? "" : par,
+    home,
+    dirs,
+  };
+}
+
+function makeDir(reqPath, reqName) {
+  const home = agentHome();
+  let base = reqPath && String(reqPath).trim() ? expandHome(String(reqPath).trim()) : home;
+  if (!path.isAbsolute(base)) base = path.resolve(home, base);
+  base = path.resolve(base);
+  const name = String(reqName || "").trim();
+  if (!name) return { ok: false, error: "folder name cannot be empty" };
+  if (name === "." || name === ".." || /[\\/\0]/.test(name)) {
+    return { ok: false, error: "invalid folder name" };
+  }
+  let st;
+  try {
+    st = fs.statSync(base);
+  } catch (e) {
+    return { ok: false, error: "parent folder not found: " + base };
+  }
+  if (!st.isDirectory()) return { ok: false, error: "parent is not a folder: " + base };
+  const full = path.join(base, name);
+  if (fs.existsSync(full)) return { ok: false, error: "folder already exists: " + name };
+  try {
+    fs.mkdirSync(full);
+  } catch (e) {
+    return { ok: false, error: "mkdir failed: " + String(e && e.message ? e.message : e) };
+  }
+  return { ok: true, path: full, parent: base };
+}
+
 function sessionsRoot() {
   if (process.env.PIGUI_AGENT_SESSION_DIR) return process.env.PIGUI_AGENT_SESSION_DIR;
   if (process.env.PI_CODING_AGENT_SESSION_DIR) return process.env.PI_CODING_AGENT_SESSION_DIR;
@@ -897,6 +972,28 @@ const server = net.createServer((socket) => {
           session_root: sessionsRoot(),
           projects,
         });
+        conn.end();
+        return;
+      }
+      if (action === "list_dirs") {
+        let r;
+        try {
+          r = listDirs(req.path);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "list_dirs" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "mkdir") {
+        let r;
+        try {
+          r = makeDir(req.path, req.name);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "mkdir" }, r));
         conn.end();
         return;
       }
