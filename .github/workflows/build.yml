@@ -125,6 +125,9 @@ jobs:
             python3 tools/uiauto_image_color_test.py --bin "$PWD/build_uiauto/pigui" --port 8005
           xvfb-run -a -s "-screen 0 1600x1000x24" \
             python3 tools/uiauto_remote_folder_test.py --bin "$PWD/build_uiauto/pigui" --port 8006
+          python3 tools/uiauto_remote_delete_test.py --bin "$PWD/build_uiauto/pigui" --port 8007
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            python3 tools/uiauto_remote_delete_test.py --bin "$PWD/build_uiauto/pigui" --port 8007
 
       - name: Package Linux artifact
         run: |
@@ -530,6 +533,7 @@ jobs:
           python tools/uiauto_update_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8004
           python tools/uiauto_image_color_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8005
           python tools/uiauto_remote_folder_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8006
+          python tools/uiauto_remote_delete_test.py --bin "${ROOTW}/build_uiauto/pigui.exe" --port 8007
 
       - name: Package Windows artifact
         shell: pwsh

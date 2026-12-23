@@ -281,3 +281,4 @@ New folder created: %s=新しいフォルダーを作成しました：%s
 remote host not found=リモートホストが見つかりません
 Remote folder=リモートフォルダー
 Remote host:=リモートホスト：
+Could not delete remote session: %s=リモートセッションを削除できません：%s

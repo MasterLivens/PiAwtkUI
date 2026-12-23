@@ -61,6 +61,13 @@ bool_t remote_list_dirs(const remote_host_t* h, const char* path, char** out_pat
 bool_t remote_mkdir(const remote_host_t* h, const char* parent, const char* name,
                     char** out_path, char** err_msg);
 
+/** 删除远程会话文件：远端 agent 把它挪到远端回收目录，输出回收路径（可空）。 */
+bool_t remote_delete_session(const remote_host_t* h, const char* path, char** out_trash,
+                             char** err_msg);
+/** 撤销删除：把远端回收目录里的会话挪回原路径，输出实际路径（重名会另起名）。 */
+bool_t remote_undelete_session(const remote_host_t* h, const char* trash_path,
+                               const char* orig_path, char** out_path, char** err_msg);
+
 /** mDNS（_pigui-agent._tcp.local）在局域网发现 agent；返回数量，列表由 *out_list 返回。 */
 int32_t remote_discover_lan(int32_t timeout_ms, remote_disc_t** out_list);
 void remote_disc_list_free(remote_disc_t* list, int32_t n);

@@ -114,6 +114,43 @@ static void norm_path(char* dst, int32_t n, const char* src) {
   }
 }
 
+/* 归一化路径 root 是否是 path 的上级目录（严格在内部，不含 root 本身）。
+   拒绝 "."/".." 段，避免路径穿越。 */
+static bool_t norm_path_is_under(const char* root, const char* path) {
+  char r[1024], p[1024];
+  int32_t i, rl;
+  const char* q;
+  if (root == NULL || path == NULL) return FALSE;
+  norm_path(r, sizeof(r), root);
+  norm_path(p, sizeof(p), path);
+  rl = (int32_t)strlen(r);
+  if (rl == 0 || (int32_t)strlen(p) <= rl) return FALSE;
+  for (i = 0; i < rl; i++) {
+#ifdef _WIN32
+    char a = r[i] >= 'A' && r[i] <= 'Z' ? (char)(r[i] - 'A' + 'a') : r[i];
+    char b = p[i] >= 'A' && p[i] <= 'Z' ? (char)(p[i] - 'A' + 'a') : p[i];
+    if (a != b) return FALSE;
+#else
+    if (r[i] != p[i]) return FALSE;
+#endif
+  }
+  if (p[rl] != '/') return FALSE;
+  q = p + rl + 1;
+  while (*q != '\0') {
+    const char* s = q;
+    size_t len;
+    while (*q != '\0' && *q != '/') q++;
+    len = (size_t)(q - s);
+    if (len == 0 || (len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.')) return FALSE;
+    if (*q == '/') q++;
+  }
+  return TRUE;
+}
+
+bool_t sessions_path_is_inside_root(const char* path) {
+  return norm_path_is_under(sessions_root_dir(), path);
+}
+
 bool_t sessions_path_same(const char* a, const char* b) {
   char x[512], y[512];
   if (a == NULL || b == NULL) return FALSE;
@@ -621,6 +658,10 @@ bool_t sessions_delete_file(const char* path, char* dst, size_t dst_size) {
 
   if (path == NULL || *path == '\0') return FALSE;
   if (dst != NULL && dst_size > 0) dst[0] = '\0';
+  if (!sessions_path_is_inside_root(path)) {
+    log_warn("piGui: 拒绝删除会话目录以外的文件 %s\n", path);
+    return FALSE;
+  }
 
   if (platform_env_get_bool("PIGUI_PURGE")) {
     done = (file_remove(path) == RET_OK) ? TRUE : FALSE;
@@ -660,6 +701,19 @@ bool_t sessions_undelete(const char* trash_path, const char* orig_path, char* ds
   bool_t done = FALSE;
   if (dst != NULL && dst_size > 0) dst[0] = '\0';
   if (trash_path == NULL || orig_path == NULL) return FALSE;
+  if (!sessions_path_is_inside_root(orig_path)) {
+    log_warn("piGui: 拒绝还原到会话目录以外 %s\n", orig_path);
+    return FALSE;
+  }
+  {
+    char* trash_root = sessions_trash_dir();
+    bool_t inside_trash = trash_root != NULL && norm_path_is_under(trash_root, trash_path);
+    TKMEM_FREE(trash_root);
+    if (!inside_trash) {
+      log_warn("piGui: 拒绝从回收目录以外还原 %s\n", trash_path);
+      return FALSE;
+    }
+  }
   if (!file_exists_local(trash_path)) {
     log_warn("piGui: 还原失败，回收里那份不在了 %s\n", trash_path);
     return FALSE;
@@ -743,6 +797,7 @@ bool_t sessions_rename_file(const char* path, const char* new_title) {
   bool_t has_parent = FALSE;
   bool_t ok = FALSE;
   if (path == NULL || path[0] == '\0' || new_title == NULL) return FALSE;
+  if (!sessions_path_is_inside_root(path)) return FALSE;
   clean = sanitize_title_utf8(new_title);
   if (clean == NULL || clean[0] == '\0') {
     TKMEM_FREE(clean);

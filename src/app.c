@@ -1964,6 +1964,27 @@ static bool_t catalog_find_session(const char* path, session_info_t** found) {
   return FALSE;
 }
 
+/* 会话路径对应的远端主机名（NULL/空 = 本机）。先看正在运行的进程，再查 catalog。 */
+static const char* session_host_of_path(const char* path) {
+  int32_t i;
+  session_info_t* s = NULL;
+  if (path == NULL || path[0] == '\0') return NULL;
+  if (a.session_path != NULL && a.session_host != NULL && a.session_host[0] != '\0' &&
+      path_same(a.session_path, path))
+    return a.session_host;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].session_path != NULL && path_same(s_wk[i].session_path, path))
+      return (s_wk[i].host_id != NULL && s_wk[i].host_id[0] != '\0') ? s_wk[i].host_id : NULL;
+  }
+  if (catalog_find_session(path, &s) && s != NULL && s->host_id != NULL && s->host_id[0] != '\0')
+    return s->host_id;
+  return NULL;
+}
+
+static session_state_t session_state_auto(const char* path) {
+  return session_state_host(path, session_host_of_path(path));
+}
+
 /* ==================== 远程会话目录异步刷新 ====================
  * 拉取远端 list_sessions 是网络操作，绝不能放在界面线程里同步做；
  * 后台线程拉取完只产生一份远端 catalog 缓存，主线程定时合并并刷新侧栏。 */
@@ -2023,6 +2044,32 @@ static void remote_catalog_cache_drop_host(const char* host_name) {
   }
   catalog_free(&s_rcat_cache);
   s_rcat_cache = nc;
+}
+
+/* 远端删除/撤销后先同步更新本地远端缓存，侧栏立刻变化；随后再异步拉服务端真值。 */
+static void remote_catalog_cache_forget_session(const char* path) {
+  catalog_t nc;
+  int32_t i, j;
+  if (path == NULL || !s_rcat_cache_valid) return;
+  catalog_init(&nc);
+  for (i = 0; i < s_rcat_cache.n; i++) {
+    project_t* sp = s_rcat_cache.v[i];
+    project_t* dp = NULL;
+    if (sp == NULL) continue;
+    for (j = 0; j < sp->n; j++) {
+      session_info_t* ss = sp->items[j];
+      if (ss == NULL || ss->path == NULL || path_same(ss->path, path)) continue;
+      if (dp == NULL) {
+        dp = catalog_add_project_host(&nc, sp->dir, sp->host_id);
+        if (dp == NULL) break;
+        dp->added = FALSE;
+      }
+      catalog_add_remote_session(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms);
+    }
+  }
+  catalog_free(&s_rcat_cache);
+  s_rcat_cache = nc;
+  s_rcat_cache_valid = TRUE;
 }
 
 static void remote_cat_job_free(remote_cat_job_t* job) {
@@ -3727,6 +3774,7 @@ static ret_t on_project_row_new(void* ctx, event_t* e) {
 typedef struct _undo_pair {
   char* from;
   char* to;
+  char* host; /* NULL/空 = 本机；否则远端主机名 */
 } undo_pair_t;
 static undo_pair_t s_undo[MAX_UNDO];
 static int32_t s_undo_n = 0;
@@ -3736,16 +3784,19 @@ static void undo_clear(void) {
   for (i = 0; i < s_undo_n; i++) {
     TKMEM_FREE(s_undo[i].from);
     TKMEM_FREE(s_undo[i].to);
+    TKMEM_FREE(s_undo[i].host);
     s_undo[i].from = NULL;
     s_undo[i].to = NULL;
+    s_undo[i].host = NULL;
   }
   s_undo_n = 0;
 }
 
-static void undo_add(const char* from, const char* to) {
+static void undo_add_host(const char* from, const char* to, const char* host) {
   if (from == NULL || to == NULL || s_undo_n >= MAX_UNDO) return;
   s_undo[s_undo_n].from = xstrdup(from);
   s_undo[s_undo_n].to = xstrdup(to);
+  s_undo[s_undo_n].host = (host != NULL && host[0] != '\0') ? xstrdup(host) : NULL;
   if (s_undo[s_undo_n].from != NULL && s_undo[s_undo_n].to != NULL) s_undo_n++;
 }
 
@@ -3933,7 +3984,15 @@ static void sel_range_to(const char* path) {
 static void sel_prune(void) {
   int32_t i;
   for (i = s_sel_n - 1; i >= 0; i--) {
-    if (s_sel[i] == NULL || !path_exists(s_sel[i])) sel_remove_at(i);
+    bool_t exists = FALSE;
+    if (s_sel[i] != NULL) {
+      exists = path_exists(s_sel[i]);
+      if (!exists) {
+        const char* host = session_host_of_path(s_sel[i]);
+        if (host != NULL && host[0] != '\0') exists = TRUE; /* 远端文件不在本机磁盘 */
+      }
+    }
+    if (!exists) sel_remove_at(i);
   }
 }
 
@@ -3941,7 +4000,7 @@ static void sel_prune(void) {
 static int32_t sel_busy(void) {
   int32_t i, n = 0;
   for (i = 0; i < s_sel_n; i++) {
-    if (session_state(s_sel[i]) == SS_BUSY) n++;
+    if (session_state_auto(s_sel[i]) == SS_BUSY) n++;
   }
   return n;
 }
@@ -3949,7 +4008,7 @@ static int32_t sel_busy(void) {
 static int32_t sel_open(void) {
   int32_t i, n = 0;
   for (i = 0; i < s_sel_n; i++) {
-    if (session_state(s_sel[i]) != SS_IDLE) n++;
+    if (session_state_auto(s_sel[i]) != SS_IDLE) n++;
   }
   return n;
 }
@@ -5048,15 +5107,35 @@ static ret_t on_undo_hover_out(void* ctx, event_t* e) {
 /* 把最近一批删的会话从回收目录放回原位（不覆盖同名）。菜单和撤销条都用这个。 */
 static int32_t undo_last_delete(void) {
   int32_t i = 0, back = 0, fail = 0;
+  bool_t remote_touched = FALSE;
   char dst[1024];
   for (i = 0; i < s_undo_n; i++) {
     dst[0] = '\0';
     if (s_undo[i].to == NULL || s_undo[i].from == NULL) continue;
-    if (sessions_undelete(s_undo[i].to, s_undo[i].from, dst, sizeof(dst))) back++;
-    else fail++;
+    if (s_undo[i].host != NULL && s_undo[i].host[0] != '\0') {
+      const remote_host_t* rh = remote_host_find(s_undo[i].host);
+      char* restored = NULL;
+      char* err = NULL;
+      if (rh != NULL &&
+          remote_undelete_session(rh, s_undo[i].to, s_undo[i].from, &restored, &err)) {
+        back++;
+        remote_touched = TRUE;
+      } else {
+        fail++;
+        log_warn("piGui: 还原远程会话失败 %s: %s\n", s_undo[i].from == NULL ? "?" : s_undo[i].from,
+                 err == NULL ? "?" : err);
+      }
+      TKMEM_FREE(restored);
+      TKMEM_FREE(err);
+    } else if (sessions_undelete(s_undo[i].to, s_undo[i].from, dst, sizeof(dst))) {
+      back++;
+    } else {
+      fail++;
+    }
   }
   undo_clear();
   undo_bar_hide();
+  if (remote_touched) remote_catalog_refresh_async();
   catalog_rescan(); /* 保留手动添加项目/文件夹折叠状态；内部会 refresh_sidebar_now */
   sel_refresh();    /* 同步多选条：剪掉已不存在的选中、刷计数/按钮状态 */
   update_side_foot();
@@ -5129,7 +5208,7 @@ static void session_list_text(sb_t* s, char** paths, int32_t n) {
   for (i = 0; i < n && i < 8; i++) {
     char t[256];
     sb_appendf(s, "%s%s  %s", i > 0 ? "\n" : "", (char*)session_title_of(paths[i], t, sizeof(t)),
-               session_state_word(session_state(paths[i])));
+               session_state_word(session_state_auto(paths[i])));
   }
   if (n > 8) sb_appendf(s, TR("\n…and %d more"), (int)(n - 8));
 }
@@ -5201,7 +5280,7 @@ static void ask_stop(char** paths, int32_t n) {
   s_stop_ctx = d;
 
   for (i = 0; i < n; i++) {
-    if (session_state(paths[i]) == SS_BUSY) busy++;
+    if (session_state_auto(paths[i]) == SS_BUSY) busy++;
   }
   if (n == 1) {
     char t[256];
@@ -5243,7 +5322,7 @@ static void delete_or_ask(char** paths, int32_t n) {
   int32_t i, busy = 0;
   if (paths == NULL || n <= 0) return;
   for (i = 0; i < n; i++) {
-    if (session_state(paths[i]) == SS_BUSY) busy++;
+    if (session_state_auto(paths[i]) == SS_BUSY) busy++;
   }
   if (n == 1 && busy == 0) {
     log_debug("piGui: 单条删除不在跑 → 不弹确认，直接进回收\n");
@@ -5257,7 +5336,8 @@ static void delete_or_ask(char** paths, int32_t n) {
 static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
   int32_t i, stopped = 0, was_idle = 0;
   for (i = 0; i < n; i++) {
-    worker_t* w = worker_find(paths[i]);
+    const char* host = session_host_of_path(paths[i]);
+    worker_t* w = worker_find_host(paths[i], host);
     if (w == NULL || !pi_is_alive(w->pi)) {
       was_idle++;
       continue;
@@ -5314,7 +5394,7 @@ static void ask_delete(char** paths, int32_t n) {
   s_del_ctx = d;
 
   for (i = 0; i < n; i++) {
-    session_state_t st = session_state(paths[i]);
+    session_state_t st = session_state_auto(paths[i]);
     if (st == SS_BUSY) busy++;
     else if (st != SS_IDLE) open++;
   }
@@ -5361,27 +5441,34 @@ static void ask_delete(char** paths, int32_t n) {
 /* 真干活：先停进程，再把文件挪进回收目录，最后重扫侧栏 */
 static void do_delete(char** paths, int32_t n) {
   int32_t i, moved = 0, failed = 0, stopped = 0;
+  bool_t remote_changed = FALSE;
   char trash[1024];
+  char fail_msg[512];
   trash[0] = '\0';
+  fail_msg[0] = '\0';
 
   undo_clear(); /* 「撤销刚才的删除」只记这一批：菜单里那条不该把上一次的也拖进来 */
 
   for (i = 0; i < n; i++) {
     const char* p = paths[i];
+    const char* host = NULL;
+    bool_t remote = FALSE;
     worker_t* w = NULL;
     char dst[1024];
     if (p == NULL || *p == '\0') continue;
-    if (!path_exists(p)) {
+    host = session_host_of_path(p);
+    remote = (host != NULL && host[0] != '\0') ? TRUE : FALSE;
+    if (!remote && !path_exists(p)) {
       failed++;
       continue;
     }
-    w = worker_find(p);
+    w = worker_find_host(p, host);
     if (w != NULL && pi_is_alive(w->pi)) {
       log_debug("piGui: 删会话前先停它的进程 %s\n", p);
       worker_close(w);
       stopped++;
     }
-    if (a.session_path != NULL && path_same(a.session_path, p)) {
+    if (a.session_path != NULL && path_same(a.session_path, p) && host_same_id(a.session_host, host)) {
       /* 正打开的就是被删的这个：界面回到“没有会话”的样子 */
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
@@ -5396,21 +5483,43 @@ static void do_delete(char** paths, int32_t n) {
       update_header();
     }
     dst[0] = '\0';
-    if (sessions_delete_file(p, dst, sizeof(dst))) {
-      moved++;
-      undo_add(p, dst); /* 这一批记下来：右键菜单里有“撤销刚才的删除” */
-      if (trash[0] == '\0' && dst[0] != '\0') {
-        /* 报“这一批的目录”（trash/<时间戳>/…），说清这一批都在那儿 */
-        char* up1 = path_parent(dst);
-        char* up2 = up1 == NULL ? NULL : path_parent(up1);
-        tk_snprintf(trash, sizeof(trash), "%s", up2 == NULL ? dst : up2);
-        TKMEM_FREE(up1);
-        TKMEM_FREE(up2);
+    if (remote) {
+      const remote_host_t* rh = remote_host_find(host);
+      char* err = NULL;
+      char* rtrash = NULL;
+      if (rh != NULL && remote_delete_session(rh, p, &rtrash, &err)) {
+        tk_strncpy(dst, rtrash == NULL ? "" : rtrash, sizeof(dst) - 1);
+        dst[sizeof(dst) - 1] = '\0';
+        moved++;
+        undo_add_host(p, dst, host); /* 这一批记下来：右键菜单里有“撤销刚才的删除” */
+        remote_catalog_cache_forget_session(p);
+        remote_changed = TRUE;
+      } else {
+        failed++;
+        if (fail_msg[0] == '\0') {
+          tk_snprintf(fail_msg, sizeof(fail_msg), TR("Could not delete remote session: %s"),
+                      err == NULL ? "?" : err);
+        }
+        log_warn("piGui: 删除远程会话失败 %s: %s\n", p, err == NULL ? "?" : err);
       }
+      TKMEM_FREE(rtrash);
+      TKMEM_FREE(err);
+    } else if (sessions_delete_file(p, dst, sizeof(dst))) {
+      moved++;
+      undo_add_host(p, dst, NULL); /* 这一批记下来：右键菜单里有“撤销刚才的删除” */
     } else {
       failed++;
     }
+    if (dst[0] != '\0' && trash[0] == '\0') {
+      /* 报“这一批的目录”（trash/<时间戳>/…），说清这一批都在那儿 */
+      char* up1 = path_parent(dst);
+      char* up2 = up1 == NULL ? NULL : path_parent(up1);
+      tk_snprintf(trash, sizeof(trash), "%s", up2 == NULL ? dst : up2);
+      TKMEM_FREE(up1);
+      TKMEM_FREE(up2);
+    }
   }
+  if (remote_changed) remote_catalog_refresh_async();
   app_logf("步骤：删会话 成=%d 败=%d 回收=%s", (int)moved, (int)failed,
            trash[0] == '\0' ? "-" : trash);
   if (moved == 0) undo_clear(); /* 一个都没挪走就别给“撤销”（菜单里那项会是空的） */
@@ -5442,7 +5551,8 @@ static void do_delete(char** paths, int32_t n) {
     undo_bar_show(sb_str(&b)); /* 同句话飘在输入框上面（F02）：十秒、可暂停、可撤销 */
     sb_free(&b);
   } else {
-    add_system_item(TR("Could not delete the session file (is pi still writing it?)"));
+    add_system_item(fail_msg[0] != '\0' ? fail_msg
+                                          : TR("Could not delete the session file (is pi still writing it?)"));
   }
 }
 
@@ -5895,14 +6005,15 @@ static void add_folder_start(void) {
   menu_show(TR("Open project folder"), s_row_act_n);
 }
 
-static void collect_project_sessions(const char* dir, char*** out_paths, int32_t* out_n) {
+static void collect_project_sessions(const char* dir, const char* host_id, char*** out_paths,
+                                     int32_t* out_n) {
   project_t* p = NULL;
   int32_t i = 0;
   char** list = NULL;
   if (out_paths != NULL) *out_paths = NULL;
   if (out_n != NULL) *out_n = 0;
   if (dir == NULL) return;
-  p = catalog_find_project(&(a.catalog), dir);
+  p = catalog_find_project_host(&(a.catalog), dir, host_id);
   if (p == NULL || p->n <= 0) return;
   list = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)p->n);
   if (list == NULL) return;
@@ -5936,8 +6047,9 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
   }
 
   if (on_session && s != NULL) {
-    session_state_t st = session_state(s->path);
-    if (s->path != NULL && !path_exists(s->path)) {
+    session_state_t st = session_state_host(s->path, s->host_id);
+    if (s->path != NULL &&
+        (s->host_id == NULL || s->host_id[0] == '\0') && !path_exists(s->path)) {
       /* 文件没了：项留着但灰掉，点一下说为什么（全隐藏的话用户只当菜单坏了） */
       const char* why = TR("The session file is gone.");
       menu_add_dis("op", TR("Open"), why, NULL, "Enter", why);
@@ -5970,21 +6082,23 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
   } else if (p != NULL) {
     int32_t alive = 0, i2;
     for (i2 = 0; i2 < p->n; i2++) {
-      if (p->items[i2] != NULL && session_state(p->items[i2]->path) != SS_IDLE) alive++;
+      if (p->items[i2] != NULL &&
+          session_state_host(p->items[i2]->path, p->host_id) != SS_IDLE)
+        alive++;
     }
     if (alive > 0) {
       tk_snprintf(buf, sizeof(buf), TR("Stop this project's pi (%d)"), (int)alive);
-      menu_add("stp", buf, NULL, p->dir);
+      menu_add("stp", buf, p->host_id, p->dir);
       menu_sep();
     }
     if (!s_sel_mode) {
       if (p->n > 0) {
         tk_snprintf(buf, sizeof(buf), TR("Delete all sessions in this project (%d)"), (int)p->n);
-        menu_add_kbd("dp", buf, NULL, p->dir, "Del");
+        menu_add_kbd("dp", buf, p->host_id, p->dir, "Del");
       }
-      menu_add("sp", TR("Select this project's sessions"), NULL, p->dir);
+      menu_add("sp", TR("Select this project's sessions"), p->host_id, p->dir);
     } else {
-      menu_add("sp", TR("Add this project's sessions to the selection"), NULL, p->dir);
+      menu_add("sp", TR("Add this project's sessions to the selection"), p->host_id, p->dir);
       if (s_sel_n > 0) {
         tk_snprintf(buf, sizeof(buf), TR("Delete selected (%d)"), (int)s_sel_n);
         menu_add_kbd("dd", buf, NULL, NULL, "Del");
@@ -6141,16 +6255,16 @@ static void row_menu_act(const char* id) {
   } else if (tk_str_eq(act->id, "st")) {
     char* one[1];
     one[0] = act->path;
-    if (session_state(act->path) == SS_BUSY)
+    if (session_state_auto(act->path) == SS_BUSY)
       ask_stop(one, 1); /* 正在跑 → 要确认（M03） */
     else
       do_stop(one, 1, FALSE); /* 只是开着 → 直接停，没损失 */
   } else if (tk_str_eq(act->id, "stp")) {
     char** list = NULL;
     int32_t n = 0, i = 0, busy = 0;
-    collect_project_sessions(act->dir, &list, &n);
+    collect_project_sessions(act->dir, act->path, &list, &n);
     for (i = 0; i < n; i++) {
-      if (session_state(list[i]) == SS_BUSY) busy++;
+      if (session_state_auto(list[i]) == SS_BUSY) busy++;
     }
     if (busy > 0)
       ask_stop(list, n);
@@ -6168,7 +6282,7 @@ static void row_menu_act(const char* id) {
   } else if (tk_str_eq(act->id, "sp")) {
     char** list = NULL;
     int32_t n = 0, i = 0;
-    collect_project_sessions(act->dir, &list, &n);
+    collect_project_sessions(act->dir, act->path, &list, &n);
     for (i = 0; i < n; i++) sel_add(list[i]);
     for (i = 0; i < n; i++) TKMEM_FREE(list[i]);
     TKMEM_FREE(list);
@@ -6177,7 +6291,7 @@ static void row_menu_act(const char* id) {
   } else if (tk_str_eq(act->id, "dp")) {
     char** list = NULL;
     int32_t n = 0, i = 0;
-    collect_project_sessions(act->dir, &list, &n);
+    collect_project_sessions(act->dir, act->path, &list, &n);
     if (n > 0) delete_or_ask(list, n);
     for (i = 0; i < n; i++) TKMEM_FREE(list[i]);
     TKMEM_FREE(list);

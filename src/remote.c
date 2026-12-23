@@ -982,6 +982,114 @@ done:
   return ok;
 }
 
+bool_t remote_delete_session(const remote_host_t* h, const char* path, char** out_trash,
+                             char** err_msg) {
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  char* rpath = NULL;
+  if (out_trash != NULL) *out_trash = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL || path == NULL || path[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("empty session path");
+    return FALSE;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("out of memory");
+    return FALSE;
+  }
+  cJSON_AddStringToObject(extra, "path", path);
+  if (!remote_request_obj(h, "delete_session", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  {
+    cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+    if (!cJSON_IsTrue(okv)) {
+      cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+      if (err_msg != NULL)
+        *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                         : "remote delete_session failed");
+      goto done;
+    }
+  }
+  {
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(resp, "path");
+    if (cJSON_IsString(v) && v->valuestring != NULL) rpath = xstrdup(v->valuestring);
+  }
+  if (out_trash != NULL) {
+    *out_trash = rpath;
+    rpath = NULL;
+  }
+  ok = TRUE;
+
+done:
+  TKMEM_FREE(rpath);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
+bool_t remote_undelete_session(const remote_host_t* h, const char* trash_path,
+                               const char* orig_path, char** out_path, char** err_msg) {
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  char* rpath = NULL;
+  if (out_path != NULL) *out_path = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL || trash_path == NULL || orig_path == NULL || trash_path[0] == '\0' ||
+      orig_path[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("empty restore path");
+    return FALSE;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("out of memory");
+    return FALSE;
+  }
+  cJSON_AddStringToObject(extra, "from", trash_path);
+  cJSON_AddStringToObject(extra, "to", orig_path);
+  if (!remote_request_obj(h, "undelete_session", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  {
+    cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+    if (!cJSON_IsTrue(okv)) {
+      cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+      if (err_msg != NULL)
+        *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                         : "remote undelete_session failed");
+      goto done;
+    }
+  }
+  {
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(resp, "path");
+    if (cJSON_IsString(v) && v->valuestring != NULL) rpath = xstrdup(v->valuestring);
+  }
+  if (out_path != NULL) {
+    *out_path = rpath;
+    rpath = NULL;
+  }
+  ok = TRUE;
+
+done:
+  TKMEM_FREE(rpath);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
 bool_t remote_hosts_save(char** err_msg) {
   char* path;
   char* parent;

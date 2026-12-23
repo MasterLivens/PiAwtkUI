@@ -58,6 +58,8 @@ void catalog_add_remote_session(project_t* p, const char* path, const char* id, 
  * @return 是否相同
  */
 bool_t sessions_path_same(const char* a, const char* b);
+/** path 是否严格位于会话根目录内部（归一化后校验，拒绝 .. 段）。 */
+bool_t sessions_path_is_inside_root(const char* path);
 project_t* catalog_add_project(catalog_t* c, const char* dir);
 const char* sessions_root_dir(void);
 

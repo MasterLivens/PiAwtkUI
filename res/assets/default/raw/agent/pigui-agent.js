@@ -135,6 +135,172 @@ function makeDir(reqPath, reqName) {
   return { ok: true, path: full, parent: base };
 }
 
+function trashRoot() {
+  const env = process.env.PIGUI_AGENT_TRASH_DIR;
+  if (env && String(env).trim()) return path.resolve(expandHome(String(env).trim()));
+  return path.join(agentHome(), ".pi", "agent", "trash");
+}
+
+function isSubpath(root, target) {
+  const r = path.resolve(root);
+  const t = path.resolve(target);
+  const rel = path.relative(r, t);
+  return !!rel && rel !== "." && rel !== ".." && !rel.startsWith(".." + path.sep) &&
+    !path.isAbsolute(rel);
+}
+
+function isInsideLexical(root, target) {
+  const r = path.resolve(root);
+  const t = path.resolve(target);
+  const rel = path.relative(r, t);
+  return !!rel && rel !== "." && rel !== ".." && !rel.startsWith(".." + path.sep) &&
+    !path.isAbsolute(rel);
+}
+
+function realpathOrNull(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch (e) {
+    return null;
+  }
+}
+
+/* 已存在文件的安全校验：词法上在 root 内 + 最终 realpath 也在 root 内（防目录 symlink 逃逸）；
+   拒绝最终成员本身是 symlink（只处理普通 .jsonl 会话文件）。 */
+function checkExistingInside(root, target) {
+  if (!isInsideLexical(root, target)) {
+    return { ok: false, error: "path is outside allowed directory" };
+  }
+  const rootReal = realpathOrNull(root);
+  if (!rootReal) return { ok: false, error: "allowed directory not found" };
+  let lst;
+  try {
+    lst = fs.lstatSync(target);
+  } catch (e) {
+    return { ok: false, error: "file not found" };
+  }
+  if (lst.isSymbolicLink()) return { ok: false, error: "symlink is not allowed" };
+  if (!lst.isFile()) return { ok: false, error: "not a regular file" };
+  const targetReal = realpathOrNull(target);
+  if (!targetReal || !isSubpath(rootReal, targetReal)) {
+    return { ok: false, error: "path escapes allowed directory" };
+  }
+  return { ok: true, real: targetReal };
+}
+
+/* 待创建目标的安全校验：词法上在 root 内 + 最近已存在的父目录 realpath 也在 root 内
+   （目标父目录可能是 symlink 指向 root 外）。 */
+function checkDestinationInside(root, target) {
+  if (!isInsideLexical(root, target)) {
+    return { ok: false, error: "path is outside allowed directory" };
+  }
+  const rootReal = realpathOrNull(root);
+  if (!rootReal) return { ok: false, error: "allowed directory not found" };
+  let cur = path.dirname(path.resolve(target));
+  for (;;) {
+    if (fs.existsSync(cur)) {
+      const curReal = realpathOrNull(cur);
+      if (!curReal) return { ok: false, error: "path escapes allowed directory" };
+      if (path.resolve(curReal) !== path.resolve(rootReal) && !isSubpath(rootReal, curReal)) {
+        return { ok: false, error: "path escapes allowed directory" };
+      }
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return { ok: false, error: "destination parent not found" };
+    cur = parent;
+  }
+  return { ok: true };
+}
+
+function uniqueDestPath(dir, name) {
+  let cand = path.join(dir, name);
+  if (!fs.existsSync(cand)) return cand;
+  const ext = path.extname(name);
+  const base = ext ? name.slice(0, name.length - ext.length) : name;
+  for (let n = 2; n < 500; n++) {
+    cand = path.join(dir, base + "~" + n + ext);
+    if (!fs.existsSync(cand)) return cand;
+  }
+  throw new Error("too many duplicate names");
+}
+
+function moveFileSync(src, dst) {
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  try {
+    fs.renameSync(src, dst);
+  } catch (e) {
+    if (e && e.code === "EXDEV") {
+      fs.copyFileSync(src, dst);
+      fs.unlinkSync(src);
+    } else {
+      throw e;
+    }
+  }
+}
+
+function deleteSession(reqPath) {
+  if (!reqPath) return { ok: false, error: "session path is empty" };
+  const root = sessionsRoot();
+  const target = path.resolve(expandHome(String(reqPath)));
+  if (!target.toLowerCase().endsWith(".jsonl")) {
+    return { ok: false, error: "not a session file" };
+  }
+  const check = checkExistingInside(root, target);
+  if (!check.ok) return check;
+  const realTarget = check.real;
+  if (process.env.PIGUI_AGENT_PURGE === "1") {
+    try {
+      fs.unlinkSync(realTarget);
+    } catch (e) {
+      return { ok: false, error: "delete failed: " + String(e && e.message ? e.message : e) };
+    }
+    logLine("delete purge " + realTarget);
+    return { ok: true, path: "" };
+  }
+  try {
+    const now = new Date();
+    const p2 = (n) => String(n).padStart(2, "0");
+    const stamp =
+      String(now.getFullYear()) + p2(now.getMonth() + 1) + p2(now.getDate()) + "-" +
+      p2(now.getHours()) + p2(now.getMinutes()) + p2(now.getSeconds());
+    const proj = path.basename(path.dirname(realTarget)) || "misc";
+    const destDir = path.join(trashRoot(), stamp, proj);
+    const dst = uniqueDestPath(destDir, path.basename(realTarget));
+    moveFileSync(realTarget, dst);
+    logLine("delete session " + realTarget + " -> " + dst);
+    return { ok: true, path: dst };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e) };
+  }
+}
+
+function undeleteSession(req) {
+  const fromRaw = req && req.from;
+  const toRaw = req && req.to;
+  if (!fromRaw || !toRaw) return { ok: false, error: "missing restore path" };
+  const from = path.resolve(expandHome(String(fromRaw)));
+  const to = path.resolve(expandHome(String(toRaw)));
+  if (!from.toLowerCase().endsWith(".jsonl")) {
+    return { ok: false, error: "trash path is not a session file" };
+  }
+  if (!to.toLowerCase().endsWith(".jsonl")) {
+    return { ok: false, error: "target is not a session path" };
+  }
+  const fromCheck = checkExistingInside(trashRoot(), from);
+  if (!fromCheck.ok) return fromCheck;
+  const destCheck = checkDestinationInside(sessionsRoot(), to);
+  if (!destCheck.ok) return destCheck;
+  try {
+    const dst = uniqueDestPath(path.dirname(to), path.basename(to));
+    moveFileSync(fromCheck.real, dst);
+    logLine("undelete session " + fromCheck.real + " -> " + dst);
+    return { ok: true, path: dst };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message ? e.message : e) };
+  }
+}
+
 function sessionsRoot() {
   if (process.env.PIGUI_AGENT_SESSION_DIR) return process.env.PIGUI_AGENT_SESSION_DIR;
   if (process.env.PI_CODING_AGENT_SESSION_DIR) return process.env.PI_CODING_AGENT_SESSION_DIR;
@@ -994,6 +1160,28 @@ const server = net.createServer((socket) => {
           r = { ok: false, error: String(e && e.message ? e.message : e) };
         }
         conn.sendJson(Object.assign({ type: "__agent_response", action: "mkdir" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "delete_session") {
+        let r;
+        try {
+          r = deleteSession(req.path);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "delete_session" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "undelete_session") {
+        let r;
+        try {
+          r = undeleteSession(req);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "undelete_session" }, r));
         conn.end();
         return;
       }

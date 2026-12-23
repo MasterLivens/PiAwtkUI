@@ -281,3 +281,4 @@ New folder created: %s=Папка создана: %s
 remote host not found=Удалённый хост не найден
 Remote folder=Удалённая папка
 Remote host:=Удалённый хост:
+Could not delete remote session: %s=Не удалось удалить удалённую сессию: %s

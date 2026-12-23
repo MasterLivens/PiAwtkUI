@@ -281,3 +281,4 @@ New folder created: %s=Dossier créé : %s
 remote host not found=Hôte distant introuvable
 Remote folder=Dossier distant
 Remote host:=Hôte distant :
+Could not delete remote session: %s=Impossible de supprimer la session distante : %s
