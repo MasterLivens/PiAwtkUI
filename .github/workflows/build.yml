@@ -7,6 +7,9 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+  # 定时重试 macOS 编译（每 30 分钟；只跑 macOS job，成功后把包补传到对应 Release）
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
@@ -17,6 +20,7 @@ env:
 jobs:
   build-linux:
     name: Linux (x64)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -419,8 +423,24 @@ jobs:
           name: piGui-macos-arm64
           path: dist/piGui-*-macos-arm64.tar.gz
 
+      - name: Attach macOS package to release (scheduled retry)
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(sed -n 's/.*set(PIGUI_VERSION "\([^"]*\)".*/\1/p' CMakeLists.txt | head -n 1)
+          TAG="v${VER}"
+          PKG="dist/piGui-${VER}-macos-arm64.tar.gz"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PKG" --clobber
+            echo "Uploaded $PKG to $TAG"
+          else
+            echo "Release $TAG not found; skip attaching $PKG"
+          fi
+
   build-windows:
     name: Windows (x64 MinGW)
+    if: github.event_name != 'schedule'
     runs-on: windows-latest
     defaults:
       run:

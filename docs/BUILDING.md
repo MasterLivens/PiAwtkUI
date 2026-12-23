@@ -212,6 +212,9 @@ current session and the two interfere. Use another directory, e.g.
   `tools/uiauto_remote_delete_test.py` tests remote session deletion and undo via remote trash; `tools/uiauto_update_test.py` uses a local fake release
   feed to verify the About dialog Upgrade button (check/download/extract/ready and up-to-date states).
   Linux CI (Xvfb virtual display), macOS CI and Windows CI all run these UI automation tests automatically.
+  The workflow also runs a scheduled macOS-only build every 30 minutes (`cron: "*/30 * * * *"`) to retry when the
+  GitHub-hosted macOS runner is temporarily unavailable; a successful scheduled build attaches the macOS package to
+  the matching `v<version>` Release if it exists.
 - **About updates & local discovery filter**: the About dialog has a Version & updates card; clicking Upgrade checks GitHub Releases,
   downloads and extracts the platform package in the background, then offers **Restart & upgrade** (a detached helper replaces the
   install folder and relaunches after the app exits). `PIGUI_UPDATE_API_URL` can override the release API for tests; update state lives
