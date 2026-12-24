@@ -209,7 +209,13 @@ current session and the two interfere. Use another directory, e.g.
   Remote hosts dialog, verifies mDNS discovery -> add host -> remote session open/prompt, checks the keep-service-on-quit prompt,
   and verifies local services are filtered from LAN discovery by default; `tools/uiauto_remote_folder_test.py` tests the remote folder picker
   (menu, directory scroll, new folder, select folder, delayed session file refresh, collapse persistence);
-  `tools/uiauto_remote_delete_test.py` tests remote session deletion and undo via remote trash; `tools/uiauto_update_test.py` uses a local fake release
+  `tools/uiauto_remote_delete_test.py` tests remote session deletion and undo via remote trash; `tools/uiauto_url_image_test.py`
+  sends a tool result containing image URLs (`https://.../*.png`, `//host/*.png`, UNC paths) and verifies the UI stays responsive
+  (regression for treating URL paths as Windows UNC network paths in image path scanning); `tools/uiauto_concurrent_test.py` runs three
+  fake-pi sessions concurrently through real work turns (thinking/text streaming + tool calls), switches among them, and verifies UI
+  responsiveness, live output, and transcript isolation; `tools/uiauto_queue_switch_test.py` verifies a queued message stays bound to
+  its own session across session switches (queue bar/header state hidden on other sessions; steer/withdraw only targets the owner);
+  `tools/uiauto_update_test.py` uses a local fake release
   feed to verify the About dialog Upgrade button (check/download/extract/ready and up-to-date states).
   Linux CI (Xvfb virtual display), macOS CI and Windows CI all run these UI automation tests automatically.
   The workflow also runs a scheduled macOS-only build every 30 minutes (`cron: "*/30 * * * *"`) to retry when the

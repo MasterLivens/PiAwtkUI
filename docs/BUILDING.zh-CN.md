@@ -194,6 +194,9 @@ pi 按 cwd 分会话，piGui 启动的 pi 会接管的当前会话，两边互�
   失败回滚、前台在跑时另起 `--session` 进程、点回后台会话接回原进程）；
   `tools/uiauto_mention_test.py` 测输入框 `@` 文件补全（弹层、过滤、Enter/Tab/鼠标、目录继续补全、带空格引号路径）；
   `tools/uiauto_remote_test.py` 在「远端主机」界面点「启动服务」拉起内置 `pigui-agent.js`，验证 mDNS 发现、添加主机、远程会话打开/发 prompt，并验证退出时保留服务提示；
+  `tools/uiauto_url_image_test.py` 发送带图片 URL（`https://.../*.png`、`//host/*.png`、UNC 路径）的工具结果，验证界面仍保持响应（回归：扫描图片路径时把 URL 当成 Windows UNC 网络路径卡死主线程）；
+  `tools/uiauto_concurrent_test.py` 并发运行 3 个假 pi 会话并让它们同时经历真实工作轮次（thinking/text 流式输出 + 工具调用），期间反复切会话并抓界面树，验证界面响应、实时工作输出和会话内容不串台；
+  `tools/uiauto_queue_switch_test.py` 验证排队消息严格归属原会话：切到别的会话时排队条和头部 queued 状态隐藏，旧位置点击/插队不会发给别的会话，切回原会话后排队条恢复且只向原会话发 clear_queue + steer；
   `tools/uiauto_update_test.py` 用本地假 release 数据验证关于页「升级」按钮的检查/下载/解压/就绪状态和已是最新状态。
   Linux（Xvfb 虚拟显示器）、macOS 和 Windows CI 都会自动跑这些 UI 自动化测试。
 - **关于页升级与局域网发现过滤**：关于页包含独立的「版本与更新」卡片，点「升级」会从 GitHub Releases 检查最新版本，

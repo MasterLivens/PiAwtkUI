@@ -8,6 +8,16 @@
 //                                    会话文件并当成当前会话（测远程新建文件夹后会话出现）
 //   FAKEPI_AUTO_SESSION_ON_PROMPT=1 配合 AUTO_SESSION_ROOT：启动时只返回会话路径、不写文件，
 //                                    收到第一条 prompt 才真正写盘（模拟真实 pi 延迟落盘）
+//   FAKEPI_URL_IMAGE_RESULT=1   发一轮工具调用：tool result 里带 https://.../*.png、//host/*.png、
+//                                UNC 路径（回归：扫描图片路径时把 URL 当 UNC 网络路径卡死界面）
+//   FAKEPI_URL_TRIGGER_FILE=<file> 配合上一个开关：等测试创建该文件后才发事件（避免和启动竞争）
+//   FAKEPI_STRESS_EVENTS=1      带 --session 启动的进程模拟真实工作轮次：持续产出 thinking/text 流式更新、
+//                               工具调用开始/更新/结束（多会话并发压力测试）
+//   FAKEPI_STRESS_WORK_MS=<n>   压力轮持续多久后 agent_settled（默认 30000，测试期间保持一直工作）
+//   FAKEPI_SETTLE_AFTER_MS=<n> 配合 FAKEPI_SETTLE_SUBSTR：路径包含该子串的 --session 进程
+//                               在 n ms 后发 agent_settled（测后台会话完成 toast / 切换竞争）
+//   FAKEPI_QUEUE_TEST=1        模拟 pi 的 followUp 排队语义：在跑的 prompt 回 disposition=queued
+//                               并推 queue_update；clear_queue 清队列并回执；steer 记录到对应会话
 const fs = require("fs");
 const path = require("path");
 
@@ -25,6 +35,12 @@ let currentSession = sessionArg || null;
 let autoPending = null;
 let failedOnce = false;
 let streaming = busy;
+const queueTest = process.env.FAKEPI_QUEUE_TEST === "1";
+let queueFollow = [];
+let queueSteer = [];
+function sessBase() {
+  return currentSession ? path.basename(currentSession) : "";
+}
 
 function logLine(s) {
   if (!logFile) return;
@@ -205,11 +221,61 @@ function respond(req) {
     send({ type: "response", id: req.id, command: cmd, success: true, data: { cancelled: false } });
     return;
   }
+  if (cmd === "clear_queue" && queueTest) {
+    queueFollow = [];
+    queueSteer = [];
+    logLine(`clear_queue session=${sessBase()}`);
+    send({ type: "queue_update", steering: [], followUp: [] });
+    send({ type: "response", id: req.id, command: cmd, success: true, data: {} });
+    return;
+  }
   if (cmd === "prompt" || cmd === "follow_up") {
     logLine(`prompt ${cmd}`);
     if (autoPending) {
       writeAutoSession(autoPending);
       autoPending = null;
+    }
+    if (queueTest) {
+      const behavior = req.streamingBehavior || "";
+      const msg = req.message || "";
+      if (!streaming) {
+        /* 空闲（例如刚 abort 完）收到 prompt：立即开始新的一轮 */
+        streaming = true;
+        send({ type: "agent_start" });
+        logLine(`started session=${sessBase()} msg=${msg}`);
+        send({
+          type: "response",
+          id: req.id,
+          command: cmd,
+          success: true,
+          data: { disposition: "started" },
+        });
+        return;
+      }
+      if (behavior === "steer") {
+        queueSteer.push(msg);
+        send({ type: "queue_update", steering: queueSteer.slice(), followUp: queueFollow.slice() });
+        logLine(`steer session=${sessBase()} msg=${msg}`);
+        send({
+          type: "response",
+          id: req.id,
+          command: cmd,
+          success: true,
+          data: { disposition: "queued" },
+        });
+        return;
+      }
+      queueFollow.push(msg);
+      send({ type: "queue_update", steering: queueSteer.slice(), followUp: queueFollow.slice() });
+      logLine(`queued session=${sessBase()} msg=${msg}`);
+      send({
+        type: "response",
+        id: req.id,
+        command: cmd,
+        success: true,
+        data: { disposition: "queued" },
+      });
+      return;
     }
     streaming = true;
     send({ type: "response", id: req.id, command: cmd, success: true, data: { disposition: "started" } });
@@ -218,6 +284,7 @@ function respond(req) {
   }
   if (cmd === "abort") {
     streaming = false;
+    if (queueTest) logLine(`abort session=${sessBase()}`);
     send({ type: "response", id: req.id, command: cmd, success: true, data: {} });
     send({ type: "agent_settled", aborted: true });
     return;
@@ -225,8 +292,164 @@ function respond(req) {
   send({ type: "response", id: req && req.id, command: cmd, success: true, data: {} });
 }
 
+function emitUrlImageRound() {
+  const resultText = [
+    "pipeline_tag: image-text-to-text",
+    "thumbnail: https://huggingface.co/Cyclade-AI/cyclade-1/resolve/main/assets/01-hero-cyclade.png",
+    "![hero](https://huggingface.co/Cyclade-AI/cyclade-1/resolve/main/assets/01-hero-cyclade.png)",
+    "![proto](//huggingface.co/Cyclade-AI/cyclade-1/resolve/main/assets/02.png)",
+    "![unc](\\\\server\\share\\assets\\03.png)",
+    "![rel](./assets/04-hero.png)",
+  ].join("\n") + "\n" + "filler text for a long tool result\n".repeat(300);
+  streaming = true;
+  send({ type: "agent_start" });
+  send({
+    type: "tool_execution_start",
+    toolCallId: "url-img-1",
+    toolName: "bash",
+    args: { command: "cat README.md" },
+  });
+  setTimeout(() => {
+    send({
+      type: "tool_execution_end",
+      toolCallId: "url-img-1",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: resultText }] },
+      isError: false,
+      durationMs: 120,
+    });
+    logLine(`url-image-result emitted len=${resultText.length}`);
+    setTimeout(() => {
+      streaming = false;
+      send({ type: "agent_settled", aborted: false });
+      logLine("url-image-result settled");
+    }, 300);
+  }, 150);
+}
+
+if (process.env.FAKEPI_URL_IMAGE_RESULT === "1") {
+  const trigger = process.env.FAKEPI_URL_TRIGGER_FILE || "";
+  let started = false;
+  const begin = () => {
+    if (started) return;
+    started = true;
+    setTimeout(emitUrlImageRound, 120);
+  };
+  if (trigger) {
+    const iv = setInterval(() => {
+      if (fs.existsSync(trigger)) {
+        clearInterval(iv);
+        begin();
+      }
+    }, 50);
+  } else {
+    setTimeout(begin, 300);
+  }
+}
+
+function startStress() {
+  if (process.env.FAKEPI_STRESS_EVENTS !== "1" || !sessionArg) return;
+  const tag = path.basename(sessionArg);
+  const workMs = parseInt(process.env.FAKEPI_STRESS_WORK_MS || "30000", 10);
+  let step = 0;
+  let timer = null;
+  streaming = true;
+  send({ type: "agent_start" });
+  logLine(`stress start session=${tag}`);
+
+  const emitStep = () => {
+    if (!streaming) return;
+    step++;
+    const think = `WORK-THINK-${tag}-${step}`;
+    const text = `WORK-TEXT-${tag}-${step}`;
+    const toolId = `stress-tool-${tag}-${step}`;
+    const baseMsg = { role: "assistant", content: [] };
+    send({ type: "message_start", message: baseMsg });
+    send({
+      type: "message_update",
+      message: baseMsg,
+      assistantMessageEvent: { type: "thinking_start" },
+    });
+    send({
+      type: "message_update",
+      message: baseMsg,
+      assistantMessageEvent: { type: "thinking_delta", delta: think },
+    });
+    send({
+      type: "message_update",
+      message: baseMsg,
+      assistantMessageEvent: { type: "thinking_end", content: think },
+    });
+    send({
+      type: "message_update",
+      message: baseMsg,
+      assistantMessageEvent: { type: "text_start" },
+    });
+    send({
+      type: "message_update",
+      message: baseMsg,
+      assistantMessageEvent: { type: "text_delta", delta: text },
+    });
+    send({
+      type: "message_update",
+      message: baseMsg,
+      assistantMessageEvent: { type: "text_end", content: text },
+    });
+    send({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+    send({
+      type: "tool_execution_start",
+      toolCallId: toolId,
+      toolName: "bash",
+      args: { command: `echo ${tag} ${step}` },
+    });
+    send({
+      type: "tool_execution_update",
+      toolCallId: toolId,
+      partialResult: { content: [{ type: "text", text: `WORK-PARTIAL-${tag}-${step}` }] },
+    });
+    send({
+      type: "tool_execution_end",
+      toolCallId: toolId,
+      toolName: "bash",
+      result: { content: [{ type: "text", text: `WORK-RESULT-${tag}-${step}` }] },
+      isError: false,
+      durationMs: 100,
+    });
+    logLine(`stress step session=${tag} step=${step}`);
+  };
+
+  setTimeout(() => {
+    emitStep();
+    timer = setInterval(emitStep, 500);
+  }, 100);
+  setTimeout(() => {
+    if (timer) clearInterval(timer);
+    timer = null;
+    if (!streaming) return;
+    streaming = false;
+    send({ type: "agent_settled", aborted: false });
+    logLine(`stress settled session=${tag} steps=${step}`);
+  }, workMs);
+}
+
 ensureAutoSession();
 logLine(`start session=${sessionArg || ""}`);
+startStress();
+{
+  const settleMs = parseInt(process.env.FAKEPI_SETTLE_AFTER_MS || "0", 10);
+  const settleSub = process.env.FAKEPI_SETTLE_SUBSTR || "";
+  if (settleMs > 0 && sessionArg && (!settleSub || sessionArg.includes(settleSub))) {
+    setTimeout(() => {
+      if (!streaming) return;
+      streaming = false;
+      send({ type: "agent_settled", aborted: false });
+      logLine(`auto settled session=${path.basename(sessionArg)}`);
+    }, settleMs);
+  }
+}
 
 process.stdin.setEncoding("utf8");
 let buf = "";

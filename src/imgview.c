@@ -209,6 +209,40 @@ static bool_t img_is_abs_path(const char* p) {
   return FALSE;
 }
 
+/* 等价正则：^[A-Za-z][A-Za-z0-9+.-]+:(?://|\\\\)
+ * 即至少两个字符的 URL scheme，后面紧跟 // 或 \\（含 https:\\host 这种写反斜杠的）。
+ * 不用 POSIX regex 是为了 Windows/Linux/macOS 同一套 C 代码、无额外依赖和编译开销；
+ * scheme 至少 2 字符顺便排除 Windows 的 C:\\ / C:/ 盘符。 */
+static bool_t img_is_url_like(const char* p) {
+  const char* s = p;
+  if (s == NULL || *s == '\0') return FALSE;
+  if (!((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z'))) return FALSE;
+  s++;
+  while ((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') ||
+         (*s >= '0' && *s <= '9') || *s == '+' || *s == '-' || *s == '.')
+    s++;
+  if (*s != ':' || (s - p) < 2 || s[1] == '\0') return FALSE;
+  return (s[1] == '/' && s[2] == '/') || (s[1] == '\\' && s[2] == '\\');
+}
+
+/* URL 或 UNC 网络路径不能拿去 path_exists：
+ * Windows 会把 //host/... 当成网络共享去连 SMB，主线程会卡在系统调用里
+ * 几十秒甚至一直不返回（模型输出里的 https://.../a.png 去掉 https: 后正是这种形态）。 */
+static bool_t img_is_remote_path(const char* p) {
+  if (p == NULL) return FALSE;
+  /* 协议相对 URL / UNC 风格开头，等价正则：^(?://|\\\\) */
+  if (p[0] == '/' && p[1] == '/') return TRUE;
+  if (p[0] == '\\' && p[1] == '\\') return TRUE;
+  if (img_is_url_like(p)) return TRUE;
+#ifdef _WIN32
+  /* Windows 对混用/重复分隔符更敏感：路径里任意 // 或 \\ 都不交给 path_exists，
+     避免任何变形的网络路径把主线程阻塞在 SMB 系统调用里。
+     Linux/macOS 不启用这条：合法本地路径里出现 //（如 /home//user/a.png）不应被误跳过。 */
+  if (strstr(p, "//") != NULL || strstr(p, "\\\\") != NULL) return TRUE;
+#endif
+  return FALSE;
+}
+
 static bool_t img_ci_prefix(const char* s, const char* lit) {
   size_t i;
   for (i = 0; lit[i] != '\0'; i++) {
@@ -261,6 +295,7 @@ static bool_t img_path_char(unsigned char c) {
 
 static void img_try_file(const char* path, sb_t* out, int32_t* added, int32_t max_add) {
   if (*added >= max_add || path == NULL || *path == '\0') return;
+  if (img_is_remote_path(path)) return;
   if (!path_exists(path)) return;
   if (path_is_dir(path)) return;
   if (img_list_has(out, path)) return;
@@ -275,6 +310,7 @@ static void img_try_candidate(const char* cand, const char* base_dir, sb_t* out,
   if (*added >= max_add || cand == NULL || *cand == '\0') return;
   while (*cand == ' ' || *cand == '\t') cand++;
   if (*cand == '\0') return;
+  if (img_is_remote_path(cand)) return;
   if (img_is_abs_path(cand)) {
     img_try_file(cand, out, added, max_add);
     return;

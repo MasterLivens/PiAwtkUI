@@ -114,6 +114,7 @@ static bool_t ui_is_typing(void);
 static widget_t* ui_focus_widget(void);
 static void focus_row_move(int32_t dir);
 static int32_t sel_ordered_paths(char*** out_paths, int32_t max);
+static bool_t remote_host_is_collapsed(const char* host_id);
 
 static widget_t* s_btnClip = NULL;
 static widget_t* s_btnClipX = NULL;
@@ -182,6 +183,7 @@ static void queue_undo_prepare(const char* raw_text, bool_t steer);
 static bool_t queue_undo_promote(void);
 static void queue_bar_update(void);
 static void queue_undo_finish_promote(void);
+static void queue_undo_finish_interrupt(void);
 static void queue_undo_on_disposition(const char* disp);
 static void queue_undo_restore_then_clear(void);
 static char* s_q_sent_msg = NULL;
@@ -193,6 +195,10 @@ static bool_t s_q_armed = FALSE;
 static bool_t s_q_clear_pending = FALSE;
 static bool_t s_q_steer = FALSE;
 static bool_t s_q_promote_pending = FALSE;
+static bool_t s_q_interrupt_pending = FALSE; /* 插队：已发 abort，等中止回执后立刻发排队消息 */
+static pi_t* s_q_owner = NULL; /* 这条排队消息属于哪个 pi 进程，不能跟着前台切换跑到别的会话 */
+static bool_t s_q_restore_pending = FALSE; /* 撤回回执到达时原会话已在后台，切回再填回输入框 */
+static void queue_undo_foreground_changed(void);
 static widget_t* s_lbQueued = NULL;
 static widget_t* s_btnQueuedSteer = NULL;
 #define MAX_LOAD_ITEMS 120
@@ -727,8 +733,8 @@ static void set_state(const char* text) {
 
 /* 状态行闪一句再回到原本那句（复制完成这类瞬时反馈用）。
  * 中间要是 pi 那边也改了状态行，就不插手了（下面这个判断就是防这个）。 */
-static char s_state_flash[96];
-static char s_state_saved[128];
+static char s_state_flash[256];
+static char s_state_saved[256];
 
 static ret_t state_flash_tick(const timer_info_t* info) {
   (void)info;
@@ -1778,6 +1784,7 @@ typedef struct _worker {
   char* host_id;      /* NULL/空 = 本机；否则是 remote_host_t.name */
   bool_t fg;          /* 前台：界面显示它的转录 */
   bool_t streaming;   /* 它那一轮还没结束 */
+  int32_t queue_count; /* 它自己队列里的待处理消息数（跟会话走，不跟界面全局走） */
 } worker_t;
 
 static bool_t host_same_id(const char* a, const char* b) {
@@ -2415,6 +2422,7 @@ static void worker_fg_sync(void) {
     w->session_path = a.session_path == NULL ? NULL : xstrdup(a.session_path);
     a.sidebar_dirty = TRUE; /* 侧栏「当前/运行中」标记要重画 */
   }
+  w->queue_count = a.queue_count;
   if (!host_same_id(a.session_host, w->host_id)) {
     TKMEM_FREE(w->host_id);
     w->host_id = (a.session_host != NULL && a.session_host[0] != '\0') ? xstrdup(a.session_host) : NULL;
@@ -2431,6 +2439,7 @@ static void worker_close(worker_t* w) {
     if (a.pi == w->pi) a.pi = NULL;
   }
   if (w->pi != NULL) {
+    if (s_q_owner == w->pi) queue_undo_clear();
     /* 这个进程名下的待答提问先标成已取消：否则槽位里留着悬空 pi 指针，
        之后点卡片会把应答发给已释放的进程 */
     q_cancel_for_pi(w->pi);
@@ -2492,6 +2501,7 @@ static worker_t* worker_slot(const char* cwd, const char* session_path, const ch
     w->host_id = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
     w->fg = FALSE;
     w->streaming = FALSE;
+    w->queue_count = 0;
     return w;
   }
 }
@@ -2540,6 +2550,16 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
   if (type == NULL) return;
   log_debug("piGui: 后台记录 %s 会话=%s\n", type,
             w->session_path == NULL ? "?" : dir_basename(w->session_path));
+  /* 排队消息属于具体进程：后台会话收到队列变化/回执时也要维护这份状态，
+     但界面上的排队条只在它重新回到前台时才显示（见 queue_bar_update）。 */
+  if (tk_str_eq(type, "queue_update")) {
+    cJSON* steering = JGET(rec, "steering");
+    cJSON* follow = JGET(rec, "followUp");
+    w->queue_count = (cJSON_IsArray(steering) ? cJSON_GetArraySize(steering) : 0) +
+                     (cJSON_IsArray(follow) ? cJSON_GetArraySize(follow) : 0);
+    if (w->pi == s_q_owner) queue_undo_on_queue_update(rec);
+    return;
+  }
   if (tk_str_eq(type, "extension_ui_request")) {
     cJSON* t = cJSON_GetObjectItemCaseSensitive(rec, "title");
     char buf[320];
@@ -2551,21 +2571,29 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
     return;
   }
   if (tk_str_eq(type, "agent_start")) {
+    if (w->pi == s_q_owner && s_q_armed && !s_q_clear_pending) queue_undo_clear();
     w->streaming = TRUE;
     if (w->host_id != NULL && w->host_id[0] != '\0') remote_catalog_refresh_soon();
   } else if (tk_str_eq(type, "agent_settled")) {
+    if (w->pi == s_q_owner && s_q_armed && !s_q_clear_pending) queue_undo_clear();
     if (w->host_id != NULL && w->host_id[0] != '\0') remote_catalog_refresh_soon();
     if (w->streaming) {
       char tip[300];
       tk_snprintf(tip, sizeof(tip), TR("Background session finished: %s"), bg_session_label(w));
-      dialog_toast(tip, 3000);
+      /* 不用 dialog_toast：后台完成很频繁，弹窗会触发整套窗口动画/离屏快照，
+         前台正在长流式输出时可能把主线程拖进昂贵的整窗重绘；用状态栏闪一下。 */
+      state_flash(tip);
     }
     w->streaming = FALSE;
   } else if (tk_str_eq(type, "__process_exit")) {
+    if (w->pi == s_q_owner &&
+        (s_q_armed || s_q_sent_pending || s_q_clear_pending || s_q_promote_pending ||
+         s_q_interrupt_pending))
+      queue_undo_clear();
     if (w->streaming) {
       char tip[300];
       tk_snprintf(tip, sizeof(tip), TR("Background session process exited: %s"), bg_session_label(w));
-      dialog_toast(tip, 3000);
+      state_flash(tip);
     }
     w->streaming = FALSE;
     dirty = TRUE; /* 退出了状态点要从“已打开”变回“未打开” */
@@ -2587,6 +2615,18 @@ static void on_record_bg(worker_t* w, cJSON* rec) {
            这里反复检查，函数自己限流（3 秒最多一次全量重扫） */
         catalog_ensure_session(w->session_path);
         w->streaming = jbool(data, "isStreaming");
+      }
+    } else if (command != NULL && w->pi == s_q_owner) {
+      if (tk_str_eq(command, "abort")) {
+        if (s_q_interrupt_pending) queue_undo_finish_interrupt();
+      } else if (tk_str_eq(command, "prompt") || tk_str_eq(command, "follow_up") ||
+                 tk_str_eq(command, "steer")) {
+        cJSON* data = JGET(rec, "data");
+        queue_undo_on_disposition(data == NULL ? NULL : jstr(data, "disposition"));
+      } else if (tk_str_eq(command, "clear_queue")) {
+        if (s_q_promote_pending) queue_undo_finish_promote();
+        else if (s_q_clear_pending) queue_undo_restore_then_clear();
+        else queue_undo_clear();
       }
     }
   }
@@ -2629,12 +2669,24 @@ static void worker_promote(worker_t* w) {
   TKMEM_FREE(a.session_host);
   a.session_host = w->host_id == NULL ? NULL : xstrdup(w->host_id);
   a.streaming = w->streaming;
+  a.queue_count = w->queue_count;
   a.hint_new_session = FALSE; /* 切到一个已有的会话，不该带“新会话”提示 */
+  /* 头部会话名跟着接回的目标走；否则从后台接回时会继续显示上一个会话的标题（
+     后续 get_state 的 file_changed 又因为 session_path 已对齐而不会纠正它）。 */
+  TKMEM_FREE(a.session_name);
+  a.session_name = NULL;
+  {
+    session_info_t* info = NULL;
+    if (catalog_find_session_host(w->session_path, w->host_id, &info) && info != NULL &&
+        info->title != NULL && info->title[0] != '\0')
+      a.session_name = xstrdup(info->title);
+  }
   tr_clear(&(a.tr));
   a.cur_assistant = NULL;
   chat_rebuild(&(a.chat));
   set_state(w->streaming ? TR("· working") : TR("· ready"));
   update_header();
+  queue_undo_foreground_changed();
   log_debug("piGui: 切到后台进程 会话=%s 还在跑=%d\n", a.session_path == NULL ? "?" : a.session_path,
             (int)a.streaming);
   cmd_get_messages();
@@ -2850,8 +2902,10 @@ static void on_record(void* ctx, cJSON* rec) {
     if (!ok) {
       const char* err = jstr(rec, "error");
       if (command != NULL && tk_str_eq(command, "clear_queue") && s_q_promote_pending) {
-        s_q_promote_pending = FALSE;
-        queue_bar_update();
+        queue_undo_finish_promote(); /* 清队列失败也照样中断当前任务并重发 */
+      }
+      if (command != NULL && tk_str_eq(command, "abort") && s_q_interrupt_pending) {
+        queue_undo_finish_interrupt();
       }
       if (command != NULL && tk_str_eq(command, "get_entries")) {
         /* 老版本 pi / 远程旧 agent 不认识 get_entries：静默退回 get_messages */
@@ -3059,6 +3113,7 @@ static void on_record(void* ctx, cJSON* rec) {
       chat_tick_live(&(a.chat), FALSE, 0, 0);
       worker_fg_sync();
       set_state(TR("· ready"));
+      if (s_q_interrupt_pending && s_q_owner == a.pi) queue_undo_finish_interrupt();
     }
     return;
   }
@@ -3410,6 +3465,7 @@ static bool_t start_process_host(const char* dir, const char* host_id) {
     install_bar_hide();
     w->fg = TRUE;
     a.pi = w->pi;
+    queue_bar_update();
     if (host_id == NULL || host_id[0] == '\0') {
       TKMEM_FREE(a.last_dir);
       a.last_dir = xstrdup(dir);
@@ -3421,6 +3477,7 @@ static bool_t start_process_host(const char* dir, const char* host_id) {
     tr_clear(&(a.tr));
     a.cur_assistant = NULL;
     a.streaming = FALSE;
+    a.queue_count = 0;
     chat_rebuild(&(a.chat));
     add_system_item_f(TR("Started pi in %s"), dir_basename(dir));
     set_state(TR("· starting"));
@@ -3485,6 +3542,7 @@ static void open_session(session_info_t* s) {
 
   if (route == SESSION_ROUTE_REUSE_SWITCH && fg != NULL) {
     /* 前台空闲、同一个项目：复用它的进程（没有东西在跑，不会打断什么） */
+    queue_undo_clear(); /* 同一个进程换成另一个会话，旧会话的排队撤回状态不能带过去 */
     cJSON* cmd = cJSON_CreateObject();
     if (cmd == NULL) return;
     char* id = NULL;
@@ -3530,6 +3588,7 @@ static void open_session(session_info_t* s) {
     if (nw != NULL && worker_launch(nw, &err)) {
       nw->fg = TRUE;
       a.pi = nw->pi;
+      queue_bar_update();
       log_debug("piGui: 新进程已起（会话 %s），前台进程数=%d\n", s->path, (int)worker_alive_count());
       TKMEM_FREE(a.session_path);
       a.session_path = xstrdup(s->path);
@@ -3538,6 +3597,7 @@ static void open_session(session_info_t* s) {
       TKMEM_FREE(a.session_name);
       a.session_name = s->title == NULL ? NULL : xstrdup(s->title);
       a.streaming = FALSE;
+      a.queue_count = 0;
       tr_clear(&(a.tr));
       a.cur_assistant = NULL;
       chat_rebuild(&(a.chat));
@@ -3612,7 +3672,9 @@ static void new_chat(void) {
     if (nw != NULL && worker_launch(nw, &err)) {
       nw->fg = TRUE;
       a.pi = nw->pi;
+      queue_bar_update();
       a.streaming = FALSE;
+      a.queue_count = 0;
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
       TKMEM_FREE(a.session_host);
@@ -3639,6 +3701,7 @@ static void new_chat(void) {
     worker_promote(fg);
     return;
   }
+  queue_undo_clear(); /* 同一进程开新会话：旧会话的排队消息状态不能沿用 */
   if (!pi_send_simple(a.pi, "new_session")) {
     add_system_item(TR("Failed to start the session process"));
     return;
@@ -3940,18 +4003,53 @@ static void sel_clear(void) {
   s_sel_anchor[0] = '\0';
 }
 
-/* 按侧栏那个顺序把会话路径列出来（Shift 连选、Ctrl+A、↑↓ 都要这个顺序） */
+static bool_t sel_session_visible(const session_info_t* s) {
+  if (s == NULL || s->path == NULL) return FALSE;
+  if (a.filter_text != NULL && *a.filter_text != '\0' &&
+      (s->title == NULL || !str_contains_ci(s->title, a.filter_text)))
+    return FALSE;
+  return TRUE;
+}
+
+static void sel_ordered_add_project(project_t* p, char** list, int32_t* n, int32_t max) {
+  int32_t j;
+  if (p == NULL || p->collapsed) return;
+  for (j = 0; j < p->n && *n < max; j++) {
+    session_info_t* s = p->items[j];
+    if (sel_session_visible(s)) list[(*n)++] = s->path;
+  }
+}
+
+/* 按侧栏真正显示的顺序把可见会话路径列出来（Shift 连选、Ctrl+A、↑↓ 都要这个顺序）：
+ * 本机项目在前，远端按主机分组；跳过折叠的项目/远端主机，也跳过被过滤框隐藏的会话。 */
 static int32_t sel_ordered_paths(char*** out_paths, int32_t max) {
-  int32_t i, j, n = 0;
+  int32_t i, k, n = 0;
   char** list = NULL;
   if (out_paths == NULL) return 0;
   list = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)(max > 0 ? max : 1));
   if (list == NULL) return 0;
   for (i = 0; i < a.catalog.n && n < max; i++) {
     project_t* p = a.catalog.v[i];
-    if (p == NULL || p->collapsed) continue;
-    for (j = 0; j < p->n && n < max; j++) {
-      if (p->items[j] != NULL && p->items[j]->path != NULL) list[n++] = p->items[j]->path;
+    if (p == NULL || (p->host_id != NULL && p->host_id[0] != '\0')) continue;
+    sel_ordered_add_project(p, list, &n, max);
+  }
+  for (i = 0; i < a.catalog.n && n < max; i++) {
+    project_t* p = a.catalog.v[i];
+    bool_t seen = FALSE;
+    if (p == NULL || p->host_id == NULL || p->host_id[0] == '\0') continue;
+    if (remote_host_is_collapsed(p->host_id)) continue;
+    for (k = 0; k < i; k++) {
+      project_t* prev = a.catalog.v[k];
+      if (prev != NULL && prev->host_id != NULL && tk_str_eq(prev->host_id, p->host_id)) {
+        seen = TRUE;
+        break;
+      }
+    }
+    if (seen) continue;
+    for (k = 0; k < a.catalog.n && n < max; k++) {
+      project_t* q = a.catalog.v[k];
+      if (q != NULL && q->host_id != NULL && tk_str_eq(q->host_id, p->host_id))
+        sel_ordered_add_project(q, list, &n, max);
     }
   }
   *out_paths = list;
@@ -4289,7 +4387,7 @@ static void remote_host_toggle_collapse(const char* host_id) {
 
 static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
   widget_t* w = e == NULL ? NULL : WIDGET(e->target);
-  const char* host = w == NULL ? NULL : widget_get_prop_str(w, "phost", NULL);
+  const char* host = w == NULL ? NULL : row_prop_path(w, "phost");
   (void)ctx;
   if (host == NULL || host[0] == '\0') return RET_OK;
   remote_host_toggle_collapse(host);
@@ -6062,7 +6160,8 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
     /* 顺序和原型一致：打开 → 停止 → 删除 → 多选（状态不对的项直接不出现在菜单里）。
        项右边那小列是快捷键（Enter / Del / Ctrl+Z），和键盘 ↑↓+Enter 是同一条路。 */
     menu_add_kbd("op", TR("Open"), s->path, NULL, "Enter");
-    menu_add_kbd("rn", TR("Rename…"), s->path, NULL, "F2");
+    if (s->host_id == NULL || s->host_id[0] == '\0')
+      menu_add_kbd("rn", TR("Rename…"), s->path, NULL, "F2"); /* 远端会话暂不支持改名，不显示误导入口 */
     menu_sep();
     if (st != SS_IDLE) {
       menu_add("st", st == SS_BUSY ? TR("Stop pi (will interrupt this run)") : TR("Stop pi"), s->path,
@@ -7447,9 +7546,10 @@ static void queue_bar_ensure(void) {
 
 static void queue_bar_update(void) {
   bool_t icon_on = FALSE;
+  bool_t mine = (s_q_owner != NULL && s_q_owner == a.pi) ? TRUE : FALSE;
   queue_bar_ensure();
   if (s_lbQueued == NULL) return;
-  if (!s_q_armed) {
+  if (!s_q_armed || !mine) {
     if (s_lbQueued->visible) widget_set_visible(s_lbQueued, FALSE);
     if (s_btnQueuedSteer != NULL) {
       widget_set_visible(s_btnQueuedSteer, FALSE);
@@ -7505,10 +7605,13 @@ static void queue_undo_prepare(const char* raw_text, bool_t steer) {
   int32_t i;
   /* 新发一条：旧的排队撤回机会作废（队列里现在有新的这条） */
   queue_undo_free_snapshot();
+  s_q_owner = a.pi;
+  s_q_restore_pending = FALSE;
   s_q_sent_pending = TRUE;
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
   s_q_promote_pending = FALSE;
+  s_q_interrupt_pending = FALSE;
   s_q_steer = steer;
   s_q_sent_msg = xstrdup(raw_text == NULL ? "" : raw_text); /* 先占位，后面换成完整 msg */
   s_q_raw_text = xstrdup(raw_text == NULL ? "" : raw_text);
@@ -7533,6 +7636,7 @@ static void queue_undo_arm(void) {
   s_q_armed = TRUE;
   s_q_clear_pending = FALSE;
   s_q_promote_pending = FALSE;
+  s_q_interrupt_pending = FALSE;
   queue_bar_update();
 }
 
@@ -7543,11 +7647,24 @@ static void queue_undo_clear(void) {
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
   s_q_promote_pending = FALSE;
+  s_q_interrupt_pending = FALSE;
   s_q_steer = FALSE;
+  s_q_owner = NULL;
+  s_q_restore_pending = FALSE;
   if (had_ui || (s_lbQueued != NULL && s_lbQueued->visible)) {
     if (s_lbQueued != NULL) widget_set_visible(s_lbQueued, FALSE);
     relayout_window();
   }
+}
+
+static bool_t queue_owner_active(void) {
+  int32_t i;
+  if (s_q_owner == NULL) return FALSE;
+  if (s_q_owner == a.pi) return (a.streaming || a.run_started_ms > 0) ? TRUE : FALSE;
+  for (i = 0; i < s_wk_n; i++) {
+    if (s_wk[i].pi == s_q_owner) return s_wk[i].streaming;
+  }
+  return FALSE;
 }
 
 static void queue_undo_on_disposition(const char* disp) {
@@ -7555,7 +7672,7 @@ static void queue_undo_on_disposition(const char* disp) {
   if (disp != NULL && tk_str_eq(disp, "queued")) {
     /* 极端时序：这条排队消息可能在 queued 回执到达前就已经跑完并 settled；
        这时不要再把“已排队”提示挂回去 */
-    if (a.streaming || a.run_started_ms > 0) queue_undo_arm();
+    if (queue_owner_active()) queue_undo_arm();
     else queue_undo_clear();
   } else {
     /* started / handled / 空：没进队列，没有可撤回的 */
@@ -7567,11 +7684,11 @@ static bool_t queue_undo_withdraw(void) {
   cJSON* cmd;
   if (!s_q_armed) return FALSE;
   if (s_q_clear_pending) return TRUE;
-  if (a.pi == NULL || !pi_is_alive(a.pi)) return FALSE;
+  if (s_q_owner == NULL || s_q_owner != a.pi || !pi_is_alive(s_q_owner)) return FALSE;
   cmd = cJSON_CreateObject();
   if (cmd == NULL) return FALSE;
   cJSON_AddStringToObject(cmd, "type", "clear_queue");
-  pi_send(a.pi, cmd, "clear_queue");
+  pi_send(s_q_owner, cmd, "clear_queue");
   s_q_clear_pending = TRUE;
   log_debug("piGui: Alt+Q 撤回排队消息\n");
   return TRUE;
@@ -7581,24 +7698,45 @@ static bool_t queue_undo_withdraw(void) {
  * 这是 pi 现有 RPC 能做的原子替代（没有单独的 move-to-steer 命令）。 */
 static bool_t queue_undo_promote(void) {
   cJSON* cmd;
-  if (!s_q_armed || s_q_steer || s_q_clear_pending || s_q_promote_pending) return FALSE;
-  if (a.pi == NULL || !pi_is_alive(a.pi) || s_q_sent_msg == NULL) return FALSE;
+  if (!s_q_armed || s_q_clear_pending || s_q_promote_pending || s_q_interrupt_pending)
+    return FALSE;
+  if (s_q_owner == NULL || s_q_owner != a.pi || !pi_is_alive(s_q_owner) || s_q_sent_msg == NULL)
+    return FALSE;
   cmd = cJSON_CreateObject();
   if (cmd == NULL) return FALSE;
   cJSON_AddStringToObject(cmd, "type", "clear_queue");
-  pi_send(a.pi, cmd, "clear_queue");
+  pi_send(s_q_owner, cmd, "clear_queue");
   s_q_promote_pending = TRUE;
   s_q_armed = FALSE;
   queue_bar_update();
-  log_debug("piGui: Alt+I / 点排队图标：把排队消息改为插队\n");
+  log_debug("piGui: Alt+I / 点排队图标：中断当前任务并立即跑排队消息\n");
   return TRUE;
 }
 
+/* 清掉 pi 的排队队列后，先 abort 当前整个任务；等 abort 回执后再把这条临时改成普通 prompt 发出去。
+ * 不向 pi 发 streamingBehavior=steer（那个只是插到下一次模型调用前，不会中断当前工具/循环）。 */
 static void queue_undo_finish_promote(void) {
-  cJSON* cmd;
+  pi_t* owner = s_q_owner;
   if (!s_q_promote_pending) return;
   s_q_promote_pending = FALSE;
-  if (s_q_sent_msg == NULL || a.pi == NULL || !pi_is_alive(a.pi)) {
+  if (s_q_sent_msg == NULL || owner == NULL || !pi_is_alive(owner)) {
+    queue_undo_clear();
+    return;
+  }
+  s_q_interrupt_pending = TRUE;
+  s_q_armed = FALSE;
+  s_q_clear_pending = FALSE;
+  pi_send_simple(owner, "abort");
+  log_debug("piGui: 插队：已请求中断当前任务，等待中止后发送排队消息\n");
+  queue_bar_update();
+}
+
+static void queue_undo_finish_interrupt(void) {
+  cJSON* cmd;
+  pi_t* owner = s_q_owner;
+  if (!s_q_interrupt_pending) return;
+  s_q_interrupt_pending = FALSE;
+  if (s_q_sent_msg == NULL || owner == NULL || !pi_is_alive(owner)) {
     queue_undo_clear();
     return;
   }
@@ -7608,25 +7746,33 @@ static void queue_undo_finish_promote(void) {
     return;
   }
   cJSON_AddStringToObject(cmd, "type", "prompt");
-  cJSON_AddStringToObject(cmd, "streamingBehavior", "steer");
+  cJSON_AddStringToObject(cmd, "streamingBehavior", "followUp");
   cJSON_AddStringToObject(cmd, "message", s_q_sent_msg);
   s_q_steer = TRUE;
   s_q_sent_pending = TRUE;
   s_q_armed = FALSE;
   s_q_clear_pending = FALSE;
+  s_q_promote_pending = FALSE;
   {
-    char* id = pi_send(a.pi, cmd, "steer");
+    char* id = pi_send(owner, cmd, "interrupt");
     if (id == NULL) {
       queue_undo_clear();
-      add_system_item(TR("Send failed"));
+      if (owner == a.pi) add_system_item(TR("Send failed"));
     } else {
       TKMEM_FREE(id);
+      if (owner == a.pi) {
+        a.streaming = TRUE;
+        a.run_started_ms = now_ms();
+        chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
+        set_state(TR("· working"));
+        worker_fg_sync();
+      }
     }
   }
   queue_bar_update();
 }
 
-static void queue_undo_restore_then_clear(void) {
+static void queue_undo_apply_restore(void) {
   int32_t i;
   char* raw = s_q_raw_text;
   s_q_raw_text = NULL; /* 交给输入框，别被 clear 释放掉 */
@@ -7639,6 +7785,30 @@ static void queue_undo_restore_then_clear(void) {
   if (a.input != NULL) widget_set_focused(a.input, TRUE);
   queue_undo_clear();
   state_flash(TR("Withdrawn from queue"));
+}
+
+static void queue_undo_restore_then_clear(void) {
+  if (s_q_owner != NULL && s_q_owner != a.pi) {
+    /* 撤回操作是从原会话发起的，但回执回来时用户已经切到别的会话：
+       不能把原会话的文本塞进当前输入框（否则会发给另一个会话），等切回原会话再恢复。 */
+    s_q_restore_pending = TRUE;
+    s_q_sent_pending = FALSE;
+    s_q_armed = FALSE;
+    s_q_clear_pending = FALSE;
+    s_q_promote_pending = FALSE;
+    queue_bar_update();
+    return;
+  }
+  queue_undo_apply_restore();
+}
+
+static void queue_undo_foreground_changed(void) {
+  if (s_q_restore_pending && s_q_owner != NULL && s_q_owner == a.pi) {
+    s_q_restore_pending = FALSE;
+    queue_undo_apply_restore();
+    return;
+  }
+  queue_bar_update();
 }
 
 static void queue_undo_on_queue_update(cJSON* rec) {
@@ -7766,12 +7936,25 @@ static void schedule_send_input(bool_t steer) {
 }
 
 static void stop_run(void) {
+  bool_t had_queue;
   if (!pi_is_alive(a.pi)) return;
-  if (a.queue_count > 0) {
-    /* 取回队列内容并放回输入框，再中止（与 pi 的 Esc 行为一致） */
+  had_queue = (a.queue_count > 0 ||
+               (s_q_owner == a.pi && (s_q_armed || s_q_sent_pending || s_q_clear_pending ||
+                                       s_q_promote_pending || s_q_interrupt_pending)))
+                  ? TRUE
+                  : FALSE;
+  if (had_queue) {
     cJSON* cmd = cJSON_CreateObject();
     if (cmd != NULL) cJSON_AddStringToObject(cmd, "type", "clear_queue");
     pi_send(a.pi, cmd, "clearq");
+  }
+  /* 停止时立刻清掉本会话的排队条/插队按钮（不能等 clear_queue 回执，
+     abort 可能会先回、pi 也可能不再回 queue_update）。 */
+  if (s_q_owner == a.pi) queue_undo_clear();
+  if (a.queue_count != 0 || had_queue) {
+    a.queue_count = 0;
+    worker_fg_sync();
+    update_header();
   }
   pi_send_simple(a.pi, "abort");
   set_state(TR("· stopping…"));
@@ -11242,7 +11425,8 @@ static void relayout_window(void) {
     s_comp_lines_a = lines;
   }
   {
-    int32_t queued_h = (s_q_armed) ? SC(28) : 0;
+    bool_t q_mine = (s_q_owner != NULL && s_q_owner == a.pi) ? TRUE : FALSE;
+    int32_t queued_h = (s_q_armed && q_mine) ? SC(28) : 0;
     int32_t att_h = (a.n_attach > 0) ? (SC(ATT_CHIP_BASE) + SC(10)) : 0;
     comp_h = (s_comp_two_row ? (SC(130) + s_comp_lines_a * SC(38)) : COMPOSER_H) + att_h + queued_h;
     comp_y = tk_max(HEADER_H + 80, wh - PAD_X - comp_h);
@@ -11273,6 +11457,10 @@ static void relayout_window(void) {
       } else {
         widget_set_visible(s_lbQueued, FALSE);
         widget_set_sensitive(s_lbQueued, FALSE);
+        if (s_btnQueuedSteer != NULL) {
+          widget_set_visible(s_btnQueuedSteer, FALSE);
+          widget_set_sensitive(s_btnQueuedSteer, FALSE);
+        }
       }
     }
     att_bar_ensure();
@@ -11501,7 +11689,16 @@ static ret_t maximize_timer(const timer_info_t* timer) {
   return RET_REPEAT;
 }
 
+static const char* s_pump_stage = "idle";
+static int64_t s_pump_last_ms = 0;
+
 static ret_t pump_timer(const timer_info_t* timer) {
+  int64_t pump_now = now_ms();
+  if (s_pump_last_ms > 0 && pump_now - s_pump_last_ms > 2000) {
+    log_warn("piGui: 主循环停顿 %lldms（上一轮停在 %s 之后）\n",
+             (long long)(pump_now - s_pump_last_ms), s_pump_stage);
+  }
+  s_pump_last_ms = pump_now;
   if (platform_is_terminated()) {
     /* kill / timeout / Ctrl+C：退出，但走正常关窗（app_close 会 pi_stop 收掉 pi 子进程），
        别把子进程和没写完的日志丢在那儿。 */
@@ -11510,10 +11707,15 @@ static ret_t pump_timer(const timer_info_t* timer) {
     main_loop_quit(main_loop());
     return RET_REMOVE;
   }
+  s_pump_stage = "install_poll";
   install_poll_step();
+  s_pump_stage = "mention_poll";
   mention_poll_scan();
+  s_pump_stage = "pi_pump";
   if (a.pi != NULL) pi_pump(a.pi, 400);
+  s_pump_stage = "bg_pump";
   pump_bg_processes();
+  s_pump_stage = "catalog_ensure";
   {
     /* 前台和所有后台进程新建的会话文件都要补进侧栏（函数内部限流）：
        降后台之后 a.session_path 已经是别的会话了，只查前台会漏掉正在跑的那个 */
@@ -11522,6 +11724,7 @@ static ret_t pump_timer(const timer_info_t* timer) {
       if (s_wk[wi].pi != NULL && pi_is_alive(s_wk[wi].pi)) catalog_ensure_session(s_wk[wi].session_path);
     }
   }
+  s_pump_stage = "pending_send";
   if (a.pending_send != NULL && a.state_ready && pi_is_alive(a.pi)) {
     log_debug("piGui: 自动发送提示词\n");
     send_current_text(a.pending_send);
@@ -11534,9 +11737,11 @@ static ret_t pump_timer(const timer_info_t* timer) {
     if (a.win != NULL && (a.win->w != last_win_w || a.win->h != last_win_h)) {
       last_win_w = a.win->w;
       last_win_h = a.win->h;
+      s_pump_stage = "relayout_window";
       relayout_window();
     }
   }
+  s_pump_stage = "anim_tick";
   /* 运行中/等待首字时的轻量动态提示（约 250ms 刷新一次，空闲时 0 开销） */
   {
     static int64_t s_anim_ms = 0;
@@ -11582,7 +11787,7 @@ static ret_t pump_timer(const timer_info_t* timer) {
             if (el < 0) el = 0;
             tk_snprintf(sbuf, sizeof(sbuf), "%s %s %llds", kDots[s_anim_f], phase,
                         (long long)(el / 1000));
-            set_text_safe(a.lb_state, sbuf);
+            if (s_state_flash[0] == '\0') set_text_safe(a.lb_state, sbuf);
           }
         }
         chat_tick_live(&(a.chat), a.streaming || a.chat.waiting, a.run_started_ms, s_anim_f);
@@ -11590,6 +11795,7 @@ static ret_t pump_timer(const timer_info_t* timer) {
     }
   }
   if (a.chat_dirty) {
+    s_pump_stage = "chat_layout";
     if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
     chat_layout(&(a.chat));
     a.chat_dirty = FALSE;
@@ -11608,7 +11814,11 @@ static ret_t pump_timer(const timer_info_t* timer) {
       a.chat.total_h > a.sv_chat->h + 40 && SCROLL_VIEW(a.sv_chat)->yoffset <= 2) {
     load_earlier();
   }
-  if (a.sidebar_dirty) refresh_sidebar_now();
+  if (a.sidebar_dirty) {
+    s_pump_stage = "sidebar_refresh";
+    refresh_sidebar_now();
+  }
+  s_pump_stage = "idle";
   (void)timer;
   return RET_REPEAT;
 }

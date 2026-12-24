@@ -101,6 +101,7 @@ int main(void) {
   test_run("pi_launch", test_pi_launch);
   test_run("installer", test_installer);
   test_run("image_viewer", test_image_viewer);
+  test_run("imgview", test_imgview);
   test_run("session_route", test_session_route);
   test_run("mention", test_mention);
   test_run("updater", test_updater);

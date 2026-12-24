@@ -146,7 +146,7 @@ set(RESTFUL_HTTPD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../awtk-restful-httpd" CACHE 
 
 # 版本号：关于页、exe 文件属性、打包目录名、git tag 都用这一个。
 # 发版：改这里 -> cmake --build -> tools/pack.ps1 -> git tag -a v<版本> -> git push --tags
-set(PIGUI_VERSION "0.0.18" CACHE STRING "piGui version (About page / exe resource / package name)")
+set(PIGUI_VERSION "0.0.19" CACHE STRING "piGui version (About page / exe resource / package name)")
 
 set(PIGUI_SRC
   src/main.c
@@ -317,6 +317,7 @@ if(PIGUI_BUILD_TESTS)
     tests/test_pi_launch.c
     tests/test_installer.c
     tests/test_image_viewer.c
+    tests/test_imgview.c
     tests/test_session_route.c
     tests/test_mention.c
     tests/test_updater.c

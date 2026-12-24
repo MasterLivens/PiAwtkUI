@@ -81,6 +81,7 @@ void test_pi_launch(void);
 void test_installer(void);
 void test_app_log(void);
 void test_image_viewer(void);
+void test_imgview(void);
 void test_platform(void);
 void test_session_route(void);
 void test_mention(void);
