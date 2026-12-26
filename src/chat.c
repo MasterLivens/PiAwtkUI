@@ -4016,20 +4016,17 @@ void chat_layout(chat_view_t* cv) {
         int32_t sig;
         widget_t* grow;
 
-        /* 一轮运行中：自动展开过的过程组就保持展开，直到整轮结束。
-           以前是 open = proc_live，两步之间的空档（思考结束→工具开始、工具结束→下一次思考、
-           末尾文本开始流出）proc_live 会短暂变 FALSE，组就缩起来，下一步又张开，
-           内容高度和滚动条跟着一跳一跳。 */
+        /* 只有处于本轮末尾（后面尚未出现可见回复）且本轮仍在跑时，才保持自动展开；
+           一旦后面已经出现可见回复文字（!is_tail_group）或整轮结束，自动折叠回 [+]。 */
+        bool_t is_tail_group = (end == cv->tr->n - 1) ? TRUE : FALSE;
         if (first->group_toggled) {
           open = first->group_open;
         } else {
           if (proc_live) first->group_auto_open = TRUE;
-          if (!turn_live && !proc_live) first->group_auto_open = FALSE;
-          open = proc_live || (first->group_auto_open && turn_live);
+          if (!proc_live && (!turn_live || !is_tail_group)) first->group_auto_open = FALSE;
+          open = proc_live || (first->group_auto_open && turn_live && is_tail_group);
         }
-        /* 只有整轮里最后那一段（后面没有非空文字/别的条目）才算 Working：
-           中间夹了阶段汇报拆出的前一个过程组已经结束了，不能继续转小点。 */
-        live_hdr = proc_live || (open && turn_live && end == cv->tr->n - 1);
+        live_hdr = proc_live || (open && turn_live && is_tail_group);
 
         for (j = start + 1; j <= end; j++) cv->tr->v[j]->group_row = NULL;
         first->group_open = open;

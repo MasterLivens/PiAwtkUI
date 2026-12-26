@@ -1284,8 +1284,28 @@ static void on_record(void* ctx, cJSON* rec) {
       }
       a.streaming = streaming;
       if (!streaming) {
+        int32_t si;
         a.run_started_ms = 0;
+        for (si = a.tr.n - 1; si >= 0; si--) {
+          item_t* it = a.tr.v[si];
+          if (it == NULL) continue;
+          if (it->type == IT_USER) break;
+          if (it->type != IT_THINKING && it->type != IT_TOOL && it->type != IT_ASSISTANT) continue;
+          if (it->streaming || (!it->settled && it->status == ST_RUNNING) ||
+              it->status == ST_RUNNING) {
+            it->streaming = FALSE;
+            it->settled = TRUE;
+            if (it->status == ST_RUNNING) it->status = ST_DONE;
+            if (it->end_ms == 0 && it->start_ms > 0) it->end_ms = now_ms();
+            it->dirty = TRUE;
+          }
+        }
+        a.tr.pending = 0;
         chat_tick_live(&(a.chat), FALSE, 0, 0);
+        mark_chat_dirty();
+      } else {
+        if (a.run_started_ms <= 0) a.run_started_ms = now_ms();
+        chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
       }
       worker_fg_sync();
       a.state_ready = TRUE;
@@ -1329,10 +1349,19 @@ static void on_record(void* ctx, cJSON* rec) {
       sb_t s;
       sb_init(&s);
       if (cJSON_IsObject(ctx)) {
-        double used = jnum(ctx, "tokens", 0);
+        cJSON* v_tok = cJSON_GetObjectItemCaseSensitive(ctx, "tokens");
+        cJSON* v_pct = cJSON_GetObjectItemCaseSensitive(ctx, "percent");
         double win = jnum(ctx, "contextWindow", 0);
-        double pct = jnum(ctx, "percent", 0);
-        if (win > 0) sb_appendf(&s, TR("context %.0f%% (%.0fk/%.0fk)"), pct, used / 1000.0, win / 1000.0);
+        if (win > 0) {
+          if (cJSON_IsNumber(v_tok)) {
+            double used = v_tok->valuedouble;
+            double pct = cJSON_IsNumber(v_pct) ? v_pct->valuedouble : (used * 100.0 / win);
+            sb_appendf(&s, TR("context %.0f%% (%.0fk/%.0fk)"), pct, used / 1000.0, win / 1000.0);
+          } else {
+            /* 压缩刚结束或尚未收到带 usage 的 assistant 回复时 pi 返回 tokens=null，不伪造 0% */
+            sb_appendf(&s, "context \xe2\x80\x94 (%.0fk)", win / 1000.0);
+          }
+        }
       }
       if (cJSON_IsObject(tokens)) {
         double total = jnum(tokens, "total", 0);
@@ -1469,25 +1498,37 @@ static void on_record(void* ctx, cJSON* rec) {
     set_state(TR("· working"));
     chat_tick_live(&(a.chat), TRUE, a.run_started_ms, 0);
   } else if (tk_str_eq(type, "agent_settled")) {
-    item_t* th = tr_last(&(a.tr), IT_THINKING);
+    int32_t si;
     if (a.session_host != NULL && a.session_host[0] != '\0') remote_catalog_refresh_soon();
     if (s_q_armed && !s_q_clear_pending) queue_undo_clear();
     a.streaming = FALSE;
     a.run_started_ms = 0;
     worker_fg_sync();
     if (a.cur_assistant != NULL) {
+      a.cur_assistant->streaming = FALSE;
       a.cur_assistant->settled = TRUE;
       a.cur_assistant->status = ST_DONE;
       a.cur_assistant->dirty = TRUE;
       a.cur_assistant = NULL;
     }
-    if (th != NULL && !th->settled) {
-      th->settled = TRUE;
-      th->status = ST_DONE;
-      th->end_ms = now_ms();
-      th->dirty = TRUE;
+    /* 把本轮所有未收尾的思考/工具/助手项全部置为完成，防止前面某一步漏了 end 事件导致
+       proc_live 永远为 TRUE、过程组无法自动折叠。 */
+    for (si = a.tr.n - 1; si >= 0; si--) {
+      item_t* it = a.tr.v[si];
+      if (it == NULL) continue;
+      if (it->type == IT_USER) break;
+      if (it->type != IT_THINKING && it->type != IT_TOOL && it->type != IT_ASSISTANT) continue;
+      if (it->streaming || !it->settled || it->status == ST_RUNNING) {
+        it->streaming = FALSE;
+        it->settled = TRUE;
+        if (it->status == ST_RUNNING) it->status = ST_DONE;
+        if (it->end_ms == 0 && it->start_ms > 0) it->end_ms = now_ms();
+        it->dirty = TRUE;
+      }
     }
+    a.tr.pending = 0;
     chat_tick_live(&(a.chat), FALSE, 0, 0);
+    mark_chat_dirty();
     set_state(jbool(rec, "aborted") ? TR("· stopped") : TR("· ready"));
     cmd_get_stats();
   } else if (tk_str_eq(type, "message_start")) {
@@ -1570,8 +1611,12 @@ static void on_record(void* ctx, cJSON* rec) {
     char buf[300];
     tk_snprintf(buf, sizeof(buf), TR("Extension error: %s"), jstr(rec, "error"));
     add_system_item(buf);
-  } else if (tk_str_eq(type, "turn_start") || tk_str_eq(type, "turn_end") ||
-             tk_str_eq(type, "agent_end") || tk_str_eq(type, "entry_appended")) {
+  } else if (tk_str_eq(type, "turn_end")) {
+    cmd_get_stats();
+  } else if (tk_str_eq(type, "agent_end")) {
+    cmd_get_state();
+    cmd_get_stats();
+  } else if (tk_str_eq(type, "turn_start") || tk_str_eq(type, "entry_appended")) {
     /* 暂不单独显示 */
   }
 }

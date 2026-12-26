@@ -2629,17 +2629,25 @@ static void web_handle_pi_record(const cJSON* rec) {
     } else if (tk_str_eq(cmd, "get_session_stats") && data != NULL) {
       const cJSON* cu = cJSON_GetObjectItemCaseSensitive(data, "contextUsage");
       if (cu != NULL) {
-        double pct = jnum(cu, "percent", -1);
-        double tok = jnum(cu, "tokens", 0);
+        const cJSON* v_tok = cJSON_GetObjectItemCaseSensitive(cu, "tokens");
+        const cJSON* v_pct = cJSON_GetObjectItemCaseSensitive(cu, "percent");
         double cw = jnum(cu, "contextWindow", 0);
-        if (pct >= 0 && cw > 0) {
-          tk_snprintf(g_web.cur_usage_text, sizeof(g_web.cur_usage_text),
-                      "Context %d%% (%.0fk/%.0fk)", (int)(pct + 0.5), tok / 1000.0, cw / 1000.0);
+        if (cw > 0) {
+          if (cJSON_IsNumber(v_tok)) {
+            double tok = v_tok->valuedouble;
+            double pct = cJSON_IsNumber(v_pct) ? v_pct->valuedouble : (tok * 100.0 / cw);
+            tk_snprintf(g_web.cur_usage_text, sizeof(g_web.cur_usage_text),
+                        "Context %d%% (%.0fk/%.0fk)", (int)(pct + 0.5), tok / 1000.0, cw / 1000.0);
+          } else {
+            tk_snprintf(g_web.cur_usage_text, sizeof(g_web.cur_usage_text),
+                        "Context \xe2\x80\x94 (%.0fk)", cw / 1000.0);
+          }
           web_update_header();
         }
       }
     } else if (tk_str_eq(cmd, "set_model") || tk_str_eq(cmd, "set_thinking_level")) {
       web_send_simple("get_state", "st");
+      if (tk_str_eq(cmd, "set_model")) web_send_simple("get_session_stats", "stats");
     } else if (tk_str_eq(cmd, "get_entries") && data != NULL) {
       const cJSON* entries = cJSON_GetObjectItemCaseSensitive(data, "entries");
       if (cJSON_IsArray(entries)) {
@@ -2705,6 +2713,7 @@ static void web_handle_pi_record(const cJSON* rec) {
     g_web.chat_dirty = TRUE;
     web_update_header();
   } else if (tk_str_eq(type, "agent_settled") || tk_str_eq(type, "agent_end")) {
+    int32_t si;
     g_web.streaming = FALSE;
     g_web.chat.waiting = FALSE;
     if (g_web.cur_assistant != NULL) {
@@ -2714,6 +2723,21 @@ static void web_handle_pi_record(const cJSON* rec) {
       g_web.cur_assistant->dirty = TRUE;
       g_web.cur_assistant = NULL;
     }
+    for (si = g_web.tr.n - 1; si >= 0; si--) {
+      item_t* it = g_web.tr.v[si];
+      if (it == NULL) continue;
+      if (it->type == IT_USER) break;
+      if (it->type != IT_THINKING && it->type != IT_TOOL && it->type != IT_ASSISTANT) continue;
+      if (it->streaming || !it->settled || it->status == ST_RUNNING) {
+        it->streaming = FALSE;
+        it->settled = TRUE;
+        if (it->status == ST_RUNNING) it->status = ST_DONE;
+        if (it->end_ms == 0 && it->start_ms > 0) it->end_ms = now_ms();
+        it->dirty = TRUE;
+      }
+    }
+    g_web.tr.pending = 0;
+    chat_tick_live(&(g_web.chat), FALSE, 0, 0);
     g_web.chat_dirty = TRUE;
     web_send_simple("get_session_stats", "stats");
     web_update_header();
@@ -2812,6 +2836,7 @@ static void web_handle_pi_record(const cJSON* rec) {
       g_web.cur_assistant->dirty = TRUE;
       g_web.cur_assistant = NULL;
       g_web.chat_dirty = TRUE;
+      web_send_simple("get_session_stats", "stats");
     } else if (role != NULL && tk_str_eq(role, "user")) {
       item_t* it = tr_last(&(g_web.tr), IT_USER);
       if (it != NULL) {
@@ -2876,6 +2901,8 @@ static void web_handle_pi_record(const cJSON* rec) {
       }
       g_web.chat_dirty = TRUE;
     }
+  } else if (tk_str_eq(type, "turn_end") || tk_str_eq(type, "compaction_end")) {
+    web_send_simple("get_session_stats", "stats");
   }
 }
 
