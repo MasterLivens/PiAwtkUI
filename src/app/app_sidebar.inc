@@ -962,6 +962,7 @@ static void sel_bar_ensure(void) {
     widget_on(s_btnSelStop, EVT_CLICK, on_sel_bar_stop, NULL);
   }
   widget_set_visible(s_wSelBar, FALSE);
+  widget_set_sensitive(s_wSelBar, FALSE);
   style_scale_apply_tree(s_wSelBar); /* 动态建的控件得自己补一遍字号缩放 */
 }
 
@@ -1029,7 +1030,10 @@ static void sel_refresh(void) {
      看起来就是怎么点都切不过去 */
   s_sel_mode = session_sel_mode_keep(s_sel_mode, s_sel_n);
   sel_bar_ensure();
-  if (s_wSelBar != NULL) widget_set_visible(s_wSelBar, s_sel_mode);
+  if (s_wSelBar != NULL) {
+    widget_set_visible(s_wSelBar, s_sel_mode);
+    widget_set_sensitive(s_wSelBar, s_sel_mode);
+  }
   sel_bar_text();
   if (s_btnSelStop != NULL) widget_set_enable(s_btnSelStop, sel_open() > 0);
   /* 进入/退出多选：工具条要重排（占 34 像素，会话列表 y 要挪），并且侧栏行要重建一次：
@@ -1122,6 +1126,7 @@ static void undo_bar_ensure(void) {
   widget_on(s_wUndo, EVT_POINTER_ENTER, on_undo_hover_in, NULL);
   widget_on(s_wUndo, EVT_POINTER_LEAVE, on_undo_hover_out, NULL);
   widget_set_visible(s_wUndo, FALSE);
+  widget_set_sensitive(s_wUndo, FALSE);
   style_scale_apply_tree(s_wUndo);
   widget_invalidate_force(s_wUndo, NULL);
 }
@@ -1133,11 +1138,15 @@ static void undo_bar_show(const char* msg) {
   s_undo_left = UNDO_MS;
   s_undo_paused = FALSE;
   widget_set_visible(s_wUndo, TRUE);
+  widget_set_sensitive(s_wUndo, TRUE);
   relayout_window();
   widget_invalidate_force(s_wUndo, NULL);
 }
 
 static void undo_bar_hide(void) {
-  if (s_wUndo != NULL) widget_set_visible(s_wUndo, FALSE);
+  if (s_wUndo != NULL) {
+    widget_set_visible(s_wUndo, FALSE);
+    widget_set_sensitive(s_wUndo, FALSE);
+  }
 }
 

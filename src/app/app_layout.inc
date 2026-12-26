@@ -517,8 +517,11 @@ static void chat_follow_note(void) {
 
 /* 不在底部就飘“回到底部”（XML 里默认 hidden，以前从来没人把它打开） */
 static void update_jump_hint(void) {
+  bool_t show;
   if (s_lbJump == NULL || a.sv_chat == NULL) return;
-  widget_set_visible(s_lbJump, (!a.chat.follow && a.chat.total_h > a.sv_chat->h) ? TRUE : FALSE);
+  show = (!a.chat.follow && a.chat.total_h > a.sv_chat->h) ? TRUE : FALSE;
+  widget_set_visible(s_lbJump, show);
+  widget_set_sensitive(s_lbJump, show);
 }
 
 static void relayout_window(void) {
@@ -587,6 +590,7 @@ static void relayout_window(void) {
         group = wd * 3 + gap + gap;
       }
       widget_set_visible(s_wSelBar, TRUE);
+      widget_set_sensitive(s_wSelBar, TRUE);
       widget_move_resize(s_wSelBar, SC(14), SC(86), inner, barH);
       /* 从右往左排：删除 → 好了 → 停止（删除是危项，留在最右） */
       x = inner;

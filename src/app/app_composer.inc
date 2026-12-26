@@ -212,11 +212,15 @@ static void mention_popup_ensure(void) {
     widget_on(s_mention_sv, EVT_WHEEL_BEFORE_CHILDREN, on_scroll_view_wheel, s_mention_sv);
   }
   widget_set_visible(s_wMention, FALSE);
+  widget_set_sensitive(s_wMention, FALSE);
   style_scale_apply_tree(s_wMention);
 }
 
 static void mention_popup_hide(void) {
-  if (s_wMention != NULL) widget_set_visible(s_wMention, FALSE);
+  if (s_wMention != NULL) {
+    widget_set_visible(s_wMention, FALSE);
+    widget_set_sensitive(s_wMention, FALSE);
+  }
   s_mention_sugs_n = 0;
   s_mention_rows_n = 0;
 }
@@ -303,6 +307,7 @@ static void mention_popup_rebuild(void) {
   }
   scroll_view_set_virtual_h(s_mention_sv, y + SC(4));
   widget_set_visible(s_wMention, TRUE);
+  widget_set_sensitive(s_wMention, TRUE);
   mention_relayout();
   mention_repaint_selection();
   style_scale_apply_tree(s_wMention);
