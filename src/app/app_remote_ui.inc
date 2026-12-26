@@ -1254,9 +1254,13 @@ static bool_t remote_start_agent(const char* host_input, int32_t port, const cha
       "const f=p.join(os.homedir(),'.pi','agent','bin','pigui-agent.js');"
       "fs.mkdirSync(p.dirname(f),{recursive:true});"
       "fs.writeFileSync(f,Buffer.from(d.trim(),'base64'));"
-      "const c=cp.spawn(process.execPath,[f],{detached:true,stdio:'ignore',"
+      "try{const out=cp.execSync('ps -eo pid=,args=',{encoding:'utf8'});"
+      "for(const l of out.split(/\\r?\\n/)){const m=/^\\s*(\\d+)\\s+(.*)$/.exec(l);"
+      "if(m&&+m[1]>1&&+m[1]!==process.pid&&m[2].includes('pigui-agent.js')&&!m[2].includes('PIGUI_AGENT_STARTED'))"
+      "{try{process.kill(+m[1],'SIGTERM');}catch(e){}}}}catch(e){}"
+      "setTimeout(()=>{const c=cp.spawn(process.execPath,[f],{detached:true,stdio:'ignore',"
       "env:{...process.env,PIGUI_AGENT_PORT:'%d',PIGUI_AGENT_TOKEN:'%s',PIGUI_AGENT_BIND:'0.0.0.0'}});"
-      "c.unref();console.log('PIGUI_AGENT_STARTED');process.exit(0);});",
+      "c.unref();console.log('PIGUI_AGENT_STARTED');process.exit(0);},300);});",
       (int)port, token == NULL ? "" : token);
   if (bootstrap == NULL) {
     TKMEM_FREE(b64);
@@ -1307,6 +1311,10 @@ static bool_t remote_start_agent(const char* host_input, int32_t port, const cha
           "$f=Join-Path $env:USERPROFILE '.pi\\agent\\bin\\pigui-agent.js';"
           "New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null;"
           "[IO.File]::WriteAllBytes($f,[Convert]::FromBase64String($b.Trim()));"
+          "try{Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+          "Where-Object {$_.CommandLine -like '*pigui-agent.js*' -and $_.ProcessId -ne $PID} | "
+          "ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue};"
+          "Start-Sleep -Milliseconds 300}catch{};"
           "$env:PIGUI_AGENT_PORT='%d';$env:PIGUI_AGENT_TOKEN='%s';$env:PIGUI_AGENT_BIND='0.0.0.0';"
           "Start-Process -FilePath 'node' -ArgumentList ('\"'+$f+'\"') -WindowStyle Hidden;"
           "Write-Output 'PIGUI_AGENT_STARTED'",
@@ -2574,11 +2582,13 @@ static void remote_dlg_populate(widget_t* dlg) {
   chat_destroy_rows(sv);
   scroll_view_set_offset(sv, 0, 0);
   {
-    int32_t bw0 = SC(48), bw1, bw2, bw3, bws0;
+    int32_t bw0 = SC(48), bw1, bw2, bw3, bws0, bws1;
     bw1 = remote_btn_pref_w(sv, "remote_btn", TR("Edit"), SC(48), 18);
     bw2 = remote_btn_pref_w(sv, "remote_btn", TR("Test"), SC(48), 18);
     bw3 = remote_btn_pref_w(sv, "remote_btn", TR("Delete"), SC(48), 18);
     bws0 = remote_btn_pref_w(sv, "remote_btn", TR("Start service"), SC(84), 18);
+    bws1 = remote_btn_pref_w(sv, "remote_btn", TR("Update service"), SC(84), 18);
+    if (bws1 > bws0) bws0 = bws1;
     if (bw1 > bw0) bw0 = bw1;
     if (bw2 > bw0) bw0 = bw2;
     if (bw3 > bw0) bw0 = bw3;
@@ -2658,11 +2668,11 @@ static void remote_dlg_populate(widget_t* dlg) {
         bool_t online_now = (rstat != NULL && rstat->valid && rstat->online) ? TRUE : FALSE;
         widget_set_name(btn, "rstart");
         widget_use_style(btn, "remote_btn");
-        widget_set_text_utf8(btn, TR("Start service"));
+        widget_set_text_utf8(btn, online_now ? TR("Update service") : TR("Start service"));
         widget_set_prop_bool(btn, WIDGET_PROP_FOCUSABLE, FALSE);
         widget_set_prop_str(btn, "rhost", h->name);
-        widget_set_enable(btn, online_now ? FALSE : TRUE);
-        widget_set_sensitive(btn, online_now ? FALSE : TRUE);
+        widget_set_enable(btn, TRUE);
+        widget_set_sensitive(btn, TRUE);
         widget_on(btn, EVT_CLICK, on_remote_row_start, NULL);
       }
       btn = button_create(row, bx + (bw + gap) * 2 + bws + gap, by, bw, SC(30));

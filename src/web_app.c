@@ -1658,11 +1658,11 @@ static void web_att_bar_rebuild(void) {
       widget_set_sensitive(lb, FALSE);
       set_label_text(lb, at->name != NULL ? at->name : "file");
     }
-    if (at->state == 0) {
+    if (at->state == 0 || at->state == 2) {
       widget_t* st = label_create(chip, 2, ch - 13, cw - 4, 12);
-      style_text(st, "#58D1EB", 10);
+      style_text(st, at->state == 2 ? "#F85149" : "#58D1EB", 10);
       widget_set_sensitive(st, FALSE);
-      set_label_text(st, "...");
+      set_label_text(st, at->state == 2 ? "ERR" : "...");
     }
     bx = button_create(chip, cw - 17, 1, 16, 16);
     style_btn(bx, "#C0392B", "#FFFFFF", 4, 11);
@@ -1671,6 +1671,15 @@ static void web_att_bar_rebuild(void) {
     x += cw + 6;
   }
   widget_invalidate_force(g_web.att_bar, NULL);
+}
+
+static void web_add_system_msg(const char* text) {
+  item_t* it;
+  if (text == NULL || text[0] == '\0') return;
+  it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
+  if (it != NULL) sb_set(&(it->text), text);
+  g_web.chat_dirty = TRUE;
+  g_web.scroll_to_bottom = TRUE;
 }
 
 static void web_att_on_ready(void* ctx, remote_async_t* c) {
@@ -1749,9 +1758,19 @@ static void web_att_on_json(void* ctx, remote_async_t* c, const char* line) {
         }
       } else {
         g_web.attaches[slot].state = 2;
+        web_add_system_msg("Upload attachment failed: remote returned empty path");
       }
     } else {
+      const char* err_s = root != NULL ? jstr(root, "error") : NULL;
+      char msg[384];
+      const char* hint = (err_s != NULL && strstr(err_s, "unknown action") != NULL)
+                             ? " (remote pigui-agent is outdated; click Update service on Desktop)"
+                             : "";
       g_web.attaches[slot].state = 2;
+      tk_snprintf(msg, sizeof(msg), "Upload attachment failed (%s): %s%s",
+                  g_web.attaches[slot].name != NULL ? g_web.attaches[slot].name : "file",
+                  (err_s != NULL && err_s[0] != '\0') ? err_s : "error", hint);
+      web_add_system_msg(msg);
     }
     TKMEM_FREE(g_web.attaches[slot].b64);
     g_web.attaches[slot].b64 = NULL;
@@ -1765,11 +1784,17 @@ static void web_att_on_json(void* ctx, remote_async_t* c, const char* line) {
 static void web_att_on_close(void* ctx, remote_async_t* c, const char* err) {
   web_att_ctx_t* ac = (web_att_ctx_t*)ctx;
   int32_t i;
-  (void)err;
   for (i = 0; i < g_web.n_attaches; i++) {
     if (g_web.attaches[i].conn == c) {
       g_web.attaches[i].conn = NULL;
-      if (g_web.attaches[i].state == 0) g_web.attaches[i].state = 2;
+      if (g_web.attaches[i].state == 0) {
+        char msg[384];
+        g_web.attaches[i].state = 2;
+        tk_snprintf(msg, sizeof(msg), "Upload attachment failed (%s): %s",
+                    g_web.attaches[i].name != NULL ? g_web.attaches[i].name : "file",
+                    (err != NULL && err[0] != '\0') ? err : "connection closed");
+        web_add_system_msg(msg);
+      }
       web_att_bar_rebuild();
       break;
     }
@@ -3689,9 +3714,12 @@ static void web_do_send_text(const char* text) {
   }
   for (i = 0; i < g_web.n_attaches; i++) {
     if (g_web.attaches[i].state == 0) {
-      item_t* it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
-      if (it != NULL) sb_set(&(it->text), "Attachment is still uploading, please retry in a moment");
-      g_web.chat_dirty = TRUE;
+      web_add_system_msg("Attachment is still uploading, please retry in a moment");
+      return;
+    }
+    if (g_web.attaches[i].state == 2) {
+      web_add_system_msg(
+          "Attachment upload failed; remove it (×) or update remote pigui-agent before sending");
       return;
     }
   }

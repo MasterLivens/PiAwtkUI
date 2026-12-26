@@ -2378,6 +2378,7 @@ function handleWsConnection(ws) {
           ok: true,
           version: 1,
           protocol: 2,
+          capabilities: ["list_files", "upload_attachment", "shutdown"],
           os: process.platform,
           hostname: os.hostname(),
           user,
