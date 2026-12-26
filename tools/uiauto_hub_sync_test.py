@@ -3,7 +3,7 @@
 """桌面 piGui + 第二个独立订阅者（模拟手机端）双向实时同步 UI 自动化验收测试。
 
 验证：
-  1) 桌面 piGui 启动时自动拉起本机 Session Hub（复用 local-service.json 端口/token）；
+  1) 桌面在远端主机对话框里启动本机 Session Hub（生成/复用 local-service.json 端口/token）；
   2) 桌面点击本机会话（host_id == NULL）经本机 Hub 订阅，而非直起独立 pi；
   3) 第二个独立 WebSocket+PIGUI2 客户端（Node）用 local-service.json 的端口/token 订阅同一会话；
   4) 全程只有 1 个假 pi 进程；
@@ -280,15 +280,27 @@ def main():
         http_json(base, "/wd/hub/session", "POST", {"desiredCapabilities": {}})
         time.sleep(0.6)
 
-        # 读取桌面端自动生成的 local-service.json
+        # 默认不自动拉起本机服务：打开远端主机对话框，点「启动服务」
         cfg_path = os.path.join(appdata, "piGui", "local-service.json")
+        remote_xy = wait_until(lambda: node_center(source(base), "btn_remote"),
+                               5.0, 0.25, "远端主机按钮")
+        tap(base, remote_xy)
+        start_xy = wait_until(lambda: node_center(source(base), "btn_local_start"),
+                              6.0, 0.25, "本机服务启动按钮")
+        tap(base, start_xy)
         wait_until(lambda: os.path.exists(cfg_path), 5.0, 0.2, "local-service.json 生成")
+        wait_until(lambda: "agent v1" in all_texts(source(base)), 12.0, 0.3, "本机 Hub 启动完成")
         with open(cfg_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
         hub_port = int(cfg["port"])
         hub_token = cfg["token"]
         assert hub_port == args.hub_port and len(hub_token) >= 16
-        ok("桌面端启动自动拉起本机 Hub（端口 %d，token 已持久化）" % hub_port)
+        ok("桌面端手动启动本机 Hub（端口 %d，token 已持久化）" % hub_port)
+        close_xy = wait_until(lambda: node_center(source(base), "btn_remote_close"),
+                              5.0, 0.25, "关闭远端主机对话框")
+        tap(base, close_xy)
+        wait_until(lambda: node_center(source(base), "btn_remote_close") is None,
+                   5.0, 0.25, "远端主机对话框已关闭")
 
         # 桌面端点击本机会话行
         row_xy = wait_until(lambda: srow_center(source(base), "Sync Demo Session"),
