@@ -150,6 +150,25 @@ def main():
         wait_until(lambda: any("Remote deletable" in t for t in srow_titles(base)), 8.0, 0.25,
                    "撤销后侧栏会话行恢复")
         ok("撤销后远端文件恢复且侧栏重新出现会话")
+
+        # 回归：do_delete() 调用 sel_refresh() 创建并隐藏 s_wSelBar（位于 Local 行正上方）后，
+        # 点击 sec_local 仍必须正常折叠/展开，绝不能被隐藏的 selbar 吃掉点击！
+        def local_collapsed():
+            root = ET.fromstring(source(base))
+            for e in root.iter():
+                if e.attrib.get("name") == "sec_local":
+                    for c in e.iter():
+                        t = c.attrib.get("text", "")
+                        if "Local" in t or "本机" in t:
+                            return "\u25b8" in t  # ▸
+            return False
+
+        pt_loc = wait_until(lambda: center(base, "sec_local"), 4.0, 0.15, "sec_local 按钮")
+        tap(base, pt_loc)
+        wait_until(lambda: local_collapsed(), 4.0, 0.15, "删除后点击 Local 正常折叠（未被隐藏 selbar 遮挡）")
+        tap(base, center(base, "sec_local"))
+        wait_until(lambda: not local_collapsed(), 4.0, 0.15, "再次点击 Local 正常展开")
+        ok("删除后隐藏 selbar 不遮挡 sec_local，Local 折叠/展开正常")
         print("\n全部通过。")
         return 0
     except AssertionError as e:

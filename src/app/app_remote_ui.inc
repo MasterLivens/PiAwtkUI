@@ -622,6 +622,7 @@ static ret_t on_btn_refresh(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
   catalog_rescan();
+  remote_catalog_refresh_async();
   return RET_OK;
 }
 

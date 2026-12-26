@@ -117,6 +117,7 @@ static void install_bar_ensure(void) {
   }
   style_scale_apply_tree(s_wInstallBar);
   widget_set_visible(s_wInstallBar, FALSE);
+  widget_set_sensitive(s_wInstallBar, FALSE);
 }
 
 static void install_bar_show(const char* dir) {
@@ -137,12 +138,16 @@ static void install_bar_show(const char* dir) {
     }
   }
   widget_set_visible(s_wInstallBar, TRUE);
+  widget_set_sensitive(s_wInstallBar, TRUE);
   relayout_window();
   widget_invalidate_force(s_wInstallBar, NULL);
 }
 
 static void install_bar_hide(void) {
-  if (s_wInstallBar != NULL) widget_set_visible(s_wInstallBar, FALSE);
+  if (s_wInstallBar != NULL) {
+    widget_set_visible(s_wInstallBar, FALSE);
+    widget_set_sensitive(s_wInstallBar, FALSE);
+  }
 }
 
 static void install_poll_step(void) {
