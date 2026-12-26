@@ -48,6 +48,8 @@ bool_t remote_host_remove(const char* name, char** err_msg);
 bool_t remote_ping(const remote_host_t* h, char** err_msg);
 /** 测试连通性，并填一段可读信息（agent 版本 / OS / 主机名等）。 */
 bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg);
+/** 向本机回环地址上运行中的 agent 发送加密 shutdown 请求（用于关闭跨重启保留的本机服务）。 */
+bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg);
 
 /** 远程目录项（list_dirs 返回）。 */
 typedef struct _remote_dir_t {

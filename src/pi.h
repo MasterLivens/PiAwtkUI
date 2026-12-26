@@ -40,6 +40,8 @@ bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const cha
                        pi_record_cb_t cb, void* cb_ctx, char** err_msg);
 
 bool_t pi_is_alive(pi_t* pi);
+/** 当前 pi 会话是否正通过本机/远端 Session Hub 运行（而非直接本地子进程）。 */
+bool_t pi_is_hub(pi_t* pi);
 
 /**
  * 发送一条命令，command 会被接管（所有权转移）。

@@ -335,6 +335,83 @@ def main():
                 up_data = uf.read()
             assert len(up_data) > 20 and up_data[:4] == b"\x89PNG", "uploaded remote file must be valid PNG binary"
             print("  [ok] Desktop remote binary attachment uploaded to remote Hub (%s, %d bytes)" % (up_files[0], len(up_data)))
+
+        # 7) 跨重启保留本机服务（Running external）：验证桌面端自动加入外部 Hub 同步 + 点击 Stop 可优雅停止残留服务
+        local_hub_port = free_port()
+        local_hub_token = "localkepttoken0123456789"
+        local_hub_log = os.path.join(tmp, "local_hub_fakepi.log")
+        local_agent_env = os.environ.copy()
+        local_agent_env["PIGUI_AGENT_SESSION_DIR"] = local_sess
+        local_agent_env["PIGUI_AGENT_NO_WEB"] = "1"
+        local_agent_env["PIGUI_AGENT_NO_MDNS"] = "1"
+        local_agent_env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fakepi_js)
+        local_agent_env["FAKEPI_LOG"] = local_hub_log
+        local_agent = subprocess.Popen(
+            [node, agent_js, "--host", "127.0.0.1", "--port", str(local_hub_port), "--token", local_hub_token],
+            env=local_agent_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        try:
+            # 写入 local-service.json（模拟上次退出选了“保留服务”）
+            cfg_dir = os.path.join(app_env["LOCALAPPDATA"], "piGui")
+            os.makedirs(cfg_dir, exist_ok=True)
+            with open(os.path.join(cfg_dir, "local-service.json"), "w", encoding="utf-8") as cf:
+                json.dump({"port": local_hub_port, "token": local_hub_token}, cf)
+            time.sleep(0.5)
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+            ui_port4 = free_port()
+            app_env4 = dict(app_env)
+            app_env4["PIGUI_UIAUTO_PORT"] = str(ui_port4)
+            app_env4["PIGUI_LANG"] = "en"
+            proc = subprocess.Popen([bin_path], env=app_env4, cwd=ROOT,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            base4 = "http://127.0.0.1:%d" % ui_port4
+            wait_until(lambda: probe(base4), 15.0, 0.3, "uiauto agent4 ready")
+            http_json(base4, "/wd/hub/session", "POST", {"desiredCapabilities": {}})
+            # 等待后台启动探测完成（~15ms），再点本机会话 Local Task，断言走的是外部保留的 Hub（写入 local_hub_log）
+            time.sleep(0.8)
+            xml_4 = wait_until(
+                lambda: (lambda x: x if srow_center(x, "Local Task") else None)(source(base4)),
+                10.0, 0.25, "Local Task row visible"
+            )
+            tap(base4, srow_center(xml_4, "Local Task"))
+            wait_until(
+                lambda: os.path.exists(local_hub_log) and "start " in read_log(local_hub_log),
+                10.0, 0.25, "Desktop adopted surviving external local Hub for Local Task (multi-client sync)"
+            )
+            print("  [ok] Desktop automatically adopted surviving external local Hub for multi-client sync")
+
+            # 打开 Remote 对话框 -> 验证 Stop 按钮可用 -> 点击 Stop -> 外部残留服务优雅退出（code 0）
+            click_widget(base4, "btn_remote")
+            wait_until(
+                lambda: len(find_node_rect(source(base4), text_substr="Running (external)")) >= 1,
+                10.0, 0.25, "Remote dialog shows Running (external)"
+            )
+            click_widget(base4, "btn_local_stop")
+            wait_until(
+                lambda: local_agent.poll() is not None,
+                10.0, 0.2, "surviving external local agent stopped by Stop button"
+            )
+            assert local_agent.returncode == 0, "external local agent exit code expected 0, got %r" % (local_agent.returncode,)
+            wait_until(
+                lambda: len(find_node_rect(source(base4), text_substr="Stopped")) >= 1,
+                8.0, 0.25, "Remote dialog status updated to Stopped"
+            )
+            print("  [ok] Clicking Stop in Remote dialog cleanly stopped surviving external local service (exit=0)")
+        finally:
+            try:
+                if local_agent.poll() is None:
+                    local_agent.terminate()
+                    local_agent.wait(timeout=3)
+            except Exception:
+                try:
+                    local_agent.kill()
+                except Exception:
+                    pass
+
         print("ALL DESKTOP REMOTE FEATURES UI TESTS PASSED!")
         return 0
     finally:

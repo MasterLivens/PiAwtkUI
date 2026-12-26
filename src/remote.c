@@ -1064,6 +1064,40 @@ static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJS
   return TRUE;
 }
 
+bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg) {
+  remote_host_t h;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (port <= 0 || port > 65535) {
+    if (err_msg != NULL) *err_msg = xstrdup("invalid port");
+    return FALSE;
+  }
+  memset(&h, 0, sizeof(h));
+  h.name = "local-service";
+  h.host = "127.0.0.1";
+  h.port = port;
+  h.token = (char*)(token == NULL ? "" : token);
+  if (remote_request_obj(&h, "shutdown", NULL, &line, err_msg)) {
+    cJSON* resp = cJSON_Parse(line);
+    if (resp != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+      ok = cJSON_IsTrue(okv) ? TRUE : FALSE;
+      if (!ok && err_msg != NULL) {
+        cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+        *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL
+                               ? ev->valuestring
+                               : "local agent rejected shutdown");
+      }
+      cJSON_Delete(resp);
+    } else if (err_msg != NULL) {
+      *err_msg = xstrdup("local agent returned invalid JSON");
+    }
+    TKMEM_FREE(line);
+  }
+  return ok;
+}
+
 bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg) {
   char* line = NULL;
   bool_t ok = FALSE;

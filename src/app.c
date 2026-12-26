@@ -775,6 +775,7 @@ ret_t app_open(int argc, char* argv[]) {
   remote_global_init();
   updater_init();
   local_service_load();
+  local_service_probe_startup_async();
   proj_collapse_load();
   catalog_scan(&(a.catalog));
   catalog_merge_remote_cache(&(a.catalog));

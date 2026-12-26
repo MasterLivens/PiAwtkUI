@@ -609,6 +609,25 @@ async function main() {
     assert.strictEqual(evsA[0].event.type, "message_start");
     console.log(`  [ok] prompt synced to both clients (${evsA.length} identical events, user msg deduplicated)`);
 
+    // 排队中的消息（disposition=queued）不得提前广播 user message_start 到聊天区
+    clientA.sendJson({
+      type: "__hub",
+      op: "input",
+      clientId: "desktop-A",
+      payload: { type: "prompt", id: "queued-1", message: "queue_only check" },
+    });
+    const qMsgsA = await collectUntil(
+      clientA,
+      (m) => m.op === "reply" && m.requestId === "queued-1"
+    );
+    assert.strictEqual(qMsgsA[qMsgsA.length - 1].payload.data.disposition, "queued");
+    await sleep(80);
+    const leakedEvsA = qMsgsA.filter(
+      (m) => m.op === "event" && m.event && m.event.type === "message_start"
+    );
+    assert.strictEqual(leakedEvsA.length, 0, "queued prompt must NOT prematurely emit user message_start");
+    console.log("  [ok] queued prompt (disposition=queued) does not prematurely appear in chat");
+
     // 请求 ID 冲突隔离 + 无 ID 请求单播验证
     clientA.sendJson({
       type: "__hub",
@@ -1143,8 +1162,23 @@ async function main() {
             assert.strictEqual(r2.ok, false);
             await c2.waitClose(2000);
             console.log("  [ok] PIGUI_AGENT_NO_RELAY=1 disables remote listing and hostId forwarding");
+
+            // 12e. 本机回环加密 shutdown 请求（用于重启后关闭保留的本机服务）
+            const exitPromise = new Promise((resolve) => agentNR.once("exit", (code) => resolve(code)));
+            const c3 = new TestWsClient(portNoRelay, token);
+            await c3.handshake();
+            c3.sendJson({ type: "__agent", action: "shutdown" });
+            const r3 = await c3.nextJson(3000);
+            assert.strictEqual(r3.ok, true, "loopback authenticated shutdown must succeed");
+            await c3.waitClose(2000);
+            const exitCode = await Promise.race([
+              exitPromise,
+              sleep(3000).then(() => "timeout"),
+            ]);
+            assert.strictEqual(exitCode, 0, "agent must exit cleanly with code 0 after loopback shutdown");
+            console.log("  [ok] loopback authenticated shutdown cleanly stopped surviving local agent");
           } finally {
-            agentNR.kill();
+            try { agentNR.kill(); } catch (e) {}
           }
         }
       } catch (err) {

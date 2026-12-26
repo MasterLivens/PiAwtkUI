@@ -255,12 +255,62 @@ async function main() {
     console.log("  [ok] WASM relayed remote @ file completion inserted:", stMention.inputText.trim());
     await tab.evalJson("Awtk.onImCommit('', 0)");
 
-    // 3. Relayed binary attachment upload + thumbnail
-    await tab.evalJson(`window.__piGuiAttach.addBase64("paste_gpu.png", "image/png", ${JSON.stringify(PNG_1X1_B64)})`);
+    // 3. Relayed binary attachment upload + thumbnail (dispatch real bubbling paste event on textarea -> must attach ONCE, never twice!)
+    await tab.clickAt(560, 690);
+    await sleep(100);
+    await tab.evalJson(`(function(){
+      var bstr = atob(${JSON.stringify(PNG_1X1_B64)});
+      var u8 = new Uint8Array(bstr.length);
+      for (var i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
+      var f = new File([u8], "paste_gpu.png", { type: "image/png" });
+      var dt = new DataTransfer();
+      dt.items.add(f);
+      var ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+      var target = (typeof InputMethodWeb !== "undefined" && InputMethodWeb.edit && InputMethodWeb.edit.edit) ? InputMethodWeb.edit.edit : document;
+      target.dispatchEvent(ev);
+      return true;
+    })()`);
     await waitUntil(async () => {
       const s = await tab.evalJson("window.piGuiWeb.getState()");
-      return s && s.attachCount === 1 && s.attachReadyCount === 1 ? s : null;
+      return s && s.attachCount >= 1 && s.attachReadyCount >= 1 ? s : null;
     }, 8000, "Relayed attachment uploaded to Hub B");
+    await sleep(300);
+    const stAfterPaste = await tab.evalJson("window.piGuiWeb.getState()");
+    assert.strictEqual(stAfterPaste.attachCount, 1, "Single paste event must create exactly 1 attachment, not duplicates");
+    // Also paste a tall portrait image (24x80) and verify red X sits on top and removes it cleanly
+    await tab.evalJson(`(function(){
+      var cv = document.createElement("canvas");
+      cv.width = 24; cv.height = 80;
+      var ctx = cv.getContext("2d");
+      ctx.fillStyle = "#3B82F6"; ctx.fillRect(0, 0, 24, 80);
+      ctx.fillStyle = "#F8FAFC"; ctx.fillRect(4, 8, 16, 64);
+      var b64 = cv.toDataURL("image/png").split(",")[1];
+      window.__piGuiAttach.addBase64("portrait_shot.png", "image/png", b64);
+      return true;
+    })()`);
+    await waitUntil(async () => {
+      const s = await tab.evalJson("window.piGuiWeb.getState()");
+      return s && s.attachCount === 2 && s.attachReadyCount === 2 ? s : null;
+    }, 8000, "Portrait attachment uploaded");
+    if (process.env.PIGUI_TEST_SHOT) {
+      const shotAtt = await tab.send("Page.captureScreenshot", { format: "png" });
+      fs.writeFileSync(process.env.PIGUI_TEST_SHOT, Buffer.from(shotAtt.data, "base64"));
+    }
+    // Click red X on the 2nd chip (portrait_shot.png): composer left ~386, chip 0 x~398..440, chip 1 x~446..488 -> red X at (479, 626)
+    await tab.clickAt(479, 626);
+    await sleep(200);
+    const stAfterX = await tab.evalJson("window.piGuiWeb.getState()");
+    if (stAfterX.attachCount === 2) {
+      for (let yy = 615; yy <= 645; yy += 8) {
+        await tab.clickAt(479, yy);
+        await sleep(100);
+        const s2 = await tab.evalJson("window.piGuiWeb.getState()");
+        if (s2.attachCount === 1) break;
+      }
+    }
+    const stAfterX2 = await tab.evalJson("window.piGuiWeb.getState()");
+    assert.strictEqual(stAfterX2.attachCount, 1, "Clicking red X on portrait thumbnail must remove it (attachCount=" + stAfterX2.attachCount + ")");
+    console.log("  [ok] WASM portrait thumbnail red-X sits on top and removes attachment cleanly");
     // Send message with attachment
     await tab.evalJson("window.piGuiWeb.sendPrompt('check pasted png')");
     await waitUntil(async () => {

@@ -739,10 +739,12 @@ static worker_t* worker_slot(const char* cwd, const char* session_path, const ch
 }
 
 static bool_t local_hub_is_running(void);
+static bool_t local_hub_is_external_only(void);
+static void local_hub_mark_offline(void);
 static void local_hub_fill_host(remote_host_t* out);
 
-/* 起进程：远端会话通过 remote_host 连接；本机会话在用户已启动本机服务时走本机 Hub（支持多端同步），
- * 未启动本机服务时直接本地拉起 pi --mode rpc（不默认启动本机 agent 服务）。 */
+/* 起进程：远端会话通过 remote_host 连接；本机会话在用户已启动本机服务（或跨重启保留的本机服务在线）
+ * 时走本机 Hub（支持多端同步），未启动本机服务时直接本地拉起 pi --mode rpc。 */
 static bool_t worker_launch(worker_t* w, char** err) {
   bool_t ok;
   if (w == NULL || w->pi == NULL) return FALSE;
@@ -759,8 +761,28 @@ static bool_t worker_launch(worker_t* w, char** err) {
     }
     if (local_hub_is_running()) {
       remote_host_t lh;
+      char* hub_err = NULL;
       local_hub_fill_host(&lh);
-      ok = pi_start_hub(w->pi, &lh, w->cwd, w->session_path, on_record, w, err);
+      ok = pi_start_hub(w->pi, &lh, w->cwd, w->session_path, on_record, w, &hub_err);
+      if (!ok && local_hub_is_external_only()) {
+        /* 跨重启保留的外部本机服务可能中途退出：清理状态并回退到本机直连 pi */
+        log_warn("piGui: 连接已保留的本机服务失败（%s），回退本机直连 pi\n",
+                 hub_err == NULL ? "?" : hub_err);
+        TKMEM_FREE(hub_err);
+        hub_err = NULL;
+        local_hub_mark_offline();
+        {
+          char* extra = NULL;
+          if (w->session_path != NULL && w->session_path[0] != '\0') {
+            extra = xstrdupf("--session \"%s\"", w->session_path);
+          }
+          ok = pi_start(w->pi, w->cwd, extra, on_record, w, err);
+          TKMEM_FREE(extra);
+        }
+      } else {
+        if (err != NULL) *err = hub_err;
+        else TKMEM_FREE(hub_err);
+      }
     } else {
       char* extra = NULL;
       if (w->session_path != NULL && w->session_path[0] != '\0') {
@@ -775,6 +797,40 @@ static bool_t worker_launch(worker_t* w, char** err) {
     a.cwd = w->cwd == NULL ? NULL : xstrdup(w->cwd);
   }
   return ok;
+}
+
+/* 当本机服务刚启动（或启动探测发现跨重启保留的本机服务在线）时，把当前空闲的本地直连会话
+ * 平滑切到本机 Hub 订阅，确保桌面端与手机/WASM 端共享同一个 pi 进程、实时同步。 */
+static void local_hub_adopt_idle_workers(void) {
+  int32_t i;
+  if (!local_hub_is_running()) return;
+  for (i = 0; i < s_wk_n; i++) {
+    worker_t* w = s_wk + i;
+    if (w->pi == NULL || w->host_id != NULL) continue;
+    if (w->streaming || pi_is_hub(w->pi)) continue;
+    if (!w->fg) {
+      worker_close(w);
+      continue;
+    }
+    if (a.streaming || w->cwd == NULL || w->session_path == NULL || w->session_path[0] == '\0') {
+      continue;
+    }
+    {
+      char* err = NULL;
+      pi_stop(w->pi);
+      pi_destroy(w->pi);
+      w->pi = pi_create();
+      a.pi = w->pi;
+      if (worker_launch(w, &err)) {
+        app_logf("步骤：已将当前本机会话切换至本机 Hub 订阅（多端实时同步）");
+        cmd_get_state();
+        cmd_get_messages();
+      } else {
+        log_warn("piGui: 切换本机会话至 Hub 失败：%s\n", err == NULL ? "?" : err);
+      }
+      TKMEM_FREE(err);
+    }
+  }
 }
 
 /* 后台会话的显示名：优先用侧栏目录里的标题，没有就用会话文件名 */

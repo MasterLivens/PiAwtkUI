@@ -4057,6 +4057,7 @@ InputMethodWeb.start = function (x, y, w, h, _inputType, isMLEdit) {
       if (window.__piGuiAttach && typeof window.__piGuiAttach.handlePaste === "function") {
         if (window.__piGuiAttach.handlePaste(ev)) {
           ev.preventDefault();
+          ev.stopPropagation();
         }
       }
     };

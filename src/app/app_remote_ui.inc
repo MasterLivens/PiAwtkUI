@@ -679,6 +679,8 @@ static bool_t s_local_cfg_loaded = FALSE;
 static int32_t s_local_hub_port = REMOTE_DEFAULT_PORT;
 static char s_local_hub_token[192] = "";
 static bool_t s_local_hub_ready = FALSE;
+static bool_t s_local_hub_external = FALSE;
+static tk_thread_t* s_startup_probe_thread = NULL;
 
 static remote_status_t* remote_status_find(const char* name, bool_t create) {
   int32_t i, free_i = -1;
@@ -1107,18 +1109,127 @@ static bool_t remote_start_local_agent(int32_t port, const char* token, char** e
 }
 
 static bool_t local_hub_is_running(void) {
-  if (!s_local_hub_ready || s_local_hub_token[0] == '\0') return FALSE;
-  if (local_agent_find_port(s_local_hub_port) != NULL) return TRUE;
-  return FALSE;
+  bool_t ok = FALSE;
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  if (s_local_hub_ready && s_local_hub_token[0] != '\0') {
+    if (local_agent_find_port(s_local_hub_port) != NULL || s_local_hub_external) {
+      ok = TRUE;
+    }
+  }
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  return ok;
+}
+
+static bool_t local_hub_is_external_only(void) {
+  bool_t ext = FALSE;
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  if (s_local_hub_external && local_agent_find_port(s_local_hub_port) == NULL) ext = TRUE;
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  return ext;
+}
+
+static void local_hub_mark_offline(void) {
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  s_local_hub_ready = FALSE;
+  s_local_hub_external = FALSE;
+  s_local_probe_online = FALSE;
+  s_local_probe_detail[0] = '\0';
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
 }
 
 static void local_hub_fill_host(remote_host_t* out) {
+  static char s_lh_tok_copy[192];
   if (out == NULL) return;
   memset(out, 0, sizeof(*out));
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  out->port = s_local_hub_port > 0 ? s_local_hub_port : REMOTE_DEFAULT_PORT;
+  tk_strncpy(s_lh_tok_copy, s_local_hub_token, sizeof(s_lh_tok_copy) - 1);
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
   out->name = (char*)"local-hub";
   out->host = (char*)"127.0.0.1";
-  out->port = s_local_hub_port > 0 ? s_local_hub_port : REMOTE_DEFAULT_PORT;
-  out->token = s_local_hub_token;
+  out->token = s_lh_tok_copy;
+}
+
+typedef struct _startup_probe_job_t {
+  int32_t port;
+  char token[192];
+  bool_t online;
+  char detail[256];
+} startup_probe_job_t;
+
+static void local_service_refresh_ui(widget_t* dlg);
+
+static ret_t local_startup_probe_done_idle(const idle_info_t* info) {
+  startup_probe_job_t* job = (startup_probe_job_t*)info->ctx;
+  if (s_startup_probe_thread != NULL) {
+    tk_thread_join(s_startup_probe_thread);
+    tk_thread_destroy(s_startup_probe_thread);
+    s_startup_probe_thread = NULL;
+  }
+  if (job != NULL) {
+    if (job->online) {
+      app_logf("步骤：后台探测到已运行的本机服务（port=%d），将自动加入多端同步 Hub", (int)job->port);
+      local_hub_adopt_idle_workers();
+      if (s_remote_dlg != NULL) local_service_refresh_ui(s_remote_dlg);
+    }
+    TKMEM_FREE(job);
+  }
+  return RET_REMOVE;
+}
+
+static void* local_startup_probe_thread(void* arg) {
+  startup_probe_job_t* job = (startup_probe_job_t*)arg;
+  remote_host_t tmp;
+  char* info = NULL;
+  char* perr = NULL;
+  if (job == NULL) return NULL;
+  memset(&tmp, 0, sizeof(tmp));
+  tmp.name = "local-service";
+  tmp.host = "127.0.0.1";
+  tmp.port = job->port;
+  tmp.token = job->token;
+  job->online = remote_ping_info(&tmp, &info, &perr);
+  if (job->online && info != NULL) {
+    remote_info_head(info, job->detail, sizeof(job->detail));
+  }
+  TKMEM_FREE(info);
+  TKMEM_FREE(perr);
+  if (s_disc_lock == NULL) s_disc_lock = tk_mutex_create();
+  if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+  s_local_probe_valid = TRUE;
+  s_local_probe_port = job->port;
+  tk_strncpy(s_local_probe_token, job->token, sizeof(s_local_probe_token) - 1);
+  s_local_probe_online = job->online;
+  tk_strncpy(s_local_probe_detail, job->detail, sizeof(s_local_probe_detail) - 1);
+  if (job->online) {
+    s_local_hub_port = job->port;
+    tk_strncpy(s_local_hub_token, job->token, sizeof(s_local_hub_token) - 1);
+    s_local_hub_ready = TRUE;
+    s_local_hub_external = (local_agent_find_port(job->port) == NULL) ? TRUE : FALSE;
+  }
+  if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+  idle_add(local_startup_probe_done_idle, job);
+  return NULL;
+}
+
+/* 启动后仅在后台静默探测本机是否已有保留运行的 pigui-agent（不拉起服务、不阻塞 UI） */
+static void local_service_probe_startup_async(void) {
+  startup_probe_job_t* job;
+  int32_t port;
+  if (s_local_token[0] == '\0' || s_startup_probe_thread != NULL) return;
+  if (s_disc_lock == NULL) s_disc_lock = tk_mutex_create();
+  port = atoi(s_local_port);
+  if (port <= 0 || port > 65535) port = REMOTE_DEFAULT_PORT;
+  job = TKMEM_ZALLOC(startup_probe_job_t);
+  if (job == NULL) return;
+  job->port = port;
+  tk_strncpy(job->token, s_local_token, sizeof(job->token) - 1);
+  s_startup_probe_thread = tk_thread_create(local_startup_probe_thread, job);
+  if (s_startup_probe_thread == NULL || tk_thread_start(s_startup_probe_thread) != RET_OK) {
+    if (s_startup_probe_thread != NULL) tk_thread_destroy(s_startup_probe_thread);
+    s_startup_probe_thread = NULL;
+    TKMEM_FREE(job);
+  }
 }
 
 static bool_t remote_start_agent(const char* host_input, int32_t port, const char* token,
@@ -1336,6 +1447,15 @@ static void* remote_disc_worker(void* args) {
                sizeof(s_local_probe_token) - 1);
     s_local_probe_online = probe_online;
     tk_strncpy(s_local_probe_detail, probe_detail, sizeof(s_local_probe_detail) - 1);
+    if (probe_online && job != NULL && job->probe_port > 0 && job->probe_token[0] != '\0') {
+      s_local_hub_port = job->probe_port;
+      tk_strncpy(s_local_hub_token, job->probe_token, sizeof(s_local_hub_token) - 1);
+      s_local_hub_ready = TRUE;
+      s_local_hub_external = (local_agent_find_port(job->probe_port) == NULL) ? TRUE : FALSE;
+    } else if (!probe_online && s_local_hub_external) {
+      s_local_hub_ready = FALSE;
+      s_local_hub_external = FALSE;
+    }
   }
   if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
   if (job != NULL) {
@@ -1433,6 +1553,59 @@ static bool_t remote_host_matches_disc(const remote_host_t* h, const remote_disc
   return (h->port == d->port && tk_str_ieq(net, d->host)) ? TRUE : FALSE;
 }
 
+static bool_t s_local_stop_busy = FALSE;
+
+typedef struct _local_stop_job_t {
+  tk_thread_t* thread;
+  int32_t port;
+  char* token;
+  bool_t ok;
+  char* err;
+} local_stop_job_t;
+
+static void local_service_refresh_ui(widget_t* dlg);
+
+static ret_t local_stop_done_idle(const idle_info_t* info) {
+  local_stop_job_t* job = (local_stop_job_t*)info->ctx;
+  s_local_stop_busy = FALSE;
+  if (job != NULL) {
+    if (job->thread != NULL) {
+      tk_thread_join(job->thread);
+      tk_thread_destroy(job->thread);
+      job->thread = NULL;
+    }
+    if (job->ok) {
+      if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+      s_local_hub_ready = FALSE;
+      s_local_hub_external = FALSE;
+      s_local_probe_valid = FALSE;
+      s_local_probe_online = FALSE;
+      s_local_probe_detail[0] = '\0';
+      if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+      state_flash(TR("Local service stopped"));
+    } else {
+      char msg[256];
+      tk_snprintf(msg, sizeof(msg), "%s: %s", TR("Failed to stop local service"),
+                  (job->err != NULL && job->err[0] != '\0') ? job->err : "unknown");
+      state_flash(msg);
+    }
+    TKMEM_FREE(job->token);
+    TKMEM_FREE(job->err);
+    TKMEM_FREE(job);
+  }
+  remote_disc_rescan_async();
+  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  return RET_REMOVE;
+}
+
+static void* local_stop_thread(void* arg) {
+  local_stop_job_t* job = (local_stop_job_t*)arg;
+  if (job == NULL) return NULL;
+  job->ok = remote_shutdown_local(job->port, job->token, &job->err);
+  idle_add(local_stop_done_idle, job);
+  return NULL;
+}
+
 static void local_service_refresh_ui(widget_t* dlg) {
   widget_t* st;
   widget_t* info_w;
@@ -1484,11 +1657,17 @@ static void local_service_refresh_ui(widget_t* dlg) {
   {
     bool_t starting_local =
         (s_probe_job != NULL && s_probe_job->is_start && s_probe_job->is_local_card) ? TRUE : FALSE;
+    bool_t stopping_local = s_local_stop_busy;
     if (starting_local) {
       tk_snprintf(status, sizeof(status), "%s", TR("Starting service…"));
       if (st != NULL) widget_use_style(st, "remote_status_warn");
       if (st != NULL) set_text_safe(st, status);
       if (info_w != NULL) set_text_safe(info_w, TR("Starting service…"));
+    } else if (stopping_local) {
+      tk_snprintf(status, sizeof(status), "%s", TR("Stopping service…"));
+      if (st != NULL) widget_use_style(st, "remote_status_warn");
+      if (st != NULL) set_text_safe(st, status);
+      if (info_w != NULL) set_text_safe(info_w, TR("Stopping service…"));
     } else if (tracked) {
       tk_snprintf(status, sizeof(status), "%s · %d", TR("Running"), (int)port);
       if (st != NULL) widget_use_style(st, "remote_status_on");
@@ -1499,7 +1678,7 @@ static void local_service_refresh_ui(widget_t* dlg) {
       tk_snprintf(status, sizeof(status), "%s", TR("Stopped"));
       if (st != NULL) widget_use_style(st, "remote_status_off");
     }
-    if (!starting_local) {
+    if (!starting_local && !stopping_local) {
       if (st != NULL) set_text_safe(st, status);
       if (online && pinfo != NULL) {
         char first[256];
@@ -1523,12 +1702,16 @@ static void local_service_refresh_ui(widget_t* dlg) {
       }
     }
     if (b_start != NULL) {
-      widget_set_sensitive(b_start, (tracked || online || starting_local) ? FALSE : TRUE);
-      widget_set_enable(b_start, (tracked || online || starting_local) ? FALSE : TRUE);
+      widget_set_sensitive(b_start,
+                           (tracked || online || starting_local || stopping_local) ? FALSE : TRUE);
+      widget_set_enable(b_start,
+                        (tracked || online || starting_local || stopping_local) ? FALSE : TRUE);
     }
     if (b_stop != NULL) {
-      widget_set_sensitive(b_stop, (tracked && !starting_local) ? TRUE : FALSE);
-      widget_set_enable(b_stop, (tracked && !starting_local) ? TRUE : FALSE);
+      /* 即使退出时选择了保留服务、重启后变为 Running (external)，只要持有同口令且在本机回环，也允许一键停止 */
+      bool_t can_stop = ((tracked || online) && !starting_local && !stopping_local) ? TRUE : FALSE;
+      widget_set_sensitive(b_stop, can_stop);
+      widget_set_enable(b_stop, can_stop);
     }
   }
   if (b_copy != NULL) {
@@ -1632,16 +1815,39 @@ static ret_t on_local_stop(void* ctx, event_t* e) {
   if (stop_proc != NULL) {
     tk_process_terminate(stop_proc);
     tk_process_destroy(stop_proc);
-    s_local_hub_ready = FALSE;
     if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+    s_local_hub_ready = FALSE;
+    s_local_hub_external = FALSE;
     s_local_probe_valid = FALSE;
     s_local_probe_online = FALSE;
     s_local_probe_detail[0] = '\0';
     if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
     state_flash(TR("Local service stopped"));
+    remote_disc_rescan_async();
+    if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+    return RET_OK;
   }
-  remote_disc_rescan_async();
-  if (s_remote_dlg != NULL) remote_dlg_populate(s_remote_dlg);
+  /* 本进程未持有子进程句柄（例如上次退出选了“保留服务”）：通过回环加密 shutdown 请求优雅停止 */
+  if (!s_local_stop_busy) {
+    char* token = remote_dlg_field(dlg, "ed_local_token");
+    local_stop_job_t* job = TKMEM_ZALLOC(local_stop_job_t);
+    if (job != NULL) {
+      job->port = (port > 0 && port <= 65535) ? port : REMOTE_DEFAULT_PORT;
+      job->token = token;
+      token = NULL;
+      s_local_stop_busy = TRUE;
+      job->thread = tk_thread_create(local_stop_thread, job);
+      if (job->thread != NULL && tk_thread_start(job->thread) == RET_OK) {
+        local_service_refresh_ui(dlg);
+      } else {
+        if (job->thread != NULL) tk_thread_destroy(job->thread);
+        s_local_stop_busy = FALSE;
+        TKMEM_FREE(job->token);
+        TKMEM_FREE(job);
+      }
+    }
+    TKMEM_FREE(token);
+  }
   return RET_OK;
 }
 
@@ -1999,12 +2205,13 @@ static ret_t remote_probe_tick(const timer_info_t* timer) {
     remote_info_head(job->info, head, sizeof(head));
     if (job->ok) {
       char msg[256];
+      if (s_disc_lock == NULL) s_disc_lock = tk_mutex_create();
+      if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
       s_local_hub_port = job->host.port;
       tk_strncpy(s_local_hub_token, job->host.token == NULL ? "" : job->host.token,
                  sizeof(s_local_hub_token) - 1);
       s_local_hub_ready = TRUE;
-      if (s_disc_lock == NULL) s_disc_lock = tk_mutex_create();
-      if (s_disc_lock != NULL) tk_mutex_lock(s_disc_lock);
+      s_local_hub_external = (local_agent_find_port(job->host.port) == NULL) ? TRUE : FALSE;
       s_local_probe_valid = TRUE;
       s_local_probe_port = job->host.port;
       tk_strncpy(s_local_probe_token, job->host.token == NULL ? "" : job->host.token,
@@ -2012,6 +2219,7 @@ static ret_t remote_probe_tick(const timer_info_t* timer) {
       s_local_probe_online = TRUE;
       tk_strncpy(s_local_probe_detail, head, sizeof(s_local_probe_detail) - 1);
       if (s_disc_lock != NULL) tk_mutex_unlock(s_disc_lock);
+      local_hub_adopt_idle_workers();
       tk_snprintf(msg, sizeof(msg), TR("Local service started on port %d"), (int)job->host.port);
       add_system_item(msg);
       state_flash(TR("Local service started"));

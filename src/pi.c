@@ -625,6 +625,10 @@ bool_t pi_is_alive(pi_t* pi) {
   return pi != NULL ? pi_alive_get(pi) : FALSE;
 }
 
+bool_t pi_is_hub(pi_t* pi) {
+  return (pi != NULL && pi->remote) ? TRUE : FALSE;
+}
+
 const char* pi_cwd(pi_t* pi) {
   return pi == NULL ? NULL : pi->cwd;
 }

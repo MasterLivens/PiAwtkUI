@@ -185,6 +185,17 @@ function handleCommand(req) {
   }
   if (cmd === "prompt" || cmd === "steer" || cmd === "follow_up") {
     const text = String(req.message || "");
+    if (text.includes("queue_only")) {
+      logLine(`prompt queued text=${text}`);
+      send({
+        type: "response",
+        id: req.id,
+        command: cmd,
+        success: true,
+        data: { disposition: "queued" },
+      });
+      return;
+    }
     const t = ++turnSeq;
     logLine(`prompt turn=${t} text=${text}`);
     send({

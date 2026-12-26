@@ -1628,7 +1628,7 @@ static ret_t on_web_att_chip_paint(void* ctx, event_t* e) {
   if (w == NULL || pe == NULL || pe->c == NULL || pkey == NULL) return RET_OK;
   {
     bitmap_t* bmp = img_file_bitmap(pkey, NULL, NULL);
-    if (bmp != NULL) img_draw_fit(pe->c, bmp, 2, 2, w->w - 4, w->h - 4, FALSE);
+    if (bmp != NULL) img_draw_fit(pe->c, bmp, 0, 0, w->w, w->h, FALSE);
   }
   return RET_OK;
 }
@@ -1639,14 +1639,17 @@ static void web_att_bar_rebuild(void) {
   widget_destroy_children(g_web.att_bar);
   for (i = 0; i < g_web.n_attaches; i++) {
     web_attach_t* at = &g_web.attaches[i];
-    int32_t cw = at->is_image ? 38 : 118;
+    int32_t cw = at->is_image ? 42 : 118;
     int32_t ch = 38;
     widget_t* chip = view_create(g_web.att_bar, x, 0, cw, ch);
     widget_t* bx;
     widget_use_style(chip, "att_chip");
     if (at->is_image && at->preview_key != NULL) {
-      widget_set_prop_str(chip, "pkey", at->preview_key);
-      widget_on(chip, EVT_AFTER_PAINT, on_web_att_chip_paint, NULL);
+      /* 把图片缩略图放在先创建的子视图里绘制，确保后创建的红 × 按钮始终叠在最上层（竖图也不会遮挡 ×） */
+      widget_t* img_v = view_create(chip, 2, 2, cw - 4, ch - 4);
+      widget_set_sensitive(img_v, FALSE);
+      widget_set_prop_str(img_v, "pkey", at->preview_key);
+      widget_on(img_v, EVT_AFTER_PAINT, on_web_att_chip_paint, NULL);
     } else {
       widget_t* lb = label_create(chip, 6, 0, cw - 24, ch);
       style_text(lb, at->state == 2 ? "#F85149" : "#D6E2F5", 11);

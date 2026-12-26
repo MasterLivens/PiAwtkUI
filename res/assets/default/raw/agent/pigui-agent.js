@@ -1137,20 +1137,17 @@ function hubHandleClientInput(hub, sub, payload) {
     payload.type === "switch_session" && typeof payload.sessionPath === "string" && payload.sessionPath.trim()
       ? payload.sessionPath.trim()
       : null;
-  hub.reqOwner.set(hubReqId, { sub, originalId, hadId, switchTarget });
-
-  if (payload.type === "prompt" || payload.type === "steer" || payload.type === "follow_up") {
-    const msgText = typeof payload.message === "string" ? payload.message : "";
-    const synthEvent = {
-      type: "message_start",
-      message: {
-        role: "user",
-        content: [{ type: "text", text: msgText }],
-      },
-    };
-    hubBroadcast(hub, synthEvent);
-    hub.pendingUsers.push({ msgText, hubId: hubReqId, clientId: sub.clientId });
-  }
+  const isPromptCmd =
+    payload.type === "prompt" || payload.type === "steer" || payload.type === "follow_up";
+  const promptText = isPromptCmd && typeof payload.message === "string" ? payload.message : null;
+  hub.reqOwner.set(hubReqId, {
+    sub,
+    originalId,
+    hadId,
+    switchTarget,
+    promptText,
+    sawRealUserMsg: false,
+  });
 
   const ok = hubWriteStdin(hub, JSON.stringify(outPayload) + "\n");
   if (!ok) {
@@ -1198,12 +1195,18 @@ function hubHandlePiLine(hub, line) {
   if (!ev || typeof ev !== "object") return;
 
   if (ev.type === "message_start" && ev.message && ev.message.role === "user") {
+    const text = extractMessageText(ev.message.content);
     if (hub.pendingUsers.length > 0) {
-      const text = extractMessageText(ev.message.content);
       let idx = hub.pendingUsers.findIndex((p) => p.msgText === text);
       if (idx < 0) idx = 0;
       hub.pendingUsers.splice(idx, 1);
       return;
+    }
+    for (const owner of hub.reqOwner.values()) {
+      if (owner.promptText !== null && !owner.sawRealUserMsg && owner.promptText === text) {
+        owner.sawRealUserMsg = true;
+        break;
+      }
     }
     hubBroadcast(hub, ev);
     return;
@@ -1216,6 +1219,26 @@ function hubHandlePiLine(hub, line) {
       const replyPayload = Object.assign({}, ev);
       if (owner.hadId) replyPayload.id = owner.originalId;
       else delete replyPayload.id;
+
+      /* 仅当 pi 确认该消息立即开跑（非 queued / handled）且尚未收到真实 message_start 时，
+       * 才由 Hub 合成广播 user message_start；排队中的消息等 pi 真正出队开跑再由事件流上屏。 */
+      if (owner.promptText !== null && ev.success === true && !owner.sawRealUserMsg) {
+        const disp = ev.data && typeof ev.data.disposition === "string" ? ev.data.disposition : "";
+        if (disp !== "queued" && disp !== "handled") {
+          hubBroadcast(hub, {
+            type: "message_start",
+            message: {
+              role: "user",
+              content: [{ type: "text", text: owner.promptText }],
+            },
+          });
+          hub.pendingUsers.push({
+            msgText: owner.promptText,
+            hubId: ev.id,
+            clientId: owner.sub.clientId,
+          });
+        }
+      }
 
       if (
         ev.command === "switch_session" &&
@@ -2268,6 +2291,55 @@ function handleRelaySubscribe(conn, hostCfg, req, leftover) {
     });
 }
 
+function isLoopbackAddr(addr) {
+  const a = String(addr || "").trim().toLowerCase();
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+function gracefulShutdown(reason) {
+  logLine("shutdown: " + String(reason || "requested"));
+  try {
+    for (const hub of hubs.values()) {
+      hub.exited = true;
+      if (hub.idleTimer) {
+        clearTimeout(hub.idleTimer);
+        hub.idleTimer = null;
+      }
+      for (const sub of hub.subscribers) {
+        try {
+          sub.conn.end();
+        } catch (e) {
+          /* ignore */
+        }
+      }
+      hub.subscribers.clear();
+      try {
+        if (hub.child && hub.child.exitCode === null && !hub.child.killed) hub.child.kill();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    hubs.clear();
+  } catch (e) {
+    /* ignore */
+  }
+  if (mdnsSocket) {
+    try {
+      mdnsSocket.close();
+    } catch (e) {
+      /* ignore */
+    }
+    mdnsSocket = null;
+  }
+  try {
+    server.close(() => process.exit(0));
+  } catch (e) {
+    process.exit(0);
+  }
+  const force = setTimeout(() => process.exit(0), 400);
+  if (force.unref) force.unref();
+}
+
 function handleWsConnection(ws) {
   const conn = createSecureConn(ws);
   let subscribed = false;
@@ -2312,6 +2384,27 @@ function handleWsConnection(ws) {
           session_root: sessionsRoot(),
         });
         conn.end();
+        return;
+      }
+      if (action === "shutdown") {
+        const peer = ws.socket ? ws.socket.remoteAddress : "";
+        if (!isLoopbackAddr(peer)) {
+          conn.sendJson({
+            type: "__agent_response",
+            action: "shutdown",
+            ok: false,
+            error: "shutdown is only allowed from localhost",
+          });
+          conn.end();
+          return;
+        }
+        conn.sendJson({
+          type: "__agent_response",
+          action: "shutdown",
+          ok: true,
+        });
+        conn.end();
+        setTimeout(() => gracefulShutdown("local rpc shutdown"), 40);
         return;
       }
       if (action === "list_sessions") {
