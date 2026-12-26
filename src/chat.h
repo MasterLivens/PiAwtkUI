@@ -77,4 +77,7 @@ bool_t chat_copy_selection(chat_view_t* cv);
 /** 复制鼠标点所在那条消息的原文（wx/wy 是窗口坐标）。 */
 bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy);
 
+/** 返回鼠标点所在那条消息的原文副本（TKMEM_FREE 释放）；没命中返回 NULL。 */
+char* chat_item_text_at(chat_view_t* cv, int32_t wx, int32_t wy);
+
 #endif /*PIGUI_CHAT_H*/

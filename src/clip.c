@@ -149,7 +149,7 @@ static char* save_image_png(bitmap_t* b, const char* dst_dir) {
               ss, (int)(++seq % 100));
   path = path_join(dst_dir, name);
   if (path == NULL) return NULL;
-  if (!bitmap_save_png(b, path)) {
+  if (!bitmap_save_png(b, path) || !file_exist(path)) {
     log_debug("piGui: 存 PNG 失败：%s\n", path);
     TKMEM_FREE(path);
     return NULL;
@@ -204,6 +204,9 @@ int32_t clip_paste_to(const char* dst_dir, char*** out) {
     bitmap_t* b = clip_board_get_image(cl);
     if (b != NULL) {
       char* path = save_image_png(b, dir);
+      if (path == NULL && dst_dir != NULL && dst_dir[0] != '\0') {
+        path = save_image_png(b, clip_temp_dir());
+      }
       bitmap_destroy(b);
       list = push_path(list, &n, &cap, path);
     }

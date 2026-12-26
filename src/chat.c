@@ -1875,45 +1875,62 @@ bool_t chat_copy_selection(chat_view_t* cv) {
   return ok;
 }
 
-/* 右键菜单用：复制鼠标所在那条消息的原文 */
-bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy) {
+/* 提取某条消息用于复制/移动端长按文本选择的纯文本（含展开的工具参数与结果） */
+static void item_extract_copy_text(const item_t* it, sb_t* out) {
+  if (it == NULL || out == NULL) return;
+  if (sb_str(&it->text)[0] != '\0') sb_append(out, sb_str(&it->text));
+  if (it->type == IT_TOOL || it->type == IT_THINKING) {
+    if (sb_str(&it->meta)[0] != '\0') {
+      if (out->len > 0) sb_append(out, "\n");
+      sb_append(out, sb_str(&it->meta));
+    }
+    if (it->expanded || it->type == IT_TOOL || it->type == IT_THINKING) {
+      if (sb_str(&it->args)[0] != '\0') {
+        if (out->len > 0) sb_append(out, "\n");
+        sb_append(out, sb_str(&it->args));
+      }
+      if (sb_str(&it->result)[0] != '\0') {
+        if (out->len > 0) sb_append(out, "\n");
+        sb_append(out, sb_str(&it->result));
+      }
+    }
+  }
+}
+
+char* chat_item_text_at(chat_view_t* cv, int32_t wx, int32_t wy) {
   int32_t svx = 0, svy = 0;
   int32_t i;
-  if (cv == NULL || cv->tr == NULL || s_sv == NULL) return FALSE;
+  if (cv == NULL || cv->tr == NULL || s_sv == NULL) return NULL;
   sv_point(s_sv, wx, wy, &svx, &svy);
   for (i = 0; i < cv->tr->n; i++) {
     item_t* it = cv->tr->v[i];
     widget_t* row;
-    sb_t out;
-    bool_t ok = FALSE;
     if (it == NULL || it->row == NULL) continue;
     row = it->row;
     if (svx < row->x || svx >= row->x + row->w) continue;
     if (svy < row->y || svy >= row->y + row->h) continue;
-    sb_init(&out);
-    if (sb_str(&it->text)[0] != '\0') sb_append(&out, sb_str(&it->text));
-    if (it->type == IT_TOOL || it->type == IT_THINKING) {
-      if (sb_str(&it->meta)[0] != '\0') {
-        if (out.len > 0) sb_append(&out, "\n");
-        sb_append(&out, sb_str(&it->meta));
-      }
-      if (it->expanded) {
-        if (sb_str(&it->args)[0] != '\0') {
-          if (out.len > 0) sb_append(&out, "\n");
-          sb_append(&out, sb_str(&it->args));
-        }
-        if (sb_str(&it->result)[0] != '\0') {
-          if (out.len > 0) sb_append(&out, "\n");
-          sb_append(&out, sb_str(&it->result));
-        }
-      }
+    {
+      sb_t out;
+      char* res = NULL;
+      sb_init(&out);
+      item_extract_copy_text(it, &out);
+      if (out.len > 0) res = xstrdup(sb_str(&out));
+      sb_free(&out);
+      return res;
     }
-    if (out.len > 0) ok = clip_set_text_utf8(sb_str(&out));
-    sb_free(&out);
-    log_debug("piGui: 复制整条消息 seq=%d type=%d ok=%d\n", it->seq, (int)it->type, (int)ok);
-    return ok;
   }
-  return FALSE;
+  return NULL;
+}
+
+/* 右键菜单用：复制鼠标所在那条消息的原文 */
+bool_t chat_copy_message_at(chat_view_t* cv, int32_t wx, int32_t wy) {
+  char* text = chat_item_text_at(cv, wx, wy);
+  bool_t ok = FALSE;
+  if (text != NULL && text[0] != '\0') {
+    ok = clip_set_text_utf8(text);
+  }
+  TKMEM_FREE(text);
+  return ok;
 }
 
 /* ---------------- 鼠标 ---------------- */

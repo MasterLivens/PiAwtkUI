@@ -818,6 +818,345 @@ async function main() {
       console.log("  [ok] read_image serves valid PNG over encrypted WS and blocks non-image files");
     }
 
+    // 12. 1-Hop Gateway Relay（A 中继 B、离线主机 C、防自环、不泄漏 token、subscribe/fromSeq/read_image/delete_session、--no-relay）
+    {
+      const wdB = path.join(wd, "host_b");
+      const sessionsDirB = path.join(wdB, "sessions");
+      const projDirB = path.join(wdB, "proj_b");
+      const trashDirB = path.join(wdB, "trash");
+      const sFolderB = path.join(sessionsDirB, "proj_b");
+      fs.mkdirSync(sFolderB, { recursive: true });
+      fs.mkdirSync(projDirB, { recursive: true });
+      const sessionPathB = path.join(sFolderB, "b1.jsonl");
+      fs.writeFileSync(
+        sessionPathB,
+        JSON.stringify({ type: "session", version: 3, id: "b1", cwd: projDirB }) +
+          "\n" +
+          JSON.stringify({
+            type: "message",
+            id: "bm1",
+            parentId: null,
+            message: { role: "user", content: [{ type: "text", text: "Remote B Task" }] },
+          }) +
+          "\n"
+      );
+      const sessionPathB2 = path.join(sFolderB, "b_del.jsonl");
+      fs.writeFileSync(
+        sessionPathB2,
+        JSON.stringify({ type: "session", version: 3, id: "b_del", cwd: projDirB }) + "\n"
+      );
+      const remotePngBytes = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC",
+        "base64"
+      );
+      const remoteImgPath = path.join(projDirB, "remote_b_only.png");
+      fs.writeFileSync(remoteImgPath, remotePngBytes);
+      const fakeLogB = path.join(wdB, "fakepi_b.log");
+
+      const tokenB = "remotebtoken9876543210fedcba";
+      const portB = await getFreePort();
+      const offlinePort = await getFreePort();
+      const portA = await getFreePort();
+
+      const agentLogA = path.join(wd, "agent_a.log");
+      const agentLogB = path.join(wdB, "agent_b.log");
+      const agentB = await startAgent(portB, tokenB, {
+        PIGUI_AGENT_SESSION_DIR: sessionsDirB,
+        PIGUI_AGENT_HOME: wdB,
+        PIGUI_AGENT_TRASH_DIR: trashDirB,
+        PIGUI_AGENT_LOG: agentLogB,
+        PIGUI_AGENT_NO_WEB: "1",
+        PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
+        FAKEPI_LOG: fakeLogB,
+        PIGUI_AGENT_IDLE_MS: "500",
+      });
+
+      const hostsPath = path.join(wd, "hosts.json");
+      fs.writeFileSync(
+        hostsPath,
+        JSON.stringify(
+          [
+            { name: "remote-b", host: "127.0.0.1", port: portB, token: tokenB },
+            { name: "offline-c", host: "127.0.0.1", port: offlinePort, token: "offline-secret-token" },
+            { name: "self-loop", host: "127.0.0.1", port: portA, token },
+          ],
+          null,
+          2
+        )
+      );
+
+      const agentA = await startAgent(portA, token, {
+        PIGUI_AGENT_SESSION_DIR: sessionsDir,
+        PIGUI_AGENT_HOME: wd,
+        PIGUI_AGENT_TRASH_DIR: trashDir,
+        PIGUI_AGENT_LOG: agentLogA,
+        PIGUI_AGENT_NO_WEB: "1",
+        PIGUI_REMOTE_HOSTS: hostsPath,
+        PIGUI_AGENT_RELAY_LIST_TIMEOUT_MS: "1200",
+        PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
+        FAKEPI_LOG: path.join(wd, "fakepi_a.log"),
+        PIGUI_AGENT_IDLE_MS: "500",
+      });
+
+      try {
+        // 12a. list_sessions(includeRemote: true) 聚合 + 防自环 + 离线容错 + 不泄漏 token
+        {
+          const c = new TestWsClient(portA, token);
+          await c.handshake();
+          c.sendJson({ type: "__agent", action: "list_sessions", includeRemote: true });
+          const r = await c.nextJson(5000);
+          const rawStr = JSON.stringify(r);
+          assert.strictEqual(r.ok, true);
+          assert.ok(typeof r.hostname === "string" && r.hostname.length > 0, "hostname missing");
+          assert.ok(!rawStr.includes(tokenB), "remote tokenB must NEVER leak in list_sessions");
+          assert.ok(!rawStr.includes("offline-secret-token"), "offline token must NEVER leak");
+          assert.ok(Array.isArray(r.remoteHosts), "remoteHosts must be array");
+          assert.strictEqual(
+            r.remoteHosts.some((h) => h.name === "self-loop"),
+            false,
+            "self-loop host must be filtered out"
+          );
+          const hb = r.remoteHosts.find((h) => h.name === "remote-b");
+          const hc = r.remoteHosts.find((h) => h.name === "offline-c");
+          assert.ok(hb && hb.online === true, "remote-b should be online");
+          assert.ok(hc && hc.online === false, "offline-c should be offline");
+
+          const localProj = r.projects.find((p) => !p.hostId);
+          const remoteProj = r.projects.find((p) => p.hostId === "remote-b");
+          assert.ok(localProj, "local project missing");
+          assert.ok(remoteProj, "remote-b project missing");
+          assert.ok(
+            remoteProj.sessions.some((s) => s.title === "Remote B Task" && s.hostId === "remote-b"),
+            "remote-b session missing or untagged"
+          );
+          await c.waitClose(2000);
+
+          // 不带 includeRemote 时保持纯本机返回（兼容旧客户端且防止多跳）
+          const cLocal = new TestWsClient(portA, token);
+          await cLocal.handshake();
+          cLocal.sendJson({ type: "__agent", action: "list_sessions" });
+          const rLocal = await cLocal.nextJson(3000);
+          assert.strictEqual(rLocal.ok, true);
+          assert.strictEqual(
+            rLocal.projects.some((p) => p.hostId),
+            false,
+            "list_sessions without includeRemote must not include remote projects"
+          );
+          await cLocal.waitClose(2000);
+          console.log("  [ok] relay list_sessions aggregates remote-b, marks offline-c, filters self-loop, leaks zero tokens");
+        }
+
+        // 12b. subscribe 中继 + prompt 流式同步 + 断线 fromSeq 补发
+        {
+          const rc1 = new TestWsClient(portA, token);
+          await rc1.handshake();
+          rc1.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            hostId: "remote-b",
+            cwd: projDirB,
+            sessionPath: sessionPathB,
+            fromSeq: 0,
+            clientId: "web-relay-1",
+          });
+          const hello1 = await rc1.nextJson(4000);
+          assert.strictEqual(hello1.type, "__hub");
+          assert.strictEqual(hello1.op, "hello");
+          assert.strictEqual(hello1.ok, true);
+
+          rc1.sendJson({
+            type: "__hub",
+            op: "input",
+            clientId: "web-relay-1",
+            payload: { type: "prompt", id: "rp-1", message: "hello via relay" },
+          });
+          const msgs1 = await collectUntil(
+            rc1,
+            (m) => m.op === "event" && m.event && m.event.type === "agent_settled",
+            5000
+          );
+          const evs1 = msgs1.filter((m) => m.op === "event");
+          assert.ok(evs1.length >= 2, "expected relayed events");
+          assert.ok(fs.existsSync(fakeLogB), "remote Hub B fakepi must have started");
+          const lastSeq = evs1[evs1.length - 1].seq;
+          rc1.close();
+          await rc1.waitClose(2000);
+
+          // 期间通过中继发第二条消息，再带 fromSeq 重连验证补发
+          const rcOther = new TestWsClient(portA, token);
+          await rcOther.handshake();
+          rcOther.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            hostId: "remote-b",
+            cwd: projDirB,
+            sessionPath: sessionPathB,
+            fromSeq: lastSeq,
+            clientId: "web-relay-other",
+          });
+          await rcOther.nextJson(4000); // hello
+          rcOther.sendJson({
+            type: "__hub",
+            op: "input",
+            clientId: "web-relay-other",
+            payload: { type: "prompt", id: "rp-2", message: "missed while disconnected" },
+          });
+          const msgs2 = await collectUntil(
+            rcOther,
+            (m) => m.op === "event" && m.event && m.event.type === "agent_settled",
+            5000
+          );
+          const evs2 = msgs2.filter((m) => m.op === "event");
+
+          const rcRe = new TestWsClient(portA, token);
+          await rcRe.handshake();
+          rcRe.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            hostId: "remote-b",
+            cwd: projDirB,
+            sessionPath: sessionPathB,
+            fromSeq: lastSeq,
+            clientId: "web-relay-1",
+          });
+          const helloRe = await rcRe.nextJson(4000);
+          assert.strictEqual(helloRe.ok, true);
+          assert.strictEqual(helloRe.needResync, false);
+          assert.strictEqual(helloRe.seq, evs2[evs2.length - 1].seq);
+          const replayed = [];
+          for (let i = 0; i < evs2.length; i++) {
+            replayed.push(await rcRe.nextJson(3000));
+          }
+          assert.strictEqual(replayed[0].seq, lastSeq + 1);
+          assert.strictEqual(replayed[0].event.message.content[0].text, "missed while disconnected");
+          rcOther.close();
+          rcRe.close();
+          await rcOther.waitClose(2000);
+          await rcRe.waitClose(2000);
+          console.log(`  [ok] relay subscribe + prompt streaming + fromSeq=${lastSeq} replay (${replayed.length} events)`);
+        }
+
+        // 12c. read_image 与 delete_session/undelete_session 中继到 remote-b
+        {
+          const ci = new TestWsClient(portA, token);
+          await ci.handshake();
+          ci.sendJson({
+            type: "__agent",
+            action: "read_image",
+            hostId: "remote-b",
+            path: remoteImgPath,
+            cwd: projDirB,
+          });
+          const ri = await ci.nextJson(4000);
+          assert.strictEqual(ri.ok, true);
+          assert.strictEqual(ri.mimeType, "image/png");
+          assert.strictEqual(Buffer.from(ri.data, "base64").equals(remotePngBytes), true);
+          await ci.waitClose(2000);
+
+          const cd = new TestWsClient(portA, token);
+          await cd.handshake();
+          cd.sendJson({ type: "__agent", action: "delete_session", hostId: "remote-b", path: sessionPathB2 });
+          const rd = await cd.nextJson(4000);
+          assert.strictEqual(rd.ok, true);
+          assert.ok(!fs.existsSync(sessionPathB2));
+          await cd.waitClose(2000);
+
+          const cu = new TestWsClient(portA, token);
+          await cu.handshake();
+          cu.sendJson({
+            type: "__agent",
+            action: "undelete_session",
+            hostId: "remote-b",
+            from: rd.path,
+            to: sessionPathB2,
+          });
+          const ru = await cu.nextJson(4000);
+          assert.strictEqual(ru.ok, true);
+          assert.ok(fs.existsSync(sessionPathB2));
+          await cu.waitClose(2000);
+
+          // 12c-2. list_files + upload_attachment 中继到 remote-b（含二进制完整性校验）
+          const remOnlyFile = path.join(projDirB, "remote_only_mention_target.txt");
+          fs.writeFileSync(remOnlyFile, "hello remote mention");
+          const cf = new TestWsClient(portA, token);
+          await cf.handshake();
+          cf.sendJson({ type: "__agent", action: "list_files", hostId: "remote-b", cwd: projDirB, maxItems: 500 });
+          const rf = await cf.nextJson(4000);
+          assert.strictEqual(rf.ok, true);
+          assert.ok(
+            Array.isArray(rf.items) && rf.items.some((x) => x.p === "remote_only_mention_target.txt"),
+            "relayed list_files must return remote-b file"
+          );
+          await cf.waitClose(2000);
+
+          const upBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8]);
+          const cup = new TestWsClient(portA, token);
+          await cup.handshake();
+          cup.sendJson({
+            type: "__agent",
+            action: "upload_attachment",
+            hostId: "remote-b",
+            cwd: projDirB,
+            sessionPath: sessionPathB,
+            name: "pasted_shot.png",
+            mimeType: "image/png",
+            data: upBytes.toString("base64"),
+          });
+          const rup = await cup.nextJson(4000);
+          assert.strictEqual(rup.ok, true);
+          assert.ok(rup.path && fs.existsSync(rup.path), "uploaded binary must exist on remote-b");
+          assert.strictEqual(fs.readFileSync(rup.path).equals(upBytes), true, "uploaded binary bytes must match");
+          await cup.waitClose(2000);
+          console.log("  [ok] relay read_image + delete_session + undelete_session + list_files + upload_attachment routed to remote-b");
+        }
+
+        // 12d. PIGUI_AGENT_NO_RELAY=1 禁用中继开关
+        {
+          const portNoRelay = await getFreePort();
+          const agentNR = await startAgent(portNoRelay, token, {
+            PIGUI_AGENT_SESSION_DIR: sessionsDir,
+            PIGUI_AGENT_HOME: wd,
+            PIGUI_AGENT_NO_WEB: "1",
+            PIGUI_AGENT_NO_RELAY: "1",
+            PIGUI_REMOTE_HOSTS: hostsPath,
+          });
+          try {
+            const c1 = new TestWsClient(portNoRelay, token);
+            await c1.handshake();
+            c1.sendJson({ type: "__agent", action: "list_sessions", includeRemote: true });
+            const r1 = await c1.nextJson(3000);
+            assert.strictEqual(r1.ok, true);
+            assert.strictEqual(r1.projects.some((p) => p.hostId), false);
+            assert.strictEqual((r1.remoteHosts || []).length, 0);
+            await c1.waitClose(2000);
+
+            const c2 = new TestWsClient(portNoRelay, token);
+            await c2.handshake();
+            c2.sendJson({
+              type: "__agent",
+              action: "read_image",
+              hostId: "remote-b",
+              path: remoteImgPath,
+              cwd: projDirB,
+            });
+            const r2 = await c2.nextJson(3000);
+            assert.strictEqual(r2.ok, false);
+            await c2.waitClose(2000);
+            console.log("  [ok] PIGUI_AGENT_NO_RELAY=1 disables remote listing and hostId forwarding");
+          } finally {
+            agentNR.kill();
+          }
+        }
+      } catch (err) {
+        try { console.error("=== agentA log ===\n" + fs.readFileSync(agentLogA, "utf8")); } catch (e) {}
+        try { console.error("=== agentB log ===\n" + fs.readFileSync(agentLogB, "utf8")); } catch (e) {}
+        throw err;
+      } finally {
+        try { agentA.kill(); } catch (e) {}
+        try { agentB.kill(); } catch (e) {}
+      }
+    }
+
     console.log("\nAll Node Session Hub tests PASSED.");
   } finally {
     try {
@@ -825,7 +1164,11 @@ async function main() {
     } catch (e) {
       /* ignore */
     }
-    fs.rmSync(wd, { recursive: true, force: true });
+    try {
+      fs.rmSync(wd, { recursive: true, force: true });
+    } catch (e) {
+      /* ignore Windows locked handle on cleanup */
+    }
   }
 }
 

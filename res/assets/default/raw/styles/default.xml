@@ -479,6 +479,10 @@
     <normal bg_color="#1C9CC4" text_color="#EAFFFF" font_name="default_bold" font_size="11"
             text_align_h="center" text_align_v="middle" round_radius="4"/>
   </style>
+  <style name="side_remote_badge_offline">
+    <normal bg_color="#4B2533" text_color="#F8B4BE" font_name="default_bold" font_size="11"
+            text_align_h="center" text_align_v="middle" round_radius="4"/>
+  </style>
   <style name="side_remote_project">
     <normal text_color="#EFF5F9" font_name="default_bold" font_size="16" text_align_h="left"
             text_align_v="middle"/>
@@ -808,6 +812,22 @@
     <pressed bg_color="#303C56" round_radius="6"/>
     <checked bg_color="#1E283A" round_radius="6"/>
     <checked_with bg_color="#1E283A" round_radius="6"/>
+  </style>
+  <!-- 侧栏区块标题行（本机 / 远端主机）：点击一键折叠或展开 -->
+  <style name="side_section_row">
+    <normal bg_color="#00000000" round_radius="4"/>
+    <over bg_color="#141C2B" round_radius="4"/>
+    <pressed bg_color="#1A2538" round_radius="4"/>
+  </style>
+  <style name="side_remote_head">
+    <normal bg_color="#1B2645" border="all" border_color="#2C4A6B" border_width="1" round_radius="6"/>
+    <over bg_color="#223257" border="all" border_color="#3F6A99" border_width="1" round_radius="6"/>
+    <pressed bg_color="#293B63" border="all" border_color="#4B83B0" border_width="1" round_radius="6"/>
+  </style>
+  <style name="side_remote_head_offline">
+    <normal bg_color="#211A28" border="all" border_color="#4B2D3D" border_width="1" round_radius="6"/>
+    <over bg_color="#2B2133" border="all" border_color="#633A4F" border_width="1" round_radius="6"/>
+    <pressed bg_color="#33263C" border="all" border_color="#78465F" border_width="1" round_radius="6"/>
   </style>
   <!-- 项目文件夹行：Linear surface-3 #131A28 + hairline #24314A，比会话行更醒目 -->
   <style name="side_project_row">

@@ -75,6 +75,21 @@ bool_t remote_undelete_session(const remote_host_t* h, const char* trash_path,
 bool_t remote_read_image(const remote_host_t* h, const char* cwd, const char* remote_path,
                          uint8_t** out_bytes, int32_t* out_len, char** out_mime, char** err_msg);
 
+/** 远端项目文件项（供 @ 文件补全使用）。 */
+typedef struct _remote_file_item_t {
+  char* path;
+  bool_t is_dir;
+} remote_file_item_t;
+void remote_files_free(remote_file_item_t* items, int32_t n);
+/** 扫描远端主机 cwd 下的项目文件（排除 .git / node_modules / build* 等）。 */
+bool_t remote_list_files(const remote_host_t* h, const char* cwd, int32_t max_items,
+                         remote_file_item_t** out_items, int32_t* out_n, bool_t* out_truncated,
+                         char** err_msg);
+
+/** 将本机附件二进制通过加密 WS 上传到远端会话的 attachments/ 目录，返回远端真实路径。 */
+bool_t remote_upload_attachment(const remote_host_t* h, const char* cwd, const char* session_path,
+                                const char* local_path, char** out_remote_path, char** err_msg);
+
 /** mDNS（_pigui-agent._tcp.local）在局域网发现 agent；返回数量，列表由 *out_list 返回。 */
 int32_t remote_discover_lan(int32_t timeout_ms, remote_disc_t** out_list);
 void remote_disc_list_free(remote_disc_t* list, int32_t n);

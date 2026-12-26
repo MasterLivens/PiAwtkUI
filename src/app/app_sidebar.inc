@@ -245,6 +245,9 @@ static bool_t sel_session_visible(const session_info_t* s) {
   return TRUE;
 }
 
+static bool_t s_local_collapsed = FALSE;
+static bool_t s_remote_all_collapsed = FALSE;
+
 static void sel_ordered_add_project(project_t* p, char** list, int32_t* n, int32_t max) {
   int32_t j;
   if (p == NULL || p->collapsed) return;
@@ -262,28 +265,32 @@ static int32_t sel_ordered_paths(char*** out_paths, int32_t max) {
   if (out_paths == NULL) return 0;
   list = (char**)TKMEM_ALLOC(sizeof(char*) * (size_t)(max > 0 ? max : 1));
   if (list == NULL) return 0;
-  for (i = 0; i < a.catalog.n && n < max; i++) {
-    project_t* p = a.catalog.v[i];
-    if (p == NULL || (p->host_id != NULL && p->host_id[0] != '\0')) continue;
-    sel_ordered_add_project(p, list, &n, max);
-  }
-  for (i = 0; i < a.catalog.n && n < max; i++) {
-    project_t* p = a.catalog.v[i];
-    bool_t seen = FALSE;
-    if (p == NULL || p->host_id == NULL || p->host_id[0] == '\0') continue;
-    if (remote_host_is_collapsed(p->host_id)) continue;
-    for (k = 0; k < i; k++) {
-      project_t* prev = a.catalog.v[k];
-      if (prev != NULL && prev->host_id != NULL && tk_str_eq(prev->host_id, p->host_id)) {
-        seen = TRUE;
-        break;
-      }
+  if (!s_local_collapsed) {
+    for (i = 0; i < a.catalog.n && n < max; i++) {
+      project_t* p = a.catalog.v[i];
+      if (p == NULL || (p->host_id != NULL && p->host_id[0] != '\0')) continue;
+      sel_ordered_add_project(p, list, &n, max);
     }
-    if (seen) continue;
-    for (k = 0; k < a.catalog.n && n < max; k++) {
-      project_t* q = a.catalog.v[k];
-      if (q != NULL && q->host_id != NULL && tk_str_eq(q->host_id, p->host_id))
-        sel_ordered_add_project(q, list, &n, max);
+  }
+  if (!s_remote_all_collapsed) {
+    for (i = 0; i < a.catalog.n && n < max; i++) {
+      project_t* p = a.catalog.v[i];
+      bool_t seen = FALSE;
+      if (p == NULL || p->host_id == NULL || p->host_id[0] == '\0') continue;
+      if (remote_host_is_collapsed(p->host_id)) continue;
+      for (k = 0; k < i; k++) {
+        project_t* prev = a.catalog.v[k];
+        if (prev != NULL && prev->host_id != NULL && tk_str_eq(prev->host_id, p->host_id)) {
+          seen = TRUE;
+          break;
+        }
+      }
+      if (seen) continue;
+      for (k = 0; k < a.catalog.n && n < max; k++) {
+        project_t* q = a.catalog.v[k];
+        if (q != NULL && q->host_id != NULL && tk_str_eq(q->host_id, p->host_id))
+          sel_ordered_add_project(q, list, &n, max);
+      }
     }
   }
   *out_paths = list;
@@ -619,6 +626,24 @@ static void remote_host_toggle_collapse(const char* host_id) {
   }
 }
 
+static ret_t on_local_section_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_local_collapsed = s_local_collapsed ? FALSE : TRUE;
+  log_debug("piGui: 点了本机标签：折叠=%d\n", (int)s_local_collapsed);
+  mark_sidebar_dirty();
+  return RET_OK;
+}
+
+static ret_t on_remote_section_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_remote_all_collapsed = s_remote_all_collapsed ? FALSE : TRUE;
+  log_debug("piGui: 点了远端主机标签：折叠=%d\n", (int)s_remote_all_collapsed);
+  mark_sidebar_dirty();
+  return RET_OK;
+}
+
 static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
   widget_t* w = e == NULL ? NULL : WIDGET(e->target);
   const char* host = w == NULL ? NULL : row_prop_path(w, "phost");
@@ -629,19 +654,27 @@ static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static void sidebar_add_section_label_style(widget_t* sv, int32_t* y, const char* text,
-                                              const char* style) {
-  int32_t h = SC(22);
-  widget_t* lb = label_create(sv, SC(12), *y, sv->w - SC(24), h);
-  if (lb != NULL) {
-    widget_use_style(lb, style);
-    set_text_safe(lb, text);
+static void sidebar_add_section_toggle(widget_t* sv, int32_t* y, const char* name,
+                                       const char* text, const char* label_style,
+                                       bool_t collapsed, event_func_t on_click) {
+  int32_t h = SC(24);
+  int32_t row_w = sv->w - SC(20);
+  widget_t* row = list_item_create(sv, SC(10), *y, row_w, h);
+  if (row != NULL) {
+    widget_t* lb;
+    char buf[160];
+    if (name != NULL) widget_set_name(row, name);
+    widget_use_style(row, "side_section_row");
+    if (on_click != NULL) widget_on(row, EVT_CLICK, on_click, NULL);
+    lb = label_create(row, SC(4), 0, tk_max(SC(20), row_w - SC(8)), h);
+    if (lb != NULL) {
+      widget_use_style(lb, label_style);
+      widget_set_sensitive(lb, FALSE);
+      tk_snprintf(buf, sizeof(buf), "%s %s", project_mark(collapsed), text == NULL ? "" : text);
+      set_text_safe(lb, buf);
+    }
   }
   *y += h + SC(2);
-}
-
-static void sidebar_add_section_label(widget_t* sv, int32_t* y, const char* text) {
-  sidebar_add_section_label_style(sv, y, text, "side_section");
 }
 
 static widget_t* sidebar_add_remote_panel(widget_t* sv, int32_t y) {
@@ -730,6 +763,7 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
   chev = label_create(row, SC(9), 0, SC(16), h);
   if (chev != NULL) {
     widget_use_style(chev, "side_remote_chev");
+    widget_set_sensitive(chev, FALSE);
     set_text_safe(chev, project_mark(collapsed));
   }
   name = label_create(row, SC(28), 0, row_w - SC(28) - SC(64), h);
@@ -737,12 +771,14 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
     widget_set_name(name, "phost_name");
     widget_use_style(name, "side_remote_host_name");
     widget_set_prop_bool(name, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_set_sensitive(name, FALSE);
     set_text_safe(name, host_id);
   }
   badge = label_create(row, row_w - SC(60), (h - SC(20)) / 2, SC(54), SC(20));
   if (badge != NULL) {
     widget_set_name(badge, "phost_badge");
     widget_use_style(badge, "side_remote_badge");
+    widget_set_sensitive(badge, FALSE);
     set_text_safe(badge, TR("Remote"));
   }
   *y += h + SC(4);

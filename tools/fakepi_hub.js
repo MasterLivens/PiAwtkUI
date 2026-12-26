@@ -27,7 +27,11 @@ function send(obj) {
 
 const history = [];
 let turnSeq = 0;
+let forkSeq = 0;
+let curSessionFile = sessionArg || "";
 let curThinkingLevel = "medium";
+let pendingQuestionId = null;
+let pendingQuestionTurn = 0;
 
 logLine(`start pid=${process.pid} session=${sessionArg}`);
 
@@ -43,7 +47,7 @@ function handleCommand(req) {
         model: { id: "fake-hub", name: "Fake Hub", provider: "fake", contextWindow: 200000 },
         thinkingLevel: curThinkingLevel,
         isStreaming: false,
-        sessionFile: sessionArg || null,
+        sessionFile: curSessionFile || null,
         sessionId: "hub-test",
         messageCount: history.length,
       },
@@ -127,6 +131,58 @@ function handleCommand(req) {
     });
     return;
   }
+  if (cmd === "extension_ui_response") {
+    const val = req.cancelled ? "(cancelled)" : (req.confirmed !== undefined ? (req.confirmed ? "Yes" : "No") : String(req.value || ""));
+    logLine(`ext_ui_response id=${req.id || ""} val=${val}`);
+    if (pendingQuestionId && req.id === pendingQuestionId) {
+      pendingQuestionId = null;
+      const replyText = `answered:${val}`;
+      const asstMsg = { role: "assistant", content: [{ type: "text", text: replyText }] };
+      history.push(asstMsg);
+      send({ type: "message_start", message: { role: "assistant", content: [] } });
+      send({
+        type: "message_update",
+        message: { role: "assistant", content: [] },
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: replyText },
+      });
+      send({ type: "message_end", message: asstMsg });
+      send({ type: "agent_settled", aborted: false });
+    }
+    return;
+  }
+  if (cmd === "get_fork_messages") {
+    const msgs = [];
+    history.forEach((m, idx) => {
+      if (m.role === "user") {
+        msgs.push({ entryId: "e-" + (idx + 1), text: (m.content && m.content[0] && m.content[0].text) || "" });
+      }
+    });
+    send({ type: "response", id: req.id, command: cmd, success: true, data: { messages: msgs } });
+    return;
+  }
+  if (cmd === "clone" || cmd === "fork") {
+    forkSeq++;
+    logLine(`${cmd} seq=${forkSeq} entryId=${req.entryId || ""}`);
+    if (curSessionFile) {
+      const dir = path.dirname(curSessionFile);
+      const nextFile = path.join(dir, `fork_${forkSeq}_${path.basename(curSessionFile)}`);
+      try {
+        const hdr = JSON.stringify({ type: "session", version: 3, id: `fork-${forkSeq}`, cwd: process.cwd() }) + "\n";
+        fs.writeFileSync(nextFile, hdr, "utf8");
+        curSessionFile = nextFile;
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    send({
+      type: "response",
+      id: req.id,
+      command: cmd,
+      success: true,
+      data: { cancelled: false, sessionFile: curSessionFile || null },
+    });
+    return;
+  }
   if (cmd === "prompt" || cmd === "steer" || cmd === "follow_up") {
     const text = String(req.message || "");
     const t = ++turnSeq;
@@ -141,6 +197,23 @@ function handleCommand(req) {
 
     const userMsg = { role: "user", content: [{ type: "text", text }] };
     history.push(userMsg);
+
+    if (text.includes("ask_question")) {
+      pendingQuestionId = `q-${t}`;
+      pendingQuestionTurn = t;
+      send({ type: "agent_start" });
+      send({ type: "message_start", message: userMsg });
+      send({ type: "message_end", message: userMsg });
+      send({
+        type: "extension_ui_request",
+        id: pendingQuestionId,
+        method: "select",
+        title: "Pick target environment",
+        options: ["Option Alpha", "Option Beta"],
+      });
+      return;
+    }
+
     const replyText = `echo:${t}:${text}`;
     const asstMsg = { role: "assistant", content: [{ type: "text", text: replyText }] };
     history.push(asstMsg);

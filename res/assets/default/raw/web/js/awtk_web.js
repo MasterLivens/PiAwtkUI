@@ -4053,6 +4053,13 @@ InputMethodWeb.start = function (x, y, w, h, _inputType, isMLEdit) {
       Awtk.onImCommit(el.value || "", 0);
       InputMethodWeb.edit.hide();
     };
+    el.onpaste = function (ev) {
+      if (window.__piGuiAttach && typeof window.__piGuiAttach.handlePaste === "function") {
+        if (window.__piGuiAttach.handlePaste(ev)) {
+          ev.preventDefault();
+        }
+      }
+    };
     if (!isMLEdit) {
       el.onkeydown = function (ev) {
         if (ev.key === "Enter" && !ev.isComposing) {
@@ -4066,13 +4073,21 @@ InputMethodWeb.start = function (x, y, w, h, _inputType, isMLEdit) {
       };
     } else {
       el.onkeydown = function (ev) {
+        if (!ev.isComposing && window.__piGuiMentionOpen &&
+            (ev.key === "ArrowUp" || ev.key === "ArrowDown" || ev.key === "Tab" ||
+             ev.key === "Escape" || (ev.key === "Enter" && !ev.shiftKey))) {
+          ev.preventDefault();
+          var mk = mapDomKeyToAwtk(ev);
+          Awtk.onImCommit(el.value || "", 0);
+          mainLoopPost({ type: "keydown", key: mk, timeStamp: ev.timeStamp || 0 });
+          mainLoopPost({ type: "keyup", key: mk, timeStamp: ev.timeStamp || 0 });
+          return;
+        }
         if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
           ev.preventDefault();
           let value = el.value || "";
           Awtk.onImCommit(value, 0);
-          el.onblur = null;
           el.value = "";
-          InputMethodWeb.edit.hide();
           mainLoopPost({ type: "keydown", key: 13, timeStamp: ev.timeStamp || 0 });
           mainLoopPost({ type: "keyup", key: 13, timeStamp: ev.timeStamp || 0 });
         }
@@ -4118,6 +4133,16 @@ InputMethodWeb.stop = function () {
   console.log("InputMethodWeb.stop");
 
   return true;
+};
+
+InputMethodWeb.syncText = function (text) {
+  if (InputMethodWeb.edit && InputMethodWeb.edit.edit && !InputMethodWeb.edit.edit.hidden) {
+    InputMethodWeb.edit.setText(text || "");
+    try {
+      var len = (text || "").length;
+      InputMethodWeb.edit.edit.setSelectionRange(len, len);
+    } catch (e) {}
+  }
 };
 
 
@@ -5297,17 +5322,38 @@ EventsSource.prototype.shouldIgnoreKey = function (event) {
   return false;
 };
 
-function keyToLower(code) {
-  if (code >= 65 && code <= 90) {
-    return code + 32;
-  } else {
-    return code;
+function mapDomKeyToAwtk(e) {
+  var code = e.keyCode || 0;
+  var key = e.key || "";
+  if (key === "Delete") return 127; /* TK_KEY_DELETE */
+  if (key === "Backspace") return 8;
+  if (key === "Tab") return 9;
+  if (key === "Enter") return 13;
+  if (key === "Escape") return 27;
+  if (e.location === 3 && code >= 96 && code <= 111) {
+    return 0x1000 + code; /* Numpad keys: never collide with 'a'..'o' */
   }
+  if (
+    key === "ArrowUp" || key === "ArrowDown" || key === "ArrowLeft" || key === "ArrowRight" ||
+    key === "Home" || key === "End" || key === "Insert" ||
+    key === "PageUp" || key === "PageDown" || key === "Meta" ||
+    /^F([1-9]|1[0-2])$/.test(key)
+  ) {
+    return 0x1000 + code;
+  }
+  if (key.length === 1) {
+    var cp = key.charCodeAt(0);
+    if (cp >= 32 && cp <= 126) return cp;
+  }
+  if (code >= 65 && code <= 90) {
+    return e.shiftKey ? code : code + 32;
+  }
+  return code;
 }
 
 EventsSource.prototype.onKeyDownGlobal = function (event) {
   var e = event || window.event;
-  var code = keyToLower(e.keyCode);
+  var code = mapDomKeyToAwtk(e);
 
   if (this.shouldIgnoreKey(e)) {
     return true;
@@ -5319,7 +5365,7 @@ EventsSource.prototype.onKeyDownGlobal = function (event) {
 
 EventsSource.prototype.onKeyUpGlobal = function (event) {
   var e = event || window.event;
-  var code = keyToLower(e.keyCode);
+  var code = mapDomKeyToAwtk(e);
 
   if (this.shouldIgnoreKey(e)) {
     return true;

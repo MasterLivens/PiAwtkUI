@@ -23,6 +23,7 @@
 //   PIGUI_AGENT_LOG         记录 subscribe/hub 日志
 //   PIGUI_AGENT_IDLE_MS     无订阅者后回收 pi 进程的空闲超时（默认 300000ms）
 const http = require("http");
+const net = require("net");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -39,6 +40,9 @@ const BIND = argVal("--bind", process.env.PIGUI_AGENT_BIND || "127.0.0.1");
 const TOKEN = argVal("--token", process.env.PIGUI_AGENT_TOKEN || "");
 const LOG_FILE = process.env.PIGUI_AGENT_LOG || "";
 const MDNS_ENABLED = process.env.PIGUI_AGENT_MDNS !== "0" && !process.argv.includes("--no-mdns");
+const RELAY_ENABLED = process.env.PIGUI_AGENT_NO_RELAY !== "1" && !process.argv.includes("--no-relay");
+const RELAY_LIST_TIMEOUT_MS =
+  parseInt(process.env.PIGUI_RELAY_TIMEOUT_MS || "2500", 10) || 2500;
 const MDNS_PORT = parseInt(argVal("--mdns-port", process.env.PIGUI_MDNS_PORT || "5353"), 10) || 5353;
 const MDNS_GROUP = "224.0.0.251";
 const MDNS_SERVICE = "_pigui-agent._tcp.local";
@@ -1117,6 +1121,11 @@ function hubHandleClientInput(hub, sub, payload) {
     });
     return;
   }
+  /* extension_ui_response 不是 RPC 命令，其 id 必须原样保留以匹配 pi 发出的 extension_ui_request.id */
+  if (payload.type === "extension_ui_response") {
+    hubWriteStdin(hub, JSON.stringify(payload) + "\n");
+    return;
+  }
   const outPayload = Object.assign({}, payload);
   const hadId = Object.prototype.hasOwnProperty.call(payload, "id") && payload.id !== undefined;
   const originalId = hadId ? payload.id : null;
@@ -1781,6 +1790,484 @@ function startMdns() {
   }
 }
 
+/* ==================== 1 跳网关中继（读取本机 hosts.json，代理手机/WASM 管理多台已登记远端主机） ==================== */
+
+function hostsConfigPath() {
+  const env = process.env.PIGUI_REMOTE_HOSTS;
+  if (env && String(env).trim()) return path.resolve(expandHome(String(env).trim()));
+  if (process.platform === "win32") {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(base, "piGui", "hosts.json");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "piGui", "hosts.json");
+  }
+  const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+  return path.join(xdg, "piGui", "hosts.json");
+}
+
+function hostNetAddr(host) {
+  const s = String(host || "").trim();
+  const at = s.lastIndexOf("@");
+  return at >= 0 && at + 1 < s.length ? s.slice(at + 1) : s;
+}
+
+function isSelfHostPort(host, port) {
+  if (port !== PORT) return false;
+  const h = hostNetAddr(host).toLowerCase();
+  if (!h || h === "127.0.0.1" || h === "localhost" || h === "::1") return true;
+  if (h === os.hostname().toLowerCase()) return true;
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      for (const info of ifs[name] || []) {
+        if (info && info.address && info.address.toLowerCase() === h) return true;
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return false;
+}
+
+function loadRegisteredHosts() {
+  const p = hostsConfigPath();
+  let text = "";
+  try {
+    text = fs.readFileSync(p, "utf8");
+  } catch (e) {
+    return [];
+  }
+  let root;
+  try {
+    root = JSON.parse(text);
+  } catch (e) {
+    return [];
+  }
+  const arr = Array.isArray(root) ? root : root && Array.isArray(root.hosts) ? root.hosts : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    if (!item || typeof item !== "object") continue;
+    const rawHost = String(item.host || "").trim();
+    if (!rawHost) continue;
+    const netHost = hostNetAddr(rawHost);
+    const port = parseInt(item.port, 10) > 0 ? parseInt(item.port, 10) : 8765;
+    const name = String(item.name || rawHost).trim();
+    const token = String(item.token || "");
+    if (!name || seen.has(name)) continue;
+    if (isSelfHostPort(netHost, port)) continue;
+    seen.add(name);
+    out.push({ name, host: netHost, port, token });
+  }
+  return out;
+}
+
+function findRegisteredHost(hostId) {
+  const target = String(hostId || "").trim();
+  if (!target) return null;
+  for (const h of loadRegisteredHosts()) {
+    if (h.name === target) return h;
+  }
+  return null;
+}
+
+function wsEncodeClientFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || "");
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.allocUnsafe(2);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 0x80 | len;
+  } else if (len < 65536) {
+    hdr = Buffer.allocUnsafe(4);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 0x80 | 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.allocUnsafe(10);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 0x80 | 127;
+    hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const mask = crypto.randomBytes(4);
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3];
+  return Buffer.concat([hdr, mask, masked]);
+}
+
+function connectUpstream(hostCfg, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const sock = net.createConnection({ host: hostCfg.host, port: hostCfg.port });
+    sock.setNoDelay && sock.setNoDelay(true);
+    let settled = false;
+    let upgraded = false;
+    let established = false;
+    let closed = false;
+    let rawBuf = Buffer.alloc(0);
+    let fragOp = 0;
+    let fragChunks = [];
+    let fragTotal = 0;
+    let sendKey = null;
+    let recvKey = null;
+    let sendSeq = 0;
+    let recvSeq = 0;
+    const wsKey = crypto.randomBytes(16).toString("base64");
+    const cnonce = crypto.randomBytes(16).toString("hex");
+    const master = crypto
+      .createHmac("sha256", SECURE_MASTER_LABEL)
+      .update(String(hostCfg.token || ""), "utf8")
+      .digest();
+
+    const up = {
+      onData: null,
+      onClose: null,
+      sendPlain: null,
+      sendJson: null,
+      close: null,
+    };
+
+    const timer = setTimeout(() => {
+      fail("connect timeout");
+    }, timeoutMs || 5000);
+
+    function clearT() {
+      if (timer) clearTimeout(timer);
+    }
+
+    function emitClose(reason) {
+      if (closed) return;
+      closed = true;
+      clearT();
+      try {
+        sock.destroy();
+      } catch (e) {
+        /* ignore */
+      }
+      if (!settled) {
+        settled = true;
+        reject(new Error(reason || "upstream closed"));
+        return;
+      }
+      if (up.onClose) {
+        const cb = up.onClose;
+        up.onClose = null;
+        try {
+          cb(reason);
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    }
+
+    function fail(reason) {
+      emitClose(reason);
+    }
+
+    function sendChunk(chunk) {
+      if (closed || !established) return false;
+      try {
+        const clen = chunk.length + 16;
+        const hdr = Buffer.alloc(4);
+        hdr.writeUInt32BE(clen, 0);
+        const nonce = secureNonce(sendSeq++);
+        const cipher = crypto.createCipheriv("aes-256-gcm", sendKey, nonce, { authTagLength: 16 });
+        cipher.setAAD(hdr);
+        const ct = Buffer.concat([cipher.update(chunk), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        sock.write(wsEncodeClientFrame(0x2, Buffer.concat([hdr, ct, tag])));
+        return true;
+      } catch (e) {
+        fail("upstream encrypt failed");
+        return false;
+      }
+    }
+
+    up.sendPlain = (plainBuf) => {
+      if (closed || !established) return false;
+      const data = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(String(plainBuf), "utf8");
+      if (data.length <= SECURE_MAX_FRAME - 16) return sendChunk(data);
+      for (let off = 0; off < data.length; off += SECURE_CHUNK_SIZE) {
+        if (!sendChunk(data.subarray(off, Math.min(off + SECURE_CHUNK_SIZE, data.length)))) {
+          return false;
+        }
+      }
+      return true;
+    };
+    up.sendJson = (obj) => up.sendPlain(JSON.stringify(obj) + "\n");
+    up.close = () => {
+      if (closed) return;
+      try {
+        if (!sock.destroyed) sock.write(wsEncodeClientFrame(0x8, Buffer.alloc(0)));
+      } catch (e) {
+        /* ignore */
+      }
+      emitClose("closed");
+    };
+
+    function onWsMessage(opcode, payload) {
+      if (!established) {
+        if (opcode !== 0x1) return fail("unexpected binary before handshake");
+        const line = payload.toString("utf8").trim();
+        const m = /^PIGUI2-OK ([0-9a-f]{32}) ([0-9a-f]{64})$/.exec(line);
+        if (!m) return fail("upstream handshake rejected: " + line);
+        const snonce = m[1];
+        const sproof = m[2];
+        const expected = secureHmacHex(master, "piGui-v2-server", cnonce, snonce);
+        if (!timingSafeHexEqual(sproof, expected)) return fail("upstream auth verify failed");
+        const cproof = secureHmacHex(master, "piGui-v2-client", cnonce, snonce);
+        sock.write(wsEncodeClientFrame(0x1, Buffer.from("PIGUI2-AUTH " + cproof, "utf8")));
+        sendKey = secureSessionKey(master, "piGui-v2-c", cnonce, snonce);
+        recvKey = secureSessionKey(master, "piGui-v2-s", cnonce, snonce);
+        sendSeq = 0;
+        recvSeq = 0;
+        established = true;
+        clearT();
+        if (!settled) {
+          settled = true;
+          resolve(up);
+        }
+        return;
+      }
+      if (opcode !== 0x2) return fail("unexpected non-binary frame from upstream");
+      if (payload.length < 4) return fail("truncated upstream frame");
+      const clen = payload.readUInt32BE(0);
+      if (clen < 16 || clen > SECURE_MAX_FRAME || payload.length !== 4 + clen) {
+        return fail("invalid upstream frame length");
+      }
+      const hdr = payload.subarray(0, 4);
+      const body = payload.subarray(4, 4 + clen);
+      const nonce = secureNonce(recvSeq++);
+      let plain;
+      try {
+        const decipher = crypto.createDecipheriv("aes-256-gcm", recvKey, nonce, {
+          authTagLength: 16,
+        });
+        decipher.setAAD(hdr);
+        decipher.setAuthTag(body.subarray(clen - 16));
+        plain = Buffer.concat([decipher.update(body.subarray(0, clen - 16)), decipher.final()]);
+      } catch (e) {
+        return fail("upstream decrypt failed");
+      }
+      if (up.onData) up.onData(plain);
+    }
+
+    function processServerFrames() {
+      while (!closed && rawBuf.length >= 2) {
+        const b0 = rawBuf[0];
+        const b1 = rawBuf[1];
+        const fin = (b0 & 0x80) !== 0;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let plen = b1 & 0x7f;
+        let off = 2;
+        if (plen === 126) {
+          if (rawBuf.length < 4) return;
+          plen = rawBuf.readUInt16BE(2);
+          off = 4;
+        } else if (plen === 127) {
+          if (rawBuf.length < 10) return;
+          const hi = rawBuf.readUInt32BE(2);
+          const lo = rawBuf.readUInt32BE(6);
+          if (hi > 0x001fffff) return fail("frame overflow");
+          plen = hi * 4294967296 + lo;
+          off = 10;
+        }
+        if (plen > WS_MAX_FRAME) return fail("upstream frame too large");
+        const mlen = masked ? 4 : 0;
+        if (rawBuf.length < off + mlen + plen) return;
+        let payload;
+        if (masked) {
+          const m = rawBuf.subarray(off, off + 4);
+          payload = Buffer.allocUnsafe(plen);
+          for (let i = 0; i < plen; i++) payload[i] = rawBuf[off + 4 + i] ^ m[i & 3];
+        } else {
+          payload = rawBuf.subarray(off, off + plen);
+        }
+        rawBuf = rawBuf.subarray(off + mlen + plen);
+
+        if (opcode === 0x8) return emitClose("upstream closed");
+        if (opcode === 0x9) {
+          try {
+            sock.write(wsEncodeClientFrame(0xA, payload));
+          } catch (e) {
+            /* ignore */
+          }
+          continue;
+        }
+        if (opcode === 0xA) continue;
+        if (opcode === 0x1 || opcode === 0x2) {
+          if (fin) onWsMessage(opcode, payload);
+          else {
+            fragOp = opcode;
+            fragChunks = [payload];
+            fragTotal = payload.length;
+          }
+        } else if (opcode === 0x0 && fragOp !== 0) {
+          fragTotal += payload.length;
+          if (fragTotal > WS_MAX_FRAME) return fail("fragment too large");
+          fragChunks.push(payload);
+          if (fin) {
+            const full = Buffer.concat(fragChunks, fragTotal);
+            const op = fragOp;
+            fragOp = 0;
+            fragChunks = [];
+            fragTotal = 0;
+            onWsMessage(op, full);
+          }
+        }
+      }
+    }
+
+    sock.on("connect", () => {
+      const req =
+        "GET / HTTP/1.1\r\n" +
+        `Host: ${hostCfg.host}:${hostCfg.port}\r\n` +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Key: ${wsKey}\r\n` +
+        "Sec-WebSocket-Version: 13\r\n\r\n";
+      sock.write(req);
+    });
+
+    sock.on("data", (chunk) => {
+      if (closed) return;
+      rawBuf = rawBuf.length > 0 ? Buffer.concat([rawBuf, chunk]) : Buffer.from(chunk);
+      if (!upgraded) {
+        const idx = rawBuf.indexOf("\r\n\r\n");
+        if (idx < 0) return;
+        const headText = rawBuf.subarray(0, idx).toString("utf8");
+        rawBuf = rawBuf.subarray(idx + 4);
+        if (!/^HTTP\/1\.[01] 101\b/i.test(headText)) {
+          return fail("upstream ws upgrade failed");
+        }
+        const expectedAccept = crypto
+          .createHash("sha1")
+          .update(wsKey + WS_GUID)
+          .digest("base64");
+        if (!headText.includes(expectedAccept)) {
+          return fail("upstream ws accept mismatch");
+        }
+        upgraded = true;
+        sock.write(wsEncodeClientFrame(0x1, Buffer.from("PIGUI2 " + cnonce, "utf8")));
+      }
+      processServerFrames();
+    });
+
+    sock.on("error", (err) => fail(err && err.message ? err.message : String(err)));
+    sock.on("close", () => emitClose("upstream disconnected"));
+  });
+}
+
+function upstreamRequest(hostCfg, reqObj, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let up = null;
+    let done = false;
+    let buf = "";
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      if (up) up.close();
+      reject(new Error("upstream request timeout"));
+    }, timeoutMs || 5000);
+
+    function finish(err, val) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (up) up.close();
+      if (err) reject(err);
+      else resolve(val);
+    }
+
+    connectUpstream(hostCfg, timeoutMs || 5000)
+      .then((client) => {
+        if (done) {
+          client.close();
+          return;
+        }
+        up = client;
+        up.onData = (chunk) => {
+          buf += chunk.toString("utf8");
+          const nl = buf.indexOf("\n");
+          if (nl >= 0) {
+            const line = buf.slice(0, nl);
+            try {
+              finish(null, JSON.parse(line));
+            } catch (e) {
+              finish(new Error("invalid JSON from upstream"));
+            }
+          }
+        };
+        up.onClose = (reason) => finish(new Error(reason || "upstream closed before response"));
+        up.sendJson(reqObj);
+      })
+      .catch((err) => finish(err));
+  });
+}
+
+function handleRelaySubscribe(conn, hostCfg, req, leftover) {
+  let up = null;
+  let pendingClientBuf = leftover || "";
+  logLine(`relay subscribe host=${hostCfg.name} (${hostCfg.host}:${hostCfg.port}) session=${req.sessionPath || "(new)"}`);
+
+  conn.onData = (chunk) => {
+    if (up) {
+      up.sendPlain(chunk);
+    } else {
+      pendingClientBuf += chunk.toString("utf8");
+    }
+  };
+  conn.onClose = () => {
+    if (up) {
+      const u = up;
+      up = null;
+      u.close();
+    }
+  };
+
+  connectUpstream(hostCfg, 8000)
+    .then((client) => {
+      if (conn.closed) {
+        client.close();
+        return;
+      }
+      up = client;
+      up.onData = (chunk) => {
+        if (!conn.closed) conn.send(chunk);
+      };
+      up.onClose = () => {
+        up = null;
+        if (!conn.closed) conn.end();
+      };
+      const fwd = {
+        type: "__agent",
+        action: "subscribe",
+        cwd: req.cwd || "",
+        fromSeq: req.fromSeq || 0,
+        clientId: req.clientId || "",
+      };
+      if (req.sessionPath) fwd.sessionPath = req.sessionPath;
+      up.sendJson(fwd);
+      if (pendingClientBuf) {
+        up.sendPlain(pendingClientBuf);
+        pendingClientBuf = "";
+      }
+    })
+    .catch((err) => {
+      if (!conn.closed) {
+        conn.sendJson({
+          type: "__hub",
+          op: "hello",
+          ok: false,
+          error: `relay connect ${hostCfg.name} failed: ${err && err.message ? err.message : String(err)}`,
+        });
+        conn.end();
+      }
+    });
+}
+
 function handleWsConnection(ws) {
   const conn = createSecureConn(ws);
   let subscribed = false;
@@ -1830,7 +2317,12 @@ function handleWsConnection(ws) {
       if (action === "list_sessions") {
         let projects = [];
         try {
-          projects = scanSessions();
+          projects = scanSessions().map((p) =>
+            Object.assign({}, p, {
+              hostId: "",
+              sessions: (p.sessions || []).map((s) => Object.assign({}, s, { hostId: "" })),
+            })
+          );
         } catch (e) {
           conn.sendJson({
             type: "__agent_response",
@@ -1841,14 +2333,109 @@ function handleWsConnection(ws) {
           conn.end();
           return;
         }
+        if (RELAY_ENABLED && req.includeRemote === true) {
+          const hosts = loadRegisteredHosts();
+          Promise.all(
+            hosts.map((h) =>
+              upstreamRequest(
+                h,
+                { type: "__agent", action: "list_sessions", includeRemote: false },
+                RELAY_LIST_TIMEOUT_MS
+              )
+                .then((resp) => ({ host: h, ok: !!(resp && resp.ok), resp }))
+                .catch((err) => ({
+                  host: h,
+                  ok: false,
+                  error: err && err.message ? err.message : String(err),
+                }))
+            )
+          ).then((results) => {
+            if (conn.closed) return;
+            const remoteHosts = [];
+            for (const r of results) {
+              if (r.ok && r.resp && Array.isArray(r.resp.projects)) {
+                remoteHosts.push({ name: r.host.name, online: true });
+                for (const rp of r.resp.projects) {
+                  projects.push(
+                    Object.assign({}, rp, {
+                      hostId: r.host.name,
+                      sessions: (rp.sessions || []).map((s) =>
+                        Object.assign({}, s, { hostId: r.host.name })
+                      ),
+                    })
+                  );
+                }
+              } else {
+                remoteHosts.push({
+                  name: r.host.name,
+                  online: false,
+                  error: r.error || (r.resp && r.resp.error) || "offline",
+                });
+              }
+            }
+            conn.sendJson({
+              type: "__agent_response",
+              action: "list_sessions",
+              ok: true,
+              hostname: os.hostname(),
+              session_root: sessionsRoot(),
+              projects,
+              remoteHosts,
+            });
+            conn.end();
+          });
+          return;
+        }
         conn.sendJson({
           type: "__agent_response",
           action: "list_sessions",
           ok: true,
+          hostname: os.hostname(),
           session_root: sessionsRoot(),
           projects,
         });
         conn.end();
+        return;
+      }
+      if (req.hostId && String(req.hostId).trim() && action !== "subscribe") {
+        const hid = String(req.hostId).trim();
+        if (!RELAY_ENABLED) {
+          conn.sendJson({ type: "__agent_response", action, ok: false, error: "relay disabled" });
+          conn.end();
+          return;
+        }
+        const hcfg = findRegisteredHost(hid);
+        if (!hcfg) {
+          conn.sendJson({
+            type: "__agent_response",
+            action,
+            ok: false,
+            error: "unknown remote host: " + hid,
+          });
+          conn.end();
+          return;
+        }
+        const fwd = Object.assign({}, req);
+        delete fwd.hostId;
+        fwd.includeRemote = false;
+        upstreamRequest(hcfg, fwd, 15000)
+          .then((resp) => {
+            if (!conn.closed) {
+              conn.sendJson(resp);
+              conn.end();
+            }
+          })
+          .catch((err) => {
+            if (!conn.closed) {
+              conn.sendJson({
+                type: "__agent_response",
+                action,
+                ok: false,
+                error: err && err.message ? err.message : String(err),
+              });
+              conn.end();
+            }
+          });
         return;
       }
       if (action === "list_dirs") {
@@ -1906,10 +2493,53 @@ function handleWsConnection(ws) {
         conn.end();
         return;
       }
+      if (action === "list_files") {
+        let r;
+        try {
+          r = listProjectFiles(req.cwd || req.path, req.maxItems);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "list_files" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "upload_attachment") {
+        let r;
+        try {
+          r = uploadAttachmentFile(req);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "upload_attachment" }, r));
+        conn.end();
+        return;
+      }
       if (action === "subscribe") {
         subscribed = true;
         const leftover = plainText;
         plainText = "";
+        if (req.hostId && String(req.hostId).trim()) {
+          const hid = String(req.hostId).trim();
+          if (!RELAY_ENABLED) {
+            conn.sendJson({ type: "__hub", op: "hello", ok: false, error: "relay disabled" });
+            conn.end();
+            return;
+          }
+          const hcfg = findRegisteredHost(hid);
+          if (!hcfg) {
+            conn.sendJson({
+              type: "__hub",
+              op: "hello",
+              ok: false,
+              error: "unknown remote host: " + hid,
+            });
+            conn.end();
+            return;
+          }
+          handleRelaySubscribe(conn, hcfg, req, leftover);
+          return;
+        }
         handleSubscribe(conn, req, leftover);
         return;
       }
@@ -1996,6 +2626,126 @@ function readImageFile(reqPath, reqCwd) {
     size: buf.length,
     data: buf.toString("base64"),
   };
+}
+
+const MENTION_IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  ".venv",
+  "__pycache__",
+  "target",
+]);
+
+function mentionDirIgnored(name) {
+  if (!name) return true;
+  if (MENTION_IGNORED_DIRS.has(name)) return true;
+  if (name.startsWith("build")) {
+    const c = name.charAt(5);
+    if (!c || c === "_" || c === "-") return true;
+  }
+  return false;
+}
+
+function listProjectFiles(reqCwd, maxItemsRaw) {
+  const raw = String(reqCwd || "").trim();
+  if (!raw || raw.includes("\0")) return { ok: false, error: "invalid cwd" };
+  const root = path.resolve(expandHome(raw));
+  let st;
+  try {
+    st = fs.statSync(root);
+  } catch (e) {
+    return { ok: false, error: "cwd not found" };
+  }
+  if (!st.isDirectory()) return { ok: false, error: "cwd is not a directory" };
+  const limit = Math.max(1, Math.min(8000, parseInt(maxItemsRaw, 10) || 4000));
+  const items = [];
+  let truncated = false;
+
+  function walk(absDir, relPrefix, depth) {
+    if (depth > 12 || items.length >= limit) {
+      if (items.length >= limit) truncated = true;
+      return;
+    }
+    let ents;
+    try {
+      ents = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    for (const ent of ents) {
+      if (items.length >= limit) {
+        truncated = true;
+        return;
+      }
+      const name = ent.name;
+      if (!name || name === "." || name === "..") continue;
+      const isDir = ent.isDirectory();
+      const isSym = ent.isSymbolicLink();
+      if (isDir && mentionDirIgnored(name)) continue;
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      items.push({ p: rel, d: isDir ? 1 : 0 });
+      if (isDir && !isSym) {
+        walk(path.join(absDir, name), rel, depth + 1);
+      }
+    }
+  }
+
+  walk(root, "", 0);
+  return { ok: true, cwd: root, truncated, items };
+}
+
+function extFromMime(mime) {
+  const m = String(mime || "").toLowerCase();
+  if (m.includes("png")) return ".png";
+  if (m.includes("jpeg") || m.includes("jpg")) return ".jpg";
+  if (m.includes("webp")) return ".webp";
+  if (m.includes("gif")) return ".gif";
+  if (m.includes("bmp")) return ".bmp";
+  if (m.includes("pdf")) return ".pdf";
+  if (m.includes("json")) return ".json";
+  if (m.includes("text/plain")) return ".txt";
+  return "";
+}
+
+function uploadAttachmentFile(req) {
+  const dataB64 = typeof req.data === "string" ? req.data : "";
+  if (!dataB64) return { ok: false, error: "empty attachment data" };
+  const buf = Buffer.from(dataB64, "base64");
+  if (!buf.length || buf.length > MAX_READ_IMAGE_BYTES) {
+    return { ok: false, error: "attachment size out of range (max 12MB)" };
+  }
+  let baseName = path.basename(String(req.name || "attachment").replace(/\\/g, "/"));
+  baseName = baseName.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]/g, "_").replace(/^\.+/, "");
+  if (!baseName) baseName = "attachment";
+  if (!path.extname(baseName)) {
+    const inferred = extFromMime(req.mimeType);
+    if (inferred) baseName += inferred;
+  }
+  if (baseName.length > 80) {
+    const ext = path.extname(baseName);
+    baseName = baseName.slice(0, Math.max(1, 80 - ext.length)) + ext;
+  }
+
+  let attDir = "";
+  if (req.sessionPath && String(req.sessionPath).trim()) {
+    const sp = path.resolve(expandHome(String(req.sessionPath).trim()));
+    attDir = path.join(path.dirname(sp), "attachments");
+  } else {
+    attDir = path.join(sessionsRoot(), "attachments");
+  }
+  fs.mkdirSync(attDir, { recursive: true });
+  const now = new Date();
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const stamp =
+    `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}-` +
+    `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+  const rnd = crypto.randomBytes(2).toString("hex");
+  const finalName = `att-${stamp}-${rnd}-${baseName}`;
+  const dst = path.join(attDir, finalName);
+  fs.writeFileSync(dst, buf);
+  logLine(`upload_attachment ${finalName} (${buf.length} bytes) -> ${dst}`);
+  return { ok: true, path: dst, name: finalName, size: buf.length };
 }
 
 const server = http.createServer((req, res) => {

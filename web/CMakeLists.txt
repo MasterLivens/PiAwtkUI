@@ -128,6 +128,7 @@ set(PIGUI_WEB_APP_SRC
   "${PIGUI_ROOT}/src/image_viewer.c"
   "${PIGUI_ROOT}/src/style_scale.c"
   "${PIGUI_ROOT}/src/model.c"
+  "${PIGUI_ROOT}/src/mention.c"
   "${PIGUI_ROOT}/src/remote.c"
   "${PIGUI_ROOT}/src/util.c"
   "${PIGUI_ROOT}/src/i18n.c"
@@ -141,7 +142,7 @@ add_executable(pigui ${PIGUI_WEB_APP_SRC})
 target_link_libraries(pigui PRIVATE awtk_web_core)
 
 set(WEB_EXPORTS
-  "['_malloc','_free','_awtk_web_init','_awtk_web_deinit','_awtk_web_main_loop_step','_awtk_web_request_repaint','_awtk_web_resize','_awtk_web_on_key_down','_awtk_web_on_key_up','_awtk_web_on_wheel','_awtk_web_on_pointer_down','_awtk_web_on_pointer_move','_awtk_web_on_pointer_up','_awtk_web_on_im_commit','_awtk_web_on_touch','_pigui_web_get_state_json','_pigui_web_send_prompt','_pigui_web_reconnect','_pigui_web_disconnect','_pigui_web_toggle_item','_pigui_web_stop','_pigui_web_apply_qr','_pigui_web_on_image_loaded']"
+  "['_malloc','_free','_awtk_web_init','_awtk_web_deinit','_awtk_web_main_loop_step','_awtk_web_request_repaint','_awtk_web_resize','_awtk_web_on_key_down','_awtk_web_on_key_up','_awtk_web_on_wheel','_awtk_web_on_pointer_down','_awtk_web_on_pointer_move','_awtk_web_on_pointer_up','_awtk_web_on_im_commit','_awtk_web_on_touch','_pigui_web_get_state_json','_pigui_web_send_prompt','_pigui_web_reconnect','_pigui_web_disconnect','_pigui_web_toggle_item','_pigui_web_stop','_pigui_web_apply_qr','_pigui_web_on_image_loaded','_pigui_web_add_attachment','_pigui_web_undo_delete']"
 )
 set(WEB_RUNTIME_EXPORTS
   "['ccall','cwrap','getValue','addFunction','removeFunction','addOnPostRun','addOnInit','addOnExit','UTF8ToString','UTF32ToString','stringToUTF8','HEAPU8']"

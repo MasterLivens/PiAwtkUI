@@ -1476,6 +1476,185 @@ done:
   return ok;
 }
 
+void remote_files_free(remote_file_item_t* items, int32_t n) {
+  int32_t i;
+  if (items == NULL) return;
+  for (i = 0; i < n; i++) TKMEM_FREE(items[i].path);
+  TKMEM_FREE(items);
+}
+
+bool_t remote_list_files(const remote_host_t* h, const char* cwd, int32_t max_items,
+                         remote_file_item_t** out_items, int32_t* out_n, bool_t* out_truncated,
+                         char** err_msg) {
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  remote_file_item_t* items = NULL;
+  int32_t count = 0;
+  if (out_items != NULL) *out_items = NULL;
+  if (out_n != NULL) *out_n = 0;
+  if (out_truncated != NULL) *out_truncated = FALSE;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL || cwd == NULL || cwd[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("empty cwd");
+    return FALSE;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) return FALSE;
+  cJSON_AddStringToObject(extra, "cwd", cwd);
+  if (max_items > 0) cJSON_AddNumberToObject(extra, "maxItems", (double)max_items);
+  if (!remote_request_obj(h, "list_files", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(resp, "ok"))) {
+    cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+    if (err_msg != NULL)
+      *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                       : "list_files failed");
+    goto done;
+  }
+  if (out_truncated != NULL &&
+      cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(resp, "truncated"))) {
+    *out_truncated = TRUE;
+  }
+  {
+    cJSON* arr = cJSON_GetObjectItemCaseSensitive(resp, "items");
+    int32_t total = cJSON_IsArray(arr) ? cJSON_GetArraySize(arr) : 0;
+    if (total > 0) {
+      cJSON* it = NULL;
+      items = (remote_file_item_t*)TKMEM_ZALLOCN(remote_file_item_t, total);
+      if (items == NULL) goto done;
+      cJSON_ArrayForEach(it, arr) {
+        cJSON* pv = cJSON_GetObjectItemCaseSensitive(it, "p");
+        cJSON* dv = cJSON_GetObjectItemCaseSensitive(it, "d");
+        if (!cJSON_IsString(pv) || pv->valuestring == NULL || pv->valuestring[0] == '\0') continue;
+        items[count].path = xstrdup(pv->valuestring);
+        items[count].is_dir = (cJSON_IsNumber(dv) && dv->valuedouble != 0) || cJSON_IsTrue(dv);
+        if (items[count].path != NULL) count++;
+      }
+    }
+  }
+  if (out_items != NULL) {
+    *out_items = items;
+    items = NULL;
+  }
+  if (out_n != NULL) *out_n = count;
+  ok = TRUE;
+
+done:
+  remote_files_free(items, count);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
+static char* remote_base64_encode(const uint8_t* data, size_t len) {
+  static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t out_len;
+  char* out;
+  size_t i = 0, o = 0;
+  if (data == NULL || len == 0) return NULL;
+  out_len = ((len + 2) / 3) * 4;
+  out = (char*)TKMEM_ALLOC(out_len + 1);
+  if (out == NULL) return NULL;
+  while (i < len) {
+    uint32_t a = data[i++];
+    uint32_t b = (i < len) ? data[i++] : 0;
+    uint32_t c = (i < len) ? data[i++] : 0;
+    uint32_t triple = (a << 16) | (b << 8) | c;
+    out[o++] = tbl[(triple >> 18) & 0x3F];
+    out[o++] = tbl[(triple >> 12) & 0x3F];
+    out[o++] = tbl[(triple >> 6) & 0x3F];
+    out[o++] = tbl[triple & 0x3F];
+  }
+  if (len % 3 == 1) {
+    out[out_len - 1] = '=';
+    out[out_len - 2] = '=';
+  } else if (len % 3 == 2) {
+    out[out_len - 1] = '=';
+  }
+  out[out_len] = '\0';
+  return out;
+}
+
+bool_t remote_upload_attachment(const remote_host_t* h, const char* cwd, const char* session_path,
+                                const char* local_path, char** out_remote_path, char** err_msg) {
+  size_t raw_len = 0;
+  char* raw = NULL;
+  char* b64 = NULL;
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  if (out_remote_path != NULL) *out_remote_path = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL || local_path == NULL || local_path[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("empty attachment path");
+    return FALSE;
+  }
+  raw = read_file_all(local_path, &raw_len);
+  if (raw == NULL || raw_len == 0) {
+    if (err_msg != NULL) *err_msg = xstrdupf("cannot read local attachment: %s", local_path);
+    goto done;
+  }
+  if (raw_len > 12u * 1024u * 1024u) {
+    if (err_msg != NULL) *err_msg = xstrdup("attachment exceeds 12MB limit");
+    goto done;
+  }
+  b64 = remote_base64_encode((const uint8_t*)raw, raw_len);
+  TKMEM_FREE(raw);
+  raw = NULL;
+  if (b64 == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("out of memory");
+    goto done;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) goto done;
+  cJSON_AddStringToObject(extra, "name", dir_basename(local_path));
+  cJSON_AddStringToObject(extra, "data", b64);
+  if (cwd != NULL && cwd[0] != '\0') cJSON_AddStringToObject(extra, "cwd", cwd);
+  if (session_path != NULL && session_path[0] != '\0') {
+    cJSON_AddStringToObject(extra, "sessionPath", session_path);
+  }
+  TKMEM_FREE(b64);
+  b64 = NULL;
+  if (!remote_request_obj(h, "upload_attachment", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(resp, "ok"))) {
+    cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+    if (err_msg != NULL)
+      *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                       : "upload_attachment failed");
+    goto done;
+  }
+  {
+    cJSON* pv = cJSON_GetObjectItemCaseSensitive(resp, "path");
+    if (!cJSON_IsString(pv) || pv->valuestring == NULL || pv->valuestring[0] == '\0') {
+      if (err_msg != NULL) *err_msg = xstrdup("remote did not return uploaded path");
+      goto done;
+    }
+    if (out_remote_path != NULL) *out_remote_path = xstrdup(pv->valuestring);
+  }
+  ok = TRUE;
+
+done:
+  TKMEM_FREE(raw);
+  TKMEM_FREE(b64);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
 bool_t remote_hosts_save(char** err_msg) {
   char* path;
   char* parent;

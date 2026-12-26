@@ -40,6 +40,7 @@ typedef struct _mention_suggestion_t {
 
 void mention_index_init(mention_index_t* idx);
 void mention_index_free(mention_index_t* idx);
+bool_t mention_index_push(mention_index_t* idx, const char* rel, bool_t is_dir, int32_t max_items);
 
 /**
  * 扫描项目目录（递归，排除 .git / node_modules / build* / dist 等）。

@@ -136,8 +136,9 @@ void mention_index_free(mention_index_t* idx) {
   memset(idx, 0, sizeof(*idx));
 }
 
-static bool_t index_push(mention_index_t* idx, const char* rel, bool_t is_dir, int32_t max_items) {
+bool_t mention_index_push(mention_index_t* idx, const char* rel, bool_t is_dir, int32_t max_items) {
   if (idx == NULL || rel == NULL || rel[0] == '\0') return FALSE;
+  if (max_items <= 0) max_items = MENTION_SCAN_MAX;
   if (idx->n >= max_items) {
     idx->truncated = TRUE;
     return FALSE;
@@ -156,6 +157,10 @@ static bool_t index_push(mention_index_t* idx, const char* rel, bool_t is_dir, i
   if (idx->items[idx->n].path == NULL) return FALSE;
   idx->n++;
   return TRUE;
+}
+
+static bool_t index_push(mention_index_t* idx, const char* rel, bool_t is_dir, int32_t max_items) {
+  return mention_index_push(idx, rel, is_dir, max_items);
 }
 
 static bool_t dir_ignored(const char* name) {

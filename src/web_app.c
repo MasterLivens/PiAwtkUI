@@ -11,6 +11,7 @@
 #include "chat.h"
 #include "i18n.h"
 #include "imgview.h"
+#include "mention.h"
 #include "model.h"
 #include "remote.h"
 #include "style_scale.h"
@@ -29,6 +30,9 @@
 #define WEB_DESKTOP_MIN_W 840
 #define WEB_MAX_MODELS 128
 #define WEB_MAX_LEVELS 16
+#define WEB_MAX_ATTACH 8
+#define WEB_MAX_PENDING_Q 8
+#define WEB_MENTION_SHOW_MAX 24
 
 typedef enum _web_view_t {
   VIEW_CONNECT = 0,
@@ -43,6 +47,7 @@ typedef enum _web_picker_kind_t {
 } web_picker_kind_t;
 
 typedef struct _web_sess_item_t {
+  char* host_id;
   char* cwd;
   char* path;
   char* title;
@@ -52,16 +57,44 @@ typedef struct _web_sess_item_t {
 } web_sess_item_t;
 
 typedef struct _web_proj_item_t {
+  char* host_id;
   char* dir;
   char* name;
   bool_t collapsed;
 } web_proj_item_t;
+
+typedef struct _web_host_item_t {
+  char* name;
+  bool_t online;
+  bool_t collapsed;
+  char* err;
+} web_host_item_t;
 
 typedef struct _web_model_opt_t {
   char* provider;
   char* id;
   char* label;
 } web_model_opt_t;
+
+typedef struct _web_attach_t {
+  char* name;
+  char* mime;
+  char* b64;
+  char* remote_path;
+  char* preview_key;
+  bool_t is_image;
+  int32_t state; /* 0=uploading, 1=ready, 2=failed */
+  remote_async_t* conn;
+} web_attach_t;
+
+typedef struct _web_pending_q_t {
+  char id[80];
+  char method[16];
+  char* title;
+  char* body;
+  char* options;
+  bool_t pending;
+} web_pending_q_t;
 
 typedef struct _web_app_t {
   widget_t* win;
@@ -84,6 +117,9 @@ typedef struct _web_app_t {
   widget_t* lb_side_title;
   widget_t* ed_filter;
   widget_t* sv_sessions;
+  widget_t* undo_bar;
+  widget_t* lb_undo;
+  widget_t* btn_undo;
   widget_t* lb_side_foot;
 
   /* 主内容区（宽屏右侧常驻；窄屏 VIEW_CHAT 铺满） */
@@ -96,12 +132,19 @@ typedef struct _web_app_t {
   widget_t* btn_desk_reconn;
   widget_t* sv_chat;
   widget_t* composer;
+  widget_t* att_bar;
   widget_t* ed_input;
   widget_t* btn_model;
   widget_t* btn_thinking;
+  widget_t* btn_attach;
+  widget_t* btn_copy_text;
   widget_t* lb_mode;
   widget_t* btn_send;
   widget_t* btn_stop;
+
+  /* @ 文件补全浮层 */
+  widget_t* mention_popup;
+  widget_t* mention_sv;
 
   /* 连接配置浮层（宽屏居中卡片；窄屏 VIEW_CONNECT 全屏） */
   widget_t* panel_connect;
@@ -135,6 +178,8 @@ typedef struct _web_app_t {
   char hub_url[512];
   char token[256];
   char client_id[64];
+  char hub_hostname[128];
+  char* cur_host_id;
   char* cur_cwd;
   char* cur_session;
   char* cur_title;
@@ -143,6 +188,10 @@ typedef struct _web_app_t {
   char cur_thinking_level[48];
   char cur_usage_text[128];
 
+  web_host_item_t* hosts;
+  int32_t n_hosts;
+  bool_t local_collapsed;
+  bool_t remote_all_collapsed;
   web_proj_item_t* projects;
   int32_t n_projects;
   web_sess_item_t* sessions;
@@ -173,6 +222,40 @@ typedef struct _web_app_t {
   bool_t chat_need_rebuild;
   bool_t scroll_to_bottom;
   char* state_json_buf;
+
+  /* 附件上传队列 */
+  web_attach_t attaches[WEB_MAX_ATTACH];
+  int32_t n_attaches;
+  int32_t att_seq;
+
+  /* Fork 状态 */
+  bool_t fork_wait_msgs;
+  char* fork_user_text;
+  int32_t fork_users_after;
+
+  /* Question 卡片 */
+  web_pending_q_t qs[WEB_MAX_PENDING_Q];
+  int32_t n_qs;
+
+  /* 删除撤销条 */
+  bool_t undo_visible;
+  char* undo_host_id;
+  char* undo_from;
+  char* undo_to;
+  char* undo_title;
+  int64_t undo_until_ms;
+
+  /* @ 文件补全 */
+  mention_index_t mention_idx;
+  char* mention_cwd;
+  char* mention_host;
+  remote_async_t* mention_conn;
+  mention_token_t mention_tok;
+  mention_suggestion_t mention_sugs[WEB_MENTION_SHOW_MAX];
+  int32_t mention_sugs_n;
+  int32_t mention_sel;
+  bool_t mention_open;
+  bool_t mention_updating;
 } web_app_t;
 
 static web_app_t g_web;
@@ -406,7 +489,7 @@ static void web_relayout(void);
 static void web_rebuild_sessions_ui(void);
 static void web_rebuild_chat(void);
 static void web_subscribe_session(const char* cwd, const char* session_path, const char* title,
-                                  const char* proj_name, int64_t from_seq);
+                                  const char* proj_name, const char* host_id, int64_t from_seq);
 static void web_fetch_sessions(void);
 static void web_picker_close(void);
 
@@ -426,9 +509,15 @@ static void web_update_header(void) {
           ? g_web.cur_proj_name
           : ((g_web.cur_cwd != NULL && g_web.cur_cwd[0] != '\0') ? dir_basename(g_web.cur_cwd)
                                                                  : "No session open");
+  char proj_hdr[256];
+  if (g_web.cur_host_id != NULL && g_web.cur_host_id[0] != '\0') {
+    tk_snprintf(proj_hdr, sizeof(proj_hdr), "[%s] %s", g_web.cur_host_id, proj_name);
+  } else {
+    tk_snprintf(proj_hdr, sizeof(proj_hdr), "%s", proj_name);
+  }
 
   /* 桌面顶栏文案 */
-  set_label_text(g_web.lb_project, proj_name);
+  set_label_text(g_web.lb_project, proj_hdr);
   set_label_text(g_web.lb_session, sess_name);
   set_label_text(g_web.lb_usage, g_web.cur_usage_text);
   if (g_web.sub_conn == NULL) {
@@ -462,15 +551,27 @@ static void web_update_header(void) {
 
   /* 手机顶栏文案 */
   if (g_web.view == VIEW_CHAT) {
+    const char* hpref =
+        (g_web.cur_host_id != NULL && g_web.cur_host_id[0] != '\0') ? g_web.cur_host_id : NULL;
     set_label_text(g_web.hdr_title, sess_name[0] != '\0' ? sess_name : proj_name);
     if (g_web.sub_conn == NULL) {
-      tk_snprintf(st, sizeof(st), "disconnected (seq=%lld)", (long long)g_web.hub_seq);
+      if (hpref != NULL)
+        tk_snprintf(st, sizeof(st), "%s · disconnected (seq=%lld)", hpref, (long long)g_web.hub_seq);
+      else
+        tk_snprintf(st, sizeof(st), "disconnected (seq=%lld)", (long long)g_web.hub_seq);
     } else if (!g_web.sub_hello_ok) {
-      tk_snprintf(st, sizeof(st), "connecting...");
+      if (hpref != NULL) tk_snprintf(st, sizeof(st), "%s · connecting...", hpref);
+      else tk_snprintf(st, sizeof(st), "connecting...");
     } else if (g_web.streaming) {
-      tk_snprintf(st, sizeof(st), "working · seq=%lld", (long long)g_web.hub_seq);
+      if (hpref != NULL)
+        tk_snprintf(st, sizeof(st), "%s · working · seq=%lld", hpref, (long long)g_web.hub_seq);
+      else
+        tk_snprintf(st, sizeof(st), "working · seq=%lld", (long long)g_web.hub_seq);
     } else {
-      tk_snprintf(st, sizeof(st), "ready · seq=%lld", (long long)g_web.hub_seq);
+      if (hpref != NULL)
+        tk_snprintf(st, sizeof(st), "%s · ready · seq=%lld", hpref, (long long)g_web.hub_seq);
+      else
+        tk_snprintf(st, sizeof(st), "ready · seq=%lld", (long long)g_web.hub_seq);
     }
     set_label_text(g_web.hdr_status, st);
   } else if (g_web.view == VIEW_SESSIONS) {
@@ -526,11 +627,13 @@ static void web_relayout(void) {
     int32_t side_w = tk_max(270, tk_min(320, (w * 24) / 100));
     int32_t cw = tk_max(320, w - rail_w - side_w);
     int32_t hdr_h = 52;
-    int32_t comp_h = 132;
+    int32_t att_h = g_web.n_attaches > 0 ? 46 : 0;
+    int32_t comp_h = 132 + att_h;
     int32_t comp_pad_x = 24;
     int32_t comp_w = tk_min(tk_max(320, cw - 2 * comp_pad_x), 1180);
     int32_t comp_x = (cw - comp_w) / 2;
     int32_t comp_y = h - comp_h - 12;
+    int32_t undo_h = g_web.undo_visible ? 36 : 0;
 
     set_vis_sens(g_web.mobile_hdr, FALSE);
     set_vis_sens(g_web.rail, TRUE);
@@ -550,7 +653,17 @@ static void web_relayout(void) {
     widget_move_resize(g_web.sidebar, rail_w, 0, side_w, h);
     if (g_web.lb_side_title != NULL) widget_move_resize(g_web.lb_side_title, 16, 14, side_w - 32, 28);
     if (g_web.ed_filter != NULL) widget_move_resize(g_web.ed_filter, 14, 50, side_w - 28, 34);
-    if (g_web.sv_sessions != NULL) widget_move_resize(g_web.sv_sessions, 0, 94, side_w, tk_max(80, h - 122));
+    if (g_web.sv_sessions != NULL)
+      widget_move_resize(g_web.sv_sessions, 0, 94, side_w, tk_max(80, h - 122 - undo_h));
+    if (g_web.undo_bar != NULL) {
+      set_vis_sens(g_web.undo_bar, g_web.undo_visible);
+      if (g_web.undo_visible) {
+        int32_t uw = side_w - 20;
+        widget_move_resize(g_web.undo_bar, 10, h - 26 - undo_h, uw, 32);
+        if (g_web.btn_undo != NULL) widget_move_resize(g_web.btn_undo, uw - 62, 3, 56, 26);
+        if (g_web.lb_undo != NULL) widget_move_resize(g_web.lb_undo, 8, 0, tk_max(40, uw - 74), 32);
+      }
+    }
     if (g_web.lb_side_foot != NULL) widget_move_resize(g_web.lb_side_foot, 16, h - 24, side_w - 32, 20);
 
     /* 右主内容区 */
@@ -594,38 +707,48 @@ static void web_relayout(void) {
       widget_move_resize(g_web.sv_chat, 0, hdr_h, cw, tk_max(80, comp_y - hdr_h - 10));
     }
 
-    /* 桌面同款输入卡片（多行输入 + Model + Thinking + 状态 + Stop + Send） */
+    /* 桌面同款输入卡片（可选附件条 + 多行输入 + Model + Thinking + Attach + 状态 + Stop + Send） */
     widget_use_style(g_web.composer, "composer");
     widget_move_resize(g_web.composer, comp_x, comp_y, comp_w, comp_h);
+    if (g_web.att_bar != NULL) {
+      set_vis_sens(g_web.att_bar, att_h > 0);
+      if (att_h > 0) widget_move_resize(g_web.att_bar, 12, 8, comp_w - 24, 40);
+    }
     if (g_web.ed_input != NULL) {
       widget_use_style(g_web.ed_input, "default");
       widget_set_style_str(g_web.ed_input, "normal:bg_color", "#00000000");
       widget_set_style_str(g_web.ed_input, "normal:border_color", "#00000000");
-      widget_move_resize(g_web.ed_input, 12, 8, comp_w - 24, 68);
+      widget_move_resize(g_web.ed_input, 12, 8 + att_h, comp_w - 24, 68);
       mledit_set_tips(g_web.ed_input, "Type a message  ·  Enter sends  ·  Shift+Enter newline");
     }
     {
+      int32_t row_y = 86 + att_h;
       int32_t btn_w = tk_max(web_btn_pref_w(g_web.btn_send, 76), web_btn_pref_w(g_web.btn_stop, 76));
       int32_t send_x = comp_w - 12 - btn_w;
       int32_t stop_x = send_x - 8 - btn_w;
       int32_t left_lim = stop_x - 14;
-      int32_t model_w = tk_min(280, tk_max(120, (comp_w - 24) / 3));
-      int32_t think_w = tk_max(92, tk_min(140, web_btn_pref_w(g_web.btn_thinking, 92)));
-      int32_t think_x, mode_x, mode_w;
+      int32_t model_w = tk_min(260, tk_max(110, (comp_w - 24) / 3));
+      int32_t think_w = tk_max(84, tk_min(132, web_btn_pref_w(g_web.btn_thinking, 88)));
+      int32_t att_w = web_btn_pref_w(g_web.btn_attach, 68);
+      int32_t think_x, att_x, mode_x, mode_w;
       if (model_w > left_lim - 12) model_w = tk_max(80, left_lim - 12);
       think_x = 12 + model_w + 8;
       if (think_x + think_w > left_lim) think_w = tk_max(60, left_lim - think_x);
-      mode_x = think_x + think_w + 12;
+      att_x = think_x + think_w + 8;
+      mode_x = att_x + att_w + 10;
       mode_w = left_lim - mode_x;
 
-      widget_move_resize(g_web.btn_send, send_x, 86, btn_w, 38);
-      widget_move_resize(g_web.btn_stop, stop_x, 86, btn_w, 38);
+      widget_move_resize(g_web.btn_send, send_x, row_y, btn_w, 38);
+      widget_move_resize(g_web.btn_stop, stop_x, row_y, btn_w, 38);
       set_vis_sens(g_web.btn_model, TRUE);
-      widget_move_resize(g_web.btn_model, 12, 89, model_w, 32);
+      widget_move_resize(g_web.btn_model, 12, row_y + 3, model_w, 32);
       set_vis_sens(g_web.btn_thinking, think_w >= 60);
-      if (think_w >= 60) widget_move_resize(g_web.btn_thinking, think_x, 89, think_w, 32);
+      if (think_w >= 60) widget_move_resize(g_web.btn_thinking, think_x, row_y + 3, think_w, 32);
+      set_vis_sens(g_web.btn_attach, att_x + att_w <= left_lim + 6);
+      if (att_x + att_w <= left_lim + 6) widget_move_resize(g_web.btn_attach, att_x, row_y + 3, att_w, 32);
+      set_vis_sens(g_web.btn_copy_text, FALSE);
       set_vis_sens(g_web.lb_mode, mode_w >= 70);
-      if (mode_w >= 70) widget_move_resize(g_web.lb_mode, mode_x, 92, mode_w, 26);
+      if (mode_w >= 70) widget_move_resize(g_web.lb_mode, mode_x, row_y + 6, mode_w, 26);
     }
 
     /* 连接浮层：桌面模式居中卡片（未连或用户点击 🖥 时弹出） */
@@ -665,7 +788,7 @@ static void web_relayout(void) {
   } else {
     /* ==================== 窄屏手机自适应布局 ==================== */
     int32_t hdr_h = 52;
-    int32_t bar_h = 58;
+    int32_t bar_h = 96;
     int32_t title_x = 14;
     int32_t right_edge = w - 12;
 
@@ -724,37 +847,83 @@ static void web_relayout(void) {
     set_vis_sens(g_web.sidebar, g_web.view == VIEW_SESSIONS);
     if (g_web.view == VIEW_SESSIONS) {
       int32_t body_h = tk_max(120, h - hdr_h);
+      int32_t undo_h = g_web.undo_visible ? 36 : 0;
       widget_move_resize(g_web.sidebar, 0, hdr_h, w, body_h);
       if (g_web.ed_filter != NULL) widget_move_resize(g_web.ed_filter, 12, 10, w - 24, 34);
-      if (g_web.sv_sessions != NULL) widget_move_resize(g_web.sv_sessions, 0, 52, w, tk_max(60, body_h - 76));
+      if (g_web.sv_sessions != NULL)
+        widget_move_resize(g_web.sv_sessions, 0, 52, w, tk_max(60, body_h - 76 - undo_h));
+      if (g_web.undo_bar != NULL) {
+        set_vis_sens(g_web.undo_bar, g_web.undo_visible);
+        if (g_web.undo_visible) {
+          int32_t uw = w - 24;
+          widget_move_resize(g_web.undo_bar, 12, body_h - 24 - undo_h, uw, 32);
+          if (g_web.btn_undo != NULL) widget_move_resize(g_web.btn_undo, uw - 62, 3, 56, 26);
+          if (g_web.lb_undo != NULL) widget_move_resize(g_web.lb_undo, 8, 0, tk_max(40, uw - 74), 32);
+        }
+      }
       if (g_web.lb_side_foot != NULL) widget_move_resize(g_web.lb_side_foot, 14, body_h - 22, w - 28, 18);
     }
 
     /* VIEW_CHAT */
     set_vis_sens(g_web.content, g_web.view == VIEW_CHAT);
     if (g_web.view == VIEW_CHAT) {
+      int32_t att_h = g_web.n_attaches > 0 ? 44 : 0;
+      int32_t total_bar_h = bar_h + att_h;
       int32_t body_h = tk_max(120, h - hdr_h);
-      int32_t sv_h = tk_max(60, body_h - bar_h);
+      int32_t sv_h = tk_max(60, body_h - total_bar_h);
       int32_t stop_w = web_btn_pref_w(g_web.btn_stop, 54);
       int32_t send_w = web_btn_pref_w(g_web.btn_send, 62);
       int32_t stop_x = w - 8 - stop_w;
       int32_t send_x = stop_x - 6 - send_w;
       int32_t ed_w = tk_max(80, send_x - 8 - 8);
+      int32_t copy_w = web_btn_pref_w(g_web.btn_copy_text, 54);
+      int32_t att_bw = web_btn_pref_w(g_web.btn_attach, 54);
+      int32_t think_w = tk_max(66, tk_min(96, web_btn_pref_w(g_web.btn_thinking, 70)));
+      int32_t model_w = tk_max(72, w - 16 - 6 - think_w - 6 - att_bw - 6 - copy_w);
       widget_move_resize(g_web.content, 0, hdr_h, w, body_h);
       scroll_view_set_yslidable(g_web.sv_chat, TRUE);
       widget_move_resize(g_web.sv_chat, 0, 0, w, sv_h);
       widget_use_style(g_web.composer, "header");
-      widget_move_resize(g_web.composer, 0, sv_h, w, bar_h);
+      widget_move_resize(g_web.composer, 0, sv_h, w, total_bar_h);
+      if (g_web.att_bar != NULL) {
+        set_vis_sens(g_web.att_bar, att_h > 0);
+        if (att_h > 0) widget_move_resize(g_web.att_bar, 8, 6, w - 16, 38);
+      }
+      /* 上排：Model + Thinking + Attach + Select */
+      set_vis_sens(g_web.btn_model, TRUE);
+      set_vis_sens(g_web.btn_thinking, TRUE);
+      set_vis_sens(g_web.btn_attach, TRUE);
+      set_vis_sens(g_web.btn_copy_text, TRUE);
+      set_vis_sens(g_web.lb_mode, FALSE);
+      widget_move_resize(g_web.btn_model, 8, 8 + att_h, model_w, 30);
+      widget_move_resize(g_web.btn_thinking, 8 + model_w + 6, 8 + att_h, think_w, 30);
+      widget_move_resize(g_web.btn_attach, 8 + model_w + 6 + think_w + 6, 8 + att_h, att_bw, 30);
+      widget_move_resize(g_web.btn_copy_text, w - 8 - copy_w, 8 + att_h, copy_w, 30);
+      /* 下排：输入框 + Send + Stop */
       style_bg(g_web.ed_input, "#0D1117");
       widget_set_style_str(g_web.ed_input, "normal:border_color", "#2B3648");
       widget_set_style_int(g_web.ed_input, "normal:round_radius", 6);
-      widget_move_resize(g_web.ed_input, 8, 10, ed_w, 38);
+      widget_move_resize(g_web.ed_input, 8, 46 + att_h, ed_w, 38);
       mledit_set_tips(g_web.ed_input, "Message...");
-      widget_move_resize(g_web.btn_send, send_x, 10, send_w, 38);
-      widget_move_resize(g_web.btn_stop, stop_x, 10, stop_w, 38);
-      set_vis_sens(g_web.btn_model, FALSE);
-      set_vis_sens(g_web.btn_thinking, FALSE);
-      set_vis_sens(g_web.lb_mode, FALSE);
+      widget_move_resize(g_web.btn_send, send_x, 46 + att_h, send_w, 38);
+      widget_move_resize(g_web.btn_stop, stop_x, 46 + att_h, stop_w, 38);
+    }
+  }
+
+  /* @ 文件补全浮层定位在输入区正上方 */
+  if (g_web.mention_popup != NULL) {
+    set_vis_sens(g_web.mention_popup, g_web.mention_open && g_web.mention_sugs_n > 0);
+    if (g_web.mention_open && g_web.mention_sugs_n > 0 && g_web.composer != NULL &&
+        g_web.content != NULL) {
+      int32_t rows = tk_min(7, g_web.mention_sugs_n);
+      int32_t ph = rows * 30 + 8;
+      int32_t pw = tk_min(460, tk_max(240, g_web.composer->w - 24));
+      int32_t px = g_web.content->x + g_web.composer->x + 12;
+      int32_t py = g_web.content->y + g_web.composer->y - ph - 6;
+      if (py < 8) py = 8;
+      if (px + pw > w - 8) px = tk_max(8, w - pw - 8);
+      widget_move_resize(g_web.mention_popup, px, py, pw, ph);
+      if (g_web.mention_sv != NULL) widget_move_resize(g_web.mention_sv, 4, 4, pw - 8, ph - 8);
     }
   }
 
@@ -813,6 +982,132 @@ static ret_t web_on_chat_scroll_end(void* ctx, event_t* e) {
   max_off = tk_max(0, (int32_t)SCROLL_VIEW(sv)->virtual_h - sv->h);
   off = (int32_t)SCROLL_VIEW(sv)->yoffset;
   g_web.chat.follow = (off >= max_off - 4) ? TRUE : FALSE;
+  return RET_OK;
+}
+
+/* ==================== 移动端长按选取文字 + 原生 HTML 选择复制浮层 ==================== */
+
+static void web_open_text_overlay(const char* text) {
+  if (text == NULL || text[0] == '\0') return;
+#ifdef __EMSCRIPTEN__
+  EM_ASM(
+      {
+        if (window.__piGuiTextSel && typeof window.__piGuiTextSel.open === 'function') {
+          window.__piGuiTextSel.open(UTF8ToString($0));
+        }
+      },
+      text);
+#endif
+}
+
+static char* web_build_transcript_text(void) {
+  sb_t out;
+  int32_t i;
+  char* res = NULL;
+  sb_init(&out);
+  for (i = 0; i < g_web.tr.n; i++) {
+    item_t* it = g_web.tr.v[i];
+    const char* txt;
+    if (it == NULL) continue;
+    txt = sb_str(&(it->text));
+    if (txt[0] == '\0') continue;
+    if (out.len > 0) sb_append(&out, "\n\n---\n\n");
+    if (it->type == IT_USER) sb_append(&out, "[User]\n");
+    else if (it->type == IT_ASSISTANT) sb_append(&out, "[Assistant]\n");
+    else if (it->type == IT_THINKING) sb_append(&out, "[Thinking]\n");
+    sb_append(&out, txt);
+  }
+  if (out.len > 0) res = xstrdup(sb_str(&out));
+  sb_free(&out);
+  return res;
+}
+
+static ret_t on_btn_copy_text(void* ctx, event_t* e) {
+  char* txt = NULL;
+  int32_t i;
+  (void)ctx;
+  (void)e;
+  /* 优先打开最后一条有正文的消息，否则汇总全部会话文字 */
+  for (i = g_web.tr.n - 1; i >= 0; i--) {
+    item_t* it = g_web.tr.v[i];
+    if (it != NULL && (it->type == IT_ASSISTANT || it->type == IT_USER) &&
+        sb_str(&(it->text))[0] != '\0') {
+      txt = xstrdup(sb_str(&(it->text)));
+      break;
+    }
+  }
+  if (txt == NULL) txt = web_build_transcript_text();
+  if (txt != NULL) {
+    web_open_text_overlay(txt);
+    TKMEM_FREE(txt);
+  }
+  return RET_STOP;
+}
+
+static uint32_t s_lp_timer = TK_INVALID_ID;
+static int32_t s_lp_x = 0;
+static int32_t s_lp_y = 0;
+static bool_t s_lp_active = FALSE;
+
+static void lp_cancel(void) {
+  s_lp_active = FALSE;
+  if (s_lp_timer != TK_INVALID_ID) {
+    timer_remove(s_lp_timer);
+    s_lp_timer = TK_INVALID_ID;
+  }
+}
+
+static ret_t lp_fire_timer(const timer_info_t* info) {
+  char* txt;
+  (void)info;
+  s_lp_timer = TK_INVALID_ID;
+  if (!s_lp_active) return RET_REMOVE;
+  s_lp_active = FALSE;
+  txt = chat_item_text_at(&(g_web.chat), s_lp_x, s_lp_y);
+  if (txt == NULL) txt = web_build_transcript_text();
+  if (txt != NULL) {
+    web_open_text_overlay(txt);
+    TKMEM_FREE(txt);
+  }
+  return RET_REMOVE;
+}
+
+static ret_t web_on_chat_lp_down(void* ctx, event_t* e) {
+  pointer_event_t* pe = pointer_event_cast(e);
+  (void)ctx;
+  if (pe == NULL || g_web.sv_chat == NULL || !SCROLL_VIEW(g_web.sv_chat)->yslidable) {
+    return RET_OK;
+  }
+  if ((g_web.panel_picker != NULL && g_web.picker_kind != WPICK_NONE) ||
+      (g_web.panel_connect != NULL && g_web.panel_connect->visible)) {
+    return RET_OK;
+  }
+  lp_cancel();
+  s_lp_x = (int32_t)pe->x;
+  s_lp_y = (int32_t)pe->y;
+  s_lp_active = TRUE;
+  s_lp_timer = timer_add(lp_fire_timer, NULL, 480);
+  return RET_OK;
+}
+
+static ret_t web_on_chat_lp_move(void* ctx, event_t* e) {
+  pointer_event_t* pe = pointer_event_cast(e);
+  (void)ctx;
+  if (!s_lp_active || pe == NULL) return RET_OK;
+  {
+    int32_t dx = (int32_t)pe->x - s_lp_x;
+    int32_t dy = (int32_t)pe->y - s_lp_y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (dx > 10 || dy > 10) lp_cancel();
+  }
+  return RET_OK;
+}
+
+static ret_t web_on_chat_lp_up(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  lp_cancel();
   return RET_OK;
 }
 
@@ -884,6 +1179,12 @@ static ret_t web_chat_timer(const timer_info_t* info) {
       }
     }
   }
+  if (g_web.undo_visible && g_web.undo_until_ms > 0 && now_ms() >= g_web.undo_until_ms) {
+    g_web.undo_visible = FALSE;
+    g_web.undo_until_ms = 0;
+    web_relayout();
+    if (g_web.sidebar != NULL) widget_invalidate_force(g_web.sidebar, NULL);
+  }
   return RET_REPEAT;
 }
 
@@ -920,6 +1221,997 @@ static void web_send_simple(const char* type, const char* id_prefix) {
   web_send_pi_cmd(cmd, id_prefix);
 }
 
+static void web_fetch_sessions(void);
+static void web_rebuild_sessions_ui(void);
+static void web_att_bar_rebuild(void);
+static void web_mention_close(void);
+static void web_mention_sync(void);
+static void web_mention_fetch(const char* host_id, const char* cwd);
+static bool_t host_id_eq(const char* a, const char* b);
+
+/* ==================== Question 提问卡片交互（与桌面端同协议） ==================== */
+
+static void web_q_respond_value(const char* id, const char* value) {
+  cJSON* r = cJSON_CreateObject();
+  if (r == NULL) return;
+  cJSON_AddStringToObject(r, "type", "extension_ui_response");
+  cJSON_AddStringToObject(r, "id", id != NULL ? id : "");
+  if (value == NULL) {
+    cJSON_AddBoolToObject(r, "cancelled", 1);
+  } else {
+    cJSON_AddStringToObject(r, "value", value);
+  }
+  web_send_pi_cmd(r, NULL);
+}
+
+static void web_q_respond_confirm(const char* id, bool_t confirmed) {
+  cJSON* r = cJSON_CreateObject();
+  if (r == NULL) return;
+  cJSON_AddStringToObject(r, "type", "extension_ui_response");
+  cJSON_AddStringToObject(r, "id", id != NULL ? id : "");
+  if (confirmed) {
+    cJSON_AddBoolToObject(r, "confirmed", 1);
+  } else {
+    cJSON_AddBoolToObject(r, "cancelled", 1);
+  }
+  web_send_pi_cmd(r, NULL);
+}
+
+static void web_q_release(web_pending_q_t* q) {
+  if (q == NULL) return;
+  TKMEM_FREE(q->title);
+  TKMEM_FREE(q->body);
+  TKMEM_FREE(q->options);
+  memset(q, 0, sizeof(*q));
+}
+
+static void web_q_clear(void) {
+  int32_t i;
+  for (i = 0; i < WEB_MAX_PENDING_Q; i++) web_q_release(&g_web.qs[i]);
+  g_web.n_qs = 0;
+}
+
+static web_pending_q_t* web_q_find(const char* id) {
+  int32_t i;
+  if (id == NULL || id[0] == '\0') return NULL;
+  for (i = 0; i < g_web.n_qs; i++) {
+    if (g_web.qs[i].pending && tk_str_eq(g_web.qs[i].id, id)) return &g_web.qs[i];
+  }
+  return NULL;
+}
+
+static void web_q_mark_done(web_pending_q_t* q, item_status_t st, const char* answer) {
+  item_t* it;
+  char id[sizeof(q->id)];
+  if (q == NULL || !q->pending) return;
+  tk_strncpy(id, q->id, sizeof(id) - 1);
+  id[sizeof(id) - 1] = '\0';
+  it = tr_find(&(g_web.tr), id);
+  if (it != NULL && it->type == IT_QUESTION) {
+    it->status = st;
+    it->settled = TRUE;
+    it->end_ms = now_ms();
+    if (answer != NULL) sb_set(&(it->result), answer);
+    it->dirty = TRUE;
+    g_web.chat_dirty = TRUE;
+  }
+  web_q_release(q);
+  while (g_web.n_qs > 0 && !g_web.qs[g_web.n_qs - 1].pending) g_web.n_qs--;
+}
+
+static void web_q_ask(const char* id, const char* method, const char* title, const char* body,
+                      const char* options_json) {
+  web_pending_q_t* q = NULL;
+  item_t* it;
+  int32_t i;
+  if (id == NULL || method == NULL) return;
+  for (i = 0; i < WEB_MAX_PENDING_Q; i++) {
+    if (!g_web.qs[i].pending) {
+      q = &g_web.qs[i];
+      break;
+    }
+  }
+  if (q == NULL) {
+    if (tk_str_eq(method, "confirm"))
+      web_q_respond_confirm(id, FALSE);
+    else
+      web_q_respond_value(id, NULL);
+    return;
+  }
+  memset(q, 0, sizeof(*q));
+  tk_strncpy(q->id, id, sizeof(q->id) - 1);
+  tk_strncpy(q->method, method, sizeof(q->method) - 1);
+  q->title = xstrdup(title != NULL ? title : "Question");
+  q->body = body != NULL ? xstrdup(body) : NULL;
+  q->options = options_json != NULL ? xstrdup(options_json) : NULL;
+  q->pending = TRUE;
+  if (g_web.n_qs < i + 1) g_web.n_qs = i + 1;
+  it = tr_append(&(g_web.tr), IT_QUESTION, q->id);
+  if (it != NULL) {
+    it->tool = xstrdup(q->method);
+    sb_set(&(it->text), q->title != NULL ? q->title : "Question");
+    if (q->body != NULL) sb_set(&(it->meta), q->body);
+    if (q->options != NULL) sb_set(&(it->args), q->options);
+    it->status = ST_RUNNING;
+    it->settled = FALSE;
+    it->start_ms = now_ms();
+    it->dirty = TRUE;
+    g_web.chat_dirty = TRUE;
+    g_web.scroll_to_bottom = TRUE;
+  }
+}
+
+static void web_on_question_click(item_t* it, int32_t index, const char* text) {
+  web_pending_q_t* q = web_q_find(it != NULL ? it->key : NULL);
+  if (q == NULL) return;
+  if (tk_str_eq(q->method, "confirm")) {
+    bool_t yes = (index == 0) ? TRUE : FALSE;
+    web_q_respond_confirm(q->id, yes);
+    web_q_mark_done(q, ST_DONE, yes ? "Yes" : "No");
+    return;
+  }
+  if (index < 0) {
+    web_q_respond_value(q->id, NULL);
+    web_q_mark_done(q, ST_ABORTED, NULL);
+    return;
+  }
+  web_q_respond_value(q->id, text != NULL ? text : "");
+  web_q_mark_done(q, ST_DONE, text != NULL ? text : "");
+}
+
+static int32_t web_q_try_answer_text(const char* text) {
+  web_pending_q_t* q = NULL;
+  int32_t i;
+  if (text == NULL || text[0] == '\0') return 0;
+  for (i = 0; i < g_web.n_qs; i++) {
+    if (g_web.qs[i].pending) {
+      q = &g_web.qs[i];
+      break;
+    }
+  }
+  if (q == NULL) return 0;
+  if (tk_str_eq(q->method, "confirm")) {
+    bool_t yes = (tk_str_ieq(text, "y") || tk_str_ieq(text, "yes") || tk_str_eq(text, "是") ||
+                  tk_str_eq(text, "好") || tk_str_eq(text, "确认"));
+    web_q_respond_confirm(q->id, yes);
+    web_q_mark_done(q, ST_DONE, yes ? "Yes" : "No");
+    return 1;
+  }
+  web_q_respond_value(q->id, text);
+  web_q_mark_done(q, ST_DONE, text);
+  return 1;
+}
+
+static void web_handle_ext_ui(const cJSON* rec) {
+  const char* method = jstr(rec, "method");
+  const char* id = jstr(rec, "id");
+  const char* title = jstr(rec, "title");
+  if (method == NULL) return;
+  if (tk_str_eq(method, "notify")) {
+    const char* msg = jstr(rec, "message");
+    if (msg != NULL && msg[0] != '\0') {
+      item_t* it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
+      if (it != NULL) {
+        sb_set(&(it->text), msg);
+        it->settled = TRUE;
+      }
+      g_web.chat_dirty = TRUE;
+    }
+    return;
+  }
+  if (tk_str_eq(method, "set_editor_text") || tk_str_eq(method, "setEditorText")) {
+    const char* text = jstr(rec, "text");
+    if (g_web.ed_input != NULL && text != NULL) {
+      widget_set_text_utf8(g_web.ed_input, text);
+#ifdef __EMSCRIPTEN__
+      EM_ASM({ if (typeof InputMethodWeb !== 'undefined' && InputMethodWeb.syncText) InputMethodWeb.syncText(UTF8ToString($0)); }, text);
+#endif
+    }
+    return;
+  }
+  if (id == NULL || id[0] == '\0') return;
+  if (tk_str_eq(method, "confirm")) {
+    web_q_ask(id, "confirm", title != NULL ? title : "Confirm", jstr(rec, "message"), NULL);
+  } else if (tk_str_eq(method, "input") || tk_str_eq(method, "editor")) {
+    bool_t is_ed = tk_str_eq(method, "editor");
+    web_q_ask(id, is_ed ? "editor" : "input", title != NULL ? title : "Question",
+              jstr(rec, is_ed ? "prefill" : "placeholder"), NULL);
+  } else if (tk_str_eq(method, "select")) {
+    const cJSON* opts = cJSON_GetObjectItemCaseSensitive(rec, "options");
+    char* json = cJSON_IsArray(opts) ? cJSON_PrintUnformatted(opts) : NULL;
+    if (json == NULL || cJSON_GetArraySize(opts) == 0) {
+      if (json != NULL) cJSON_free(json);
+      web_q_respond_value(id, NULL);
+      return;
+    }
+    web_q_ask(id, "select", title != NULL ? title : "Choose", NULL, json);
+    cJSON_free(json);
+  }
+}
+
+/* ==================== Fork 会话（与桌面端同逻辑） ==================== */
+
+static bool_t web_fork_text_eq(const char* a, const char* b) {
+  size_t la, lb;
+  if (a == NULL) a = "";
+  if (b == NULL) b = "";
+  while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+  while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;
+  la = strlen(a);
+  lb = strlen(b);
+  while (la > 0 && (a[la - 1] == ' ' || a[la - 1] == '\t' || a[la - 1] == '\r' || a[la - 1] == '\n'))
+    la--;
+  while (lb > 0 && (b[lb - 1] == ' ' || b[lb - 1] == '\t' || b[lb - 1] == '\r' || b[lb - 1] == '\n'))
+    lb--;
+  return (la == lb && (la == 0 || memcmp(a, b, la) == 0)) ? TRUE : FALSE;
+}
+
+static void web_on_chat_fork(item_t* assistant_it) {
+  int32_t i, idx = -1, ui = -1, users_after = 0;
+  item_t* user = NULL;
+  if (assistant_it == NULL || g_web.fork_wait_msgs) return;
+  if (g_web.sub_conn == NULL || !g_web.sub_hello_ok) return;
+  if (g_web.streaming) {
+    item_t* it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
+    if (it != NULL) sb_set(&(it->text), "Wait until the current turn finishes before forking");
+    g_web.chat_dirty = TRUE;
+    return;
+  }
+  for (i = 0; i < g_web.tr.n; i++) {
+    if (g_web.tr.v[i] == assistant_it) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) return;
+  for (i = idx + 1; i < g_web.tr.n; i++) {
+    if (g_web.tr.v[i] != NULL && g_web.tr.v[i]->type == IT_USER) {
+      ui = i;
+      user = g_web.tr.v[i];
+      break;
+    }
+  }
+  if (user == NULL) {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "clone");
+    web_send_pi_cmd(cmd, "clone");
+    return;
+  }
+  for (i = ui + 1; i < g_web.tr.n; i++) {
+    if (g_web.tr.v[i] != NULL && g_web.tr.v[i]->type == IT_USER) users_after++;
+  }
+  TKMEM_FREE(g_web.fork_user_text);
+  g_web.fork_user_text = xstrdup(sb_str(&(user->text)));
+  g_web.fork_users_after = users_after;
+  g_web.fork_wait_msgs = TRUE;
+  web_send_simple("get_fork_messages", "gfm");
+}
+
+static void web_fork_handle_messages(const cJSON* data) {
+  const cJSON* msgs = data != NULL ? cJSON_GetObjectItemCaseSensitive(data, "messages") : NULL;
+  int32_t n = cJSON_IsArray(msgs) ? cJSON_GetArraySize(msgs) : 0;
+  int32_t want = n - 1 - g_web.fork_users_after;
+  int32_t chosen = -1;
+  int32_t i;
+  const char* entry_id = NULL;
+  if (!g_web.fork_wait_msgs) return;
+  g_web.fork_wait_msgs = FALSE;
+  if (n <= 0) return;
+  if (want >= 0 && want < n) {
+    const cJSON* m = cJSON_GetArrayItem(msgs, want);
+    if (web_fork_text_eq(jstr(m, "text"), g_web.fork_user_text)) chosen = want;
+  }
+  if (chosen < 0) {
+    int32_t from = (want >= 0 && want < n) ? want : n - 1;
+    for (i = from; i >= 0; i--) {
+      if (web_fork_text_eq(jstr(cJSON_GetArrayItem(msgs, i), "text"), g_web.fork_user_text)) {
+        chosen = i;
+        break;
+      }
+    }
+    for (i = from + 1; chosen < 0 && i < n; i++) {
+      if (web_fork_text_eq(jstr(cJSON_GetArrayItem(msgs, i), "text"), g_web.fork_user_text)) {
+        chosen = i;
+        break;
+      }
+    }
+  }
+  if (chosen < 0 && want >= 0 && want < n) chosen = want;
+  if (chosen < 0) return;
+  entry_id = jstr(cJSON_GetArrayItem(msgs, chosen), "entryId");
+  if (entry_id == NULL || entry_id[0] == '\0') return;
+  {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd == NULL) return;
+    cJSON_AddStringToObject(cmd, "type", "fork");
+    cJSON_AddStringToObject(cmd, "entryId", entry_id);
+    web_send_pi_cmd(cmd, "fork");
+  }
+}
+
+static void web_fork_handle_response(const cJSON* data) {
+  const char* base;
+  char fname[192];
+  if (data != NULL && jbool(data, "cancelled")) {
+    item_t* it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
+    if (it != NULL) sb_set(&(it->text), "Fork cancelled");
+    g_web.chat_dirty = TRUE;
+    return;
+  }
+  base = (g_web.cur_title != NULL && g_web.cur_title[0] != '\0') ? g_web.cur_title : "session";
+  tk_snprintf(fname, sizeof(fname), "fork_%s", base);
+  {
+    cJSON* cmd = cJSON_CreateObject();
+    if (cmd != NULL) {
+      cJSON_AddStringToObject(cmd, "type", "set_session_name");
+      cJSON_AddStringToObject(cmd, "name", fname);
+      web_send_pi_cmd(cmd, "rename");
+    }
+  }
+  TKMEM_FREE(g_web.cur_title);
+  g_web.cur_title = xstrdup(fname);
+  TKMEM_FREE(g_web.cur_session);
+  g_web.cur_session = NULL;
+  tr_clear(&(g_web.tr));
+  g_web.cur_assistant = NULL;
+  {
+    item_t* it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
+    if (it != NULL) sb_appendf(&(it->text), "Forked into new session: %s", fname);
+  }
+  g_web.chat_need_rebuild = TRUE;
+  g_web.chat_dirty = TRUE;
+  web_send_simple("get_entries", "ent");
+  web_send_simple("get_state", "st");
+  web_send_simple("get_available_models", "mods");
+  web_send_simple("get_session_stats", "stats");
+  web_fetch_sessions();
+  web_update_header();
+}
+
+/* ==================== 网页端附件选择 / 粘贴图片二进制上传 ==================== */
+
+typedef struct _web_att_ctx_t {
+  int32_t att_idx;
+  int32_t gen;
+  remote_async_t* conn;
+} web_att_ctx_t;
+
+static void web_att_free_slot(web_attach_t* at) {
+  if (at == NULL) return;
+  if (at->conn != NULL) {
+    remote_async_t* c = at->conn;
+    at->conn = NULL;
+    remote_async_close(c);
+  }
+  TKMEM_FREE(at->name);
+  TKMEM_FREE(at->mime);
+  TKMEM_FREE(at->b64);
+  TKMEM_FREE(at->remote_path);
+  TKMEM_FREE(at->preview_key);
+  memset(at, 0, sizeof(*at));
+}
+
+static void web_att_clear(void) {
+  int32_t i;
+  for (i = 0; i < g_web.n_attaches; i++) web_att_free_slot(&g_web.attaches[i]);
+  g_web.n_attaches = 0;
+  web_att_bar_rebuild();
+  web_relayout();
+}
+
+static void web_att_remove(int32_t idx) {
+  int32_t i;
+  if (idx < 0 || idx >= g_web.n_attaches) return;
+  web_att_free_slot(&g_web.attaches[idx]);
+  for (i = idx; i + 1 < g_web.n_attaches; i++) {
+    g_web.attaches[i] = g_web.attaches[i + 1];
+  }
+  g_web.n_attaches--;
+  memset(&g_web.attaches[g_web.n_attaches], 0, sizeof(g_web.attaches[0]));
+  web_att_bar_rebuild();
+  web_relayout();
+}
+
+static ret_t on_web_att_remove(void* ctx, event_t* e) {
+  int32_t idx = (int32_t)(intptr_t)ctx;
+  (void)e;
+  web_att_remove(idx);
+  return RET_STOP;
+}
+
+static ret_t on_web_att_chip_paint(void* ctx, event_t* e) {
+  widget_t* w = WIDGET(e->target);
+  paint_event_t* pe = paint_event_cast(e);
+  const char* pkey = w != NULL ? widget_get_prop_str(w, "pkey", NULL) : NULL;
+  (void)ctx;
+  if (w == NULL || pe == NULL || pe->c == NULL || pkey == NULL) return RET_OK;
+  {
+    bitmap_t* bmp = img_file_bitmap(pkey, NULL, NULL);
+    if (bmp != NULL) img_draw_fit(pe->c, bmp, 2, 2, w->w - 4, w->h - 4, FALSE);
+  }
+  return RET_OK;
+}
+
+static void web_att_bar_rebuild(void) {
+  int32_t i, x = 0;
+  if (g_web.att_bar == NULL) return;
+  widget_destroy_children(g_web.att_bar);
+  for (i = 0; i < g_web.n_attaches; i++) {
+    web_attach_t* at = &g_web.attaches[i];
+    int32_t cw = at->is_image ? 38 : 118;
+    int32_t ch = 38;
+    widget_t* chip = view_create(g_web.att_bar, x, 0, cw, ch);
+    widget_t* bx;
+    widget_use_style(chip, "att_chip");
+    if (at->is_image && at->preview_key != NULL) {
+      widget_set_prop_str(chip, "pkey", at->preview_key);
+      widget_on(chip, EVT_AFTER_PAINT, on_web_att_chip_paint, NULL);
+    } else {
+      widget_t* lb = label_create(chip, 6, 0, cw - 24, ch);
+      style_text(lb, at->state == 2 ? "#F85149" : "#D6E2F5", 11);
+      widget_set_style_str(lb, "normal:text_align_h", "left");
+      widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
+      widget_set_sensitive(lb, FALSE);
+      set_label_text(lb, at->name != NULL ? at->name : "file");
+    }
+    if (at->state == 0) {
+      widget_t* st = label_create(chip, 2, ch - 13, cw - 4, 12);
+      style_text(st, "#58D1EB", 10);
+      widget_set_sensitive(st, FALSE);
+      set_label_text(st, "...");
+    }
+    bx = button_create(chip, cw - 17, 1, 16, 16);
+    style_btn(bx, "#C0392B", "#FFFFFF", 4, 11);
+    set_label_text(bx, "\xc3\x97"); /* × */
+    widget_on(bx, EVT_CLICK, on_web_att_remove, (void*)(intptr_t)i);
+    x += cw + 6;
+  }
+  widget_invalidate_force(g_web.att_bar, NULL);
+}
+
+static void web_att_on_ready(void* ctx, remote_async_t* c) {
+  web_att_ctx_t* ac = (web_att_ctx_t*)ctx;
+  cJSON* req;
+  char* txt;
+  int32_t i, slot = -1;
+  (void)ac;
+  for (i = 0; i < g_web.n_attaches; i++) {
+    if (g_web.attaches[i].conn == c) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot < 0) return;
+  req = cJSON_CreateObject();
+  if (req == NULL) return;
+  cJSON_AddStringToObject(req, "type", "__agent");
+  cJSON_AddStringToObject(req, "action", "upload_attachment");
+  cJSON_AddStringToObject(req, "name",
+                          g_web.attaches[slot].name != NULL ? g_web.attaches[slot].name
+                                                            : "attachment");
+  cJSON_AddStringToObject(req, "mimeType",
+                          g_web.attaches[slot].mime != NULL ? g_web.attaches[slot].mime
+                                                            : "application/octet-stream");
+  cJSON_AddStringToObject(req, "data",
+                          g_web.attaches[slot].b64 != NULL ? g_web.attaches[slot].b64 : "");
+  if (g_web.cur_host_id != NULL && g_web.cur_host_id[0] != '\0') {
+    cJSON_AddStringToObject(req, "hostId", g_web.cur_host_id);
+  }
+  if (g_web.cur_cwd != NULL && g_web.cur_cwd[0] != '\0') {
+    cJSON_AddStringToObject(req, "cwd", g_web.cur_cwd);
+  }
+  if (g_web.cur_session != NULL && g_web.cur_session[0] != '\0') {
+    cJSON_AddStringToObject(req, "sessionPath", g_web.cur_session);
+  }
+  txt = cJSON_PrintUnformatted(req);
+  cJSON_Delete(req);
+  if (txt != NULL) {
+    remote_async_send_json(c, txt);
+    cJSON_free(txt);
+  }
+}
+
+static void web_att_on_json(void* ctx, remote_async_t* c, const char* line) {
+  web_att_ctx_t* ac = (web_att_ctx_t*)ctx;
+  cJSON* root;
+  int32_t i, slot = -1;
+  for (i = 0; i < g_web.n_attaches; i++) {
+    if (g_web.attaches[i].conn == c) {
+      slot = i;
+      break;
+    }
+  }
+  root = cJSON_Parse(line);
+  if (slot >= 0) {
+    g_web.attaches[slot].conn = NULL;
+    if (root != NULL && jbool(root, "ok")) {
+      const char* rp = jstr(root, "path");
+      if (rp != NULL && rp[0] != '\0') {
+        TKMEM_FREE(g_web.attaches[slot].remote_path);
+        g_web.attaches[slot].remote_path = xstrdup(rp);
+        g_web.attaches[slot].state = 1;
+        if (g_web.attaches[slot].is_image && g_web.attaches[slot].b64 != NULL) {
+#ifdef __EMSCRIPTEN__
+          EM_ASM(
+              {
+                if (window.__piGuiImg && typeof window.__piGuiImg.load === 'function') {
+                  window.__piGuiImg.load(UTF8ToString($0), UTF8ToString($1), UTF8ToString($2));
+                }
+              },
+              rp,
+              g_web.attaches[slot].mime != NULL ? g_web.attaches[slot].mime : "image/png",
+              g_web.attaches[slot].b64);
+#endif
+        }
+      } else {
+        g_web.attaches[slot].state = 2;
+      }
+    } else {
+      g_web.attaches[slot].state = 2;
+    }
+    TKMEM_FREE(g_web.attaches[slot].b64);
+    g_web.attaches[slot].b64 = NULL;
+    web_att_bar_rebuild();
+  }
+  cJSON_Delete(root);
+  TKMEM_FREE(ac);
+  remote_async_close(c);
+}
+
+static void web_att_on_close(void* ctx, remote_async_t* c, const char* err) {
+  web_att_ctx_t* ac = (web_att_ctx_t*)ctx;
+  int32_t i;
+  (void)err;
+  for (i = 0; i < g_web.n_attaches; i++) {
+    if (g_web.attaches[i].conn == c) {
+      g_web.attaches[i].conn = NULL;
+      if (g_web.attaches[i].state == 0) g_web.attaches[i].state = 2;
+      web_att_bar_rebuild();
+      break;
+    }
+  }
+  TKMEM_FREE(ac);
+}
+
+static void web_add_attachment_b64(const char* name, const char* mime, const char* b64) {
+  int32_t idx;
+  web_att_ctx_t* ac;
+  remote_async_cbs_t cbs;
+  char* err = NULL;
+  bool_t is_img;
+  if (b64 == NULL || b64[0] == '\0' || g_web.n_attaches >= WEB_MAX_ATTACH) return;
+  if (g_web.hub_url[0] == '\0' || g_web.token[0] == '\0') return;
+  idx = g_web.n_attaches++;
+  memset(&g_web.attaches[idx], 0, sizeof(g_web.attaches[idx]));
+  g_web.attaches[idx].name = xstrdup(name != NULL && name[0] != '\0' ? name : "attachment");
+  g_web.attaches[idx].mime =
+      xstrdup(mime != NULL && mime[0] != '\0' ? mime : "application/octet-stream");
+  g_web.attaches[idx].b64 = xstrdup(b64);
+  is_img = (mime != NULL && strncmp(mime, "image/", 6) == 0) ||
+           (name != NULL && mime_from_ext(name) != NULL);
+  g_web.attaches[idx].is_image = is_img;
+  g_web.attaches[idx].state = 0;
+  if (is_img) {
+    char pkey[96];
+    tk_snprintf(pkey, sizeof(pkey), "att://preview-%d", ++g_web.att_seq);
+    g_web.attaches[idx].preview_key = xstrdup(pkey);
+#ifdef __EMSCRIPTEN__
+    EM_ASM(
+        {
+          if (window.__piGuiImg && typeof window.__piGuiImg.load === 'function') {
+            window.__piGuiImg.load(UTF8ToString($0), UTF8ToString($1), UTF8ToString($2));
+          }
+        },
+        pkey, g_web.attaches[idx].mime, b64);
+#endif
+  }
+
+  ac = (web_att_ctx_t*)TKMEM_ZALLOC(web_att_ctx_t);
+  if (ac != NULL) {
+    ac->att_idx = idx;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_ready = web_att_on_ready;
+    cbs.on_json = web_att_on_json;
+    cbs.on_close = web_att_on_close;
+    cbs.ctx = ac;
+    g_web.attaches[idx].conn = remote_async_connect(g_web.hub_url, g_web.token, &cbs, &err);
+    TKMEM_FREE(err);
+    if (g_web.attaches[idx].conn == NULL) {
+      g_web.attaches[idx].state = 2;
+      TKMEM_FREE(ac);
+    }
+  }
+  web_att_bar_rebuild();
+  web_relayout();
+}
+
+static ret_t on_btn_attach(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+#ifdef __EMSCRIPTEN__
+  EM_ASM({
+    if (window.__piGuiAttach && typeof window.__piGuiAttach.pickFiles === 'function') {
+      window.__piGuiAttach.pickFiles();
+    }
+  });
+#endif
+  return RET_STOP;
+}
+
+/* ==================== 网页端 @ 文件补全（主 Hub & 远端中继均支持） ==================== */
+
+static void web_mention_set_js_open(bool_t open) {
+#ifdef __EMSCRIPTEN__
+  EM_ASM({ window.__piGuiMentionOpen = $0 ? true : false; }, open ? 1 : 0);
+#else
+  (void)open;
+#endif
+}
+
+static void web_mention_close(void) {
+  if (!g_web.mention_open) return;
+  g_web.mention_open = FALSE;
+  g_web.mention_sugs_n = 0;
+  g_web.mention_sel = 0;
+  web_mention_set_js_open(FALSE);
+  if (g_web.mention_popup != NULL) set_vis_sens(g_web.mention_popup, FALSE);
+  if (g_web.win != NULL) widget_invalidate_force(g_web.win, NULL);
+}
+
+static void web_mention_accept_idx(int32_t idx) {
+  char buf[4096];
+  char repl[512];
+  sb_t out;
+  int32_t rlen;
+  if (!g_web.mention_open || idx < 0 || idx >= g_web.mention_sugs_n || g_web.ed_input == NULL) {
+    return;
+  }
+  rlen = mention_build_completion(g_web.mention_sugs[idx].path, g_web.mention_sugs[idx].is_dir,
+                                  g_web.mention_tok.quoted, repl, (int32_t)sizeof(repl));
+  if (rlen <= 0) {
+    web_mention_close();
+    return;
+  }
+  buf[0] = '\0';
+  widget_get_text_utf8(g_web.ed_input, buf, sizeof(buf));
+  sb_init(&out);
+  if (g_web.mention_tok.at_byte <= strlen(buf)) {
+    sb_append_n(&out, buf, g_web.mention_tok.at_byte);
+  }
+  sb_append(&out, repl);
+  if (g_web.mention_tok.cursor_byte < strlen(buf)) {
+    sb_append(&out, buf + g_web.mention_tok.cursor_byte);
+  }
+  g_web.mention_updating = TRUE;
+  widget_set_text_utf8(g_web.ed_input, sb_str(&out));
+#ifdef __EMSCRIPTEN__
+  EM_ASM(
+      {
+        if (typeof InputMethodWeb !== 'undefined' && InputMethodWeb.syncText) {
+          InputMethodWeb.syncText(UTF8ToString($0));
+        }
+      },
+      sb_str(&out));
+#endif
+  g_web.mention_updating = FALSE;
+  sb_free(&out);
+  if (g_web.mention_sugs[idx].is_dir) {
+    web_mention_sync();
+  } else {
+    web_mention_close();
+  }
+}
+
+static ret_t on_web_mention_click(void* ctx, event_t* e) {
+  int32_t idx = (int32_t)(intptr_t)ctx;
+  (void)e;
+  web_mention_accept_idx(idx);
+  return RET_STOP;
+}
+
+static void web_mention_rebuild_ui(void) {
+  int32_t i, y = 0, sw;
+  if (g_web.mention_sv == NULL) return;
+  web_relayout();
+  sw = g_web.mention_sv->w > 0 ? g_web.mention_sv->w : 320;
+  widget_destroy_children(g_web.mention_sv);
+  for (i = 0; i < g_web.mention_sugs_n; i++) {
+    widget_t* row = button_create(g_web.mention_sv, 0, y, sw, 28);
+    char lbl[300];
+    style_btn(row, i == g_web.mention_sel ? "#233451" : "#141C2D",
+              i == g_web.mention_sel ? "#FFFFFF" : "#C9D5E8", 4, 13);
+    widget_set_style_str(row, "normal:text_align_h", "left");
+    widget_set_prop_bool(row, WIDGET_PROP_ELLIPSES, TRUE);
+    tk_snprintf(lbl, sizeof(lbl), "  %s%s", g_web.mention_sugs[i].path,
+                g_web.mention_sugs[i].is_dir ? "/" : "");
+    set_label_text(row, lbl);
+    widget_on(row, EVT_CLICK, on_web_mention_click, (void*)(intptr_t)i);
+    y += 30;
+  }
+  scroll_view_set_virtual_h(g_web.mention_sv, y + 4);
+  if (g_web.mention_popup != NULL) widget_invalidate_force(g_web.mention_popup, NULL);
+}
+
+static void web_mention_sync(void) {
+  char buf[4096];
+  mention_token_t tok;
+  if (g_web.mention_updating || g_web.ed_input == NULL) return;
+  buf[0] = '\0';
+  widget_get_text_utf8(g_web.ed_input, buf, sizeof(buf));
+  if (!mention_token_parse(buf, (uint32_t)strlen(buf), &tok) || !tok.active ||
+      g_web.mention_idx.n <= 0) {
+    web_mention_close();
+    return;
+  }
+  g_web.mention_tok = tok;
+  g_web.mention_sugs_n =
+      mention_filter(&(g_web.mention_idx), tok.query, g_web.mention_sugs, WEB_MENTION_SHOW_MAX);
+  if (g_web.mention_sugs_n <= 0) {
+    web_mention_close();
+    return;
+  }
+  if (g_web.mention_sel >= g_web.mention_sugs_n) g_web.mention_sel = 0;
+  g_web.mention_open = TRUE;
+  web_mention_set_js_open(TRUE);
+  web_mention_rebuild_ui();
+}
+
+static bool_t web_mention_handle_key(uint32_t key) {
+  if (!g_web.mention_open || g_web.mention_sugs_n <= 0) return FALSE;
+  if (key == TK_KEY_ESCAPE) {
+    web_mention_close();
+    return TRUE;
+  }
+  if (key == TK_KEY_UP) {
+    g_web.mention_sel =
+        (g_web.mention_sel > 0) ? (g_web.mention_sel - 1) : (g_web.mention_sugs_n - 1);
+    web_mention_rebuild_ui();
+    return TRUE;
+  }
+  if (key == TK_KEY_DOWN) {
+    g_web.mention_sel = (g_web.mention_sel + 1) % g_web.mention_sugs_n;
+    web_mention_rebuild_ui();
+    return TRUE;
+  }
+  if (key == TK_KEY_TAB || key == TK_KEY_RETURN || key == TK_KEY_KP_ENTER) {
+    web_mention_accept_idx(g_web.mention_sel);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void web_mention_on_ready(void* ctx, remote_async_t* c) {
+  cJSON* req;
+  char* txt;
+  (void)ctx;
+  if (g_web.mention_conn != c) return;
+  req = cJSON_CreateObject();
+  if (req == NULL) return;
+  cJSON_AddStringToObject(req, "type", "__agent");
+  cJSON_AddStringToObject(req, "action", "list_files");
+  cJSON_AddStringToObject(req, "cwd", g_web.mention_cwd != NULL ? g_web.mention_cwd : "");
+  cJSON_AddNumberToObject(req, "maxItems", 4000);
+  if (g_web.mention_host != NULL && g_web.mention_host[0] != '\0') {
+    cJSON_AddStringToObject(req, "hostId", g_web.mention_host);
+  }
+  txt = cJSON_PrintUnformatted(req);
+  cJSON_Delete(req);
+  if (txt != NULL) {
+    remote_async_send_json(c, txt);
+    cJSON_free(txt);
+  }
+}
+
+static void web_mention_on_json(void* ctx, remote_async_t* c, const char* line) {
+  cJSON* root;
+  (void)ctx;
+  if (g_web.mention_conn != c) return;
+  root = cJSON_Parse(line);
+  if (root != NULL && jbool(root, "ok")) {
+    const cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, "items");
+    const cJSON* it = NULL;
+    mention_index_free(&(g_web.mention_idx));
+    mention_index_init(&(g_web.mention_idx));
+    cJSON_ArrayForEach(it, arr) {
+      const char* p = jstr(it, "p");
+      bool_t is_dir = (jnum(it, "d", 0) != 0) || jbool(it, "d");
+      if (p != NULL && p[0] != '\0') {
+        mention_index_push(&(g_web.mention_idx), p, is_dir, 4000);
+      }
+    }
+    web_mention_sync();
+  }
+  cJSON_Delete(root);
+  g_web.mention_conn = NULL;
+  remote_async_close(c);
+}
+
+static void web_mention_on_close(void* ctx, remote_async_t* c, const char* err) {
+  (void)ctx;
+  (void)err;
+  if (g_web.mention_conn == c) g_web.mention_conn = NULL;
+}
+
+static void web_mention_fetch(const char* host_id, const char* cwd) {
+  remote_async_cbs_t cbs;
+  char* err = NULL;
+  if (cwd == NULL || cwd[0] == '\0' || g_web.hub_url[0] == '\0' || g_web.token[0] == '\0') return;
+  if (g_web.mention_cwd != NULL && tk_str_eq(g_web.mention_cwd, cwd) &&
+      host_id_eq(g_web.mention_host, host_id) && g_web.mention_idx.n > 0) {
+    return;
+  }
+  if (g_web.mention_conn != NULL) {
+    remote_async_t* old = g_web.mention_conn;
+    g_web.mention_conn = NULL;
+    remote_async_close(old);
+  }
+  mention_index_free(&(g_web.mention_idx));
+  mention_index_init(&(g_web.mention_idx));
+  TKMEM_FREE(g_web.mention_cwd);
+  g_web.mention_cwd = xstrdup(cwd);
+  TKMEM_FREE(g_web.mention_host);
+  g_web.mention_host = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
+  memset(&cbs, 0, sizeof(cbs));
+  cbs.on_ready = web_mention_on_ready;
+  cbs.on_json = web_mention_on_json;
+  cbs.on_close = web_mention_on_close;
+  g_web.mention_conn = remote_async_connect(g_web.hub_url, g_web.token, &cbs, &err);
+  TKMEM_FREE(err);
+}
+
+/* ==================== 删除会话与撤销删除（主 Hub & 远端中继均支持） ==================== */
+
+typedef struct _web_del_ctx_t {
+  bool_t is_undo;
+  char* host_id;
+  char* path;
+  char* to_path;
+  char* title;
+} web_del_ctx_t;
+
+static void web_del_ctx_free(web_del_ctx_t* dc) {
+  if (dc == NULL) return;
+  TKMEM_FREE(dc->host_id);
+  TKMEM_FREE(dc->path);
+  TKMEM_FREE(dc->to_path);
+  TKMEM_FREE(dc->title);
+  TKMEM_FREE(dc);
+}
+
+static void web_del_on_ready(void* ctx, remote_async_t* c) {
+  web_del_ctx_t* dc = (web_del_ctx_t*)ctx;
+  cJSON* req;
+  char* txt;
+  if (dc == NULL) return;
+  req = cJSON_CreateObject();
+  if (req == NULL) return;
+  cJSON_AddStringToObject(req, "type", "__agent");
+  if (dc->is_undo) {
+    cJSON_AddStringToObject(req, "action", "undelete_session");
+    cJSON_AddStringToObject(req, "from", dc->path != NULL ? dc->path : "");
+    cJSON_AddStringToObject(req, "to", dc->to_path != NULL ? dc->to_path : "");
+  } else {
+    cJSON_AddStringToObject(req, "action", "delete_session");
+    cJSON_AddStringToObject(req, "path", dc->path != NULL ? dc->path : "");
+  }
+  if (dc->host_id != NULL && dc->host_id[0] != '\0') {
+    cJSON_AddStringToObject(req, "hostId", dc->host_id);
+  }
+  txt = cJSON_PrintUnformatted(req);
+  cJSON_Delete(req);
+  if (txt != NULL) {
+    remote_async_send_json(c, txt);
+    cJSON_free(txt);
+  }
+}
+
+static void web_del_on_json(void* ctx, remote_async_t* c, const char* line) {
+  web_del_ctx_t* dc = (web_del_ctx_t*)ctx;
+  cJSON* root = cJSON_Parse(line);
+  if (dc != NULL && root != NULL && jbool(root, "ok")) {
+    if (!dc->is_undo) {
+      const char* trash_path = jstr(root, "path");
+      char msg[160];
+      if (g_web.cur_session != NULL && dc->path != NULL && tk_str_eq(g_web.cur_session, dc->path) &&
+          host_id_eq(g_web.cur_host_id, dc->host_id)) {
+        if (g_web.sub_conn != NULL) {
+          remote_async_t* old = g_web.sub_conn;
+          g_web.sub_conn = NULL;
+          g_web.sub_hello_ok = FALSE;
+          g_web.streaming = FALSE;
+          remote_async_close(old);
+        }
+        TKMEM_FREE(g_web.cur_session);
+        g_web.cur_session = NULL;
+        tr_clear(&(g_web.tr));
+        g_web.chat_need_rebuild = TRUE;
+        g_web.chat_dirty = TRUE;
+      }
+      if (trash_path != NULL && trash_path[0] != '\0') {
+        TKMEM_FREE(g_web.undo_host_id);
+        TKMEM_FREE(g_web.undo_from);
+        TKMEM_FREE(g_web.undo_to);
+        TKMEM_FREE(g_web.undo_title);
+        g_web.undo_host_id = dc->host_id != NULL ? xstrdup(dc->host_id) : NULL;
+        g_web.undo_from = xstrdup(trash_path);
+        g_web.undo_to = xstrdup(dc->path != NULL ? dc->path : "");
+        g_web.undo_title = xstrdup(dc->title != NULL ? dc->title : "session");
+        g_web.undo_visible = TRUE;
+        g_web.undo_until_ms = now_ms() + 10000;
+        tk_snprintf(msg, sizeof(msg), "Deleted %s", g_web.undo_title);
+        set_label_text(g_web.lb_undo, msg);
+        web_relayout();
+      }
+    } else {
+      g_web.undo_visible = FALSE;
+      g_web.undo_until_ms = 0;
+      web_relayout();
+    }
+    web_fetch_sessions();
+  }
+  cJSON_Delete(root);
+  web_del_ctx_free(dc);
+  remote_async_close(c);
+}
+
+static void web_del_on_close(void* ctx, remote_async_t* c, const char* err) {
+  (void)c;
+  (void)err;
+  web_del_ctx_free((web_del_ctx_t*)ctx);
+}
+
+static void web_delete_session_req(const char* host_id, const char* path, const char* title) {
+  web_del_ctx_t* dc;
+  remote_async_cbs_t cbs;
+  char* err = NULL;
+  if (path == NULL || path[0] == '\0') return;
+  dc = (web_del_ctx_t*)TKMEM_ZALLOC(web_del_ctx_t);
+  if (dc == NULL) return;
+  dc->is_undo = FALSE;
+  dc->host_id = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
+  dc->path = xstrdup(path);
+  dc->title = xstrdup(title != NULL && title[0] != '\0' ? title : dir_basename(path));
+  memset(&cbs, 0, sizeof(cbs));
+  cbs.on_ready = web_del_on_ready;
+  cbs.on_json = web_del_on_json;
+  cbs.on_close = web_del_on_close;
+  cbs.ctx = dc;
+  if (remote_async_connect(g_web.hub_url, g_web.token, &cbs, &err) == NULL) {
+    web_del_ctx_free(dc);
+  }
+  TKMEM_FREE(err);
+}
+
+static void web_undo_delete(void) {
+  web_del_ctx_t* dc;
+  remote_async_cbs_t cbs;
+  char* err = NULL;
+  if (!g_web.undo_visible || g_web.undo_from == NULL || g_web.undo_to == NULL) return;
+  dc = (web_del_ctx_t*)TKMEM_ZALLOC(web_del_ctx_t);
+  if (dc == NULL) return;
+  dc->is_undo = TRUE;
+  dc->host_id = g_web.undo_host_id != NULL ? xstrdup(g_web.undo_host_id) : NULL;
+  dc->path = xstrdup(g_web.undo_from);
+  dc->to_path = xstrdup(g_web.undo_to);
+  memset(&cbs, 0, sizeof(cbs));
+  cbs.on_ready = web_del_on_ready;
+  cbs.on_json = web_del_on_json;
+  cbs.on_close = web_del_on_close;
+  cbs.ctx = dc;
+  if (remote_async_connect(g_web.hub_url, g_web.token, &cbs, &err) == NULL) {
+    web_del_ctx_free(dc);
+  }
+  TKMEM_FREE(err);
+}
+
+static ret_t on_btn_undo_delete(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  web_undo_delete();
+  return RET_STOP;
+}
+
 /* ==================== 网页端远程图片异步拉取与原生解码 ==================== */
 
 #define WEB_IMG_QUEUE_MAX 128
@@ -927,6 +2219,8 @@ static void web_send_simple(const char* type, const char* id_prefix) {
 
 typedef struct _web_img_entry_t {
   char* path;
+  char* host_id;
+  char* cwd;
   int32_t state; /* 0=pending, 1=inflight, 2=done, 3=failed */
 } web_img_entry_t;
 
@@ -951,8 +2245,11 @@ static void web_img_on_ready(void* ctx, remote_async_t* c) {
   cJSON_AddStringToObject(req, "type", "__agent");
   cJSON_AddStringToObject(req, "action", "read_image");
   cJSON_AddStringToObject(req, "path", s_web_imgs[ic->idx].path);
-  if (g_web.cur_cwd != NULL && g_web.cur_cwd[0] != '\0') {
-    cJSON_AddStringToObject(req, "cwd", g_web.cur_cwd);
+  if (s_web_imgs[ic->idx].host_id != NULL && s_web_imgs[ic->idx].host_id[0] != '\0') {
+    cJSON_AddStringToObject(req, "hostId", s_web_imgs[ic->idx].host_id);
+  }
+  if (s_web_imgs[ic->idx].cwd != NULL && s_web_imgs[ic->idx].cwd[0] != '\0') {
+    cJSON_AddStringToObject(req, "cwd", s_web_imgs[ic->idx].cwd);
   }
   txt = cJSON_PrintUnformatted(req);
   cJSON_Delete(req);
@@ -1055,14 +2352,21 @@ static void web_img_pump(void) {
 
 static void web_img_enqueue(const char* path) {
   int32_t i;
+  const char* hid = (g_web.cur_host_id != NULL) ? g_web.cur_host_id : "";
   if (path == NULL || path[0] == '\0') return;
   if (strncmp(path, "inline://", 9) == 0) return;
   if (img_cache_has(path)) return;
   for (i = 0; i < s_web_imgs_n; i++) {
-    if (s_web_imgs[i].path != NULL && tk_str_eq(s_web_imgs[i].path, path)) return;
+    const char* ehid = (s_web_imgs[i].host_id != NULL) ? s_web_imgs[i].host_id : "";
+    if (s_web_imgs[i].path != NULL && tk_str_eq(s_web_imgs[i].path, path) && tk_str_eq(ehid, hid)) {
+      return;
+    }
   }
   if (s_web_imgs_n >= WEB_IMG_QUEUE_MAX) return;
   s_web_imgs[s_web_imgs_n].path = xstrdup(path);
+  s_web_imgs[s_web_imgs_n].host_id = (hid[0] != '\0') ? xstrdup(hid) : NULL;
+  s_web_imgs[s_web_imgs_n].cwd =
+      (g_web.cur_cwd != NULL && g_web.cur_cwd[0] != '\0') ? xstrdup(g_web.cur_cwd) : NULL;
   s_web_imgs[s_web_imgs_n].state = 0;
   s_web_imgs_n++;
   web_img_pump();
@@ -1243,7 +2547,14 @@ static void web_handle_pi_record(const cJSON* rec) {
     if (tk_str_eq(cmd, "get_state") && data != NULL) {
       const cJSON* m = cJSON_GetObjectItemCaseSensitive(data, "model");
       const char* tl = jstr(data, "thinkingLevel");
+      const char* sf = jstr(data, "sessionFile");
       g_web.streaming = jbool(data, "isStreaming");
+      if (sf != NULL && sf[0] != '\0' &&
+          (g_web.cur_session == NULL || !tk_str_eq(g_web.cur_session, sf))) {
+        TKMEM_FREE(g_web.cur_session);
+        g_web.cur_session = xstrdup(sf);
+        web_rebuild_sessions_ui();
+      }
       if (m != NULL) {
         const char* prov = jstr(m, "provider");
         const char* mid = jstr(m, "id");
@@ -1318,9 +2629,18 @@ static void web_handle_pi_record(const cJSON* rec) {
       } else {
         web_send_simple("get_messages", "msgs");
       }
+    } else if (tk_str_eq(cmd, "get_fork_messages") && data != NULL) {
+      web_fork_handle_messages(data);
+    } else if (tk_str_eq(cmd, "fork") || tk_str_eq(cmd, "clone")) {
+      web_fork_handle_response(data);
     } else if (tk_str_eq(cmd, "get_messages") && data != NULL) {
       web_load_messages_array(cJSON_GetObjectItemCaseSensitive(data, "messages"));
     }
+    return;
+  }
+
+  if (tk_str_eq(type, "extension_ui_request")) {
+    web_handle_ext_ui(rec);
     return;
   }
 
@@ -1542,6 +2862,9 @@ static void sub_on_ready(void* ctx, remote_async_t* c) {
   if (req == NULL) return;
   cJSON_AddStringToObject(req, "type", "__agent");
   cJSON_AddStringToObject(req, "action", "subscribe");
+  if (g_web.cur_host_id != NULL && g_web.cur_host_id[0] != '\0') {
+    cJSON_AddStringToObject(req, "hostId", g_web.cur_host_id);
+  }
   cJSON_AddStringToObject(req, "cwd", g_web.cur_cwd == NULL ? "" : g_web.cur_cwd);
   if (g_web.cur_session != NULL && g_web.cur_session[0] != '\0') {
     cJSON_AddStringToObject(req, "sessionPath", g_web.cur_session);
@@ -1627,7 +2950,7 @@ static void sub_on_close(void* ctx, remote_async_t* c, const char* err) {
 }
 
 static void web_subscribe_session(const char* cwd, const char* session_path, const char* title,
-                                  const char* proj_name, int64_t from_seq) {
+                                  const char* proj_name, const char* host_id, int64_t from_seq) {
   remote_async_cbs_t cbs;
   char* err = NULL;
   if (g_web.list_conn != NULL && !web_is_desktop()) {
@@ -1639,6 +2962,10 @@ static void web_subscribe_session(const char* cwd, const char* session_path, con
     remote_async_t* old = g_web.sub_conn;
     g_web.sub_conn = NULL;
     remote_async_close(old);
+  }
+  if (host_id != g_web.cur_host_id) {
+    TKMEM_FREE(g_web.cur_host_id);
+    g_web.cur_host_id = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
   }
   if (cwd != g_web.cur_cwd) {
     TKMEM_FREE(g_web.cur_cwd);
@@ -1658,6 +2985,10 @@ static void web_subscribe_session(const char* cwd, const char* session_path, con
   }
   s_pending_from_seq = from_seq;
   g_web.sub_hello_ok = FALSE;
+  g_web.fork_wait_msgs = FALSE;
+  web_q_clear();
+  web_mention_close();
+  web_mention_fetch(g_web.cur_host_id, g_web.cur_cwd);
   if (from_seq == 0) {
     g_web.hub_seq = 0;
     g_web.cur_usage_text[0] = '\0';
@@ -1682,11 +3013,18 @@ static void web_subscribe_session(const char* cwd, const char* session_path, con
   web_update_header();
 }
 
-/* ==================== 会话列表与项目分组（桌面侧栏 & 手机列表共用） ==================== */
+/* ==================== 会话列表与项目分组（桌面侧栏 & 手机列表共用，支持多主机网关中继） ==================== */
+
+static bool_t host_id_eq(const char* a, const char* b) {
+  const char* sa = (a == NULL) ? "" : a;
+  const char* sb = (b == NULL) ? "" : b;
+  return tk_str_eq(sa, sb) ? TRUE : FALSE;
+}
 
 static void web_sessions_free(void) {
   int32_t i;
   for (i = 0; i < g_web.n_sessions; i++) {
+    TKMEM_FREE(g_web.sessions[i].host_id);
     TKMEM_FREE(g_web.sessions[i].cwd);
     TKMEM_FREE(g_web.sessions[i].path);
     TKMEM_FREE(g_web.sessions[i].title);
@@ -1697,12 +3035,47 @@ static void web_sessions_free(void) {
   g_web.n_sessions = 0;
 
   for (i = 0; i < g_web.n_projects; i++) {
+    TKMEM_FREE(g_web.projects[i].host_id);
     TKMEM_FREE(g_web.projects[i].dir);
     TKMEM_FREE(g_web.projects[i].name);
   }
   TKMEM_FREE(g_web.projects);
   g_web.projects = NULL;
   g_web.n_projects = 0;
+
+  for (i = 0; i < g_web.n_hosts; i++) {
+    TKMEM_FREE(g_web.hosts[i].name);
+    TKMEM_FREE(g_web.hosts[i].err);
+  }
+  TKMEM_FREE(g_web.hosts);
+  g_web.hosts = NULL;
+  g_web.n_hosts = 0;
+}
+
+static ret_t on_local_host_toggle(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  g_web.local_collapsed = !g_web.local_collapsed;
+  web_rebuild_sessions_ui();
+  return RET_STOP;
+}
+
+static ret_t on_remote_all_toggle(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  g_web.remote_all_collapsed = !g_web.remote_all_collapsed;
+  web_rebuild_sessions_ui();
+  return RET_STOP;
+}
+
+static ret_t on_host_toggle(void* ctx, event_t* e) {
+  int32_t hi = (int32_t)(intptr_t)ctx;
+  (void)e;
+  if (hi >= 0 && hi < g_web.n_hosts) {
+    g_web.hosts[hi].collapsed = !g_web.hosts[hi].collapsed;
+    web_rebuild_sessions_ui();
+  }
+  return RET_STOP;
 }
 
 static ret_t on_project_toggle(void* ctx, event_t* e) {
@@ -1720,7 +3093,7 @@ static ret_t on_project_new_session(void* ctx, event_t* e) {
   (void)e;
   if (pi >= 0 && pi < g_web.n_projects) {
     web_proj_item_t* p = &g_web.projects[pi];
-    web_subscribe_session(p->dir, "", "New session", p->name, 0);
+    web_subscribe_session(p->dir, "", "New session", p->name, p->host_id, 0);
   }
   return RET_STOP;
 }
@@ -1730,29 +3103,161 @@ static ret_t on_session_click(void* ctx, event_t* e) {
   (void)e;
   if (idx >= 0 && idx < g_web.n_sessions) {
     web_sess_item_t* s = &g_web.sessions[idx];
-    web_subscribe_session(s->cwd, s->path, s->title, s->proj, 0);
+    web_subscribe_session(s->cwd, s->path, s->title, s->proj, s->host_id, 0);
   }
   return RET_STOP;
 }
 
-static void web_rebuild_sessions_ui(void) {
+static ret_t on_session_del_click(void* ctx, event_t* e) {
+  int32_t idx = (int32_t)(intptr_t)ctx;
+  (void)e;
+  if (idx >= 0 && idx < g_web.n_sessions) {
+    web_sess_item_t* s = &g_web.sessions[idx];
+    web_delete_session_req(s->host_id, s->path, s->title);
+  }
+  return RET_STOP;
+}
+
+static void web_render_host_projects(const char* want_host, int32_t sv_w, int32_t* py,
+                                     int32_t* p_visible_sessions, bool_t remote) {
   int32_t pi, i;
+  for (pi = 0; pi < g_web.n_projects; pi++) {
+    web_proj_item_t* p = &g_web.projects[pi];
+    bool_t host_match;
+    bool_t proj_match;
+    int32_t match_cnt = 0;
+    if (!host_id_eq(p->host_id, want_host)) continue;
+    host_match = (want_host != NULL && want_host[0] != '\0' &&
+                  str_contains_ci(want_host, g_web.filter_text));
+    proj_match = host_match || str_contains_ci(p->name, g_web.filter_text);
+    for (i = 0; i < g_web.n_sessions; i++) {
+      if (g_web.sessions[i].proj_idx != pi) continue;
+      if (proj_match || str_contains_ci(g_web.sessions[i].title, g_web.filter_text) ||
+          str_contains_ci(dir_basename(g_web.sessions[i].path), g_web.filter_text)) {
+        match_cnt++;
+      }
+    }
+    if (!proj_match && match_cnt == 0) continue;
+
+    /* 项目分组标题行（复刻桌面 side_project_row / side_project_row_remote + 右侧 + 新建按钮） */
+    {
+      int32_t row_x = remote ? 20 : 12;
+      int32_t row_w = sv_w - row_x - (remote ? 14 : 12);
+      widget_t* prow = list_item_create(g_web.sv_sessions, row_x, *py, row_w, 34);
+      widget_t* plb;
+      widget_t* pplus;
+      char ptxt[192];
+      widget_use_style(prow, remote ? "side_project_row_remote" : "side_project_row");
+      widget_on(prow, EVT_CLICK, on_project_toggle, (void*)(intptr_t)pi);
+
+      plb = label_create(prow, 10, 0, tk_max(40, row_w - 42), 34);
+      style_text(plb, remote ? "#EAF4FF" : "#E6EDF3", 14);
+      widget_set_style_str(plb, "normal:text_align_h", "left");
+      widget_set_prop_bool(plb, WIDGET_PROP_ELLIPSES, TRUE);
+      widget_set_sensitive(plb, FALSE);
+      tk_snprintf(ptxt, sizeof(ptxt), "%s %s", p->collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe",
+                  (p->name != NULL && p->name[0] != '\0') ? p->name : "project");
+      set_label_text(plb, ptxt);
+
+      pplus = button_create(prow, row_w - 30, 5, 24, 24);
+      widget_use_style(pplus, remote ? "side_remote_plus" : "side_plus");
+      set_label_text(pplus, "+");
+      widget_on(pplus, EVT_CLICK, on_project_new_session, (void*)(intptr_t)pi);
+      *py += 38;
+    }
+
+    if (!p->collapsed || g_web.filter_text[0] != '\0') {
+      for (i = 0; i < g_web.n_sessions; i++) {
+        web_sess_item_t* s = &g_web.sessions[i];
+        bool_t active;
+        int32_t row_h = web_is_desktop() ? 32 : 42;
+        int32_t row_x = remote ? 26 : 12;
+        int32_t row_w = sv_w - row_x - (remote ? 14 : 12);
+        widget_t* srow;
+        widget_t* slb;
+        char stxt[256];
+        const char* base_title;
+        if (s->proj_idx != pi) continue;
+        base_title =
+            (s->title != NULL && s->title[0] != '\0') ? s->title : dir_basename(s->path);
+        if (!proj_match && !str_contains_ci(base_title, g_web.filter_text)) continue;
+        (*p_visible_sessions)++;
+
+        active = (g_web.cur_session != NULL && s->path != NULL &&
+                  tk_str_eq(g_web.cur_session, s->path) &&
+                  host_id_eq(g_web.cur_host_id, s->host_id))
+                     ? TRUE
+                     : FALSE;
+        srow = list_item_create(g_web.sv_sessions, row_x, *py, row_w, row_h);
+        widget_use_style(srow, remote ? (active ? "side_remote_item_active" : "side_remote_item")
+                                      : (active ? "side_item_active" : "side_item"));
+        widget_on(srow, EVT_CLICK, on_session_click, (void*)(intptr_t)i);
+
+        if (active) {
+          widget_t* bar = view_create(srow, 0, 6, 3, row_h - 12);
+          widget_use_style(bar, "side_active_bar");
+          widget_set_sensitive(bar, FALSE);
+        }
+
+        slb = label_create(srow, 14, 0, tk_max(40, row_w - 44), row_h);
+        style_text(slb, active ? "#F0F6FC" : (remote ? "#B8CDE6" : "#9FB0C9"), 13);
+        widget_set_style_str(slb, "normal:text_align_h", "left");
+        widget_set_prop_bool(slb, WIDGET_PROP_ELLIPSES, TRUE);
+        widget_set_sensitive(slb, FALSE);
+        tk_snprintf(stxt, sizeof(stxt), "%s %s", active ? "\xe2\x80\xa2" : "\xe2\x97\xa6",
+                    base_title);
+        set_label_text(slb, stxt);
+
+        {
+          widget_t* bdel = button_create(srow, row_w - 26, (row_h - 22) / 2, 22, 22);
+          style_btn(bdel, "#00000000", "#6F7F99", 4, 13);
+          widget_set_style_str(bdel, "over:bg_color", "#3A1F29");
+          widget_set_style_str(bdel, "over:text_color", "#F85149");
+          widget_set_style_str(bdel, "pressed:bg_color", "#4D2634");
+          widget_set_style_str(bdel, "pressed:text_color", "#FFFFFF");
+          set_label_text(bdel, "\xc3\x97"); /* × */
+          widget_on(bdel, EVT_CLICK, on_session_del_click, (void*)(intptr_t)i);
+        }
+        *py += row_h + 2;
+      }
+    }
+    *py += 4;
+  }
+}
+
+static void web_rebuild_sessions_ui(void) {
+  int32_t hi;
   int32_t y = 6;
   int32_t sv_w;
   int32_t visible_sessions = 0;
-  char foot[96];
+  char foot[128];
   if (g_web.sv_sessions == NULL) return;
   sv_w = g_web.sv_sessions->w > 0 ? g_web.sv_sessions->w : 280;
   widget_destroy_children(g_web.sv_sessions);
 
+  /* 1) 所连主 Hub 本机项目分组（点击标签一键折叠/展开） */
   {
-    widget_t* sec = label_create(g_web.sv_sessions, 14, y, sv_w - 28, 20);
+    widget_t* sec_row = list_item_create(g_web.sv_sessions, 10, y, sv_w - 20, 22);
+    widget_t* sec = label_create(sec_row, 4, 0, tk_max(40, sv_w - 28), 22);
+    char hdr[160];
+    widget_set_name(sec_row, "sec_local");
+    widget_use_style(sec_row, "side_section_row");
+    widget_on(sec_row, EVT_CLICK, on_local_host_toggle, NULL);
     widget_use_style(sec, "side_section");
-    set_label_text(sec, "Remote Hub");
+    widget_set_prop_bool(sec, WIDGET_PROP_ELLIPSES, TRUE);
+    widget_set_sensitive(sec, FALSE);
+    if (g_web.hub_hostname[0] != '\0') {
+      tk_snprintf(hdr, sizeof(hdr), "%s Local Hub · %s",
+                  g_web.local_collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe", g_web.hub_hostname);
+    } else {
+      tk_snprintf(hdr, sizeof(hdr), "%s Local Hub",
+                  g_web.local_collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe");
+    }
+    set_label_text(sec, hdr);
     y += 24;
   }
 
-  if (g_web.n_projects == 0 && g_web.n_sessions == 0) {
+  if (g_web.n_projects == 0 && g_web.n_sessions == 0 && g_web.n_hosts == 0) {
     widget_t* lb = label_create(g_web.sv_sessions, 14, y + 8, sv_w - 28, 30);
     style_text(lb, "#8B949E", 13);
     widget_set_style_str(lb, "normal:text_align_h", "left");
@@ -1764,99 +3269,119 @@ static void web_rebuild_sessions_ui(void) {
     return;
   }
 
-  for (pi = 0; pi < g_web.n_projects; pi++) {
-    web_proj_item_t* p = &g_web.projects[pi];
-    bool_t proj_match = str_contains_ci(p->name, g_web.filter_text);
-    int32_t match_cnt = 0;
-    for (i = 0; i < g_web.n_sessions; i++) {
-      if (g_web.sessions[i].proj_idx != pi) continue;
-      if (proj_match || str_contains_ci(g_web.sessions[i].title, g_web.filter_text) ||
-          str_contains_ci(dir_basename(g_web.sessions[i].path), g_web.filter_text)) {
-        match_cnt++;
-      }
-    }
-    if (!proj_match && match_cnt == 0) continue;
+  if (!g_web.local_collapsed || g_web.filter_text[0] != '\0') {
+    web_render_host_projects("", sv_w, &y, &visible_sessions, FALSE);
+  }
 
-    /* 项目分组标题行（复刻桌面 side_project_row + 右侧 + 新建按钮） */
+  /* 2) 远端机器工作区（复刻桌面端：Remote hosts 总开关 + 每台远端独立蓝色容器/左强调条/徽章） */
+  if (g_web.n_hosts > 0) {
+    y += 8;
     {
-      int32_t row_w = sv_w - 24;
-      widget_t* prow = list_item_create(g_web.sv_sessions, 12, y, row_w, 34);
-      widget_t* plb;
-      widget_t* pplus;
-      char ptxt[192];
-      widget_use_style(prow, "side_project_row");
-      widget_on(prow, EVT_CLICK, on_project_toggle, (void*)(intptr_t)pi);
-
-      plb = label_create(prow, 10, 0, tk_max(40, row_w - 42), 34);
-      style_text(plb, "#E6EDF3", 14);
-      widget_set_style_str(plb, "normal:text_align_h", "left");
-      widget_set_prop_bool(plb, WIDGET_PROP_ELLIPSES, TRUE);
-      widget_set_sensitive(plb, FALSE);
-      tk_snprintf(ptxt, sizeof(ptxt), "%s %s", p->collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe",
-                  (p->name != NULL && p->name[0] != '\0') ? p->name : "project");
-      set_label_text(plb, ptxt);
-
-      pplus = button_create(prow, row_w - 30, 5, 24, 24);
-      widget_use_style(pplus, "side_plus");
-      set_label_text(pplus, "+");
-      widget_on(pplus, EVT_CLICK, on_project_new_session, (void*)(intptr_t)pi);
-      y += 38;
+      widget_t* rsec_row = list_item_create(g_web.sv_sessions, 10, y, sv_w - 20, 22);
+      widget_t* rsec = label_create(rsec_row, 4, 0, tk_max(40, sv_w - 28), 22);
+      char rhdr[96];
+      widget_set_name(rsec_row, "sec_remote");
+      widget_use_style(rsec_row, "side_section_row");
+      widget_on(rsec_row, EVT_CLICK, on_remote_all_toggle, NULL);
+      widget_use_style(rsec, "side_section_remote");
+      widget_set_prop_bool(rsec, WIDGET_PROP_ELLIPSES, TRUE);
+      widget_set_sensitive(rsec, FALSE);
+      tk_snprintf(rhdr, sizeof(rhdr), "%s Remote hosts (%d)",
+                  g_web.remote_all_collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe", (int)g_web.n_hosts);
+      set_label_text(rsec, rhdr);
+      y += 26;
     }
 
-    if (!p->collapsed || g_web.filter_text[0] != '\0') {
-      for (i = 0; i < g_web.n_sessions; i++) {
-        web_sess_item_t* s = &g_web.sessions[i];
-        bool_t active;
-        int32_t row_h = web_is_desktop() ? 32 : 42;
-        int32_t row_w = sv_w - 24;
-        widget_t* srow;
-        widget_t* slb;
-        char stxt[256];
-        const char* base_title;
-        if (s->proj_idx != pi) continue;
-        base_title =
-            (s->title != NULL && s->title[0] != '\0') ? s->title : dir_basename(s->path);
-        if (!proj_match && !str_contains_ci(base_title, g_web.filter_text)) continue;
-        visible_sessions++;
+    if (!g_web.remote_all_collapsed || g_web.filter_text[0] != '\0') {
+      for (hi = 0; hi < g_web.n_hosts; hi++) {
+        web_host_item_t* h = &g_web.hosts[hi];
+        int32_t gy = y;
+        int32_t row_w = sv_w - 28;
+        widget_t* panel;
+        widget_t* bar;
+        widget_t* hrow;
+        widget_t* chev;
+        widget_t* hname;
+        widget_t* badge;
+        int32_t ph;
 
-        active = (g_web.cur_session != NULL && s->path != NULL &&
-                  tk_str_eq(g_web.cur_session, s->path))
-                     ? TRUE
-                     : FALSE;
-        srow = list_item_create(g_web.sv_sessions, 12, y, row_w, row_h);
-        widget_use_style(srow, active ? "side_item_active" : "side_item");
-        widget_on(srow, EVT_CLICK, on_session_click, (void*)(intptr_t)i);
-
-        if (active) {
-          widget_t* bar = view_create(srow, 0, 6, 3, row_h - 12);
-          widget_use_style(bar, "side_active_bar");
-          widget_set_sensitive(bar, FALSE);
+        if (hi > 0) {
+          y += 8;
+          gy = y;
         }
+        panel = view_create(g_web.sv_sessions, 8, gy, sv_w - 16, 44);
+        widget_use_style(panel, "side_remote_panel");
+        if (!h->online) {
+          widget_set_style_str(panel, "normal:border_color", "#4B2D3D");
+        }
+        widget_set_sensitive(panel, FALSE);
+        bar = view_create(panel, 0, 6, 3, 28);
+        widget_use_style(bar, "side_remote_panel_bar");
+        if (!h->online) {
+          style_bg(bar, "#B95264");
+        }
+        widget_set_sensitive(bar, FALSE);
 
-        slb = label_create(srow, 14, 0, tk_max(40, row_w - 22), row_h);
-        style_text(slb, active ? "#F0F6FC" : "#9FB0C9", 13);
-        widget_set_style_str(slb, "normal:text_align_h", "left");
-        widget_set_prop_bool(slb, WIDGET_PROP_ELLIPSES, TRUE);
-        widget_set_sensitive(slb, FALSE);
-        tk_snprintf(stxt, sizeof(stxt), "%s %s", active ? "\xe2\x80\xa2" : "\xe2\x97\xa6",
-                    base_title);
-        set_label_text(slb, stxt);
-        y += row_h + 2;
+        y += 4;
+        hrow = list_item_create(g_web.sv_sessions, 14, y, row_w, 34);
+        widget_use_style(hrow, h->online ? "side_remote_head" : "side_remote_head_offline");
+        widget_on(hrow, EVT_CLICK, on_host_toggle, (void*)(intptr_t)hi);
+
+        chev = label_create(hrow, 8, 0, 16, 34);
+        widget_use_style(chev, "side_remote_chev");
+        widget_set_sensitive(chev, FALSE);
+        set_label_text(chev, h->collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe");
+
+        hname = label_create(hrow, 26, 0, tk_max(40, row_w - 26 - 68), 34);
+        widget_use_style(hname, "side_remote_host_name");
+        style_text(hname, h->online ? "#EFF5F9" : "#E5B7BF", 14);
+        widget_set_prop_bool(hname, WIDGET_PROP_ELLIPSES, TRUE);
+        widget_set_sensitive(hname, FALSE);
+        set_label_text(hname, h->name != NULL ? h->name : "remote");
+
+        badge = label_create(hrow, row_w - 64, 7, 58, 20);
+        widget_use_style(badge, h->online ? "side_remote_badge" : "side_remote_badge_offline");
+        widget_set_sensitive(badge, FALSE);
+        set_label_text(badge, h->online ? "Remote" : "Offline");
+        y += 38;
+
+        if (!h->collapsed || g_web.filter_text[0] != '\0') {
+          if (!h->online) {
+            widget_t* off = label_create(g_web.sv_sessions, 22, y, sv_w - 40, 22);
+            style_text(off, "#9E7E87", 12);
+            widget_set_style_str(off, "normal:text_align_h", "left");
+            widget_set_prop_bool(off, WIDGET_PROP_ELLIPSES, TRUE);
+            set_label_text(off, (h->err != NULL && h->err[0] != '\0') ? h->err : "Host offline");
+            y += 26;
+          } else {
+            web_render_host_projects(h->name, sv_w, &y, &visible_sessions, TRUE);
+          }
+        }
+        ph = tk_max(42, y - gy + 2);
+        widget_move_resize(panel, 8, gy, sv_w - 16, ph);
+        widget_move_resize(bar, 0, 6, 3, tk_max(12, ph - 12));
+        y = gy + ph;
       }
     }
-    y += 4;
   }
 
   scroll_view_set_virtual_h(g_web.sv_sessions, y + 12);
-  tk_snprintf(foot, sizeof(foot), "%d projects · %d sessions", (int)g_web.n_projects,
-              (int)(g_web.filter_text[0] != '\0' ? visible_sessions : g_web.n_sessions));
+  if (g_web.n_hosts > 0) {
+    tk_snprintf(foot, sizeof(foot), "%d hosts · %d projects · %d sessions",
+                (int)(1 + g_web.n_hosts), (int)g_web.n_projects,
+                (int)(g_web.filter_text[0] != '\0' ? visible_sessions : g_web.n_sessions));
+  } else {
+    tk_snprintf(foot, sizeof(foot), "%d projects · %d sessions", (int)g_web.n_projects,
+                (int)(g_web.filter_text[0] != '\0' ? visible_sessions : g_web.n_sessions));
+  }
   set_label_text(g_web.lb_side_foot, foot);
   widget_invalidate_force(g_web.sv_sessions, NULL);
 }
 
 static void list_on_ready(void* ctx, remote_async_t* c) {
   (void)ctx;
-  remote_async_send_json(c, "{\"type\":\"__agent\",\"action\":\"list_sessions\"}");
+  remote_async_send_json(
+      c, "{\"type\":\"__agent\",\"action\":\"list_sessions\",\"includeRemote\":true}");
 }
 
 static void list_on_json(void* ctx, remote_async_t* c, const char* line) {
@@ -1864,10 +3389,62 @@ static void list_on_json(void* ctx, remote_async_t* c, const char* line) {
   (void)ctx;
   if (root != NULL && jbool(root, "ok")) {
     const cJSON* projs = cJSON_GetObjectItemCaseSensitive(root, "projects");
+    const cJSON* rhosts = cJSON_GetObjectItemCaseSensitive(root, "remoteHosts");
+    const char* hn = jstr(root, "hostname");
     const cJSON* pj = NULL;
+    const cJSON* rh = NULL;
     int32_t total_p = 0;
     int32_t total_s = 0;
+    int32_t total_h = 0;
+    char* prev_hosts[32];
+    int32_t n_prev_hosts = 0;
+    char* prev_p_host[128];
+    char* prev_p_dir[128];
+    int32_t n_prev_projs = 0;
+    int32_t k;
+    for (k = 0; k < g_web.n_hosts && n_prev_hosts < 32; k++) {
+      if (g_web.hosts[k].collapsed && g_web.hosts[k].name != NULL) {
+        prev_hosts[n_prev_hosts++] = xstrdup(g_web.hosts[k].name);
+      }
+    }
+    for (k = 0; k < g_web.n_projects && n_prev_projs < 128; k++) {
+      if (g_web.projects[k].collapsed && g_web.projects[k].dir != NULL) {
+        prev_p_host[n_prev_projs] =
+            g_web.projects[k].host_id != NULL ? xstrdup(g_web.projects[k].host_id) : NULL;
+        prev_p_dir[n_prev_projs] = xstrdup(g_web.projects[k].dir);
+        n_prev_projs++;
+      }
+    }
     web_sessions_free();
+    if (hn != NULL && hn[0] != '\0') {
+      tk_strncpy(g_web.hub_hostname, hn, sizeof(g_web.hub_hostname) - 1);
+    }
+    if (cJSON_IsArray(rhosts)) {
+      total_h = cJSON_GetArraySize(rhosts);
+      if (total_h > 0) {
+        g_web.hosts = (web_host_item_t*)TKMEM_ZALLOCN(web_host_item_t, total_h);
+        cJSON_ArrayForEach(rh, rhosts) {
+          const char* rname = jstr(rh, "name");
+          const char* rerr = jstr(rh, "error");
+          bool_t was_collapsed = FALSE;
+          if (rname == NULL || rname[0] == '\0' || g_web.hosts == NULL ||
+              g_web.n_hosts >= total_h) {
+            continue;
+          }
+          for (k = 0; k < n_prev_hosts; k++) {
+            if (prev_hosts[k] != NULL && tk_str_eq(prev_hosts[k], rname)) {
+              was_collapsed = TRUE;
+              break;
+            }
+          }
+          g_web.hosts[g_web.n_hosts].name = xstrdup(rname);
+          g_web.hosts[g_web.n_hosts].online = jbool(rh, "online");
+          g_web.hosts[g_web.n_hosts].collapsed = was_collapsed;
+          g_web.hosts[g_web.n_hosts].err = rerr != NULL ? xstrdup(rerr) : NULL;
+          g_web.n_hosts++;
+        }
+      }
+    }
     cJSON_ArrayForEach(pj, projs) {
       const cJSON* ss = cJSON_GetObjectItemCaseSensitive(pj, "sessions");
       total_p++;
@@ -1880,23 +3457,38 @@ static void list_on_json(void* ctx, remote_async_t* c, const char* line) {
       g_web.sessions = (web_sess_item_t*)TKMEM_ZALLOCN(web_sess_item_t, total_s);
     }
     cJSON_ArrayForEach(pj, projs) {
+      const char* phost = jstr(pj, "hostId");
       const char* pdir = jstr(pj, "dir");
       const char* pname = jstr(pj, "name");
       const cJSON* ss = cJSON_GetObjectItemCaseSensitive(pj, "sessions");
       const cJSON* si = NULL;
       int32_t pidx = g_web.n_projects;
       if (g_web.projects != NULL && pidx < total_p) {
+        bool_t p_was_collapsed = FALSE;
+        for (k = 0; k < n_prev_projs; k++) {
+          if (host_id_eq(prev_p_host[k], phost) && prev_p_dir[k] != NULL && pdir != NULL &&
+              tk_str_eq(prev_p_dir[k], pdir)) {
+            p_was_collapsed = TRUE;
+            break;
+          }
+        }
+        g_web.projects[pidx].host_id =
+            (phost != NULL && phost[0] != '\0') ? xstrdup(phost) : NULL;
         g_web.projects[pidx].dir = xstrdup(pdir != NULL ? pdir : "");
         g_web.projects[pidx].name =
             xstrdup((pname != NULL && pname[0] != '\0') ? pname : dir_basename(pdir));
-        g_web.projects[pidx].collapsed = FALSE;
+        g_web.projects[pidx].collapsed = p_was_collapsed;
         g_web.n_projects++;
       }
       cJSON_ArrayForEach(si, ss) {
+        const char* shost = jstr(si, "hostId");
         const char* sp = jstr(si, "path");
         const char* scwd = jstr(si, "cwd");
         const char* stitle = jstr(si, "title");
+        const char* eff_host =
+            (shost != NULL && shost[0] != '\0') ? shost : ((phost != NULL && phost[0] != '\0') ? phost : NULL);
         if (sp == NULL || g_web.sessions == NULL || g_web.n_sessions >= total_s) continue;
+        g_web.sessions[g_web.n_sessions].host_id = eff_host != NULL ? xstrdup(eff_host) : NULL;
         g_web.sessions[g_web.n_sessions].cwd =
             xstrdup(scwd != NULL ? scwd : (pdir != NULL ? pdir : ""));
         g_web.sessions[g_web.n_sessions].path = xstrdup(sp);
@@ -1907,6 +3499,11 @@ static void list_on_json(void* ctx, remote_async_t* c, const char* line) {
         g_web.sessions[g_web.n_sessions].mtime_ms = (int64_t)jnum(si, "mtime_ms", 0);
         g_web.n_sessions++;
       }
+    }
+    for (k = 0; k < n_prev_hosts; k++) TKMEM_FREE(prev_hosts[k]);
+    for (k = 0; k < n_prev_projs; k++) {
+      TKMEM_FREE(prev_p_host[k]);
+      TKMEM_FREE(prev_p_dir[k]);
     }
     g_web.list_seq++;
     g_web.has_connected_once = TRUE;
@@ -2079,16 +3676,54 @@ static void web_picker_open(web_picker_kind_t kind) {
 
 static void web_do_send_text(const char* text) {
   cJSON* cmd;
-  if (text == NULL || text[0] == '\0') return;
+  sb_t msg;
+  int32_t i;
+  bool_t has_text = (text != NULL && text[0] != '\0');
+  if (!has_text && g_web.n_attaches == 0) return;
   if (g_web.sub_conn == NULL || !g_web.sub_hello_ok) return;
+  if (has_text && g_web.n_attaches == 0 && web_q_try_answer_text(text) == 1) {
+    return;
+  }
+  for (i = 0; i < g_web.n_attaches; i++) {
+    if (g_web.attaches[i].state == 0) {
+      item_t* it = tr_append(&(g_web.tr), IT_SYSTEM, NULL);
+      if (it != NULL) sb_set(&(it->text), "Attachment is still uploading, please retry in a moment");
+      g_web.chat_dirty = TRUE;
+      return;
+    }
+  }
+  web_mention_close();
   g_web.chat.follow = TRUE;
   g_web.scroll_to_bottom = TRUE;
+  sb_init(&msg);
+  if (has_text) sb_append(&msg, text);
+  if (g_web.n_attaches > 0) {
+    bool_t added_hdr = FALSE;
+    for (i = 0; i < g_web.n_attaches; i++) {
+      if (g_web.attaches[i].state != 1 || g_web.attaches[i].remote_path == NULL) continue;
+      if (!added_hdr) {
+        sb_append(&msg, msg.len == 0 ? "" : "\n\n");
+        sb_append(&msg, "Attachments (read these files with tools):");
+        added_hdr = TRUE;
+      }
+      sb_appendf(&msg, "\n- %s", g_web.attaches[i].remote_path);
+    }
+  }
+  if (msg.len == 0) {
+    sb_free(&msg);
+    return;
+  }
   cmd = cJSON_CreateObject();
-  if (cmd == NULL) return;
+  if (cmd == NULL) {
+    sb_free(&msg);
+    return;
+  }
   cJSON_AddStringToObject(cmd, "type", "prompt");
   cJSON_AddStringToObject(cmd, "streamingBehavior", "followUp");
-  cJSON_AddStringToObject(cmd, "message", text);
+  cJSON_AddStringToObject(cmd, "message", sb_str(&msg));
+  sb_free(&msg);
   web_send_pi_cmd(cmd, "web");
+  if (g_web.n_attaches > 0) web_att_clear();
 }
 
 static ret_t on_btn_send(void* ctx, event_t* e) {
@@ -2096,11 +3731,26 @@ static ret_t on_btn_send(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
   if (g_web.ed_input == NULL) return RET_OK;
+  buf[0] = '\0';
   widget_get_text_utf8(g_web.ed_input, buf, sizeof(buf));
-  if (buf[0] != '\0') {
+  if (buf[0] != '\0' || g_web.n_attaches > 0) {
     web_do_send_text(buf);
     widget_set_text_utf8(g_web.ed_input, "");
+#ifdef __EMSCRIPTEN__
+    EM_ASM({
+      if (typeof InputMethodWeb !== 'undefined' && InputMethodWeb.syncText) {
+        InputMethodWeb.syncText("");
+      }
+    });
+#endif
   }
+  return RET_OK;
+}
+
+static ret_t on_input_changed_mention(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  web_mention_sync();
   return RET_OK;
 }
 
@@ -2110,6 +3760,9 @@ static ret_t on_win_key_down(void* ctx, event_t* e) {
   key_event_t* ke = key_event_cast(e);
   (void)ctx;
   if (ke == NULL) return RET_OK;
+  if (web_mention_handle_key(ke->key)) {
+    return RET_STOP;
+  }
   if (ke->key == TK_KEY_ESCAPE) {
     if (g_web.picker_kind != WPICK_NONE) {
       web_picker_close();
@@ -2133,7 +3786,7 @@ static ret_t on_win_key_down(void* ctx, event_t* e) {
       char buf[4096];
       buf[0] = '\0';
       widget_get_text_utf8(g_web.ed_input, buf, sizeof(buf));
-      if (buf[0] != '\0') {
+      if (buf[0] != '\0' || g_web.n_attaches > 0) {
         on_btn_send(NULL, NULL);
         return RET_STOP;
       }
@@ -2144,6 +3797,9 @@ static ret_t on_win_key_down(void* ctx, event_t* e) {
 
 static ret_t on_input_key(void* ctx, event_t* e) {
   key_event_t* ke = (key_event_t*)e;
+  if (ke != NULL && web_mention_handle_key(ke->key)) {
+    return RET_STOP;
+  }
   if (ke != NULL && !ke->shift && (ke->key == TK_KEY_RETURN || ke->key == TK_KEY_KP_ENTER)) {
     on_btn_send(ctx, e);
     return RET_STOP;
@@ -2371,7 +4027,7 @@ static ret_t on_btn_reconnect(void* ctx, event_t* e) {
     web_fetch_sessions();
   } else if (g_web.cur_session != NULL && g_web.cur_session[0] != '\0') {
     web_subscribe_session(g_web.cur_cwd, g_web.cur_session, g_web.cur_title, g_web.cur_proj_name,
-                          g_web.hub_seq);
+                          g_web.cur_host_id, g_web.hub_seq);
   } else {
     web_fetch_sessions();
   }
@@ -2418,7 +4074,22 @@ const char* pigui_web_get_state_json(void) {
   cJSON_AddNumberToObject(root, "seq", (double)g_web.hub_seq);
   cJSON_AddBoolToObject(root, "needResync", g_web.last_need_resync);
   cJSON_AddStringToObject(root, "clientId", g_web.client_id);
+  cJSON_AddStringToObject(root, "hostId", g_web.cur_host_id == NULL ? "" : g_web.cur_host_id);
   cJSON_AddStringToObject(root, "sessionPath", g_web.cur_session == NULL ? "" : g_web.cur_session);
+  cJSON_AddBoolToObject(root, "localCollapsed", g_web.local_collapsed);
+  cJSON_AddBoolToObject(root, "remoteAllCollapsed", g_web.remote_all_collapsed);
+  cJSON_AddNumberToObject(root, "remoteHostCount", (double)g_web.n_hosts);
+  {
+    cJSON* h_arr = cJSON_CreateArray();
+    for (i = 0; i < g_web.n_hosts; i++) {
+      cJSON* ho = cJSON_CreateObject();
+      cJSON_AddStringToObject(ho, "name", g_web.hosts[i].name != NULL ? g_web.hosts[i].name : "");
+      cJSON_AddBoolToObject(ho, "online", g_web.hosts[i].online);
+      cJSON_AddBoolToObject(ho, "collapsed", g_web.hosts[i].collapsed);
+      cJSON_AddItemToArray(h_arr, ho);
+    }
+    cJSON_AddItemToObject(root, "remoteHosts", h_arr);
+  }
   cJSON_AddNumberToObject(root, "projectCount", (double)g_web.n_projects);
   cJSON_AddNumberToObject(root, "sessionCount", (double)g_web.n_sessions);
   cJSON_AddNumberToObject(root, "listSeq", (double)g_web.list_seq);
@@ -2429,6 +4100,24 @@ const char* pigui_web_get_state_json(void) {
   cJSON_AddNumberToObject(root, "pickerKind", (double)g_web.picker_kind);
   cJSON_AddStringToObject(root, "model", g_web.cur_model_label);
   cJSON_AddStringToObject(root, "thinkingLevel", g_web.cur_thinking_level);
+  cJSON_AddNumberToObject(root, "attachCount", (double)g_web.n_attaches);
+  {
+    int32_t ready_att = 0;
+    for (i = 0; i < g_web.n_attaches; i++) {
+      if (g_web.attaches[i].state == 1) ready_att++;
+    }
+    cJSON_AddNumberToObject(root, "attachReadyCount", (double)ready_att);
+  }
+  cJSON_AddNumberToObject(root, "pendingQuestionCount", (double)g_web.n_qs);
+  cJSON_AddBoolToObject(root, "undoVisible", g_web.undo_visible);
+  cJSON_AddNumberToObject(root, "mentionFileCount", (double)g_web.mention_idx.n);
+  cJSON_AddBoolToObject(root, "mentionOpen", g_web.mention_open);
+  cJSON_AddNumberToObject(root, "mentionSugCount", (double)g_web.mention_sugs_n);
+  {
+    char inbuf[512] = "";
+    if (g_web.ed_input != NULL) widget_get_text_utf8(g_web.ed_input, inbuf, sizeof(inbuf));
+    cJSON_AddStringToObject(root, "inputText", inbuf);
+  }
   {
     int32_t loaded_imgs = 0;
     cJSON* img_arr = cJSON_CreateArray();
@@ -2519,6 +4208,19 @@ void pigui_web_on_image_loaded(const char* path, int32_t web_id, int32_t w, int3
     g_web.chat_dirty = TRUE;
     if (g_web.chat.follow) g_web.scroll_to_bottom = TRUE;
   }
+  if (g_web.att_bar != NULL && g_web.att_bar->visible) {
+    widget_invalidate_force(g_web.att_bar, NULL);
+  }
+}
+
+EMSCRIPTEN_KEEPALIVE
+void pigui_web_add_attachment(const char* name, const char* mime, const char* b64) {
+  web_add_attachment_b64(name, mime, b64);
+}
+
+EMSCRIPTEN_KEEPALIVE
+void pigui_web_undo_delete(void) {
+  web_undo_delete();
 }
 #endif
 
@@ -2622,6 +4324,18 @@ ret_t application_init(void) {
   scroll_view_set_yslidable(g_web.sv_sessions, TRUE);
   widget_on(g_web.sv_sessions, EVT_WHEEL_BEFORE_CHILDREN, web_on_scroll_wheel, g_web.sv_sessions);
 
+  g_web.undo_bar = view_create(g_web.sidebar, 10, h - 62, 280, 32);
+  widget_use_style(g_web.undo_bar, "undo");
+  g_web.lb_undo = label_create(g_web.undo_bar, 8, 0, 200, 32);
+  style_text(g_web.lb_undo, "#E6EDF3", 12);
+  widget_set_style_str(g_web.lb_undo, "normal:text_align_h", "left");
+  widget_set_prop_bool(g_web.lb_undo, WIDGET_PROP_ELLIPSES, TRUE);
+  g_web.btn_undo = button_create(g_web.undo_bar, 218, 3, 56, 26);
+  style_btn(g_web.btn_undo, "#2B4A7A", "#FFFFFF", 5, 12);
+  set_label_text(g_web.btn_undo, "Undo");
+  widget_on(g_web.btn_undo, EVT_CLICK, on_btn_undo_delete, NULL);
+  set_vis_sens(g_web.undo_bar, FALSE);
+
   g_web.lb_side_foot = label_create(g_web.sidebar, 16, h - 24, 268, 20);
   widget_use_style(g_web.lb_side_foot, "foot");
   set_label_text(g_web.lb_side_foot, "");
@@ -2664,6 +4378,9 @@ ret_t application_init(void) {
   scroll_view_set_yslidable(g_web.sv_chat, TRUE);
   widget_on(g_web.sv_chat, EVT_WHEEL_BEFORE_CHILDREN, web_on_scroll_wheel, g_web.sv_chat);
   widget_on(g_web.sv_chat, EVT_SCROLL_END, web_on_chat_scroll_end, g_web.sv_chat);
+  widget_on(g_web.sv_chat, EVT_POINTER_DOWN_BEFORE_CHILDREN, web_on_chat_lp_down, NULL);
+  widget_on(g_web.sv_chat, EVT_POINTER_MOVE_BEFORE_CHILDREN, web_on_chat_lp_move, NULL);
+  widget_on(g_web.sv_chat, EVT_POINTER_UP_BEFORE_CHILDREN, web_on_chat_lp_up, NULL);
 
   style_scale_set(1.0f);
   chat_set_scale(1.0f);
@@ -2671,14 +4388,21 @@ ret_t application_init(void) {
   chat_set_width(&(g_web.chat), w);
   chat_set_dirty_hook(web_on_chat_dirty);
   chat_set_image_open_hook(web_on_image_open);
+  chat_set_fork_hook(web_on_chat_fork);
+  chat_set_question_hook(web_on_question_click);
   chat_wire_selection(g_web.sv_chat);
 
   g_web.composer = view_create(g_web.content, 24, 500, 600, 132);
   widget_use_style(g_web.composer, "composer");
+  g_web.att_bar = view_create(g_web.composer, 12, 8, 576, 40);
+  set_vis_sens(g_web.att_bar, FALSE);
+
   g_web.ed_input = mledit_create(g_web.composer, 12, 8, 576, 68);
   widget_use_style(g_web.ed_input, "default");
   mledit_set_tips(g_web.ed_input, "Type a message  ·  Enter sends  ·  Shift+Enter newline");
   widget_on(g_web.ed_input, EVT_KEY_DOWN, on_input_key, NULL);
+  widget_on(g_web.ed_input, EVT_VALUE_CHANGING, on_input_changed_mention, NULL);
+  widget_on(g_web.ed_input, EVT_VALUE_CHANGED, on_input_changed_mention, NULL);
 
   g_web.btn_model = button_create(g_web.composer, 12, 89, 240, 32);
   widget_use_style(g_web.btn_model, "chip");
@@ -2691,6 +4415,16 @@ ret_t application_init(void) {
   widget_set_prop_bool(g_web.btn_thinking, WIDGET_PROP_ELLIPSES, TRUE);
   set_label_text(g_web.btn_thinking, "Thinking");
   widget_on(g_web.btn_thinking, EVT_CLICK, on_btn_thinking, NULL);
+
+  g_web.btn_attach = button_create(g_web.composer, 366, 89, 68, 32);
+  widget_use_style(g_web.btn_attach, "chip");
+  set_label_text(g_web.btn_attach, "Attach");
+  widget_on(g_web.btn_attach, EVT_CLICK, on_btn_attach, NULL);
+
+  g_web.btn_copy_text = button_create(g_web.composer, 366, 8, 56, 30);
+  widget_use_style(g_web.btn_copy_text, "chip");
+  set_label_text(g_web.btn_copy_text, "Select");
+  widget_on(g_web.btn_copy_text, EVT_CLICK, on_btn_copy_text, NULL);
 
   g_web.lb_mode = label_create(g_web.composer, 372, 92, 120, 26);
   widget_use_style(g_web.lb_mode, "t_meta");
@@ -2785,11 +4519,25 @@ ret_t application_init(void) {
   widget_on(g_web.btn_picker_close, EVT_CLICK, on_picker_close, NULL);
   set_vis_sens(g_web.panel_picker, FALSE);
 
+  /* 7) @ 文件补全浮层 */
+  g_web.mention_popup = view_create(win, 0, 0, 380, 180);
+  widget_use_style(g_web.mention_popup, "mention_menu");
+  g_web.mention_sv = scroll_view_create(g_web.mention_popup, 4, 4, 372, 172);
+  style_bg(g_web.mention_sv, "#141C2D");
+  scroll_view_set_xslidable(g_web.mention_sv, FALSE);
+  scroll_view_set_yslidable(g_web.mention_sv, TRUE);
+  widget_on(g_web.mention_sv, EVT_WHEEL_BEFORE_CHILDREN, web_on_scroll_wheel, g_web.mention_sv);
+  set_vis_sens(g_web.mention_popup, FALSE);
+  mention_index_init(&(g_web.mention_idx));
+
   timer_add(web_chat_timer, NULL, 60);
 
   if (g_web.token[0] != '\0' && sess_param[0] != '\0' && cwd_param[0] != '\0') {
+    char host_param[128] = "";
+    web_read_js_param("host", host_param, sizeof(host_param));
     g_web.has_connected_once = TRUE;
-    web_subscribe_session(cwd_param, sess_param, NULL, NULL, 0);
+    web_subscribe_session(cwd_param, sess_param, NULL, NULL,
+                          host_param[0] != '\0' ? host_param : NULL, 0);
     if (web_is_desktop()) {
       /* 宽屏桌面模式下同步拉取侧栏项目/会话列表，让左栏与右栏同时完整展示 */
       web_fetch_sessions();

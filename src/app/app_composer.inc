@@ -19,6 +19,9 @@ static void clear_input(void) {
 
 typedef struct _mention_job_t {
   char* cwd;
+  char* host_id;
+  remote_host_t host_cfg;
+  bool_t has_host_cfg;
   mention_index_t idx;
   tk_mutex_t* mu;
   tk_thread_t* th;
@@ -40,6 +43,7 @@ static int32_t s_mention_sugs_n = 0;
 static char s_mention_last_query[MENTION_QUERY_MAX] = "";
 static mention_index_t s_mention_cache;
 static char* s_mention_cache_cwd = NULL;
+static char* s_mention_cache_host = NULL;
 static bool_t s_mention_cache_ready = FALSE;
 static mention_job_t* s_mention_job = NULL;
 
@@ -48,7 +52,28 @@ static void mention_accept(void);
 
 static void* mention_scan_thread(void* ctx) {
   mention_job_t* j = (mention_job_t*)ctx;
-  mention_scan(&j->idx, j->cwd, MENTION_SCAN_MAX, &j->cancel);
+  if (j->host_id != NULL && j->host_id[0] != '\0') {
+    if (j->has_host_cfg && !j->cancel) {
+      remote_file_item_t* items = NULL;
+      int32_t n = 0;
+      bool_t trunc = FALSE;
+      char* err = NULL;
+      if (remote_list_files(&j->host_cfg, j->cwd, MENTION_SCAN_MAX, &items, &n, &trunc, &err)) {
+        int32_t i;
+        for (i = 0; i < n && !j->cancel; i++) {
+          mention_index_push(&j->idx, items[i].path, items[i].is_dir, MENTION_SCAN_MAX);
+        }
+        j->idx.truncated = trunc;
+        remote_files_free(items, n);
+      } else {
+        log_debug("piGui: 远端 @ 扫描失败 host=%s cwd=%s err=%s\n", j->host_id,
+                  j->cwd == NULL ? "" : j->cwd, err == NULL ? "?" : err);
+      }
+      TKMEM_FREE(err);
+    }
+  } else {
+    mention_scan(&j->idx, j->cwd, MENTION_SCAN_MAX, &j->cancel);
+  }
   tk_mutex_lock(j->mu);
   j->done = TRUE;
   tk_mutex_unlock(j->mu);
@@ -65,6 +90,10 @@ static void mention_job_free(mention_job_t* j, bool_t cancel) {
   }
   mention_index_free(&j->idx);
   TKMEM_FREE(j->cwd);
+  TKMEM_FREE(j->host_id);
+  TKMEM_FREE(j->host_cfg.name);
+  TKMEM_FREE(j->host_cfg.host);
+  TKMEM_FREE(j->host_cfg.token);
   if (j->mu != NULL) tk_mutex_destroy(j->mu);
   TKMEM_FREE(j);
 }
@@ -77,7 +106,7 @@ static void mention_scan_cancel(void) {
   }
 }
 
-static void mention_start_scan(const char* cwd) {
+static void mention_start_scan(const char* cwd, const char* host_id) {
   mention_job_t* j;
   if (cwd == NULL || cwd[0] == '\0') return;
   mention_scan_cancel();
@@ -85,6 +114,17 @@ static void mention_start_scan(const char* cwd) {
   if (j == NULL) return;
   mention_index_init(&j->idx);
   j->cwd = xstrdup(cwd);
+  j->host_id = (host_id != NULL && host_id[0] != '\0') ? xstrdup(host_id) : NULL;
+  if (j->host_id != NULL) {
+    const remote_host_t* h = remote_host_find(j->host_id);
+    if (h != NULL) {
+      j->host_cfg.name = h->name != NULL ? xstrdup(h->name) : NULL;
+      j->host_cfg.host = h->host != NULL ? xstrdup(h->host) : NULL;
+      j->host_cfg.port = h->port;
+      j->host_cfg.token = h->token != NULL ? xstrdup(h->token) : NULL;
+      j->has_host_cfg = TRUE;
+    }
+  }
   j->mu = tk_mutex_create();
   if (j->cwd == NULL || j->mu == NULL) {
     mention_job_free(j, FALSE);
@@ -100,18 +140,21 @@ static void mention_start_scan(const char* cwd) {
 
 static void mention_ensure_cache(void) {
   const char* cwd = a.cwd;
+  const char* host = a.session_host;
   if (cwd == NULL || cwd[0] == '\0') return;
   if (s_mention_cache_ready && s_mention_cache_cwd != NULL &&
-      path_same(cwd, s_mention_cache_cwd))
+      path_same(cwd, s_mention_cache_cwd) && host_same_id(host, s_mention_cache_host))
     return;
   if (s_mention_job != NULL && s_mention_job->cwd != NULL &&
-      path_same(cwd, s_mention_job->cwd))
+      path_same(cwd, s_mention_job->cwd) && host_same_id(host, s_mention_job->host_id))
     return;
   mention_index_free(&s_mention_cache);
   TKMEM_FREE(s_mention_cache_cwd);
   s_mention_cache_cwd = NULL;
+  TKMEM_FREE(s_mention_cache_host);
+  s_mention_cache_host = NULL;
   s_mention_cache_ready = FALSE;
-  mention_start_scan(cwd);
+  mention_start_scan(cwd, host);
 }
 
 static void mention_poll_scan(void) {
@@ -129,12 +172,15 @@ static void mention_poll_scan(void) {
     tk_thread_destroy(j->th);
     j->th = NULL;
   }
-  if (!j->cancel && a.cwd != NULL && j->cwd != NULL && path_same(a.cwd, j->cwd)) {
+  if (!j->cancel && a.cwd != NULL && j->cwd != NULL && path_same(a.cwd, j->cwd) &&
+      host_same_id(a.session_host, j->host_id)) {
     mention_index_free(&s_mention_cache);
     s_mention_cache = j->idx;
     mention_index_init(&j->idx);
     TKMEM_FREE(s_mention_cache_cwd);
     s_mention_cache_cwd = xstrdup(j->cwd);
+    TKMEM_FREE(s_mention_cache_host);
+    s_mention_cache_host = j->host_id != NULL ? xstrdup(j->host_id) : NULL;
     s_mention_cache_ready = TRUE;
     if (s_mention_active) mention_sync();
   }
@@ -414,6 +460,8 @@ static void mention_shutdown(void) {
   mention_index_free(&s_mention_cache);
   TKMEM_FREE(s_mention_cache_cwd);
   s_mention_cache_cwd = NULL;
+  TKMEM_FREE(s_mention_cache_host);
+  s_mention_cache_host = NULL;
   s_mention_cache_ready = FALSE;
   s_mention_active = FALSE;
   s_mention_sugs_n = 0;
@@ -472,6 +520,7 @@ static ret_t on_att_chip_paint(void* ctx, event_t* e) {
   paint_event_t* pe = paint_event_cast(e);
   canvas_t* c = pe == NULL ? NULL : pe->c;
   const char* path;
+  bool_t hover = FALSE;
   (void)ctx;
   if (chip == NULL || c == NULL) return RET_OK;
   path = widget_get_prop_str(chip, "imgpath", NULL);
@@ -481,15 +530,22 @@ static ret_t on_att_chip_paint(void* ctx, event_t* e) {
     if (bmp != NULL && chip->w > 2 * pad && chip->h > 2 * pad)
       img_draw_fit(c, bmp, pad, pad, chip->w - 2 * pad, chip->h - 2 * pad, FALSE);
   }
-  if (widget_get_prop_bool(chip, "hover", FALSE)) {
+  hover = widget_get_prop_bool(chip, "hover", FALSE);
+  if (!hover && window_manager() != NULL) {
+    point_t p = {0, 0};
+    xy_t px = window_manager_get_pointer_x(window_manager());
+    xy_t py = window_manager_get_pointer_y(window_manager());
+    widget_to_screen(chip, &p);
+    if (px >= p.x && py >= p.y && px < p.x + chip->w && py < p.y + chip->h) hover = TRUE;
+  }
+  /* 始终在右上角显示清晰的关闭红 ×，悬停时加亮为鲜红，避免因 Enter 事件丢失或未发现关闭入口 */
+  {
     int32_t bx = 0, by = 0, bs = 0;
     int32_t m;
     att_chip_badge_rect(chip, &bx, &by, &bs);
-    canvas_set_fill_color(c, color_init(192, 57, 43, 255));
+    canvas_set_fill_color(c, hover ? color_init(231, 76, 60, 255) : color_init(192, 57, 43, 225));
     canvas_fill_rect(c, bx, by, bs, bs);
-    m = SC(5);
-    /* canvas_draw_line 只实现横/竖线（斜线在 release 下直接 NOT_IMPL、什么都不画），
-       所以 × 用小白方块沿两条对角线拼出来（2px 粗），哪个渲染后端都能画 */
+    m = SC(4);
     {
       int32_t i;
       int32_t span = bs - 2 * m;
@@ -510,9 +566,11 @@ static ret_t on_att_chip_enter(void* ctx, event_t* e) {
   widget_t* chip = (widget_t*)ctx;
   (void)e;
   if (chip == NULL) return RET_OK;
-  widget_set_prop_bool(chip, "hover", TRUE);
-  widget_invalidate_force(chip, NULL);
-  if (chip->parent != NULL) widget_invalidate_force(chip->parent, NULL);
+  if (!widget_get_prop_bool(chip, "hover", FALSE)) {
+    widget_set_prop_bool(chip, "hover", TRUE);
+    widget_invalidate_force(chip, NULL);
+    if (chip->parent != NULL) widget_invalidate_force(chip->parent, NULL);
+  }
   return RET_OK;
 }
 
@@ -594,7 +652,9 @@ static void att_bar_rebuild(void) {
     widget_use_style(c, "att_chip");
     widget_set_prop_str(c, "attpath", path == NULL ? "" : path);
     widget_set_prop_bool(c, "hover", FALSE);
+    widget_set_pointer_cursor(c, WIDGET_CURSOR_HAND);
     widget_on(c, EVT_POINTER_ENTER, on_att_chip_enter, c);
+    widget_on(c, EVT_POINTER_MOVE, on_att_chip_enter, c);
     widget_on(c, EVT_POINTER_LEAVE, on_att_chip_leave, c);
     widget_on(c, EVT_POINTER_DOWN, on_att_chip_down, c);
     widget_on(c, EVT_AFTER_PAINT, on_att_chip_paint, NULL);
@@ -678,7 +738,8 @@ static char* session_attachments_dir(void) {
   char* ov = platform_get_env("PIGUI_PASTE_DIR");
   if (ov != NULL && ov[0] != '\0') return ov;
   TKMEM_FREE(ov);
-  if (a.session_path != NULL && a.session_path[0] != '\0') {
+  if ((a.session_host == NULL || a.session_host[0] == '\0') &&
+      a.session_path != NULL && a.session_path[0] != '\0') {
     char* parent = path_parent(a.session_path);
     if (parent != NULL && parent[0] != '\0') {
       char* dst = path_join(parent, "attachments");
@@ -687,7 +748,8 @@ static char* session_attachments_dir(void) {
     }
     TKMEM_FREE(parent);
   }
-  if (a.cwd != NULL && a.cwd[0] != '\0') {
+  if ((a.session_host == NULL || a.session_host[0] == '\0') &&
+      a.cwd != NULL && a.cwd[0] != '\0') {
     project_t* p = catalog_find_project(&(a.catalog), a.cwd);
     if (p != NULL && p->n > 0 && p->items[0] != NULL && p->items[0]->path != NULL) {
       char* parent = path_parent(p->items[0]->path);
@@ -1183,14 +1245,50 @@ static void send_current_text_ex(const char* text, bool_t steer) {
   if (text != NULL) sb_append(&msg, text);
 
   if (a.n_attach > 0) {
-    /* 附件一律只把路径交给 pi（图片也一样，pi 自己用 read 工具读）：
-       以前图片要 base64 塞进 images，几 MB 进内存、还卡在 5MB 上限，而传路径什么文件都能发 */
+    /* 本机直接传路径；远端会话先将附件二进制加密上传到远端会话 attachments/ 目录，再把远端真实路径交给 pi。 */
+    const remote_host_t* rhost =
+        (a.session_host != NULL && a.session_host[0] != '\0') ? remote_host_find(a.session_host)
+                                                              : NULL;
+    char* uploaded[MAX_ATTACH];
+    int32_t uploaded_n = 0;
+    bool_t upload_ok = TRUE;
+    memset(uploaded, 0, sizeof(uploaded));
+    if (rhost != NULL) {
+      for (i = 0; i < a.n_attach; i++) {
+        const char* lpath = a.attach[i].path;
+        char* rpath = NULL;
+        char* uerr = NULL;
+        if (lpath == NULL) continue;
+        if (!remote_upload_attachment(rhost, a.cwd, a.session_path, lpath, &rpath, &uerr)) {
+          add_system_item_f("Upload attachment failed (%s): %s", dir_basename(lpath),
+                            uerr != NULL ? uerr : "error");
+          TKMEM_FREE(uerr);
+          upload_ok = FALSE;
+          break;
+        }
+        TKMEM_FREE(uerr);
+        uploaded[uploaded_n++] = rpath;
+      }
+      if (!upload_ok) {
+        for (i = 0; i < uploaded_n; i++) TKMEM_FREE(uploaded[i]);
+        cJSON_Delete(cmd);
+        sb_free(&msg);
+        return;
+      }
+    }
     sb_append(&msg, msg.len == 0 ? "" : "\n\n");
     sb_append(&msg, TR("Attachments (read these files with tools):"));
-    for (i = 0; i < a.n_attach; i++) {
-      const char* path = a.attach[i].path;
-      if (path == NULL) continue;
-      sb_appendf(&msg, "\n- %s", path);
+    if (rhost != NULL) {
+      for (i = 0; i < uploaded_n; i++) {
+        if (uploaded[i] != NULL) sb_appendf(&msg, "\n- %s", uploaded[i]);
+        TKMEM_FREE(uploaded[i]);
+      }
+    } else {
+      for (i = 0; i < a.n_attach; i++) {
+        const char* path = a.attach[i].path;
+        if (path == NULL) continue;
+        sb_appendf(&msg, "\n- %s", path);
+      }
     }
   }
   if (msg.len == 0) sb_append(&msg, TR("(empty message)"));

@@ -259,6 +259,56 @@
       transition: transform 0.12s ease-out;
       user-select: none;
     }
+    #text_sel_overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 99997;
+      background: rgba(6, 9, 15, 0.88);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      box-sizing: border-box;
+    }
+    #text_sel_overlay.open { display: flex; }
+    .text-sel-card {
+      width: 100%;
+      max-width: 560px;
+      max-height: 82vh;
+      background: #141B29;
+      border: 1px solid #2A364F;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }
+    .text-sel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-bottom: 1px solid #253149;
+      font-size: 14px;
+      font-weight: 600;
+      color: #E6EDF3;
+      gap: 8px;
+    }
+    #text_sel_body {
+      margin: 0;
+      padding: 14px;
+      flex: 1;
+      overflow: auto;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", monospace;
+      font-size: 14px;
+      line-height: 1.6;
+      color: #E6EDF3;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text !important;
+      -webkit-user-select: text !important;
+      touch-action: pan-y !important;
+    }
   </style>
 </head>
 <body>
@@ -283,6 +333,7 @@
       <input id="qr_file_input" type="file" accept="image/*" capture="environment" />
     </div>
   </div>
+  <input id="pigui_file_input" type="file" multiple style="display:none" />
 
   <div id="img_overlay" role="dialog" aria-modal="true" aria-label="Image viewer">
     <div class="img-bar">
@@ -296,6 +347,19 @@
     </div>
     <div id="img_stage" class="img-stage">
       <img id="img_viewer_el" alt="Preview" />
+    </div>
+  </div>
+
+  <div id="text_sel_overlay" role="dialog" aria-modal="true" aria-label="Select text">
+    <div class="text-sel-card">
+      <div class="text-sel-head">
+        <span>Select / Copy Text</span>
+        <div style="display:flex;gap:8px;">
+          <button id="text_sel_copy" class="img-tool-btn" type="button" style="background:#238636;border-color:#2EA043;color:#fff;">Copy all</button>
+          <button id="text_sel_close" class="img-tool-btn" type="button">Close</button>
+        </div>
+      </div>
+      <pre id="text_sel_body"></pre>
     </div>
   </div>
 
@@ -595,6 +659,133 @@
         close: closeImg,
         isOpen: function () { return !!(imgOverlay && imgOverlay.classList.contains("open")); },
         has: function (key) { return !!imgCache[key]; }
+      };
+
+      /* ==================== Mobile native HTML text-selection overlay ==================== */
+      var tsOverlay = document.getElementById("text_sel_overlay");
+      var tsBody = document.getElementById("text_sel_body");
+      var tsCopy = document.getElementById("text_sel_copy");
+      var tsClose = document.getElementById("text_sel_close");
+
+      function closeTextSel() {
+        if (tsOverlay) tsOverlay.classList.remove("open");
+      }
+      function openTextSel(text) {
+        if (!tsOverlay || !tsBody) return false;
+        tsBody.textContent = String(text || "");
+        if (tsCopy) tsCopy.textContent = "Copy all";
+        tsOverlay.classList.add("open");
+        return true;
+      }
+      if (tsClose) tsClose.addEventListener("click", closeTextSel);
+      if (tsOverlay) {
+        tsOverlay.addEventListener("click", function (ev) {
+          if (ev.target === tsOverlay) closeTextSel();
+        });
+      }
+      if (tsCopy) {
+        tsCopy.addEventListener("click", async function () {
+          var txt = tsBody ? tsBody.textContent : "";
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(txt);
+            } else {
+              var ta = document.createElement("textarea");
+              ta.value = txt;
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand("copy");
+              document.body.removeChild(ta);
+            }
+            tsCopy.textContent = "Copied!";
+            setTimeout(function () { if (tsCopy) tsCopy.textContent = "Copy all"; }, 1200);
+          } catch (e) {}
+        });
+      }
+      window.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && tsOverlay && tsOverlay.classList.contains("open")) {
+          closeTextSel();
+        }
+      });
+      window.__piGuiTextSel = {
+        open: openTextSel,
+        close: closeTextSel,
+        isOpen: function () { return !!(tsOverlay && tsOverlay.classList.contains("open")); },
+        text: function () { return tsBody ? tsBody.textContent : ""; }
+      };
+
+      /* ==================== Web Attachment Picker & Clipboard Paste ==================== */
+      var attFileInput = document.getElementById("pigui_file_input");
+      function sendAttachmentToWasm(name, mime, b64) {
+        if (!window.Module || !Module.ccall || !b64) return false;
+        Module.ccall(
+          "pigui_web_add_attachment",
+          null,
+          ["string", "string", "string"],
+          [String(name || "attachment"), String(mime || "application/octet-stream"), String(b64)]
+        );
+        return true;
+      }
+      function readFileAndAttach(file) {
+        if (!file) return;
+        if (file.size > 12 * 1024 * 1024) {
+          console.warn("Attachment too large (>12MB):", file.name);
+          return;
+        }
+        var reader = new FileReader();
+        reader.onload = function () {
+          var res = String(reader.result || "");
+          var comma = res.indexOf(",");
+          if (comma < 0) return;
+          var b64 = res.slice(comma + 1);
+          var mime = file.type || "application/octet-stream";
+          var fname = file.name || ("paste-" + Date.now() + (mime.indexOf("png") >= 0 ? ".png" : mime.indexOf("jpeg") >= 0 ? ".jpg" : mime.indexOf("webp") >= 0 ? ".webp" : ".bin"));
+          sendAttachmentToWasm(fname, mime, b64);
+        };
+        reader.readAsDataURL(file);
+      }
+      if (attFileInput) {
+        attFileInput.addEventListener("change", function () {
+          var files = attFileInput.files;
+          if (files && files.length) {
+            for (var i = 0; i < files.length; i++) readFileAndAttach(files[i]);
+          }
+          attFileInput.value = "";
+        });
+      }
+      function handlePasteEvent(ev) {
+        var cd = ev && ev.clipboardData;
+        if (!cd) return false;
+        var handled = false;
+        if (cd.items && cd.items.length) {
+          for (var i = 0; i < cd.items.length; i++) {
+            var it = cd.items[i];
+            if (it && it.kind === "file") {
+              var f = it.getAsFile();
+              if (f) {
+                readFileAndAttach(f);
+                handled = true;
+              }
+            }
+          }
+        }
+        if (!handled && cd.files && cd.files.length) {
+          for (var j = 0; j < cd.files.length; j++) {
+            readFileAndAttach(cd.files[j]);
+            handled = true;
+          }
+        }
+        return handled;
+      }
+      document.addEventListener("paste", function (ev) {
+        if (handlePasteEvent(ev)) {
+          ev.preventDefault();
+        }
+      });
+      window.__piGuiAttach = {
+        pickFiles: function () { if (attFileInput) attFileInput.click(); },
+        handlePaste: handlePasteEvent,
+        addBase64: sendAttachmentToWasm
       };
     })();
   </script>

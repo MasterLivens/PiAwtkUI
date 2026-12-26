@@ -1289,14 +1289,17 @@ static void refresh_sidebar_now(void) {
   }
   chat_destroy_rows(sv);
 
-  /* 本机区域 */
-  sidebar_add_section_label(sv, &y, TR("Local"));
-  for (i = 0; i < a.catalog.n; i++) {
-    project_t* p = a.catalog.v[i];
-    if (p->host_id != NULL && p->host_id[0] != '\0') continue;
-    sidebar_add_project_entries(sv, &y, &row_no, p, &cur_row, FALSE);
+  /* 本机区域（点击「本机」标签一键折叠/展开全部本机项目与会话） */
+  sidebar_add_section_toggle(sv, &y, "sec_local", TR("Local"), "side_section", s_local_collapsed,
+                             on_local_section_click);
+  if (!s_local_collapsed) {
+    for (i = 0; i < a.catalog.n; i++) {
+      project_t* p = a.catalog.v[i];
+      if (p->host_id != NULL && p->host_id[0] != '\0') continue;
+      sidebar_add_project_entries(sv, &y, &row_no, p, &cur_row, FALSE);
+    }
   }
-  /* 再按远端主机分组：每个主机一个独立工作区容器（底色/边框/左强调条），内部标题 + 项目/会话 */
+  /* 再按远端主机分组：点击「远端主机」可一键折叠/展开所有远端；每台机器也可独立折叠 */
   {
     bool_t any_remote = FALSE;
     int32_t first_group = TRUE;
@@ -1308,8 +1311,10 @@ static void refresh_sidebar_now(void) {
       if (!any_remote) {
         any_remote = TRUE;
         y += SC(8);
-        sidebar_add_section_label_style(sv, &y, TR("Remote hosts"), "side_section_remote");
+        sidebar_add_section_toggle(sv, &y, "sec_remote", TR("Remote hosts"), "side_section_remote",
+                                   s_remote_all_collapsed, on_remote_section_click);
         y += SC(2);
+        if (s_remote_all_collapsed) break;
       }
       for (k = 0; k < i; k++) {
         project_t* prev = a.catalog.v[k];
