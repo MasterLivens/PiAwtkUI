@@ -160,7 +160,8 @@ def main():
                     for c in e.iter():
                         t = c.attrib.get("text", "")
                         if "Local" in t or "本机" in t:
-                            return "\u25b8" in t  # ▸
+                            # 字体缺 U+25B8 时 project_mark 会退回 ASCII 的 "+"
+                            return ("\u25b8" in t) or t.lstrip().startswith("+")
             return False
 
         pt_loc = wait_until(lambda: center(base, "sec_local"), 4.0, 0.15, "sec_local 按钮")
