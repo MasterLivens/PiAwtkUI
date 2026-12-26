@@ -24,6 +24,6 @@
   <label name="lb_rf_status" x="24" y="434" w="632" h="22" style="t_meta" text="" ellipses="true"/>
   <button name="btn_rf_up" x="24" y="466" w="112" h="38" style="default" text="Up" focusable="false"/>
   <button name="btn_rf_new" x="148" y="466" w="136" h="38" style="default" text="New folder" focusable="false"/>
-  <button name="btn_rf_cancel" x="428" y="466" w="100" h="38" style="default" text="Cancel" focusable="false"/>
-  <button name="btn_rf_ok" x="540" y="466" w="116" h="38" style="send" text="Select folder" focusable="false"/>
+  <button name="btn_rf_cancel" x="404" y="466" w="100" h="38" style="default" text="Cancel" focusable="false"/>
+  <button name="btn_rf_ok" x="516" y="466" w="140" h="38" style="send" text="Select folder" focusable="false"/>
 </dialog>

@@ -149,6 +149,7 @@ def main():
     env["PIGUI_AGENT_LOG"] = agent_log
     env["PIGUI_AGENT_ADVERTISE_HOST"] = "127.0.0.1"
     env["PIGUI_SHOW_LOCAL_DISCOVERY"] = "1"
+    env["PIGUI_LOCAL_HUB_PORT"] = str(args.agent_port)
     env["PIGUI_MDNS_PORT"] = str(15353 + (args.agent_port % 1000))
     env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
     env["FAKEPI_LOG"] = fake_log
@@ -193,23 +194,27 @@ def main():
                    8.0, 0.25, "远端主机管理对话框（本机服务卡片）")
         ok("打开远端主机管理界面，看到本机服务卡片")
 
-        # 本机服务卡片自动生成 token；设置独立端口后点「启动服务」
+        # 本机服务默认不自动启动，需用户手动点击「启动服务」（后台线程启动，不阻塞 UI）
         local_token = elem_text("ed_local_token")
         if len(local_token) >= 16:
             ok("本机服务卡片自动生成了 Token：%s…" % local_token[:8])
         else:
             bad("本机服务卡片没有自动生成 Token：%r" % (local_token,))
-        set_edit("ed_local_port", str(args.agent_port))
-        tap(base, wait_until(lambda: node_center(source(base), "btn_local_start"),
-                             5.0, 0.25, "本机启动服务按钮"))
+        if os.path.exists(agent_log):
+            bad("默认启动时不应自动拉起本机服务")
+        else:
+            ok("应用启动时默认未启动本机服务")
+        start_pos = wait_until(lambda: node_center(source(base), "btn_local_start"),
+                               5.0, 0.25, "本机服务启动按钮")
+        tap(base, start_pos)
         wait_until(lambda: "agent v1" in elem_text("lb_local_info"),
-                   12.0, 0.3, "本机服务启动信息")
+                   12.0, 0.3, "本机 Hub 后台启动完成信息")
         wait_until(lambda: "mdns listen" in read_log(agent_log),
                    5.0, 0.25, "mDNS 广播启动")
         if os.path.exists(hosts_file):
-            bad("启动本机服务不应自动写入 hosts.json")
+            bad("启动本机 Hub 不应自动写入 hosts.json")
         else:
-            ok("在管理界面启动本机服务成功（显示 agent 信息，未写入 hosts.json）")
+            ok("本机 Hub 后台线程启动成功（显示 agent 信息，未写入 hosts.json）")
 
         # 局域网发现：等 mDNS 发现结果出现，点「添加」
         add_pos = wait_until(lambda: node_center(source(base), "btn_disc_add"),
@@ -266,9 +271,9 @@ def main():
         wait_until(lambda: any("Remote session" in x for x in current_rows(source(base))),
                    8.0, 0.3, "切到远程会话")
         ok("点击远程会话成功切进去")
-        wait_until(lambda: "open cwd=" in read_log(agent_log) and
-                   "session=" in read_log(agent_log), 5.0, 0.25, "agent open 日志")
-        ok("远程 agent 收到 open 请求并启动远端 pi")
+        wait_until(lambda: "subscribe cwd=" in read_log(agent_log) and
+                   "session=" in read_log(agent_log), 5.0, 0.25, "agent subscribe 日志")
+        ok("远程 agent 收到 subscribe 请求并启动远端 pi")
         wait_until(lambda: any(ln.startswith("start ") for ln in read_log(fake_log).splitlines()),
                    5.0, 0.25, "远端假 pi 启动日志")
         ok("远端假 pi 进程已启动")

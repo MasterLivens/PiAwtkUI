@@ -108,6 +108,7 @@ def main():
     env["PIGUI_LANG"] = "en"
     env["PI_CODING_AGENT_SESSION_DIR"] = local_sessions
     env["PIGUI_REMOTE_HOSTS"] = hosts_file
+    env["PIGUI_LOCAL_HUB_PORT"] = str(args.agent_port + 100)
     env["LOCALAPPDATA"] = os.path.join(wd, "localappdata")
     env["XDG_DATA_HOME"] = os.path.join(wd, "localappdata")
     env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)

@@ -1,0 +1,13 @@
+<dialog name="dlg_qr" x="c" y="m" w="440" h="510" title="Scan to connect" style="default" resize="false"
+        highlight="default(alpha=90)">
+  <label name="lb_title" x="24" y="18" w="-48" h="30" style="t_head" text="Scan to connect"/>
+  <label name="lb_qr_hint" x="24" y="50" w="-48" h="36" style="remote_sub" line_wrap="true" word_wrap="true"
+         text="Scan with your phone camera or piGui Web scanner on the same Wi-Fi."/>
+  <view name="qr_box" x="90" y="96" w="260" h="260"/>
+  <view name="qr_url_well" x="24" y="368" w="-48" h="64" style="remote_well">
+    <label name="lb_qr_url" x="10" y="6" w="-20" h="-12" style="remote_sub" line_wrap="true" word_wrap="true"
+           text=""/>
+  </view>
+  <button name="btn_qr_copy" x="24" y="452" w="140" h="38" style="send" text="Copy link"/>
+  <button name="btn_ok" x="316" y="452" w="100" h="38" style="default" text="Close"/>
+</dialog>

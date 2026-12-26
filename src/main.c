@@ -267,7 +267,21 @@ int main(int argc, char* argv[]) {
 #endif /* AWTK_WITH_BACKEND_PLUGINS */
   }
   app_logf("步骤：开始初始化 AWTK");
-  tk_init(1280, 860, APP_DESKTOP, "piGui", NULL);
+  {
+    int32_t init_w = 1280;
+    int32_t init_h = 860;
+    char* sz_env = platform_get_env("PIGUI_WIN_SIZE");
+    if (sz_env != NULL) {
+      int w0 = 0, h0 = 0;
+      if (sscanf(sz_env, "%dx%d", &w0, &h0) == 2 && w0 >= 640 && h0 >= 480 && w0 <= 7680 &&
+          h0 <= 4320) {
+        init_w = w0;
+        init_h = h0;
+      }
+      TKMEM_FREE(sz_env);
+    }
+    tk_init(init_w, init_h, APP_DESKTOP, "piGui", NULL);
+  }
   /* 字号按“真像素”解释。AWTK 字模加载器把 font_size 当 ascent+descent 的像素高（stb 那套约定），
      雅黑这种字体 (asc-desc)/upem ≈ 1.32，拿 18 当字号的话中文只有 13-14 像素，
      而且不同字体各自错开（consola 是 1.0，雅黑 0.76，同字号不同大）。

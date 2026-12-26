@@ -9,6 +9,9 @@
 #include <cJSON.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 /* ---------------------------------------------------------------- 读图缓存 */
 
@@ -125,6 +128,60 @@ static void img_cache_evict_oldest(void) {
   img_cache_evict_index(oldest);
 }
 
+bool_t img_cache_has(const char* path) {
+  int32_t i;
+  if (path == NULL || *path == '\0') return FALSE;
+  for (i = 0; i < s_cache_n; i++) {
+    if (tk_str_eq(s_cache[i].path, path)) return TRUE;
+  }
+  return FALSE;
+}
+
+#ifdef __EMSCRIPTEN__
+static ret_t img_web_bitmap_destroy(bitmap_t* img) {
+  if (img != NULL && img->specific != NULL) {
+    int32_t id = tk_pointer_to_int(img->specific);
+    if (id > 0) {
+      EM_ASM({ if (typeof ImageCache !== 'undefined') ImageCache.remove($0); }, id);
+    }
+    img->specific = NULL;
+  }
+  return RET_OK;
+}
+#endif
+
+bool_t img_cache_put_web_handle(const char* key, int32_t web_id, int32_t w, int32_t h) {
+  int32_t i;
+  bitmap_t bmp;
+  int64_t pixels;
+  if (key == NULL || *key == '\0' || web_id <= 0 || w <= 0 || h <= 0) return FALSE;
+  for (i = 0; i < s_cache_n; i++) {
+    if (tk_str_eq(s_cache[i].path, key)) {
+      img_cache_evict_index(i);
+      break;
+    }
+  }
+  memset(&bmp, 0, sizeof(bmp));
+  bmp.w = (wh_t)w;
+  bmp.h = (wh_t)h;
+  bmp.format = BITMAP_FMT_RGBA8888;
+  bmp.specific = tk_pointer_from_int(web_id);
+#ifdef __EMSCRIPTEN__
+  bmp.specific_destroy = img_web_bitmap_destroy;
+#endif
+  pixels = (int64_t)w * (int64_t)h;
+  while (s_cache_n > 0 &&
+         (s_cache_n >= IMG_CACHE_MAX || s_cache_pixels + pixels > IMG_CACHE_BUDGET_PIXELS)) {
+    img_cache_evict_oldest();
+  }
+  s_cache[s_cache_n].path = xstrdup(key);
+  s_cache[s_cache_n].bmp = bmp;
+  s_cache[s_cache_n].seq = ++s_seq;
+  s_cache_pixels += pixels;
+  s_cache_n++;
+  return TRUE;
+}
+
 bitmap_t* img_file_bitmap(const char* path, int32_t* out_w, int32_t* out_h) {
   int32_t i;
   if (path == NULL || *path == '\0') return NULL;
@@ -136,6 +193,10 @@ bitmap_t* img_file_bitmap(const char* path, int32_t* out_w, int32_t* out_h) {
       return &(s_cache[i].bmp);
     }
   }
+#ifdef PIGUI_WEB_CLIENT
+  /* WASM 端无本地文件系统，图片由异步 read_image 经浏览器解码后通过 img_cache_put_web_handle 入缓存 */
+  return NULL;
+#else
   {
     bitmap_t bmp;
     int64_t pixels;
@@ -153,6 +214,7 @@ bitmap_t* img_file_bitmap(const char* path, int32_t* out_w, int32_t* out_h) {
     if (out_h != NULL) *out_h = (int32_t)bmp.h;
     return &(s_cache[s_cache_n++].bmp);
   }
+#endif
 }
 
 void img_draw_fit(canvas_t* c, bitmap_t* bmp, int32_t x, int32_t y, int32_t w, int32_t h,
@@ -263,6 +325,7 @@ static int32_t img_ext_at(const char* p) {
   if (img_ci_prefix(p, ".jpeg")) return 5;
   if (img_ci_prefix(p, ".gif")) return 4;
   if (img_ci_prefix(p, ".bmp")) return 4;
+  if (img_ci_prefix(p, ".webp")) return 5;
   return 0;
 }
 
@@ -293,11 +356,14 @@ static bool_t img_path_char(unsigned char c) {
   }
 }
 
-static void img_try_file(const char* path, sb_t* out, int32_t* added, int32_t max_add) {
+static void img_try_file(const char* path, sb_t* out, int32_t* added, int32_t max_add,
+                         bool_t require_exists) {
   if (*added >= max_add || path == NULL || *path == '\0') return;
   if (img_is_remote_path(path)) return;
-  if (!path_exists(path)) return;
-  if (path_is_dir(path)) return;
+  if (require_exists) {
+    if (!path_exists(path)) return;
+    if (path_is_dir(path)) return;
+  }
   if (img_list_has(out, path)) return;
   img_list_push(out, path);
   (*added)++;
@@ -305,29 +371,29 @@ static void img_try_file(const char* path, sb_t* out, int32_t* added, int32_t ma
 
 /* 把一个候选（可能是相对路径）试着当图片文件加进 out */
 static void img_try_candidate(const char* cand, const char* base_dir, sb_t* out, int32_t* added,
-                              int32_t max_add) {
+                              int32_t max_add, bool_t require_exists) {
   char* joined;
   if (*added >= max_add || cand == NULL || *cand == '\0') return;
   while (*cand == ' ' || *cand == '\t') cand++;
   if (*cand == '\0') return;
   if (img_is_remote_path(cand)) return;
   if (img_is_abs_path(cand)) {
-    img_try_file(cand, out, added, max_add);
+    img_try_file(cand, out, added, max_add, require_exists);
     return;
   }
   if (base_dir != NULL && *base_dir != '\0') {
     int32_t before = *added;
     joined = path_join(base_dir, cand);
-    img_try_file(joined, out, added, max_add);
+    img_try_file(joined, out, added, max_add, require_exists);
     TKMEM_FREE(joined);
     if (*added > before) return;
   }
-  img_try_file(cand, out, added, max_add);
+  if (require_exists) img_try_file(cand, out, added, max_add, TRUE);
 }
 
 /* markdown 图片链接 ![alt](path) —— 路径里可能带空格 */
 static int32_t img_scan_md_links(const char* text, const char* base_dir, sb_t* out, int32_t added,
-                                 int32_t max_add) {
+                                 int32_t max_add, bool_t require_exists) {
   const char* p = text;
   while (added < max_add && (p = strstr(p, "](")) != NULL) {
     const char* s = p + 2;
@@ -359,7 +425,7 @@ static int32_t img_scan_md_links(const char* text, const char* base_dir, sb_t* o
     }
     if (len > 0 && len < 1024) {
       tmp = xstrndup(s, len);
-      img_try_candidate(tmp, base_dir, out, &added, max_add);
+      img_try_candidate(tmp, base_dir, out, &added, max_add, require_exists);
       TKMEM_FREE(tmp);
     }
     p = e; /* 继续找下一个 */
@@ -367,13 +433,14 @@ static int32_t img_scan_md_links(const char* text, const char* base_dir, sb_t* o
   return added;
 }
 
-int32_t img_collect_from_text(const char* text, const char* base_dir, sb_t* out, int32_t max_add) {
+int32_t img_collect_from_text_ex(const char* text, const char* base_dir, sb_t* out, int32_t max_add,
+                                 bool_t require_exists) {
   int32_t added = 0;
   const char* p;
   if (text == NULL || out == NULL) return 0;
   if (max_add <= 0) max_add = 12;
 
-  added = img_scan_md_links(text, base_dir, out, added, max_add);
+  added = img_scan_md_links(text, base_dir, out, added, max_add, require_exists);
 
   for (p = text; *p != '\0' && added < max_add; p++) {
     int32_t el;
@@ -404,10 +471,11 @@ int32_t img_collect_from_text(const char* text, const char* base_dir, sb_t* out,
       bool_t cand_abs;
       if (img_ci_prefix(cand, "file://")) cand += 7;
       cand_abs = img_is_abs_path(cand);
-      img_try_candidate(cand, base_dir, out, &added, max_add);
-      /* 2) 前面粘了句子里别的字（如 "路径：/tmp/a.png"）：从第一个 / 或 \\ 开始再试。
-         第一候选已经成功就不要再试，否则 Windows 上 "/Work/..." 会被当成盘根路径
-         再收一张同一个文件的重复缩略图。 */
+      /* 远端模式（require_exists=FALSE）只收集包含路径分隔符或相对 base_dir 的真实路径，避免把正文里的“比如 foo.png”误判 */
+      if (require_exists || cand_abs || strchr(cand, '/') != NULL || strchr(cand, '\\') != NULL) {
+        img_try_candidate(cand, base_dir, out, &added, max_add, require_exists);
+      }
+      /* 2) 前面粘了句子里别的字（如 "路径：/tmp/a.png"）：从第一个 / 或 \\ 开始再试。 */
       if (added == before && !cand_abs) {
         const char* sl = NULL;
         const char* q;
@@ -417,13 +485,17 @@ int32_t img_collect_from_text(const char* text, const char* base_dir, sb_t* out,
             break;
           }
         }
-        if (sl != NULL) img_try_candidate(sl, base_dir, out, &added, max_add);
+        if (sl != NULL) img_try_candidate(sl, base_dir, out, &added, max_add, require_exists);
       }
     }
     TKMEM_FREE(token);
     p = end - 1;
   }
   return added;
+}
+
+int32_t img_collect_from_text(const char* text, const char* base_dir, sb_t* out, int32_t max_add) {
+  return img_collect_from_text_ex(text, base_dir, out, max_add, TRUE);
 }
 
 /* ---------------------------------------------------------------- 从 content 收图 */
@@ -480,7 +552,20 @@ static const char* img_ext_from_mime(const char* mime) {
   if (strstr(mime, "jpeg") != NULL || strstr(mime, "jpg") != NULL) return ".jpg";
   if (strstr(mime, "gif") != NULL) return ".gif";
   if (strstr(mime, "bmp") != NULL) return ".bmp";
+  if (strstr(mime, "webp") != NULL) return ".webp";
   return NULL;
+}
+
+uint8_t* img_base64_decode(const char* s, int32_t* out_len) {
+  if (s == NULL) {
+    if (out_len != NULL) *out_len = 0;
+    return NULL;
+  }
+  return img_b64_decode(s, out_len);
+}
+
+const char* img_mime_to_ext(const char* mime) {
+  return img_ext_from_mime(mime);
 }
 
 /* base64 图片块落盘（按内容哈希命名，重复的不重写），返回 TKMEM 路径（调用方释放） */
@@ -520,11 +605,12 @@ static char* img_save_b64(const char* data, const char* mime) {
   return path;
 }
 
-int32_t img_collect_from_content(cJSON* content, const char* base_dir, sb_t* out) {
+int32_t img_collect_from_content_ex(cJSON* content, const char* base_dir, sb_t* out,
+                                    bool_t require_exists) {
   int32_t added = 0;
   if (content == NULL || out == NULL) return 0;
   if (cJSON_IsString(content)) {
-    return img_collect_from_text(content->valuestring, base_dir, out, 12);
+    return img_collect_from_text_ex(content->valuestring, base_dir, out, 12, require_exists);
   }
   if (!cJSON_IsArray(content)) return 0;
   {
@@ -534,11 +620,40 @@ int32_t img_collect_from_content(cJSON* content, const char* base_dir, sb_t* out
       if (!cJSON_IsString(type)) continue;
       if (tk_str_eq(type->valuestring, "text")) {
         cJSON* t = cJSON_GetObjectItemCaseSensitive(it, "text");
-        if (cJSON_IsString(t)) added += img_collect_from_text(t->valuestring, base_dir, out, 12 - added);
+        if (cJSON_IsString(t))
+          added += img_collect_from_text_ex(t->valuestring, base_dir, out, 12 - added,
+                                            require_exists);
       } else if (tk_str_eq(type->valuestring, "image")) {
         cJSON* data = cJSON_GetObjectItemCaseSensitive(it, "data");
         cJSON* mime = cJSON_GetObjectItemCaseSensitive(it, "mimeType");
         if (cJSON_IsString(data)) {
+#ifdef PIGUI_WEB_CLIENT
+          const char* mstr = cJSON_IsString(mime) && mime->valuestring[0] != '\0' ? mime->valuestring
+                                                                                  : "image/png";
+          uint64_t h = 1469598103934665603ULL;
+          const char* p;
+          char key[64];
+          for (p = data->valuestring; *p != '\0'; p++) {
+            h ^= (uint8_t)*p;
+            h *= 1099511628211ULL;
+          }
+          tk_snprintf(key, sizeof(key), "inline://img-%016llx", (unsigned long long)h);
+          if (!img_list_has(out, key) && added < 12) {
+            img_list_push(out, key);
+            added++;
+          }
+#ifdef __EMSCRIPTEN__
+          if (!img_cache_has(key)) {
+            EM_ASM(
+                {
+                  if (window.__piGuiImg && typeof window.__piGuiImg.load === 'function') {
+                    window.__piGuiImg.load(UTF8ToString($0), UTF8ToString($1), UTF8ToString($2));
+                  }
+                },
+                key, mstr, data->valuestring);
+          }
+#endif
+#else
           char* path = img_save_b64(data->valuestring, cJSON_IsString(mime) ? mime->valuestring : NULL);
           if (path != NULL) {
             if (!img_list_has(out, path) && added < 12) {
@@ -547,9 +662,14 @@ int32_t img_collect_from_content(cJSON* content, const char* base_dir, sb_t* out
             }
             TKMEM_FREE(path);
           }
+#endif
         }
       }
     }
   }
   return added;
+}
+
+int32_t img_collect_from_content(cJSON* content, const char* base_dir, sb_t* out) {
+  return img_collect_from_content_ex(content, base_dir, out, TRUE);
 }

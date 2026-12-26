@@ -186,6 +186,7 @@ def main():
     env["PIGUI_LANG"] = "en"
     env["PI_CODING_AGENT_SESSION_DIR"] = local_sessions
     env["PIGUI_REMOTE_HOSTS"] = hosts_file
+    env["PIGUI_LOCAL_HUB_PORT"] = str(args.agent_port + 100)
     env["LOCALAPPDATA"] = os.path.join(wd, "localappdata")
     env["XDG_DATA_HOME"] = os.path.join(wd, "localappdata")
     env["PIGUI_PI_CMD"] = '"%s" "%s"' % (node, fake_js)
@@ -328,7 +329,7 @@ def main():
         wait_until(session_visible, 12.0, 0.3, "发消息后侧栏出现远端新会话")
         prows, srows = row_titles(base)
         ok("发送消息后侧栏自动出现 fresh 的新会话 Remote new session")
-        assert "open cwd=" in read_log(agent_log) and "fresh" in read_log(agent_log), \
+        assert "subscribe cwd=" in read_log(agent_log) and "fresh" in read_log(agent_log), \
             "远端 agent 没有在 fresh 目录启动 pi"
         assert "auto session=" in read_log(fake_log), "假 pi 没有在首次 prompt 时写会话文件"
         ok("远端 agent 在 fresh 启动 pi，首次消息落盘后会话自动出现在侧栏")

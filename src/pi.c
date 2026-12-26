@@ -488,6 +488,10 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
     if (*line != '\0') {
       cJSON* rec = cJSON_Parse(line);
       if (rec != NULL) {
+        cJSON* tv = cJSON_GetObjectItemCaseSensitive(rec, "type");
+        if (cJSON_IsString(tv) && tk_str_eq(tv->valuestring, "__process_exit")) {
+          pi->exit_reported = TRUE;
+        }
         if (pi->cb != NULL) pi->cb(pi->cb_ctx, rec);
         cJSON_Delete(rec);
       } else {
@@ -524,19 +528,13 @@ int32_t pi_pump(pi_t* pi, int32_t max) {
   return n;
 }
 
-bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const char* session_path,
-                       pi_record_cb_t cb, void* cb_ctx, char** err_msg) {
-  const remote_host_t* h = NULL;
+bool_t pi_start_hub(pi_t* pi, const remote_host_t* host, const char* cwd, const char* session_path,
+                    pi_record_cb_t cb, void* cb_ctx, char** err_msg) {
   if (err_msg != NULL) *err_msg = NULL;
-  if (pi == NULL || cwd == NULL) return FALSE;
+  if (pi == NULL || host == NULL || cwd == NULL) return FALSE;
   pi_stop(pi);
-  h = remote_host_find(host_id);
-  if (h == NULL) {
-    if (err_msg != NULL) *err_msg = xstrdupf("未配置远程主机：%s", host_id == NULL ? "?" : host_id);
-    return FALSE;
-  }
   pi->started_ms = time_now_ms();
-  pi->rconn = remote_connect_open(h, cwd, session_path, err_msg);
+  pi->rconn = remote_connect_open(host, cwd, session_path, err_msg);
   if (pi->rconn == NULL) return FALSE;
   pi->remote = TRUE;
   pi->proc = NULL;
@@ -545,7 +543,7 @@ bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const cha
   TKMEM_FREE(pi->cwd);
   pi->cwd = xstrdup(cwd);
   TKMEM_FREE(pi->last_error);
-  pi->last_error = xstrdupf("remote %s", h->name);
+  pi->last_error = xstrdupf("hub %s:%d", host->host == NULL ? "?" : host->host, (int)host->port);
   pi->cb = cb;
   pi->cb_ctx = cb_ctx;
   pi_alive_set(pi, TRUE);
@@ -563,6 +561,19 @@ bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const cha
     return FALSE;
   }
   return TRUE;
+}
+
+bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const char* session_path,
+                       pi_record_cb_t cb, void* cb_ctx, char** err_msg) {
+  const remote_host_t* h = NULL;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (pi == NULL || cwd == NULL) return FALSE;
+  h = remote_host_find(host_id);
+  if (h == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdupf("未配置远程主机：%s", host_id == NULL ? "?" : host_id);
+    return FALSE;
+  }
+  return pi_start_hub(pi, h, cwd, session_path, cb, cb_ctx, err_msg);
 }
 
 void pi_stop(pi_t* pi) {

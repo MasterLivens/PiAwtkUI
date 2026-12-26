@@ -33,8 +33,9 @@
     <label name="lb_local_token" x="20" y="184" w="100" h="18" style="remote_label" text="Token"/>
     <edit name="ed_local_token" x="20" y="204" w="276" h="38" style="default" open_im_when_focused="false"/>
     <button name="btn_local_start" x="20" y="258" w="276" h="40" style="send" text="Start service"/>
-    <button name="btn_local_copy" x="20" y="308" w="132" h="36" style="default" text="Copy token"/>
-    <button name="btn_local_stop" x="164" y="308" w="132" h="36" style="default" text="Stop"/>
+    <button name="btn_local_copy" x="20" y="308" w="102" h="36" style="default" text="Copy token"/>
+    <button name="btn_local_qr" x="128" y="308" w="88" h="36" style="default" text="QR code"/>
+    <button name="btn_local_stop" x="222" y="308" w="74" h="36" style="default" text="Stop"/>
     <view name="local_info_box" x="20" y="358" w="276" h="54" style="remote_well">
       <label name="lb_local_info" x="12" y="8" w="-24" h="-16" style="remote_sub" line_wrap="true"
              word_wrap="true" text=""/>

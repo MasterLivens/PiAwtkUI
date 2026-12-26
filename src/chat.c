@@ -153,10 +153,35 @@ static ret_t on_thumb_paint(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+static int32_t s_thumb_down_x = 0;
+static int32_t s_thumb_down_y = 0;
+static widget_t* s_thumb_down_w = NULL;
+
+static ret_t on_thumb_down(void* ctx, event_t* e) {
+  pointer_event_t* pe = pointer_event_cast(e);
+  (void)ctx;
+  s_thumb_down_w = WIDGET(e->target);
+  if (pe != NULL) {
+    s_thumb_down_x = pe->x;
+    s_thumb_down_y = pe->y;
+  }
+  return RET_OK;
+}
+
 static ret_t on_thumb_click(void* ctx, event_t* e) {
   widget_t* w = WIDGET(e->target);
+  pointer_event_t* pe = pointer_event_cast(e);
   const char* path = w == NULL ? NULL : widget_get_prop_str(w, "imgpath", NULL);
   (void)ctx;
+  if (w == NULL || w != s_thumb_down_w) return RET_OK;
+  s_thumb_down_w = NULL;
+  if (pe != NULL) {
+    int32_t dx = pe->x - s_thumb_down_x;
+    int32_t dy = pe->y - s_thumb_down_y;
+    if (dx < 0) dx = -dx;
+    if (dy < 0) dy = -dy;
+    if (dx > 12 || dy > 12) return RET_OK;
+  }
   if (path != NULL && s_image_open_hook != NULL) s_image_open_hook(path);
   return RET_STOP;
 }
@@ -2102,6 +2127,30 @@ static bool_t button_at_sv(widget_t* sv, int32_t svx, int32_t svy) {
 
 static bool_t chat_point_on_bar(int32_t wx, int32_t wy);
 
+static bool_t chat_covered_by_overlay(widget_t* sv, int32_t wx, int32_t wy) {
+  widget_t* win;
+  widget_t* anc;
+  int32_t i;
+  bool_t past = FALSE;
+  if (sv == NULL) return FALSE;
+  win = widget_get_window(sv);
+  if (win == NULL || win->children == NULL) return FALSE;
+  anc = sv;
+  while (anc->parent != NULL && anc->parent != win) anc = anc->parent;
+  for (i = 0; i < (int32_t)win->children->size; i++) {
+    widget_t* ch = WIDGET(win->children->elms[i]);
+    if (ch == anc) {
+      past = TRUE;
+      continue;
+    }
+    if (!past || ch == NULL || !ch->visible || !ch->sensitive) continue;
+    if (wx >= ch->x && wy >= ch->y && wx < ch->x + ch->w && wy < ch->y + ch->h) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   widget_t* sv = (widget_t*)ctx;
   pointer_event_t* evt = pointer_event_cast(e);
@@ -2111,6 +2160,8 @@ static ret_t on_chat_pointer_down(void* ctx, event_t* e) {
   int32_t svx = 0, svy = 0, vpx = 0, vpy = 0;
   bool_t exact = TRUE;
   if (sv == NULL || evt == NULL) return RET_OK;
+  if (SCROLL_VIEW(sv)->yslidable) return RET_OK; /* 移动端触摸拖拽滚屏优先，不抢拖选 */
+  if (chat_covered_by_overlay(sv, (int32_t)evt->x, (int32_t)evt->y)) return RET_OK;
   if (chat_point_on_bar((int32_t)evt->x, (int32_t)evt->y)) return RET_OK; /* 滚动条：交给它自己拖 */
   sv_point_both(sv, (int32_t)evt->x, (int32_t)evt->y, &svx, &svy, &vpx, &vpy);
   if (vpx < 0 || vpy < 0 || vpx >= sv->w || vpy >= sv->h) {
@@ -3443,7 +3494,8 @@ static int32_t row_render_images(item_t* it, widget_t* row, int32_t y, int32_t i
       widget_use_style(w, "img_thumb");
       widget_set_prop_str(w, "imgpath", path);
       widget_on(w, EVT_PAINT, on_thumb_paint, NULL);
-      widget_on(w, EVT_POINTER_DOWN, on_thumb_click, NULL);
+      widget_on(w, EVT_POINTER_DOWN, on_thumb_down, NULL);
+      widget_on(w, EVT_POINTER_UP, on_thumb_click, NULL);
       cx += tw + 4 + gap;
       if (th + 4 > line_h) line_h = th + 4;
       placed++;

@@ -89,6 +89,7 @@ static void test_run(const char* name, void (*fn)(void)) {
 int main(void) {
   char* old_log = test_env_take("PIGUI_LOG");
   const char* log_path = test_temp_path("pigui_test.log");
+  platform_prepare();
   test_env_set("PIGUI_LOG", log_path);
   app_log_open(NULL);
   app_log_install();
@@ -106,6 +107,7 @@ int main(void) {
   test_run("mention", test_mention);
   test_run("updater", test_updater);
   test_run("crypto", test_crypto);
+  test_run("ws & hub", test_ws);
 
   printf("\n合计：断言 %d 个，失败 %d 个\n", g_tests_run, g_tests_failed);
   test_temp_cleanup();

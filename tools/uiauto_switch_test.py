@@ -194,6 +194,9 @@ class App:
         env["PIGUI_NO_MSGBOX"] = "1"
         env["PIGUI_UIAUTO_PORT"] = str(args.port)
         env["PI_CODING_AGENT_SESSION_DIR"] = sessions_root
+        env["LOCALAPPDATA"] = os.path.join(workdir, "localappdata")
+        env["XDG_DATA_HOME"] = os.path.join(workdir, "localappdata")
+        env["PIGUI_LOCAL_HUB_PORT"] = str(18700 + (args.port % 1000))
         env["FAKEPI_LOG"] = fake_log
         if fail_substr:
             env["FAKEPI_FAIL_SUBSTR"] = fail_substr

@@ -1,0 +1,602 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no" />
+  <title>piGui Web (WASM)</title>
+  <script type="text/javascript" src="js/assets_web.js"></script>
+  <script type="text/javascript" src="js/awtk_web.js"></script>
+  <script type="text/javascript" src="js/qr_decoder.js"></script>
+  <script type="text/javascript">
+    TBrowser.init();
+    TBrowser.loadAWTK = function () {
+      TBrowser.loadScript("js/pigui.js");
+      return true;
+    };
+    window.piGuiWeb = {
+      getState: function () {
+        if (!window.Module || !Module._pigui_web_get_state_json) return null;
+        var ptr = Module._pigui_web_get_state_json();
+        return JSON.parse(Module.UTF8ToString(ptr));
+      },
+      sendPrompt: function (text) {
+        if (!window.Module || !Module.ccall) return false;
+        Module.ccall("pigui_web_send_prompt", null, ["string"], [String(text || "")]);
+        return true;
+      },
+      reconnect: function () {
+        if (!window.Module || !Module._pigui_web_reconnect) return false;
+        Module._pigui_web_reconnect();
+        return true;
+      },
+      disconnect: function () {
+        if (!window.Module || !Module._pigui_web_disconnect) return false;
+        Module._pigui_web_disconnect();
+        return true;
+      },
+      toggleItem: function (idx) {
+        if (!window.Module || !Module._pigui_web_toggle_item) return false;
+        Module._pigui_web_toggle_item(idx | 0);
+        return true;
+      },
+      stop: function () {
+        if (!window.Module || !Module._pigui_web_stop) return false;
+        Module._pigui_web_stop();
+        return true;
+      },
+      applyQr: function (payload) {
+        if (!window.Module || !Module.ccall) return false;
+        Module.ccall("pigui_web_apply_qr", null, ["string"], [String(payload || "")]);
+        return true;
+      },
+      startQrScan: function () {
+        if (window.__piGuiQrScanner) window.__piGuiQrScanner.open();
+        return true;
+      },
+      stopQrScan: function () {
+        if (window.__piGuiQrScanner) window.__piGuiQrScanner.close();
+        return true;
+      }
+    };
+    TBrowser.loadAWTK();
+  </script>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      overscroll-behavior: none;
+      background: #0D1117;
+      color: #E6EDF3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { touch-action: manipulation; }
+    canvas { touch-action: none !important; user-select: none; -webkit-user-select: none; }
+    #awtk_edit {
+      background-color: #161C2C !important;
+      color: #E6EDF3 !important;
+      border: 1px solid #3A4B6E !important;
+      border-radius: 6px !important;
+      outline: none !important;
+      padding: 6px 10px !important;
+      caret-color: #8C9EFF !important;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+      line-height: 1.45 !important;
+    }
+    #loading {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      color: #8B949E;
+    }
+    #qr_overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 99999;
+      background: rgba(8, 12, 20, 0.94);
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+      box-sizing: border-box;
+      color: #E6EDF3;
+    }
+    #qr_overlay.open { display: flex; }
+    .qr-card {
+      width: 100%;
+      max-width: 420px;
+      background: #141B29;
+      border: 1px solid #2A364F;
+      border-radius: 14px;
+      padding: 16px;
+      box-sizing: border-box;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }
+    .qr-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .qr-viewport {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      max-height: 320px;
+      background: #090D14;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid #253047;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #qr_video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: none;
+    }
+    .qr-reticle {
+      position: absolute;
+      width: 68%;
+      height: 68%;
+      border: 2px solid rgba(114, 159, 255, 0.9);
+      border-radius: 12px;
+      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.35);
+      pointer-events: none;
+      display: none;
+    }
+    #qr_placeholder {
+      padding: 18px;
+      text-align: center;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #9FB0C8;
+    }
+    #qr_status {
+      font-size: 13px;
+      line-height: 1.45;
+      color: #A7B7CF;
+      min-height: 18px;
+      text-align: center;
+    }
+    .qr-actions {
+      display: flex;
+      gap: 10px;
+    }
+    .qr-btn {
+      flex: 1;
+      height: 40px;
+      border-radius: 8px;
+      border: 1px solid #303D57;
+      background: #1E283D;
+      color: #E6EDF3;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .qr-btn.primary {
+      background: #238636;
+      border-color: #2EA043;
+      color: #FFFFFF;
+    }
+    #qr_file_input { display: none; }
+    #img_overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 99998;
+      background: rgba(6, 9, 15, 0.94);
+      display: none;
+      flex-direction: column;
+      color: #E6EDF3;
+    }
+    #img_overlay.open { display: flex; }
+    .img-bar {
+      height: 50px;
+      padding: 0 14px;
+      background: rgba(18, 24, 38, 0.96);
+      border-bottom: 1px solid #253149;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    #img_title {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 13px;
+      color: #C9D5E8;
+    }
+    #img_zoom_lbl {
+      font-size: 12px;
+      color: #8B9BB5;
+      min-width: 44px;
+      text-align: center;
+    }
+    .img-tool-btn {
+      height: 32px;
+      min-width: 32px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid #303E59;
+      background: #1C263B;
+      color: #E6EDF3;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .img-stage {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      box-sizing: border-box;
+      touch-action: pan-x pan-y pinch-zoom;
+    }
+    #img_viewer_el {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      border-radius: 6px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+      transform-origin: center center;
+      transition: transform 0.12s ease-out;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading">Loading piGui WASM...</div>
+
+  <div id="qr_overlay" role="dialog" aria-modal="true" aria-label="Scan QR Code">
+    <div class="qr-card">
+      <div class="qr-head">
+        <span>Scan QR Code</span>
+        <button id="qr_btn_x" class="qr-btn" style="flex:0 0 34px;height:32px;padding:0;" aria-label="Close">×</button>
+      </div>
+      <div class="qr-viewport">
+        <video id="qr_video" playsinline autoplay muted></video>
+        <div id="qr_reticle" class="qr-reticle"></div>
+        <div id="qr_placeholder">Requesting camera access...</div>
+      </div>
+      <div id="qr_status">Point the camera at the piGui desktop QR code.</div>
+      <div class="qr-actions">
+        <button id="qr_btn_photo" class="qr-btn primary" type="button">Take / Choose Photo</button>
+        <button id="qr_btn_cancel" class="qr-btn" type="button">Cancel</button>
+      </div>
+      <input id="qr_file_input" type="file" accept="image/*" capture="environment" />
+    </div>
+  </div>
+
+  <div id="img_overlay" role="dialog" aria-modal="true" aria-label="Image viewer">
+    <div class="img-bar">
+      <div id="img_title"></div>
+      <span id="img_zoom_lbl">100%</span>
+      <button id="img_btn_out" class="img-tool-btn" type="button" title="Zoom out">−</button>
+      <button id="img_btn_in" class="img-tool-btn" type="button" title="Zoom in">+</button>
+      <button id="img_btn_reset" class="img-tool-btn" type="button" title="Fit">1:1</button>
+      <button id="img_btn_dl" class="img-tool-btn" type="button" title="Download">↓</button>
+      <button id="img_btn_close" class="img-tool-btn" type="button" aria-label="Close">×</button>
+    </div>
+    <div id="img_stage" class="img-stage">
+      <img id="img_viewer_el" alt="Preview" />
+    </div>
+  </div>
+
+  <script type="text/javascript">
+    (function () {
+      var overlay = document.getElementById("qr_overlay");
+      var video = document.getElementById("qr_video");
+      var reticle = document.getElementById("qr_reticle");
+      var placeholder = document.getElementById("qr_placeholder");
+      var statusEl = document.getElementById("qr_status");
+      var btnPhoto = document.getElementById("qr_btn_photo");
+      var btnCancel = document.getElementById("qr_btn_cancel");
+      var btnX = document.getElementById("qr_btn_x");
+      var fileInput = document.getElementById("qr_file_input");
+
+      var stream = null;
+      var rafId = 0;
+      var lastScanMs = 0;
+      var scanning = false;
+      var detector = null;
+      var scanCanvas = document.createElement("canvas");
+      var scanCtx = scanCanvas.getContext("2d", { willReadFrequently: true });
+
+      function setStatus(msg) {
+        if (statusEl) statusEl.textContent = msg || "";
+      }
+
+      function getDetector() {
+        if (detector) return detector;
+        if (typeof window.BarcodeDetector === "function") {
+          try {
+            detector = new window.BarcodeDetector({ formats: ["qr_code"] });
+          } catch (e) {
+            detector = null;
+          }
+        }
+        return detector;
+      }
+
+      function decodeViaPureJs(src) {
+        if (typeof window.piGuiQrDecode !== "function" || !scanCtx) return null;
+        var sw = src.videoWidth || src.naturalWidth || src.width || 0;
+        var sh = src.videoHeight || src.naturalHeight || src.height || 0;
+        if (sw < 21 || sh < 21) return null;
+        var maxSide = 720;
+        var scale = Math.min(1, maxSide / Math.max(sw, sh));
+        var dw = Math.max(21, Math.round(sw * scale));
+        var dh = Math.max(21, Math.round(sh * scale));
+        if (scanCanvas.width !== dw || scanCanvas.height !== dh) {
+          scanCanvas.width = dw;
+          scanCanvas.height = dh;
+        }
+        scanCtx.drawImage(src, 0, 0, dw, dh);
+        var img = scanCtx.getImageData(0, 0, dw, dh);
+        return window.piGuiQrDecode(img.data, dw, dh);
+      }
+
+      function stopStream() {
+        scanning = false;
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (stream) {
+          try {
+            stream.getTracks().forEach(function (t) { t.stop(); });
+          } catch (e) {}
+          stream = null;
+        }
+        if (video) {
+          video.pause();
+          video.srcObject = null;
+          video.style.display = "none";
+        }
+        if (reticle) reticle.style.display = "none";
+      }
+
+      function onDecoded(text) {
+        if (!text) return;
+        setStatus("QR detected! Connecting...");
+        close();
+        if (window.piGuiWeb && typeof window.piGuiWeb.applyQr === "function") {
+          window.piGuiWeb.applyQr(text);
+        }
+      }
+
+      async function decodeSource(src) {
+        var det = getDetector();
+        if (det) {
+          try {
+            var codes = await det.detect(src);
+            if (codes && codes.length > 0 && codes[0].rawValue) {
+              return codes[0].rawValue;
+            }
+          } catch (e) {}
+        }
+        return decodeViaPureJs(src);
+      }
+
+      function scanLoop(ts) {
+        if (!scanning) return;
+        if (video && video.readyState >= 2 && (!lastScanMs || ts - lastScanMs >= 160)) {
+          lastScanMs = ts || Date.now();
+          decodeSource(video).then(function (val) {
+            if (!scanning) return;
+            if (val) {
+              onDecoded(val);
+            } else {
+              rafId = requestAnimationFrame(scanLoop);
+            }
+          }).catch(function () {
+            if (scanning) rafId = requestAnimationFrame(scanLoop);
+          });
+        } else {
+          rafId = requestAnimationFrame(scanLoop);
+        }
+      }
+
+      async function open() {
+        if (!overlay) return;
+        overlay.classList.add("open");
+        placeholder.style.display = "block";
+        placeholder.textContent = "Starting camera...";
+        setStatus("Point the camera at the piGui desktop QR code.");
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          placeholder.textContent =
+            "Live camera requires HTTPS or localhost. On plain LAN HTTP, tap 'Take / Choose Photo' below or scan directly with your phone's system Camera app.";
+          setStatus("Ready for photo QR scan (HTTP fallback).");
+          return;
+        }
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: "environment" } },
+            audio: false
+          });
+          video.srcObject = stream;
+          await video.play();
+          placeholder.style.display = "none";
+          video.style.display = "block";
+          reticle.style.display = "block";
+          scanning = true;
+          lastScanMs = 0;
+          rafId = requestAnimationFrame(scanLoop);
+        } catch (err) {
+          placeholder.textContent =
+            "Unable to access camera (" + (err && err.message ? err.message : "permission denied") +
+            "). Tap 'Take / Choose Photo' below or scan with your phone's system Camera app.";
+          setStatus("Camera unavailable — photo scan ready.");
+        }
+      }
+
+      function close() {
+        stopStream();
+        if (overlay) overlay.classList.remove("open");
+        if (fileInput) fileInput.value = "";
+      }
+
+      if (btnCancel) btnCancel.addEventListener("click", close);
+      if (btnX) btnX.addEventListener("click", close);
+      if (overlay) {
+        overlay.addEventListener("click", function (ev) {
+          if (ev.target === overlay) close();
+        });
+      }
+      if (btnPhoto && fileInput) {
+        btnPhoto.addEventListener("click", function () {
+          fileInput.click();
+        });
+        fileInput.addEventListener("change", async function () {
+          var f = fileInput.files && fileInput.files[0];
+          if (!f) return;
+          setStatus("Decoding QR from image...");
+          try {
+            var bmp = await createImageBitmap(f);
+            var val = await decodeSource(bmp);
+            if (bmp && typeof bmp.close === "function") bmp.close();
+            if (val) {
+              onDecoded(val);
+            } else {
+              setStatus("No QR code found in image. Try getting closer or clearer lighting.");
+            }
+          } catch (err) {
+            setStatus("Failed to decode image: " + (err && err.message ? err.message : "unsupported"));
+          }
+          fileInput.value = "";
+        });
+      }
+
+      window.__piGuiQrScanner = {
+        open: open,
+        close: close,
+        decodeSource: decodeSource
+      };
+
+      /* ==================== Image thumbnail loader + Lightbox viewer ==================== */
+      var imgOverlay = document.getElementById("img_overlay");
+      var imgStage = document.getElementById("img_stage");
+      var imgEl = document.getElementById("img_viewer_el");
+      var imgTitle = document.getElementById("img_title");
+      var imgZoomLbl = document.getElementById("img_zoom_lbl");
+      var imgBtnOut = document.getElementById("img_btn_out");
+      var imgBtnIn = document.getElementById("img_btn_in");
+      var imgBtnReset = document.getElementById("img_btn_reset");
+      var imgBtnDl = document.getElementById("img_btn_dl");
+      var imgBtnClose = document.getElementById("img_btn_close");
+      var imgCache = Object.create(null);
+      var curImgKey = "";
+      var curZoom = 1.0;
+
+      function baseName(p) {
+        var s = String(p || "");
+        var idx = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+        return idx >= 0 ? s.slice(idx + 1) : s;
+      }
+
+      function applyZoom(z) {
+        curZoom = Math.max(0.25, Math.min(5.0, z));
+        if (imgEl) imgEl.style.transform = "scale(" + curZoom.toFixed(2) + ")";
+        if (imgZoomLbl) imgZoomLbl.textContent = Math.round(curZoom * 100) + "%";
+      }
+
+      function closeImg() {
+        if (imgOverlay) imgOverlay.classList.remove("open");
+        curImgKey = "";
+        applyZoom(1.0);
+      }
+
+      function openImg(key) {
+        var url = imgCache[key];
+        if (!url || !imgOverlay || !imgEl) return false;
+        curImgKey = key;
+        imgEl.src = url;
+        if (imgTitle) imgTitle.textContent = baseName(key);
+        applyZoom(1.0);
+        imgOverlay.classList.add("open");
+        return true;
+      }
+
+      function loadImg(key, mime, b64) {
+        if (!key || !b64) return;
+        var dataUrl = "data:" + (mime || "image/png") + ";base64," + b64;
+        imgCache[key] = dataUrl;
+        var im = new Image();
+        im.onload = function () {
+          if (typeof ImageCache === "undefined" || !window.Module || !Module.ccall) return;
+          var id = ImageCache.add(im);
+          Module.ccall(
+            "pigui_web_on_image_loaded",
+            null,
+            ["string", "number", "number", "number"],
+            [key, id, im.naturalWidth || im.width || 1, im.naturalHeight || im.height || 1]
+          );
+        };
+        im.src = dataUrl;
+      }
+
+      if (imgBtnOut) imgBtnOut.addEventListener("click", function () { applyZoom(curZoom / 1.25); });
+      if (imgBtnIn) imgBtnIn.addEventListener("click", function () { applyZoom(curZoom * 1.25); });
+      if (imgBtnReset) imgBtnReset.addEventListener("click", function () { applyZoom(1.0); });
+      if (imgBtnClose) imgBtnClose.addEventListener("click", closeImg);
+      if (imgBtnDl) {
+        imgBtnDl.addEventListener("click", function () {
+          var url = imgCache[curImgKey];
+          if (!url) return;
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = baseName(curImgKey) || "image.png";
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        });
+      }
+      if (imgStage) {
+        imgStage.addEventListener("click", function (ev) {
+          if (ev.target === imgStage) closeImg();
+        });
+        imgStage.addEventListener("wheel", function (ev) {
+          ev.preventDefault();
+          applyZoom(ev.deltaY < 0 ? curZoom * 1.15 : curZoom / 1.15);
+        }, { passive: false });
+      }
+      if (imgEl) {
+        imgEl.addEventListener("dblclick", function () {
+          applyZoom(curZoom > 1.2 ? 1.0 : 2.0);
+        });
+      }
+      window.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && imgOverlay && imgOverlay.classList.contains("open")) {
+          closeImg();
+        }
+      });
+
+      window.__piGuiImg = {
+        load: loadImg,
+        open: openImg,
+        close: closeImg,
+        isOpen: function () { return !!(imgOverlay && imgOverlay.classList.contains("open")); },
+        has: function (key) { return !!imgCache[key]; }
+      };
+    })();
+  </script>
+</body>
+</html>

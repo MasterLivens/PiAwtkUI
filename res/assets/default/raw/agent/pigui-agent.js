@@ -1,26 +1,28 @@
 #!/usr/bin/env node
-// piGui 远程会话代理：在一台机器上监听 TCP JSONL，供本机 piGui 读取/控制远程 pi 会话。
+// piGui 会话 Hub 与远程代理：基于标准 WebSocket（RFC6455）+ 应用层加密（PIGUI2 HMAC + AES-256-GCM），
+// 统一服务桌面本机、远端桌面与手机/WASM 多端实时会话同步。
 //
 // 用法：
 //   node tools/pigui-agent.js --port 8765 --token <token> [--bind 127.0.0.1]
 //
-// 传输安全：连接建立后先做基于 token 的 HMAC 握手（token 本身不在网络上传输），
-// 随后所有 JSONL / pi RPC 数据都用 AES-256-GCM 帧加密（每方向独立密钥 + 递增 nonce）。
-// 明文旧协议会被拒绝。
+// 传输安全：HTTP Upgrade 升级到 WebSocket 后，先通过 WS text 帧完成基于 token 的 HMAC 双向握手
+// （token 本身不在网络上传输），随后所有业务 JSONL 均通过 WS binary 帧承载 AES-256-GCM 加密帧
+// （每方向独立密钥 + 递增 nonce）。不再接受旧原始 TCP 明文协议。
 //
 // 加密握手后的应用协议（每条一个 JSON 对象 + \n，均在密文帧内）：
-//   - ping            -> {"type":"__agent_response","ok":true,...}
-//   - list_sessions   -> 扫描会话目录，返回 projects + sessions
-//   - open            -> {"cwd":..., "sessionPath":...} 启动远端 pi --mode rpc，
-//                        回 ok 后这条加密 TCP 连接变成 pi RPC JSONL 双向转发
+//   - ping / list_sessions / list_dirs / mkdir / delete_session / undelete_session
+//       -> {"type":"__agent_response","action":...,"ok":...}
+//   - subscribe -> 按规范化 sessionPath 复用或启动唯一 pi --mode rpc 进程，
+//       返回 {"type":"__hub","op":"hello",...} 后进入事件流（event 广播 / input 串行 / reply 单播）
 //
-// 默认只监听 127.0.0.1；界面启动本机服务时可绑定 0.0.0.0，靠 token 鉴权和加密通道保护。
+// 默认只监听 127.0.0.1；桌面本机 Hub / 界面启动本机服务时可绑定 0.0.0.0，靠 token 鉴权和加密通道保护。
 // 环境变量：
 //   PIGUI_AGENT_TOKEN       未给 --token 时用
 //   PI_CODING_AGENT_SESSION_DIR  会话目录（与 piGui/pi 一致）
 //   PIGUI_PI_CMD            覆盖启动 pi 的命令（测试时用假 pi）
-//   PIGUI_AGENT_LOG         记录 open/switch 日志
-const net = require("net");
+//   PIGUI_AGENT_LOG         记录 subscribe/hub 日志
+//   PIGUI_AGENT_IDLE_MS     无订阅者后回收 pi 进程的空闲超时（默认 300000ms）
+const http = require("http");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -45,7 +47,14 @@ const HEAD_BYTES = 96 * 1024;
 const TAIL_BYTES = 64 * 1024;
 
 function logLine(s) {
-  if (!LOG_FILE) return;
+  if (!LOG_FILE) {
+    try {
+      process.stderr.write(`[hub] ${s}\n`);
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
   try {
     fs.appendFileSync(LOG_FILE, s + "\n");
   } catch (e) {
@@ -507,6 +516,17 @@ function buildPiSpawnArgs(cwd, sessionPath) {
 
 const SECURE_MASTER_LABEL = "piGui-agent-v2";
 const SECURE_MAX_FRAME = 16 * 1024 * 1024;
+const SECURE_CHUNK_SIZE = 4 * 1024 * 1024;
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const WS_MAX_FRAME = SECURE_MAX_FRAME + 4096;
+const HUB_RING_MAX_ITEMS = parseInt(process.env.PIGUI_HUB_RING_MAX || "5000", 10) || 5000;
+const HUB_RING_MAX_BYTES =
+  parseInt(process.env.PIGUI_HUB_RING_BYTES || String(32 * 1024 * 1024), 10) || 32 * 1024 * 1024;
+const HUB_IDLE_MS = (() => {
+  const v = parseInt(process.env.PIGUI_AGENT_IDLE_MS || String(5 * 60 * 1000), 10);
+  return Number.isFinite(v) && v >= 0 ? v : 5 * 60 * 1000;
+})();
+const HUB_MAX_STDOUT_LINE = 128 * 1024 * 1024;
 
 function secureMasterKey() {
   return crypto
@@ -545,14 +565,255 @@ function timingSafeHexEqual(a, b) {
   }
 }
 
-/* 加密连接：握手用 HMAC 证明双方持有同一个 token（token 本身不传输），
- * 握手后所有 JSONL / pi RPC 数据都走 AES-256-GCM 帧。 */
-function createSecureConn(socket) {
-  const state = {
+/* ==================== 最小 RFC6455 WebSocket 服务端 ==================== */
+
+function wsEncodeFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || "");
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.allocUnsafe(2);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = len;
+  } else if (len < 65536) {
+    hdr = Buffer.allocUnsafe(4);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.allocUnsafe(10);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 127;
+    hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return len > 0 ? Buffer.concat([hdr, payload]) : hdr;
+}
+
+function createWsConn(socket, head) {
+  const ws = {
     socket,
+    closed: false,
+    closeSent: false,
+    rawBuf: head && head.length > 0 ? Buffer.from(head) : Buffer.alloc(0),
+    fragOpcode: 0,
+    fragChunks: [],
+    fragTotal: 0,
+    onMessage: null,
+    onClose: null,
+  };
+
+  function emitClose() {
+    if (ws.closed) return;
+    ws.closed = true;
+    ws.rawBuf = Buffer.alloc(0);
+    ws.fragChunks = [];
+    if (ws.onClose) {
+      const cb = ws.onClose;
+      ws.onClose = null;
+      try {
+        cb();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+
+  function destroy(reason) {
+    if (reason) logLine("ws error " + reason);
+    try {
+      socket.destroy();
+    } catch (e) {
+      /* ignore */
+    }
+    emitClose();
+  }
+
+  function sendFrame(opcode, payload) {
+    if (ws.closed || socket.destroyed) return false;
+    try {
+      socket.write(wsEncodeFrame(opcode, payload));
+      return true;
+    } catch (e) {
+      destroy("write failed: " + (e && e.message ? e.message : String(e)));
+      return false;
+    }
+  }
+
+  function sendText(str) {
+    return sendFrame(0x1, Buffer.from(String(str), "utf8"));
+  }
+
+  function sendBinary(buf) {
+    return sendFrame(0x2, buf);
+  }
+
+  function close(code) {
+    if (ws.closed) return;
+    if (!ws.closeSent) {
+      ws.closeSent = true;
+      let body = Buffer.alloc(0);
+      if (typeof code === "number" && code >= 1000 && code <= 4999) {
+        body = Buffer.alloc(2);
+        body.writeUInt16BE(code, 0);
+      }
+      try {
+        if (!socket.destroyed) socket.write(wsEncodeFrame(0x8, body));
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    try {
+      socket.end();
+    } catch (e) {
+      /* ignore */
+    }
+    emitClose();
+  }
+
+  function processFrames() {
+    while (!ws.closed && ws.rawBuf.length >= 2) {
+      const b0 = ws.rawBuf[0];
+      const b1 = ws.rawBuf[1];
+      const fin = (b0 & 0x80) !== 0;
+      const rsv = b0 & 0x70;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      const len7 = b1 & 0x7f;
+
+      if (rsv !== 0) {
+        destroy("non-zero rsv bits");
+        return;
+      }
+      if (!masked) {
+        destroy("unmasked client frame");
+        return;
+      }
+
+      let off = 2;
+      let plen = len7;
+      if (len7 === 126) {
+        if (ws.rawBuf.length < 4) return;
+        plen = ws.rawBuf.readUInt16BE(2);
+        off = 4;
+      } else if (len7 === 127) {
+        if (ws.rawBuf.length < 10) return;
+        const hi = ws.rawBuf.readUInt32BE(2);
+        const lo = ws.rawBuf.readUInt32BE(6);
+        if (hi > 0x001fffff) {
+          destroy("frame length overflow");
+          return;
+        }
+        plen = hi * 4294967296 + lo;
+        off = 10;
+      }
+
+      if (plen > WS_MAX_FRAME) {
+        destroy("frame too large: " + plen);
+        return;
+      }
+      if (opcode >= 0x8 && (!fin || plen > 125)) {
+        destroy("invalid control frame");
+        return;
+      }
+      if (ws.rawBuf.length < off + 4 + plen) return;
+
+      const mask0 = ws.rawBuf[off];
+      const mask1 = ws.rawBuf[off + 1];
+      const mask2 = ws.rawBuf[off + 2];
+      const mask3 = ws.rawBuf[off + 3];
+      const mask = [mask0, mask1, mask2, mask3];
+      const payload = Buffer.allocUnsafe(plen);
+      const pStart = off + 4;
+      for (let i = 0; i < plen; i++) {
+        payload[i] = ws.rawBuf[pStart + i] ^ mask[i & 3];
+      }
+      ws.rawBuf = ws.rawBuf.subarray(pStart + plen);
+
+      if (opcode === 0x8) {
+        close(1000);
+        return;
+      }
+      if (opcode === 0x9) {
+        sendFrame(0xA, payload);
+        continue;
+      }
+      if (opcode === 0xA) {
+        continue;
+      }
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (ws.fragOpcode !== 0) {
+          destroy("unexpected data frame during fragmentation");
+          return;
+        }
+        if (fin) {
+          if (ws.onMessage) ws.onMessage(opcode, payload);
+        } else {
+          ws.fragOpcode = opcode;
+          ws.fragChunks = [payload];
+          ws.fragTotal = payload.length;
+        }
+        continue;
+      }
+      if (opcode === 0x0) {
+        if (ws.fragOpcode === 0) {
+          destroy("unexpected continuation frame");
+          return;
+        }
+        ws.fragTotal += payload.length;
+        if (ws.fragTotal > WS_MAX_FRAME) {
+          destroy("fragmented message too large");
+          return;
+        }
+        ws.fragChunks.push(payload);
+        if (fin) {
+          const full = Buffer.concat(ws.fragChunks, ws.fragTotal);
+          const op = ws.fragOpcode;
+          ws.fragOpcode = 0;
+          ws.fragChunks = [];
+          ws.fragTotal = 0;
+          if (ws.onMessage) ws.onMessage(op, full);
+        }
+        continue;
+      }
+      destroy("unsupported opcode " + opcode);
+      return;
+    }
+  }
+
+  socket.on("data", (chunk) => {
+    if (ws.closed) return;
+    ws.rawBuf = ws.rawBuf.length > 0 ? Buffer.concat([ws.rawBuf, chunk]) : Buffer.from(chunk);
+    processFrames();
+  });
+  socket.on("end", () => {
+    try {
+      socket.end();
+    } catch (e) {
+      /* ignore */
+    }
+    emitClose();
+  });
+  socket.on("error", (err) => destroy("socket error: " + (err && err.message ? err.message : String(err))));
+  socket.on("close", () => emitClose());
+
+  ws.sendText = sendText;
+  ws.sendBinary = sendBinary;
+  ws.close = close;
+  ws.destroy = destroy;
+  ws.start = () => {
+    if (ws.rawBuf.length > 0) processFrames();
+  };
+  return ws;
+}
+
+/* ==================== WebSocket 之上的 PIGUI2 加密层 ====================
+ * 握手阶段使用 WS text 帧（HMAC 证明双方持有同一 token，token 不经网络传输）；
+ * 握手完成后所有业务 JSONL 均经 WS binary 帧承载 AES-256-GCM 加密帧。 */
+function createSecureConn(ws) {
+  const state = {
+    ws,
     established: false,
     closed: false,
-    rawBuf: Buffer.alloc(0),
     sendKey: null,
     recvKey: null,
     sendSeq: 0,
@@ -567,18 +828,12 @@ function createSecureConn(socket) {
   let snonce = "";
   let handshakeTimer = setTimeout(() => fail("handshake timeout"), 15000);
 
-  function fail(reason) {
+  function notifyClose() {
     if (state.closed) return;
     state.closed = true;
     if (handshakeTimer) {
       clearTimeout(handshakeTimer);
       handshakeTimer = null;
-    }
-    logLine("secure error " + reason);
-    try {
-      socket.destroy();
-    } catch (e) {
-      /* ignore */
     }
     if (state.onClose) {
       const cb = state.onClose;
@@ -591,15 +846,16 @@ function createSecureConn(socket) {
     }
   }
 
-  function sendPlain(plainBuf) {
-    if (state.closed || !state.established) return false;
-    const data = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(String(plainBuf), "utf8");
-    if (data.length > SECURE_MAX_FRAME - 16) {
-      fail("frame too large");
-      return false;
-    }
+  function fail(reason) {
+    if (state.closed) return;
+    logLine("secure error " + reason);
+    notifyClose();
+    ws.destroy();
+  }
+
+  function sendFrameChunk(chunk) {
     try {
-      const clen = data.length + 16;
+      const clen = chunk.length + 16;
       const hdr = Buffer.alloc(4);
       hdr.writeUInt32BE(clen, 0);
       const nonce = secureNonce(state.sendSeq++);
@@ -607,14 +863,26 @@ function createSecureConn(socket) {
         authTagLength: 16,
       });
       cipher.setAAD(hdr);
-      const ct = Buffer.concat([cipher.update(data), cipher.final()]);
+      const ct = Buffer.concat([cipher.update(chunk), cipher.final()]);
       const tag = cipher.getAuthTag();
-      socket.write(Buffer.concat([hdr, ct, tag]));
-      return true;
+      return ws.sendBinary(Buffer.concat([hdr, ct, tag]));
     } catch (e) {
       fail("encrypt failed: " + (e && e.message ? e.message : String(e)));
       return false;
     }
+  }
+
+  function sendPlain(plainBuf) {
+    if (state.closed || !state.established) return false;
+    const data = Buffer.isBuffer(plainBuf) ? plainBuf : Buffer.from(String(plainBuf), "utf8");
+    if (data.length <= SECURE_MAX_FRAME - 16) {
+      return sendFrameChunk(data);
+    }
+    for (let off = 0; off < data.length; off += SECURE_CHUNK_SIZE) {
+      const end = Math.min(off + SECURE_CHUNK_SIZE, data.length);
+      if (!sendFrameChunk(data.subarray(off, end))) return false;
+    }
+    return true;
   }
 
   function sendJson(obj) {
@@ -622,115 +890,105 @@ function createSecureConn(socket) {
   }
 
   function end() {
-    try {
-      socket.end();
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
-  function processRaw() {
-    while (!state.closed && state.established) {
-      if (state.rawBuf.length < 4) return;
-      const clen = state.rawBuf.readUInt32BE(0);
-      if (clen < 16 || clen > SECURE_MAX_FRAME) {
-        fail("invalid frame length");
-        return;
-      }
-      if (state.rawBuf.length < 4 + clen) return;
-      const hdr = state.rawBuf.subarray(0, 4);
-      const body = state.rawBuf.subarray(4, 4 + clen);
-      state.rawBuf = state.rawBuf.subarray(4 + clen);
-      const nonce = secureNonce(state.recvSeq++);
-      let plain;
-      try {
-        const decipher = crypto.createDecipheriv("aes-256-gcm", state.recvKey, nonce, {
-          authTagLength: 16,
-        });
-        decipher.setAAD(hdr);
-        decipher.setAuthTag(body.subarray(clen - 16));
-        plain = Buffer.concat([decipher.update(body.subarray(0, clen - 16)), decipher.final()]);
-      } catch (e) {
-        fail("decrypt/verify failed");
-        return;
-      }
-      if (state.onData) state.onData(plain);
-    }
-  }
-
-  function processBuffer() {
-    while (!state.closed && !state.established) {
-      const idx = state.rawBuf.indexOf(10);
-      if (idx < 0) {
-        if (state.rawBuf.length > 1024) fail("handshake too long");
-        return;
-      }
-      if (idx > 1024) {
-        fail("handshake too long");
-        return;
-      }
-      const line = state.rawBuf.subarray(0, idx).toString("utf8").trim();
-      state.rawBuf = state.rawBuf.subarray(idx + 1);
-      if (phase === 0) {
-        const m = /^PIGUI2 ([0-9a-f]{32})$/.exec(line);
-        if (!m) {
-          try {
-            socket.write("PIGUI2-ERR protocol\n");
-          } catch (e) {
-            /* ignore */
-          }
-          fail("bad hello");
-          return;
-        }
-        cnonce = m[1];
-        snonce = crypto.randomBytes(16).toString("hex");
-        const proof = secureHmacHex(master, "piGui-v2-server", cnonce, snonce);
-        try {
-          socket.write("PIGUI2-OK " + snonce + " " + proof + "\n");
-        } catch (e) {
-          fail("write hello failed");
-          return;
-        }
-        phase = 1;
-      } else if (phase === 1) {
-        const m = /^PIGUI2-AUTH ([0-9a-f]{64})$/.exec(line);
-        const expected = secureHmacHex(master, "piGui-v2-client", cnonce, snonce);
-        if (!m || !timingSafeHexEqual(m[1], expected)) {
-          try {
-            socket.write("PIGUI2-ERR unauthorized\n");
-          } catch (e) {
-            /* ignore */
-          }
-          fail("bad auth");
-          return;
-        }
-        state.sendKey = secureSessionKey(master, "piGui-v2-s", cnonce, snonce);
-        state.recvKey = secureSessionKey(master, "piGui-v2-c", cnonce, snonce);
-        state.sendSeq = 0;
-        state.recvSeq = 0;
-        state.established = true;
-        phase = 2;
-        if (handshakeTimer) {
-          clearTimeout(handshakeTimer);
-          handshakeTimer = null;
-        }
-        if (state.onReady) {
-          const cb = state.onReady;
-          state.onReady = null;
-          cb();
-        }
-      }
-    }
-    if (state.established) processRaw();
-  }
-
-  socket.on("data", (chunk) => {
     if (state.closed) return;
-    state.rawBuf = Buffer.concat([state.rawBuf, chunk]);
-    processBuffer();
-  });
-  socket.on("error", (err) => fail("socket error: " + (err && err.message ? err.message : String(err))));
-  socket.on("close", () => fail("closed"));
+    ws.close(1000);
+    notifyClose();
+  }
+
+  function handleEncryptedMessage(msg) {
+    if (msg.length < 4) {
+      fail("truncated encrypted frame");
+      return;
+    }
+    const clen = msg.readUInt32BE(0);
+    if (clen < 16 || clen > SECURE_MAX_FRAME || msg.length !== 4 + clen) {
+      fail("invalid frame length");
+      return;
+    }
+    const hdr = msg.subarray(0, 4);
+    const body = msg.subarray(4, 4 + clen);
+    const nonce = secureNonce(state.recvSeq++);
+    let plain;
+    try {
+      const decipher = crypto.createDecipheriv("aes-256-gcm", state.recvKey, nonce, {
+        authTagLength: 16,
+      });
+      decipher.setAAD(hdr);
+      decipher.setAuthTag(body.subarray(clen - 16));
+      plain = Buffer.concat([decipher.update(body.subarray(0, clen - 16)), decipher.final()]);
+    } catch (e) {
+      fail("decrypt/verify failed");
+      return;
+    }
+    if (state.onData) state.onData(plain);
+  }
+
+  function handleHandshakeMessage(msg) {
+    if (msg.length > 1024) {
+      fail("handshake too long");
+      return;
+    }
+    const line = msg.toString("utf8").trim();
+    if (phase === 0) {
+      const m = /^PIGUI2 ([0-9a-f]{32})$/.exec(line);
+      if (!m) {
+        ws.sendText("PIGUI2-ERR protocol");
+        ws.close(1008);
+        fail("bad hello");
+        return;
+      }
+      cnonce = m[1];
+      snonce = crypto.randomBytes(16).toString("hex");
+      const proof = secureHmacHex(master, "piGui-v2-server", cnonce, snonce);
+      if (!ws.sendText("PIGUI2-OK " + snonce + " " + proof)) {
+        fail("write hello failed");
+        return;
+      }
+      phase = 1;
+    } else if (phase === 1) {
+      const m = /^PIGUI2-AUTH ([0-9a-f]{64})$/.exec(line);
+      const expected = secureHmacHex(master, "piGui-v2-client", cnonce, snonce);
+      if (!m || !timingSafeHexEqual(m[1], expected)) {
+        ws.sendText("PIGUI2-ERR unauthorized");
+        ws.close(1008);
+        fail("bad auth");
+        return;
+      }
+      state.sendKey = secureSessionKey(master, "piGui-v2-s", cnonce, snonce);
+      state.recvKey = secureSessionKey(master, "piGui-v2-c", cnonce, snonce);
+      state.sendSeq = 0;
+      state.recvSeq = 0;
+      state.established = true;
+      phase = 2;
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+      if (state.onReady) {
+        const cb = state.onReady;
+        state.onReady = null;
+        cb();
+      }
+    }
+  }
+
+  ws.onMessage = (opcode, payload) => {
+    if (state.closed) return;
+    if (!state.established) {
+      if (opcode !== 0x1) {
+        fail("binary frame before handshake");
+        return;
+      }
+      handleHandshakeMessage(payload);
+    } else {
+      if (opcode !== 0x2) {
+        fail("plaintext frame after handshake");
+        return;
+      }
+      handleEncryptedMessage(payload);
+    }
+  };
+  ws.onClose = () => notifyClose();
 
   state.send = sendPlain;
   state.sendJson = sendJson;
@@ -739,19 +997,308 @@ function createSecureConn(socket) {
   return state;
 }
 
-function handleOpen(conn, req, leftover) {
-  const cwd = req.cwd;
-  const sessionPath = req.sessionPath || null;
-  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-    conn.sendJson({
-      type: "__agent_response",
-      action: "open",
-      ok: false,
-      error: "remote cwd does not exist: " + (cwd || ""),
+/* ==================== Session Hub ==================== */
+
+const hubs = new Map();
+let ephemeralSeq = 0;
+
+function normalizeSessionKey(sessionPath) {
+  const abs = path.resolve(expandHome(String(sessionPath)));
+  const unified = abs.replace(/\\/g, "/");
+  return process.platform === "win32" ? unified.toLowerCase() : unified;
+}
+
+function extractMessageText(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    let out = "";
+    for (const item of content) {
+      if (item && item.type === "text" && typeof item.text === "string") {
+        out += item.text;
+      }
+    }
+    return out;
+  }
+  return "";
+}
+
+function hubBroadcast(hub, eventObj) {
+  const seq = ++hub.seq;
+  let bytes = 0;
+  try {
+    bytes = JSON.stringify(eventObj).length;
+  } catch (e) {
+    bytes = 256;
+  }
+  hub.ring.push({ seq, event: eventObj, bytes });
+  hub.ringBytes += bytes;
+  while (
+    hub.ring.length > HUB_RING_MAX_ITEMS ||
+    (hub.ring.length > 1 && hub.ringBytes > HUB_RING_MAX_BYTES)
+  ) {
+    const dropped = hub.ring.shift();
+    hub.ringBytes -= dropped.bytes;
+  }
+  hub.oldestSeq = hub.ring.length > 0 ? hub.ring[0].seq : hub.seq + 1;
+  const packet = { type: "__hub", op: "event", seq, event: eventObj };
+  for (const sub of hub.subscribers) {
+    if (sub.ready && !sub.conn.closed) {
+      sub.conn.sendJson(packet);
+    }
+  }
+  return seq;
+}
+
+function hubScheduleIdle(hub) {
+  if (hub.idleTimer) {
+    clearTimeout(hub.idleTimer);
+    hub.idleTimer = null;
+  }
+  if (hub.exited || hub.subscribers.size > 0 || hub.pendingSubscribers.length > 0) return;
+  hub.idleTimer = setTimeout(() => {
+    hub.idleTimer = null;
+    if (hub.exited || hub.subscribers.size > 0 || hub.pendingSubscribers.length > 0) return;
+    logLine(`hub idle recycle key=${hub.key}`);
+    hub.exited = true;
+    if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
+    try {
+      hub.child.stdin.end();
+    } catch (e) {
+      /* ignore */
+    }
+    const killTimer = setTimeout(() => {
+      try {
+        if (hub.child.exitCode === null && !hub.child.killed) hub.child.kill();
+      } catch (e) {
+        /* ignore */
+      }
+    }, 300);
+    if (killTimer.unref) killTimer.unref();
+  }, HUB_IDLE_MS);
+  if (hub.idleTimer.unref) hub.idleTimer.unref();
+}
+
+function hubRemoveSubscriber(hub, sub) {
+  if (!hub || !sub) return;
+  hub.subscribers.delete(sub);
+  const pidx = hub.pendingSubscribers.indexOf(sub);
+  if (pidx >= 0) hub.pendingSubscribers.splice(pidx, 1);
+  for (const [reqId, owner] of hub.reqOwner.entries()) {
+    if (owner.sub === sub) hub.reqOwner.delete(reqId);
+  }
+  if (hub.subscribers.size === 0 && hub.pendingSubscribers.length === 0) {
+    hubScheduleIdle(hub);
+  }
+}
+
+function hubWriteStdin(hub, line) {
+  if (hub.exited) return false;
+  if (hub.starting) {
+    hub.pendingInputs.push(line);
+    return true;
+  }
+  if (!hub.child || !hub.child.stdin || !hub.child.stdin.writable) return false;
+  try {
+    hub.child.stdin.write(line);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function hubHandleClientInput(hub, sub, payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (hub.exited) {
+    sub.conn.sendJson({
+      type: "__hub",
+      op: "event",
+      seq: hub.seq,
+      event: { type: "__process_exit", exitCode: hub.exitCode },
     });
-    conn.end();
     return;
   }
+  const outPayload = Object.assign({}, payload);
+  const hadId = Object.prototype.hasOwnProperty.call(payload, "id") && payload.id !== undefined;
+  const originalId = hadId ? payload.id : null;
+  /* 为所有请求（包括无 id 的简单命令如 get_state / get_messages）分配唯一内部 id，
+   * 确保 pi 的 response 只单播回发起方，不广播污染其他订阅者。 */
+  const hubReqId = `${sub.clientId}:${originalId !== null ? String(originalId) : "noid"}:${++hub.reqSeq}`;
+  outPayload.id = hubReqId;
+  const switchTarget =
+    payload.type === "switch_session" && typeof payload.sessionPath === "string" && payload.sessionPath.trim()
+      ? payload.sessionPath.trim()
+      : null;
+  hub.reqOwner.set(hubReqId, { sub, originalId, hadId, switchTarget });
+
+  if (payload.type === "prompt" || payload.type === "steer" || payload.type === "follow_up") {
+    const msgText = typeof payload.message === "string" ? payload.message : "";
+    const synthEvent = {
+      type: "message_start",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: msgText }],
+      },
+    };
+    hubBroadcast(hub, synthEvent);
+    hub.pendingUsers.push({ msgText, hubId: hubReqId, clientId: sub.clientId });
+  }
+
+  const ok = hubWriteStdin(hub, JSON.stringify(outPayload) + "\n");
+  if (!ok) {
+    hub.reqOwner.delete(hubReqId);
+    sub.conn.sendJson({
+      type: "__hub",
+      op: "event",
+      seq: hub.seq,
+      event: { type: "__process_exit", exitCode: hub.exitCode },
+    });
+  }
+}
+
+function hubHandleClientLine(hub, sub, line) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch (e) {
+    logLine("hub invalid client json: " + trimmed.slice(0, 120));
+    return;
+  }
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "__hub") {
+    if (msg.op === "input") {
+      hubHandleClientInput(hub, sub, msg.payload);
+    }
+    return;
+  }
+  logLine("hub warn raw non-hub message type=" + String(msg.type || ""));
+  hubHandleClientInput(hub, sub, msg);
+}
+
+function hubHandlePiLine(hub, line) {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let ev;
+  try {
+    ev = JSON.parse(trimmed);
+  } catch (e) {
+    logLine("hub non-json stdout: " + trimmed.slice(0, 200));
+    return;
+  }
+  if (!ev || typeof ev !== "object") return;
+
+  if (ev.type === "message_start" && ev.message && ev.message.role === "user") {
+    if (hub.pendingUsers.length > 0) {
+      const text = extractMessageText(ev.message.content);
+      let idx = hub.pendingUsers.findIndex((p) => p.msgText === text);
+      if (idx < 0) idx = 0;
+      hub.pendingUsers.splice(idx, 1);
+      return;
+    }
+    hubBroadcast(hub, ev);
+    return;
+  }
+
+  if (ev.type === "response") {
+    const owner = ev.id !== undefined && ev.id !== null ? hub.reqOwner.get(ev.id) : null;
+    if (owner) {
+      hub.reqOwner.delete(ev.id);
+      const replyPayload = Object.assign({}, ev);
+      if (owner.hadId) replyPayload.id = owner.originalId;
+      else delete replyPayload.id;
+
+      if (
+        ev.command === "switch_session" &&
+        ev.success === true &&
+        !(ev.data && ev.data.cancelled) &&
+        owner.switchTarget &&
+        hub.subscribers.size <= 1
+      ) {
+        const newKey = normalizeSessionKey(owner.switchTarget);
+        if (newKey !== hub.key && !hubs.has(newKey)) {
+          if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
+          hub.key = newKey;
+          hub.sessionPath = owner.switchTarget;
+          hubs.set(newKey, hub);
+        }
+      }
+
+      if (!owner.sub.conn.closed) {
+        owner.sub.conn.sendJson({
+          type: "__hub",
+          op: "reply",
+          requestId: owner.originalId,
+          payload: replyPayload,
+        });
+      }
+      return;
+    }
+    hubBroadcast(hub, ev);
+    return;
+  }
+
+  hubBroadcast(hub, ev);
+}
+
+function hubCompleteSubscribe(hub, sub) {
+  if (sub.conn.closed) return;
+  const fromSeq = sub.fromSeq;
+  let needResync = false;
+  let replay = [];
+
+  if (hub.seq === 0) {
+    needResync = fromSeq > 0;
+  } else if (fromSeq === 0) {
+    needResync = true;
+  } else if (fromSeq === hub.seq) {
+    needResync = false;
+  } else if (fromSeq > hub.seq) {
+    needResync = true;
+  } else if (hub.ring.length > 0 && fromSeq + 1 >= hub.oldestSeq) {
+    needResync = false;
+    replay = hub.ring.filter((item) => item.seq > fromSeq);
+  } else {
+    needResync = true;
+  }
+
+  sub.conn.sendJson({
+    type: "__hub",
+    op: "hello",
+    ok: true,
+    seq: hub.seq,
+    fromSeq,
+    clientId: sub.clientId,
+    sessionPath: hub.sessionPath,
+    needResync,
+    controller: null,
+  });
+
+  for (const item of replay) {
+    if (sub.conn.closed) return;
+    sub.conn.sendJson({
+      type: "__hub",
+      op: "event",
+      seq: item.seq,
+      event: item.event,
+    });
+  }
+  sub.ready = true;
+
+  if (sub.leftover) {
+    const text = sub.leftover;
+    sub.leftover = "";
+    sub.inBuf += text;
+    let idx;
+    while (!sub.conn.closed && (idx = sub.inBuf.indexOf("\n")) >= 0) {
+      const line = sub.inBuf.slice(0, idx);
+      sub.inBuf = sub.inBuf.slice(idx + 1);
+      hubHandleClientLine(hub, sub, line);
+    }
+  }
+}
+
+function hubSpawn(key, cwd, sessionPath) {
   const spec = buildPiSpawnArgs(cwd, sessionPath);
   const childEnv = Object.assign({}, process.env, {
     PYTHONIOENCODING: "utf-8",
@@ -764,63 +1311,225 @@ function handleOpen(conn, req, leftover) {
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  logLine(`open cwd=${cwd} session=${sessionPath || ""} cmd=${spec.cmd}`);
-  let closed = false;
-  const closeAll = () => {
-    if (closed) return;
-    closed = true;
-    try {
-      child.stdin.end();
-    } catch (e) {
-      /* ignore */
-    }
-    try {
-      child.kill();
-    } catch (e) {
-      /* ignore */
-    }
+  const hub = {
+    key,
+    cwd,
+    sessionPath,
+    child,
+    starting: true,
+    exited: false,
+    exitCode: 0,
+    seq: 0,
+    oldestSeq: 1,
+    ring: [],
+    ringBytes: 0,
+    subscribers: new Set(),
+    pendingSubscribers: [],
+    pendingInputs: [],
+    pendingUsers: [],
+    reqSeq: 0,
+    reqOwner: new Map(),
+    idleTimer: null,
+    stdoutBuf: "",
+    stdoutTooLong: false,
+    stderrTail: "",
   };
-  conn.onClose = closeAll;
-  child.on("error", (err) => {
-    conn.sendJson({
-      type: "__agent_response",
-      action: "open",
-      ok: false,
-      error: "failed to start pi: " + err.message,
-    });
-    conn.end();
-  });
-  child.on("spawn", () => {
-    conn.sendJson({ type: "__agent_response", action: "open", ok: true, cwd, sessionPath });
-    if (leftover && leftover.length > 0) {
-      try {
-        child.stdin.write(leftover);
-      } catch (e) {
-        /* ignore */
-      }
+  hubs.set(key, hub);
+  logLine(`subscribe cwd=${cwd} session=${sessionPath || ""} cmd=${spec.cmd}`);
+
+  const finishExit = (code) => {
+    if (hub.exited) return;
+    hub.exited = true;
+    hub.exitCode = typeof code === "number" ? code : -1;
+    const errTail = (hub.stderrTail || "").trim();
+    if (hub.idleTimer) {
+      clearTimeout(hub.idleTimer);
+      hub.idleTimer = null;
     }
-    conn.onData = (chunk) => {
-      if (child.stdin.writable) {
-        try {
-          child.stdin.write(chunk);
-        } catch (e) {
-          /* ignore */
+    if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
+    if (hub.starting) {
+      const waiting = hub.pendingSubscribers.slice();
+      hub.pendingSubscribers = [];
+      for (const s of waiting) {
+        if (!s.conn.closed) {
+          s.conn.sendJson({
+            type: "__hub",
+            op: "hello",
+            ok: false,
+            error:
+              "pi exited before ready (code " +
+              hub.exitCode +
+              (errTail ? "): " + errTail : ")"),
+          });
+          s.conn.end();
         }
       }
-    };
-    child.stdout.on("data", (chunk) => {
-      if (!conn.closed) conn.send(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      logLine(`stderr ${chunk.toString("utf8").trim()}`);
-    });
-    child.on("exit", (code, signal) => {
-      logLine(`exit code=${code} signal=${signal || ""}`);
-    });
-    child.on("close", () => {
-      conn.end();
-    });
+    } else {
+      const ev = { type: "__process_exit", exitCode: hub.exitCode };
+      if (errTail) ev.stderr = errTail;
+      hubBroadcast(hub, ev);
+    }
+    hub.reqOwner.clear();
+    hub.pendingInputs = [];
+    hub.pendingUsers = [];
+  };
+
+  child.on("error", (err) => {
+    logLine("hub spawn error: " + (err && err.message ? err.message : String(err)));
+    if (hub.exited) return;
+    hub.exited = true;
+    if (hub.idleTimer) {
+      clearTimeout(hub.idleTimer);
+      hub.idleTimer = null;
+    }
+    if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
+    const waiting = hub.pendingSubscribers.slice();
+    hub.pendingSubscribers = [];
+    for (const s of waiting) {
+      if (!s.conn.closed) {
+        s.conn.sendJson({
+          type: "__hub",
+          op: "hello",
+          ok: false,
+          error: "failed to start pi: " + err.message,
+        });
+        s.conn.end();
+      }
+    }
+    hubBroadcast(hub, { type: "__process_exit", exitCode: -1 });
+    hub.reqOwner.clear();
+    hub.pendingInputs = [];
+    hub.pendingUsers = [];
   });
+
+  child.on("spawn", () => {
+    if (hub.exited) return;
+    hub.starting = false;
+    const waiting = hub.pendingSubscribers.slice();
+    hub.pendingSubscribers = [];
+    for (const s of waiting) {
+      if (s.conn.closed) continue;
+      hub.subscribers.add(s);
+      hubCompleteSubscribe(hub, s);
+    }
+    const inputs = hub.pendingInputs.slice();
+    hub.pendingInputs = [];
+    for (const line of inputs) {
+      hubWriteStdin(hub, line);
+    }
+    if (hub.subscribers.size === 0) hubScheduleIdle(hub);
+  });
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    if (hub.stdoutTooLong) {
+      const nl = chunk.indexOf("\n");
+      if (nl < 0) return;
+      chunk = chunk.slice(nl + 1);
+      hub.stdoutTooLong = false;
+    }
+    hub.stdoutBuf += chunk;
+    let idx;
+    while ((idx = hub.stdoutBuf.indexOf("\n")) >= 0) {
+      const line = hub.stdoutBuf.slice(0, idx);
+      hub.stdoutBuf = hub.stdoutBuf.slice(idx + 1);
+      hubHandlePiLine(hub, line);
+    }
+    if (hub.stdoutBuf.length > HUB_MAX_STDOUT_LINE) {
+      logLine("hub drop oversized stdout line");
+      hub.stdoutBuf = "";
+      hub.stdoutTooLong = true;
+    }
+  });
+
+  child.stderr.on("data", (chunk) => {
+    const s = chunk.toString("utf8");
+    if (s) {
+      hub.stderrTail = (hub.stderrTail + s).slice(-1024);
+      logLine(`stderr ${s.trim()}`);
+    }
+  });
+
+  child.on("exit", (code, signal) => {
+    logLine(`exit code=${code} signal=${signal || ""}`);
+    hub.exitCode = typeof code === "number" ? code : -1;
+  });
+
+  child.on("close", (code) => {
+    if (hub.stdoutBuf.trim()) {
+      hubHandlePiLine(hub, hub.stdoutBuf);
+      hub.stdoutBuf = "";
+    }
+    finishExit(typeof code === "number" ? code : hub.exitCode);
+  });
+
+  return hub;
+}
+
+function handleSubscribe(conn, req, leftover) {
+  const cwd = req.cwd;
+  const rawSession = req.sessionPath;
+  const sessionPath =
+    typeof rawSession === "string" && rawSession.trim() ? rawSession.trim() : null;
+  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+    conn.sendJson({
+      type: "__hub",
+      op: "hello",
+      ok: false,
+      error: "remote cwd does not exist: " + (cwd || ""),
+    });
+    conn.end();
+    return;
+  }
+  const fromSeq = Number.isFinite(Number(req.fromSeq)) ? Math.max(0, Math.floor(Number(req.fromSeq))) : 0;
+  const clientId =
+    typeof req.clientId === "string" && req.clientId.trim()
+      ? req.clientId.trim()
+      : "client-" + crypto.randomBytes(6).toString("hex");
+  const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
+
+  let hub = hubs.get(key);
+  if (!hub || hub.exited) {
+    hub = hubSpawn(key, cwd, sessionPath);
+  } else {
+    logLine(`subscribe reuse cwd=${cwd} session=${sessionPath || ""} subscribers=${hub.subscribers.size}`);
+  }
+  if (hub.idleTimer) {
+    clearTimeout(hub.idleTimer);
+    hub.idleTimer = null;
+  }
+
+  const sub = {
+    conn,
+    clientId,
+    fromSeq,
+    ready: false,
+    inBuf: "",
+    leftover: leftover || "",
+  };
+
+  conn.onClose = () => hubRemoveSubscriber(hub, sub);
+  conn.onData = (chunk) => {
+    const text = chunk.toString("utf8");
+    if (!sub.ready) {
+      sub.leftover += text;
+      return;
+    }
+    sub.inBuf += text;
+    let idx;
+    while (!conn.closed && (idx = sub.inBuf.indexOf("\n")) >= 0) {
+      const line = sub.inBuf.slice(0, idx);
+      sub.inBuf = sub.inBuf.slice(idx + 1);
+      hubHandleClientLine(hub, sub, line);
+    }
+  };
+
+  if (hub.starting) {
+    hub.pendingSubscribers.push(sub);
+  } else {
+    hub.subscribers.add(sub);
+    hubCompleteSubscribe(hub, sub);
+  }
 }
 
 /* ==================== mDNS / DNS-SD 广播 ====================
@@ -1072,17 +1781,17 @@ function startMdns() {
   }
 }
 
-const server = net.createServer((socket) => {
-  socket.setNoDelay && socket.setNoDelay(true);
-  const conn = createSecureConn(socket);
-  let opened = false;
+function handleWsConnection(ws) {
+  const conn = createSecureConn(ws);
+  let subscribed = false;
   let plainText = "";
 
   function processLines() {
     let idx;
-    while (!opened && !conn.closed && (idx = plainText.indexOf("\n")) >= 0) {
+    while (!subscribed && !conn.closed && (idx = plainText.indexOf("\n")) >= 0) {
       const line = plainText.slice(0, idx);
       plainText = plainText.slice(idx + 1);
+      if (!line.trim()) continue;
       let req;
       try {
         req = JSON.parse(line);
@@ -1109,6 +1818,7 @@ const server = net.createServer((socket) => {
           action: "ping",
           ok: true,
           version: 1,
+          protocol: 2,
           os: process.platform,
           hostname: os.hostname(),
           user,
@@ -1185,10 +1895,22 @@ const server = net.createServer((socket) => {
         conn.end();
         return;
       }
-      if (action === "open") {
-        opened = true;
-        handleOpen(conn, req, plainText);
+      if (action === "read_image") {
+        let r;
+        try {
+          r = readImageFile(req.path, req.cwd);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "read_image" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "subscribe") {
+        subscribed = true;
+        const leftover = plainText;
         plainText = "";
+        handleSubscribe(conn, req, leftover);
         return;
       }
       conn.sendJson({ type: "__agent_response", action, ok: false, error: "unknown action" });
@@ -1199,12 +1921,194 @@ const server = net.createServer((socket) => {
 
   conn.onData = (chunk) => {
     plainText += chunk.toString("utf8");
-    if (!opened) processLines();
+    if (!subscribed) processLines();
   };
+  ws.start();
+}
+
+function resolveWebRoot() {
+  if (process.env.PIGUI_AGENT_NO_WEB === "1") return null;
+  const cands = [];
+  if (process.env.PIGUI_WEB_DIR && String(process.env.PIGUI_WEB_DIR).trim()) {
+    cands.push(path.resolve(expandHome(String(process.env.PIGUI_WEB_DIR).trim())));
+  }
+  cands.push(path.resolve(__dirname, "../web"));
+  for (const dir of cands) {
+    try {
+      if (fs.existsSync(path.join(dir, "index.html"))) return dir;
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function webMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".html") return "text/html; charset=utf-8";
+  if (ext === ".js") return "application/javascript; charset=utf-8";
+  if (ext === ".wasm") return "application/wasm";
+  if (ext === ".css") return "text/css; charset=utf-8";
+  if (ext === ".json") return "application/json; charset=utf-8";
+  if (ext === ".png") return "image/png";
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".gif") return "image/gif";
+  if (ext === ".bmp") return "image/bmp";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".svg") return "image/svg+xml";
+  if (ext === ".ico") return "image/x-icon";
+  if (ext === ".data") return "application/octet-stream";
+  return "application/octet-stream";
+}
+
+const MAX_READ_IMAGE_BYTES = 12 * 1024 * 1024;
+const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"]);
+
+function readImageFile(reqPath, reqCwd) {
+  let raw = String(reqPath || "").trim();
+  if (!raw || raw.includes("\0")) return { ok: false, error: "invalid image path" };
+  if (/^file:\/\//i.test(raw)) raw = raw.slice(7);
+  let target = expandHome(raw);
+  if (!path.isAbsolute(target) && reqCwd && String(reqCwd).trim()) {
+    target = path.resolve(expandHome(String(reqCwd).trim()), target);
+  } else {
+    target = path.resolve(target);
+  }
+  const ext = path.extname(target).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(ext)) {
+    return { ok: false, error: "unsupported image type" };
+  }
+  let st;
+  try {
+    st = fs.statSync(target);
+  } catch (e) {
+    return { ok: false, error: "image not found" };
+  }
+  if (!st.isFile()) return { ok: false, error: "not a regular file" };
+  if (st.size <= 0 || st.size > MAX_READ_IMAGE_BYTES) {
+    return { ok: false, error: "image too large" };
+  }
+  const buf = fs.readFileSync(target);
+  return {
+    ok: true,
+    path: String(reqPath || ""),
+    mimeType: webMimeType(target),
+    size: buf.length,
+    data: buf.toString("base64"),
+  };
+}
+
+const server = http.createServer((req, res) => {
+  const webRoot = resolveWebRoot();
+  if (webRoot && (req.method === "GET" || req.method === "HEAD")) {
+    let rawUrl = String(req.url || "/");
+    const qidx = rawUrl.indexOf("?");
+    if (qidx >= 0) rawUrl = rawUrl.slice(0, qidx);
+    try {
+      rawUrl = decodeURIComponent(rawUrl);
+    } catch (e) {
+      res.writeHead(400, { "Content-Type": "text/plain", Connection: "close" });
+      res.end("Bad Request\n");
+      return;
+    }
+    if (rawUrl === "/" || rawUrl === "/web" || rawUrl === "/web/") rawUrl = "/index.html";
+    else if (rawUrl.startsWith("/web/")) rawUrl = rawUrl.slice(4);
+    const rel = rawUrl.replace(/^\/+/, "");
+    const target = path.resolve(webRoot, rel);
+    const rootResolved = path.resolve(webRoot);
+    if (target !== rootResolved && !target.startsWith(rootResolved + path.sep)) {
+      res.writeHead(403, { "Content-Type": "text/plain", Connection: "close" });
+      res.end("Forbidden\n");
+      return;
+    }
+    let st;
+    try {
+      st = fs.statSync(target);
+    } catch (e) {
+      res.writeHead(404, { "Content-Type": "text/plain", Connection: "close" });
+      res.end("Not Found\n");
+      return;
+    }
+    if (!st.isFile()) {
+      res.writeHead(404, { "Content-Type": "text/plain", Connection: "close" });
+      res.end("Not Found\n");
+      return;
+    }
+    const headers = {
+      "Content-Type": webMimeType(target),
+      "Content-Length": st.size,
+      "Cache-Control": "no-cache",
+    };
+    res.writeHead(200, headers);
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    fs.createReadStream(target).pipe(res);
+    return;
+  }
+  res.writeHead(426, {
+    "Content-Type": "text/plain",
+    Upgrade: "websocket",
+    Connection: "close",
+  });
+  res.end("WebSocket Upgrade Required\n");
+});
+
+server.on("clientError", (err, socket) => {
+  logLine("http clientError " + (err && err.message ? err.message : String(err)));
+  try {
+    socket.destroy();
+  } catch (e) {
+    /* ignore */
+  }
+});
+
+server.on("upgrade", (req, socket, head) => {
+  socket.setNoDelay && socket.setNoDelay(true);
+  const upgrade = String(req.headers.upgrade || "").toLowerCase();
+  const key = req.headers["sec-websocket-key"];
+  const version = String(req.headers["sec-websocket-version"] || "");
+  if (upgrade !== "websocket" || typeof key !== "string" || !key.trim() || version !== "13") {
+    try {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    } catch (e) {
+      /* ignore */
+    }
+    try {
+      socket.destroy();
+    } catch (e) {
+      /* ignore */
+    }
+    return;
+  }
+  const accept = crypto
+    .createHash("sha1")
+    .update(key.trim() + WS_GUID)
+    .digest("base64");
+  const resp =
+    "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\n" +
+    "Connection: Upgrade\r\n" +
+    "Sec-WebSocket-Accept: " +
+    accept +
+    "\r\n\r\n";
+  try {
+    socket.write(resp);
+  } catch (e) {
+    try {
+      socket.destroy();
+    } catch (e2) {
+      /* ignore */
+    }
+    return;
+  }
+  const ws = createWsConn(socket, head);
+  handleWsConnection(ws);
 });
 
 server.listen(PORT, BIND, () => {
-  logLine(`listen ${BIND}:${PORT} sessions=${sessionsRoot()}`);
-  console.log(`piGui agent listening on ${BIND}:${PORT}`);
+  logLine(`listen ws://${BIND}:${PORT} sessions=${sessionsRoot()}`);
+  console.log(`piGui agent listening on ws://${BIND}:${PORT}`);
   startMdns();
 });

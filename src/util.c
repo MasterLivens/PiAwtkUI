@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <time.h>
 
 void sb_init(sb_t* s) {
   if (s == NULL) return;
@@ -211,11 +212,22 @@ void format_relative_time(int64_t epoch_ms, char* out, size_t size) {
     tk_snprintf(out, size, TR(n == 1 ? "%lld day ago" : "%lld days ago"), n);
   } else {
     int32_t y = 0, mo = 0, d = 0;
+#ifdef PIGUI_WEB_CLIENT
+    {
+      date_time_t dt;
+      if (date_time_from_time(&dt, (uint64_t)(epoch_ms / 1000)) != RET_OK) {
+        tk_snprintf(out, size, "%lld d", (long long)(diff / 86400000));
+      } else {
+        tk_snprintf(out, size, "%04d-%02d-%02d", (int)dt.year, (int)dt.month, (int)dt.day);
+      }
+    }
+#else
     if (!platform_get_time_parts(epoch_ms / 1000, TRUE, &y, &mo, &d, NULL, NULL, NULL)) {
       tk_snprintf(out, size, "%lld d", (long long)(diff / 86400000));
     } else {
       tk_snprintf(out, size, "%04d-%02d-%02d", y, mo, d);
     }
+#endif
   }
 }
 
@@ -451,12 +463,16 @@ bool_t path_exists(const char* path) {
 }
 
 char* app_state_dir(void) {
+#ifdef PIGUI_WEB_CLIENT
+  return tk_strdup("/");
+#else
   char* base = platform_get_appdata_dir();
   char* out;
   if (base == NULL) return tk_strdup(".");
   out = path_join(base, "piGui");
   TKMEM_FREE(base);
   return out;
+#endif
 }
 
 bool_t path_ensure_dir(const char* path) {
@@ -486,5 +502,9 @@ int64_t now_ms(void) {
 }
 
 int64_t now_epoch_ms(void) {
+#ifdef PIGUI_WEB_CLIENT
+  return (int64_t)get_time_ms64();
+#else
   return (int64_t)platform_get_epoch_ms();
+#endif
 }

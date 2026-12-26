@@ -10,6 +10,7 @@
 
 #include <cJSON.h>
 #include "awtk.h"
+#include "remote.h"
 #include "util.h"
 
 typedef struct _pi_t pi_t;
@@ -29,6 +30,10 @@ void pi_destroy(pi_t* pi);
  */
 bool_t pi_start(pi_t* pi, const char* cwd, const char* extra_args, pi_record_cb_t cb, void* cb_ctx,
                 char** err_msg);
+
+/** 通过显式 remote_host_t 连接本机或远端 Session Hub（不依赖 hosts.json）。 */
+bool_t pi_start_hub(pi_t* pi, const remote_host_t* host, const char* cwd, const char* session_path,
+                    pi_record_cb_t cb, void* cb_ctx, char** err_msg);
 
 /** 连接远程 pigui-agent 并在远端启动 pi --mode rpc（可选绑定 session_path）。 */
 bool_t pi_start_remote(pi_t* pi, const char* host_id, const char* cwd, const char* session_path,
