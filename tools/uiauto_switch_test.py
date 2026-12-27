@@ -99,7 +99,8 @@ def current_rows(xml_text):
         if e.attrib.get("name") != "srow":
             return
         title = ""
-        is_cur = False
+        # carbon-slate 主题起当前行不再单独建 curmark 控件，改由行样式 *_active 表示
+        is_cur = "active" in (e.attrib.get("style") or "")
         for c in e.iter():
             if c.attrib.get("name") == "title":
                 title = c.attrib.get("text", "")
