@@ -1,152 +1,174 @@
 <p align="center">
-  <img src="docs/logo.png" alt="piGui 标志：给 pi 用的轻量原生桌面端，纯 C，无需 Electron" width="96" />
+  <img src="docs/logo.png" alt="piGui 标志：面向 pi 编码代理的纯 C 轻量桌面端与 WASM 多端工作台" width="96" />
 </p>
 
 <h1 align="center">piGui</h1>
 
 <p align="center">
-  <strong>pi 桌面客户端：轻量原生桌面端，给 <a href="https://pi.dev">pi</a> 这款 AI 编程助手用</strong>
+  <strong>~6 MB 纯 C 原生桌面端 + &lt;1 MB WASM 多端工作台，为 <a href="https://pi.dev">pi</a> 编码代理打造。</strong><br/>
+  拒绝 Electron 臃肿套壳。没有几百兆内嵌浏览器，支持桌面、远端 Linux/GPU 服务器与手机浏览器端到端加密实时同步。
 </p>
 
 <p align="center">
-  <strong>简体中文</strong> · <a href="README.md">English</a>
+  <a href="README.md">English</a> ·
+  <strong>简体中文</strong> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.fr.md">Français</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.ru.md">Русский</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/MasterLivens/PiAwtkUI/releases/latest"><img src="https://img.shields.io/github/v/release/MasterLivens/PiAwtkUI?label=Latest%20Release&color=2ea44f" alt="最新发布版" /></a>
-  <a href="https://github.com/MasterLivens/PiAwtkUI/releases/latest"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-blue" alt="跨平台：Windows、Linux、macOS" /></a>
+  <a href="https://github.com/MasterLivens/PiAwtkUI/releases/latest"><img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20WASM-blue" alt="跨平台：Windows、Linux、macOS、WASM" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="许可证：MIT" /></a>
 </p>
 
-piGui 是 [pi](https://pi.dev) 编码代理的桌面客户端，纯 C 写成，跑在你自己的机器上。
-它不是 Electron 套壳：没有内嵌浏览器，也没有几百兆的运行时。Windows 便携版大约 6 MB，
-同一套跨平台界面也能在 Linux 和 macOS 上打开。界面基于
-[AWTK](https://github.com/MasterLivens/awtk)。
-
 <p align="center">
-  <a href="https://github.com/MasterLivens/PiAwtkUI/releases/latest"><strong>下载最新发布版</strong></a>
+  <a href="https://github.com/MasterLivens/PiAwtkUI/releases/latest"><strong>⬇️ 下载最新发布版</strong></a> ·
+  <a href="#60-秒快速上手"><strong>⚡ 60 秒快速上手</strong></a> ·
+  <a href="#一端管多端桌面--远端服务器--手机实时同步"><strong>📱 多端实时同步</strong></a>
 </p>
 
-双击打开的是窗口，不是黑控制台。机器上还没有 `pi` 或 Node.js 也没关系：piGui 照样启动，
-并一步步带你把两者装上。
+---
 
-## 跨平台界面
+![piGui 新版 Carbon-Slate 深色桌面工作台：左侧项目会话树、Markdown 代码高亮、折叠思考与工具过程](docs/screenshot-desktop.png)
 
-![Windows 上的 piGui：pi 桌面客户端，左侧会话栏，Markdown 对话](docs/screenshot.jpg)
+## 为什么选择 piGui
 
-| Linux | macOS |
-|---|---|
-| ![Linux 上的 piGui 轻量原生桌面端](docs/screenshot-linux.png) | ![macOS 上的 piGui 轻量原生桌面端](docs/screenshot-macos.png) |
+大多数 AI 编程客户端为了画一个聊天窗口，都要塞进整套 Chromium 浏览器——还没发第一条消息，内存先吃掉几百兆；而只靠纯终端 CLI，在多项目并行、贴截图、看表格/代码、跨机器操控 Linux/GPU 服务器时又非常折腾。
 
-## 为什么用这款轻量原生桌面端
+**piGui 用纯 C + [AWTK](https://github.com/MasterLivens/awtk) 做出了一套仅 ~6 MB 的原生桌面工作台**，并内置了 **&lt;1 MB 的 WebAssembly 网页/手机端**：桌面本地直接干活，出门或躺沙发时拿手机扫码，也能加密直连本机和所有已登记的远端主机。
 
-- **小，而且不吃一套浏览器的内存。** Windows 便携版 zip 大约 6 MB。piGui 是纯 C 程序，
-  无需 Electron，不会为了画一个窗口先占掉几百兆。它按图形程序链接，双击不会先闪一个黑框。
-- **没有显卡也能开。** 同一个可执行文件启动时自己挑：有 OpenGL 就用 GPU，远程桌面、虚拟机、
-  没装驱动的机器则改走软件绘制。不用另下一个“兼容版”。
-- **对着正在干活的 AI 编程助手来设计。** 这一轮还在跑，你可以去看别的会话，它在后台继续，
-  跑完会弹一条提示。中途再发一条会排队，而不是把当前这轮掐掉。文件拖进窗口，或者 Ctrl+V
-  粘贴截图，交给 pi 的是路径。删掉的会话进回收区，10 秒内可以撤销。
-- **打开就能换语言。** 界面自带 8 种语言：English、简体中文、日本語、한국어、Deutsch、
-  Français、Español、Русский。彩色 emoji 和系统字体负责把缺的字补上。
+| | 纯终端 CLI（`pi`） | 常见 Electron 客户端 | **piGui（纯 C + WASM）** |
+| --- | --- | --- | --- |
+| **安装包体积** | 轻量命令行 | 100–300+ MB | **桌面便携包 ~6 MB / 网页 WASM &lt;1 MB** |
+| **内嵌浏览器** | 无 | 整套 Chromium + 运行时 | **零内嵌浏览器** |
+| **无显卡 / 远程桌面 / 虚拟机** | 仅字符界面 | 容易黑屏或掉帧 | **单程序自动 OpenGL → 软件渲染回退** |
+| **多项目并发会话** | 手动切终端标签 | 多开窗口内存暴涨 | **后台进程不中断，随时切会话，消息自动排队** |
+| **远端机器与手机遥控** | SSH + tmux | 往往仅限本机桌面 | **加密 WebSocket Hub（AES-256-GCM）+ 二维码扫码 + 1 跳多机中继** |
+| **界面语言** | 英文 | 1–2 种 | **内置 8 种语言开箱即用** |
 
-## 快速开始：下载便携版就能用
+---
 
-不用事先装好 `pi` 和 Node.js。下载、解压、打开 piGui。缺哪一个，窗口底部都会出现一条
-安装提示，点一下就跑安装脚本，过程写在对话区里。
+## 新版界面一览
 
-1. **下载并解压。** 到
-   [GitHub Releases](https://github.com/MasterLivens/PiAwtkUI/releases/latest)
-   拿最新构建。Windows 是便携版 zip，不用安装程序。Linux 是 `.tar.gz` 或 `.deb`。
-   macOS 是 `.tar.gz`。压缩包里不带 `pi`，也不带微软字体，所以体积才小。
-2. **打开 pi 桌面客户端。** Windows 运行 `pigui.exe`。Linux 和 macOS 运行 `./pigui`
-   （`.deb` 还会装一个 `pigui` 命令）。就算这台机器上还没有 `pi`，窗口也会打开。
-3. **缺什么就让 piGui 装什么，然后开始聊天。** 启动时如果叫不起 `pi`，底部会出现安装条。
-   先处理 Node.js（`pi` 依赖它），再装 `pi`。每一步都是点一次按钮，安装日志在对话里往下滚。
-   - **Windows。** **安装 Node.js** 用 `winget` 安装 Node.js LTS（`OpenJS.NodeJS.LTS`）。
-     `C:` 剩余空间不足 4 GB 时，piGui 会改到另一块固定磁盘，给 Node.js 和 npm 缓存留地方。
-     装完后按钮变成 **安装 pi**，执行
-     `npm install -g @earendil-works/pi-coding-agent`。npm 失败就改走 pi 官方脚本
-     <https://pi.dev/install.ps1>。系统里没有 `winget` 时，piGui 会打开
-     <https://nodejs.org/>，你装好 LTS 再回来点一次。
-   - **macOS。** 装了 Homebrew 的话，**安装 Node.js** 会跑 `brew install node`。
-     没有 Homebrew，就打开 <https://nodejs.org/>。**安装 pi** 用同一个 npm 包，
-     npm 失败则改走 <https://pi.dev/install.sh>。
-   - **Linux。** **安装 pi** 用 npm，失败后再走同一份 `install.sh`。Linux 上 piGui
-     **不会**替你安装 Node.js：提示条会请你先装好 Node.js，然后再点 **安装 pi**。
+<table>
+  <tr>
+    <td width="50%">
+      <strong>🌐 &lt;1 MB WASM 网页与手机端</strong><br/>
+      宽屏自动对齐桌面布局、窄屏自适应手机交互；实时流式同步、远端 <code>@</code> 文件补全、图片上传、Fork 分叉、扩展提问卡片全支持。
+      <br/><br/>
+      <img src="docs/screenshot-web.png" alt="piGui WASM 网页端连接本机与远端 Linux 主机" />
+    </td>
+    <td width="50%">
+      <strong>🖥️ 远端主机、局域网 mDNS 发现与二维码配对</strong><br/>
+      统一管理 Linux/macOS/Windows 远端主机，支持局域网自动发现；按需开启本机服务并展示二维码，手机一扫即连。
+      <br/><br/>
+      <img src="docs/screenshot-remote.png" alt="piGui 远端主机管理与本机服务弹窗" />
+    </td>
+  </tr>
+</table>
 
-   机器上已经有 `pi` 就不用管这条。点左侧文件夹按钮选项目，或者在终端里直接打开：
+<details>
+  <summary><strong>查看更多界面（干净空态首页）</strong></summary>
+  <br/>
+  <p align="center">
+    <img src="docs/screenshot-empty.png" alt="piGui 简洁空态工作台与侧边栏" />
+  </p>
+</details>
 
-   ```sh
-   pigui.exe D:\Work\my-project
-   pigui.exe D:\Work\my-project --send "只回复：好"
-   ./pigui ~/src/my-project --send "只回复：好"
-   ```
+---
 
-   `pigui.exe 某个会话.jsonl` 会直接打开那个会话。Linux 和 macOS 上的文件名是 `pigui`，没有 `.exe`。
+## 为真实编码场景打磨的核心能力
 
-## pi 桌面客户端能做什么
+### ⚡ 纯 C 原生质感，拒绝臃肿
+- **Windows 便携包约 6 MB**（Linux 提供 `.tar.gz` / `.deb`，macOS 提供 `.tar.gz`），解压即用、无安装器、双击不闪黑框。
+- **有显卡走 GPU，没显卡也能开**：同一份二进制自动探测 OpenGL，在远程桌面、虚拟机或无驱环境下自动回退软件渲染。
+- **高分屏清晰锐利**：原生适配 1080p / 2K / 4K 多 DPI 缩放与系统文本大小，随时按 `Ctrl+=` / `Ctrl+-` / `Ctrl+0` 微调。
 
-- **会话可以走开再回来。** 侧栏按项目分组，上面有过滤框，每一行有状态点，右键能打开、停止或丢进回收。
-  Ctrl、Shift、Ctrl+A 可以多选。回收默认能反悔 10 秒，Ctrl+Z 也行。停止和删除是两件事：
-  停止只关进程，会话文件还在。
-- **编程助手的回复是真 Markdown。** 标题、表格、保留缩进的代码块。思考过程和工具调用先折起来，
-  点开才展开。每个代码块都有复制按钮。其余文字可以拖选、双击选词、三击选一行，或按 Ctrl+C。
-- **输入的时候不打断正在跑的那一轮。** Enter 发送，Shift+Enter 换行。模型和思考等级是带过滤的弹出列表。
-  只有“停止”会掐掉当前这一轮。这一轮还在跑时再发送，会排队，本轮结束后自动开始。
-- **附件只交路径。** 文件框、拖进窗口、Ctrl+V 都可以。资源管理器里复制的文件用原来的路径；
-  只活在内存里的截图会先存成一张临时 PNG。pi 自己去读这些路径。
-- **扩展可以弹窗问你。** 确认、单行输入、一小段编辑器、或者一个选项列表，侧栏底部还能挂一条状态。
-- **8 种界面语言。** 从左侧的语言按钮切换，选过一次会记住。列表里每一项都用那种语言自己的名字写，
-  选错了也能认出来再换回去。
-- **窗口跟着屏幕走。** 默认最大化，可以自由缩放，并跟上显示器 DPI 和系统“文本大小”。
-  Ctrl+= / Ctrl+- 放大缩小界面，Ctrl+0 恢复。
+### 📱 一端管多端：桌面 + 远端服务器 + 手机实时同步
+- **端到端加密会话 Hub（`pigui-agent.js`）**：基于标准 RFC6455 WebSocket + `PIGUI2` HMAC 双向鉴权 + `AES-256-GCM` 逐帧加密，启动即强制非空口令，拒绝明文连接。
+- **本机服务默认不自启，由你掌控**：后台只静默探测已有服务、绝不阻塞界面；需要分享时一键启动并生成二维码（口令放在 URL `#token=` 片段中，不随 HTTP GET 泄露）。
+- **1 跳中继，一端管理多台机器**：手机或另一台电脑连上你桌面端后，即可同时查看并操控本机与所有已登记远端主机（如 Linux GPU 机）的会话，无需逐台配置。
+- **单会话共享唯一 `pi` 进程**：桌面与手机/浏览器同时看一个会话时实时同步、断线重连按 `fromSeq` 自动补发、各端独立折叠思考过程，并在多端在线时防止误切会话串台。
 
-## 便携版目录
+### 🧠 顺手不打断的 AI 编码体验
+- **后台并发不打断**：当前会话正在流式输出时，可直接切到别的项目继续干活，原会话在后台跑完后会弹提示；中途追问自动排队执行。
+- **工程师友好 Markdown 排版**：清晰标题、表格、保留缩进的语法高亮代码块（带一键复制）、高亮行内代码、`Process`（思考 + 工具调用）自动折叠。
+- **跨机器 `@` 文件补全与图片附件**：输入 `@` 模糊搜索项目文件（远端主机同样可用）；支持拖放文件、`Ctrl+V` 直接粘贴剪贴板截图，远端会话自动走加密二进制上传。
+- **安全可逆的会话管理**：支持任意轮次一键 Fork、重命名（`F2`）、仅停 `pi` 不删文件、删除进回收站并保留 10 秒撤销条（`Ctrl+Z`）；键盘 `Del` 强制弹确认防误删，受损缺头 `.jsonl` 自动识别标记而非报错崩溃。
+- **内置 8 种语言 + 彩色 Emoji**：支持简体中文、English、日本語、한국어、Deutsch、Français、Español、Русский，自动系统字体回退与 Twemoji 彩色表情。
 
-Windows 上，zip 就是整个 pi 桌面客户端。解压到任意位置，运行旁边的 `pigui.exe`。
-文案、图标和翻译都从可执行文件旁边的 `res` 读取，所以整个文件夹可以换盘、放进 U 盘。
-没有安装程序。
+---
 
-Linux 和 macOS 的压缩包也是这个样子：`pigui` 和 `res` 放在一起。Linux 的 `.deb` 是例外，
-它会装到 `/opt/pigui`，并加上 `pigui` 命令和应用程序菜单项。
+## 60 秒快速上手
 
-如果一打开就消失，piGui 已经把 `pigui.log` 写在可执行文件旁边；那个目录不能写时，
-会改写到本地应用数据目录。「关于」里能看到当前用的路径。日志里有什么、没有显卡时会怎样，
-写在 [排查与踩坑](docs/TROUBLESHOOTING.zh-CN.md)。
+机器上还没装 `pi` 或 Node.js 也没关系：piGui 照样能启动，并在底部提供一键引导安装（自动处理磁盘空间与安装日志流式展示）。
+
+1. 前往 [GitHub Releases](https://github.com/MasterLivens/PiAwtkUI/releases/latest) 下载对应平台最新压缩包并解压。
+2. Windows 运行 `pigui.exe`，Linux / macOS 运行 `./pigui`。
+3. 点击左侧文件夹图标选择项目，或直接在终端启动：
+
+```sh
+# 打开指定项目目录
+pigui.exe D:\Work\my-project
+./pigui ~/src/my-project
+
+# 启动后直接发送首条指令
+./pigui ~/src/my-project --send "总结最近一次 git diff"
+
+# 直接打开指定历史会话文件
+./pigui path/to/session.jsonl
+```
+
+### 10 秒扫码用手机连上桌面
+
+1. 点击最左侧栏的 **远端主机** 图标。
+2. 在右侧 **本机服务** 卡片点击 **启动服务**，随后点击 **二维码**。
+3. 手机扫码（或局域网任意浏览器打开链接），即可加载内置 **&lt;1 MB WASM 客户端**，加密同步操控你的桌面和远端主机。
+
+---
 
 ## 常用快捷键
 
-- Ctrl+O 选一个文件夹并在那里开聊。Ctrl+N 在当前已经打开的项目里再开一个会话。
-  项目行上的「+」是同一件事。
-- Enter 发送，Shift+Enter 换行。这一轮还在跑的时候再发送，会排队，结束后自动开始。
-- Ctrl+V 往输入框贴文字。剪贴板里如果是文件或截图，则会变成附件，而不是一段文本。
-- Ctrl+= 和 Ctrl+- 缩放界面，Ctrl+0 回到 100%。Ctrl+Z 撤销刚才丢进回收的会话。
-
-## 由 AI 编程助手完成
-
-交互和视觉、C 实现、崩溃排查、多语言、测试脚本和文档，都由 `qwen3.8-flash-next-iq3_s` 完成。
-
-## 从源码构建（纯 C 与 AWTK）
-
-这个桌面客户端是纯 C，界面用 [AWTK](https://github.com/MasterLivens/awtk)，文字用 FreeType 和 HarfBuzz。
-Windows（MinGW）是主要构建。Linux 和 macOS 在 CI 里构建，Linux 也可以用 `tools/build_linux.sh`。
-
-| 文档 | 里面有什么 |
+| 快捷键 | 功能 |
 | --- | --- |
-| [构建、打包与运行](docs/BUILDING.zh-CN.md) | 子模块、FreeType、AWTK、便携包、命令行、环境变量、引导安装、测试辅助 |
-| [架构与内部实现](docs/INTERNALS.zh-CN.md) | 渲染后端、系统字体和逐字回退、彩色 emoji、界面语言、会话与进程、Markdown、选字、附件 |
-| [排查与踩坑](docs/TROUBLESHOOTING.zh-CN.md) | 启动日志、没有 OpenGL 的机器、排版坑、缺字乱码，以及改代码前的踩坑清单 |
-| [第三方组件](THIRD-PARTY.md) | AWTK、SDL2、FreeType、HarfBuzz、md4c、Twemoji，以及故意不打包的东西 |
+| `Enter` / `Shift+Enter` | 发送消息（运行中自动排队）/ 换行 |
+| `Ctrl+V` | 粘贴文字，或将剪贴板文件/截图转为附件 |
+| `Ctrl+O` / `Ctrl+N` | 打开项目文件夹 / 在当前项目新建会话 |
+| `Ctrl+K` / `Ctrl+R` | 压缩上下文 / 重新扫描会话列表 |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 放大 / 缩小 / 恢复 100% 缩放 |
+| `F2` / `Del` / `Ctrl+Z` | 重命名焦点会话 / 确认删除焦点会话 / 撤销刚才的删除 |
+| `Alt+Q` / `Alt+I` | 撤回 / 提前执行排队中的消息 |
 
-English guides:
-[Building](docs/BUILDING.md),
-[Internals](docs/INTERNALS.md),
-[Troubleshooting](docs/TROUBLESHOOTING.md).
+---
+
+## 开发故事：从 0 到 `v0.0.8` 功成身退的 `qwen3.8-flash-next-iq3_s`
+
+piGui 最早诞生于一次大胆尝试：完全用 AI 编程助手从零写出一个不依赖 Electron 的纯 C 跨平台桌面应用。
+
+从最初的空白仓库一路做到 **`v0.0.8`** 版本，项目的交互与视觉设计、纯 C 核心实现、崩溃排查、8 国语言国际化、自动化测试脚本和开发文档，全部由 **`qwen3.8-flash-next-iq3_s`** 一手完成。在把 piGui 稳稳推向可用的跨平台桌面发布版后，**`qwen3.8-flash-next-iq3_s` 已在 `v0.0.8` 功成身退**；后续版本则在它打下的坚实底座上继续演进，发展出如今全新的 Carbon-Slate 界面、端到端加密会话 Hub 与 &lt;1 MB WASM 多端联动体系。
+
+---
+
+## 从源码构建与技术文档
+
+桌面端采用纯 C + [AWTK](https://github.com/MasterLivens/awtk) + FreeType + HarfBuzz + md4c；网页端通过 Emscripten 编译为 WASM。
+
+| 文档 | 内容说明 |
+| --- | --- |
+| [构建、打包与运行](docs/BUILDING.zh-CN.md) | 子模块、MinGW / Linux / macOS / WASM 构建、命令行参数、环境变量与测试脚本 |
+| [架构与内部实现](docs/INTERNALS.zh-CN.md) | 渲染后端、字体回退、Twemoji、会话与后台进程管理、Markdown 与附件机制 |
+| [排查与踩坑](docs/TROUBLESHOOTING.zh-CN.md) | 启动日志（`pigui.log`）、无显卡环境、DPI 与排版排查清单 |
+| [第三方组件声明](THIRD-PARTY.md) | AWTK、SDL2、FreeType、HarfBuzz、md4c、Twemoji 开源协议说明 |
+
+English guides: [Building](docs/BUILDING.md) · [Internals](docs/INTERNALS.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 
 ## 许可证
 
-piGui 以 [MIT 许可证](LICENSE) 发布。版权所有 © 2026 MasterLivens。
+piGui 采用 [MIT 许可证](LICENSE) 开源。版权所有 © 2026 MasterLivens。
 
-其余组件保留各自的许可证。Twemoji 图形为 CC-BY 4.0。
-详见 [THIRD-PARTY.md](THIRD-PARTY.md)。
+第三方组件各自保留原许可证（Twemoji 图标为 CC-BY 4.0），详见 [THIRD-PARTY.md](THIRD-PARTY.md)。
