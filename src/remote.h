@@ -65,6 +65,9 @@ bool_t remote_list_dirs(const remote_host_t* h, const char* path, char** out_pat
 bool_t remote_mkdir(const remote_host_t* h, const char* parent, const char* name,
                     char** out_path, char** err_msg);
 
+/** 停止指定会话在 Hub 上运行的共享 pi 进程并等待其退出（不删文件；out_stopped 可空，带出 Hub 上是否确实停掉了活跃进程）。 */
+bool_t remote_stop_session(const remote_host_t* h, const char* path, bool_t* out_stopped,
+                           char** err_msg);
 /** 删除远程会话文件：远端 agent 把它挪到远端回收目录，输出回收路径（可空）。 */
 bool_t remote_delete_session(const remote_host_t* h, const char* path, char** out_trash,
                              char** err_msg);

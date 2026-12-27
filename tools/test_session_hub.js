@@ -409,6 +409,29 @@ async function main() {
   });
 
   try {
+    // 0. 空 token 必须拒绝启动
+    await new Promise((resolve, reject) => {
+      const env = Object.assign({}, process.env);
+      delete env.PIGUI_AGENT_TOKEN;
+      const p = spawn(
+        process.execPath,
+        [AGENT_JS, "--port", String(port + 1), "--bind", "127.0.0.1", "--no-mdns"],
+        { env, stdio: ["ignore", "pipe", "pipe"] }
+      );
+      let errOut = "";
+      p.stderr.on("data", (d) => (errOut += d.toString("utf8")));
+      p.on("exit", (code) => {
+        try {
+          assert.notStrictEqual(code, 0, "empty token must fail startup");
+          assert.ok(errOut.includes("--token"), "expected token error message, got: " + errOut);
+          resolve();
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    console.log("  [ok] empty token rejected at agent startup");
+
     // 1. 原始 TCP 明文必须被拒绝
     await new Promise((resolve, reject) => {
       const s = net.createConnection({ host: "127.0.0.1", port });
@@ -661,6 +684,54 @@ async function main() {
     assert.strictEqual(rB1.payload.data.tag, "from-B");
     console.log("  [ok] colliding request IDs and id-less requests routed cleanly to caller only");
 
+    // 7b. 多订阅者共享同一 Hub 时，switch_session / new_session 必须被拒绝，防止串台
+    {
+      clientA.sendJson({
+        type: "__hub",
+        op: "input",
+        clientId: "desktop-A",
+        payload: { type: "switch_session", id: "sw-multi-1", sessionPath: path.join(sFolder, "other.jsonl") },
+      });
+      const rSw = await clientA.nextJson(3000);
+      assert.strictEqual(rSw.op, "reply");
+      assert.strictEqual(rSw.requestId, "sw-multi-1");
+      assert.strictEqual(rSw.payload.success, false, "switch_session on multi-subscriber hub must fail");
+
+      clientA.sendJson({
+        type: "__hub",
+        op: "input",
+        clientId: "desktop-A",
+        payload: { type: "new_session", id: "new-multi-1" },
+      });
+      const rNew = await clientA.nextJson(3000);
+      assert.strictEqual(rNew.op, "reply");
+      assert.strictEqual(rNew.requestId, "new-multi-1");
+      assert.strictEqual(rNew.payload.success, false, "new_session on multi-subscriber hub must fail");
+
+      clientA.sendJson({
+        type: "__hub",
+        op: "input",
+        clientId: "desktop-A",
+        payload: { type: "fork", id: "fork-multi-1", entryId: "e-1" },
+      });
+      const rFork = await clientA.nextJson(3000);
+      assert.strictEqual(rFork.op, "reply");
+      assert.strictEqual(rFork.requestId, "fork-multi-1");
+      assert.strictEqual(rFork.payload.success, false, "fork on multi-subscriber hub must fail");
+
+      clientA.sendJson({
+        type: "__hub",
+        op: "input",
+        clientId: "desktop-A",
+        payload: { type: "clone", id: "clone-multi-1", entryId: "e-1" },
+      });
+      const rClone = await clientA.nextJson(3000);
+      assert.strictEqual(rClone.op, "reply");
+      assert.strictEqual(rClone.requestId, "clone-multi-1");
+      assert.strictEqual(rClone.payload.success, false, "clone on multi-subscriber hub must fail");
+      console.log("  [ok] multi-subscriber hub rejects switch_session, new_session, fork, and clone upfront");
+    }
+
     // 8. 断线重连带 fromSeq 补发
     const lastSeqB = evsB[evsB.length - 1].seq;
     clientB.close();
@@ -728,6 +799,227 @@ async function main() {
       "pi should be recycled after idle timeout, log:\n" + logAfterIdle
     );
     console.log("  [ok] pi recycled after all subscribers disconnected + idle timeout");
+
+    // 8b. 缺省 session 头的 .jsonl 能恢复标题并继承同目录兄弟 cwd；delete_session 能停掉活跃 Hub 再删文件
+    {
+      const brokenPath = path.join(sFolder, "s_headerless.jsonl");
+      fs.writeFileSync(
+        brokenPath,
+        JSON.stringify({
+          type: "message",
+          id: "bh1",
+          message: { role: "user", content: [{ type: "text", text: "Headerless Remote Title" }] },
+        }) + "\n"
+      );
+      const cl = new TestWsClient(port, token);
+      await cl.handshake();
+      cl.sendJson({ type: "__agent", action: "list_sessions" });
+      const rl = await cl.nextJson(3000);
+      assert.strictEqual(rl.ok, true);
+      assert.strictEqual(rl.projects.length, 1, "headerless session must inherit sibling project cwd");
+      const foundBroken = rl.projects[0].sessions.find((s) => path.basename(s.path) === "s_headerless.jsonl");
+      const foundValid = rl.projects[0].sessions.find((s) => path.basename(s.path) === "s1.jsonl");
+      assert.ok(foundBroken, "headerless session should be listed");
+      assert.strictEqual(foundBroken.title, "Headerless Remote Title");
+      assert.strictEqual(foundBroken.cwd, projDir);
+      assert.strictEqual(foundBroken.damaged, true, "headerless session must be marked damaged=true");
+      assert.ok(foundValid, "valid session should be listed");
+      assert.strictEqual(foundValid.damaged, false, "valid session must have damaged=false");
+      await cl.waitClose(2000);
+
+      // 订阅该会话使 Hub 处于活跃状态，先验证 stop_session 等待子进程退出，再发 delete_session
+      const cSub = new TestWsClient(port, token);
+      await cSub.handshake();
+      cSub.sendJson({
+        type: "__agent",
+        action: "subscribe",
+        cwd: projDir,
+        sessionPath: brokenPath,
+        fromSeq: 0,
+        clientId: "del-sub",
+      });
+      const hDel = await cSub.nextJson(3000);
+      assert.strictEqual(hDel.op, "hello");
+      assert.strictEqual(hDel.ok, true);
+
+      const cStop = new TestWsClient(port, token);
+      await cStop.handshake();
+      cStop.sendJson({ type: "__agent", action: "stop_session", path: brokenPath });
+      const rStop = await cStop.nextJson(5000);
+      assert.strictEqual(rStop.ok, true, "stop_session must succeed: " + JSON.stringify(rStop));
+      assert.strictEqual(rStop.stopped, true, "stop_session must report active hub stopped");
+      await cStop.waitClose(2000);
+      await cSub.waitClose(3000);
+
+      const cDel = new TestWsClient(port, token);
+      await cDel.handshake();
+      cDel.sendJson({ type: "__agent", action: "delete_session", path: brokenPath });
+      const rDel = await cDel.nextJson(5000);
+      assert.strictEqual(rDel.ok, true, "delete_session must succeed: " + JSON.stringify(rDel));
+      assert.ok(!fs.existsSync(brokenPath), "deleted session file must be moved out");
+      await cDel.waitClose(2000);
+      console.log("  [ok] headerless session marked damaged=true & stop_session/delete_session waits for Hub exit");
+    }
+
+    // 8c. ephemeral:N 新会话通过 get_state 绑定真实路径后，stop_session/delete_session 能精准停掉该 Hub，
+    //     且 --trash-dir CLI 参数控制回收目录位置
+    {
+      const portEph = await getFreePort();
+      const customTrash = path.join(wd, "custom_cli_trash");
+      const ephFile = path.join(sFolder, "s_ephemeral_created.jsonl");
+      const ephEnv = Object.assign({}, process.env, {
+        PIGUI_AGENT_SESSION_DIR: sessionsDir,
+        PIGUI_AGENT_HOME: wd,
+        PIGUI_AGENT_NO_WEB: "1",
+        PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
+        FAKEPI_NEW_SESSION_FILE: ephFile,
+        PIGUI_AGENT_IDLE_MS: "5000",
+      });
+      delete ephEnv.PIGUI_AGENT_TRASH_DIR;
+      const agentEph = await new Promise((resolve, reject) => {
+        const proc = spawn(
+          process.execPath,
+          [
+            AGENT_JS,
+            "--port",
+            String(portEph),
+            "--token",
+            token,
+            "--bind",
+            "127.0.0.1",
+            "--no-mdns",
+            "--trash-dir",
+            customTrash,
+          ],
+          { env: ephEnv, stdio: ["ignore", "pipe", "pipe"] }
+        );
+        let out = "";
+        const timer = setTimeout(() => reject(new Error("agentEph timeout: " + out)), 6000);
+        proc.stdout.on("data", (d) => {
+          out += d.toString("utf8");
+          if (out.includes("listening on ws://")) {
+            clearTimeout(timer);
+            resolve(proc);
+          }
+        });
+        proc.stderr.on("data", (d) => (out += d.toString("utf8")));
+        proc.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error("agentEph exited early code=" + code + " out=" + out));
+        });
+      });
+      try {
+        // 不传 sessionPath（新建会话 -> ephemeral:N）
+        const cEph = new TestWsClient(portEph, token);
+        await cEph.handshake();
+        cEph.sendJson({
+          type: "__agent",
+          action: "subscribe",
+          cwd: projDir,
+          fromSeq: 0,
+          clientId: "eph-client",
+        });
+        const hEph = await cEph.nextJson(3000);
+        assert.strictEqual(hEph.op, "hello");
+        assert.strictEqual(hEph.ok, true);
+
+        // 发 get_state 让 pi 返回真实 sessionFile -> Hub 应自动重绑定 key 到 ephFile
+        cEph.sendJson({
+          type: "__hub",
+          op: "input",
+          clientId: "eph-client",
+          payload: { type: "get_state", id: "gs-eph-1" },
+        });
+        const rGs = await cEph.nextJson(3000);
+        assert.strictEqual(rGs.op, "reply");
+        assert.strictEqual(rGs.payload.success, true);
+        assert.strictEqual(rGs.payload.data.sessionFile, ephFile);
+
+        // 用真实路径发 delete_session：必须命中已重绑定的 Hub（cEph 被停掉）且文件进入 --trash-dir 目录
+        const cDelEph = new TestWsClient(portEph, token);
+        await cDelEph.handshake();
+        cDelEph.sendJson({ type: "__agent", action: "delete_session", path: ephFile });
+        const rDelEph = await cDelEph.nextJson(5000);
+        assert.strictEqual(rDelEph.ok, true, "delete_session on rebound ephemeral hub must succeed");
+        assert.ok(!fs.existsSync(ephFile), "ephemeral session file must be moved");
+        assert.ok(
+          rDelEph.path && path.resolve(rDelEph.path).startsWith(path.resolve(customTrash)),
+          "deleted file must land in --trash-dir: " + rDelEph.path
+        );
+        await cDelEph.waitClose(2000);
+        await cEph.waitClose(3000);
+        console.log("  [ok] ephemeral Hub rebound via get_state -> delete_session stopped Hub & honored --trash-dir");
+
+        // 8d. 单订阅者 fork 从旧会话 A 重绑定到新会话 B 后，旧路径 A 已清出 aliases：
+        //     stop_session(A) 不应误停已切到 B 的 Hub，而 stop_session(B) 能停掉 B。
+        const origA = path.join(sFolder, "s_fork_src.jsonl");
+        fs.writeFileSync(
+          origA,
+          JSON.stringify({ type: "session", version: 3, id: "fork-src", cwd: projDir }) + "\n"
+        );
+        const cFork = new TestWsClient(portEph, token);
+        await cFork.handshake();
+        cFork.sendJson({
+          type: "__agent",
+          action: "subscribe",
+          cwd: projDir,
+          sessionPath: origA,
+          fromSeq: 0,
+          clientId: "fork-solo",
+        });
+        const hFork = await cFork.nextJson(3000);
+        assert.strictEqual(hFork.op, "hello");
+        assert.strictEqual(hFork.ok, true);
+
+        cFork.sendJson({
+          type: "__hub",
+          op: "input",
+          clientId: "fork-solo",
+          payload: { type: "fork", id: "fork-solo-1", entryId: "e-1" },
+        });
+        const rForkSolo = await cFork.nextJson(3000);
+        assert.strictEqual(rForkSolo.op, "reply");
+        assert.strictEqual(rForkSolo.payload.success, true);
+        const forkedB = rForkSolo.payload.data && rForkSolo.payload.data.sessionFile;
+        assert.ok(forkedB && forkedB !== origA, "fork must yield new sessionFile B: " + forkedB);
+
+        // 对旧路径 A 调用 stop_session：不能命中已迁移到 B 的 Hub
+        const cStopA = new TestWsClient(portEph, token);
+        await cStopA.handshake();
+        cStopA.sendJson({ type: "__agent", action: "stop_session", path: origA });
+        const rStopA = await cStopA.nextJson(3000);
+        assert.strictEqual(rStopA.ok, true);
+        assert.strictEqual(rStopA.stopped, false, "stop_session(old A) must NOT stop Hub rebound to B");
+        await cStopA.waitClose(2000);
+
+        // B 上的 Hub 必须仍然存活可用
+        cFork.sendJson({
+          type: "__hub",
+          op: "input",
+          clientId: "fork-solo",
+          payload: { type: "get_state", id: "gs-after-stop-a" },
+        });
+        const rGsB = await cFork.nextJson(3000);
+        assert.strictEqual(rGsB.op, "reply");
+        assert.strictEqual(rGsB.payload.success, true);
+        assert.strictEqual(rGsB.payload.data.sessionFile, forkedB);
+
+        // 对新路径 B 调用 stop_session：必须精准停掉该 Hub
+        const cStopB = new TestWsClient(portEph, token);
+        await cStopB.handshake();
+        cStopB.sendJson({ type: "__agent", action: "stop_session", path: forkedB });
+        const rStopB = await cStopB.nextJson(5000);
+        assert.strictEqual(rStopB.ok, true);
+        assert.strictEqual(rStopB.stopped, true, "stop_session(new B) must stop Hub running B");
+        await cStopB.waitClose(2000);
+        await cFork.waitClose(3000);
+        console.log("  [ok] rebind A->B clears old alias so stop_session(A) does not kill Hub on B");
+      } finally {
+        try {
+          agentEph.kill();
+        } catch (e) {}
+      }
+    }
 
     // 9. 环形缓冲淘汰 -> needResync=true + get_entries 恢复
     const portSmall = await getFreePort();

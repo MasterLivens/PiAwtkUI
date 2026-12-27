@@ -728,6 +728,10 @@ static remote_conn_t* remote_conn_connect_secure(const char* host, int32_t port,
   tk_websocket_t* ws;
   remote_conn_t* c;
   if (host == NULL || host[0] == '\0') return NULL;
+  if (token == NULL || token[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("配对 token 不能为空（连接必须经过 PIGUI2 认证与加密）");
+    return NULL;
+  }
   if (strchr(host, ':') != NULL) {
     tk_snprintf(url, sizeof(url), "ws://[%s]:%d/", host, (int)port);
   } else {
@@ -924,6 +928,10 @@ remote_async_t* remote_async_connect(const char* url, const char* token,
   tk_ws_callbacks_t wcbs;
   if (err_msg != NULL) *err_msg = NULL;
   if (url == NULL || url[0] == '\0') return NULL;
+  if (token == NULL || token[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("配对 token 不能为空（连接必须经过 PIGUI2 认证与加密）");
+    return NULL;
+  }
   c = TKMEM_ZALLOC(remote_async_t);
   if (c == NULL) return NULL;
   if (cbs != NULL) c->cbs = *cbs;
@@ -1318,6 +1326,53 @@ bool_t remote_mkdir(const remote_host_t* h, const char* parent, const char* name
 
 done:
   TKMEM_FREE(rpath);
+  TKMEM_FREE(line);
+  cJSON_Delete(resp);
+  cJSON_Delete(extra);
+  return ok;
+}
+
+bool_t remote_stop_session(const remote_host_t* h, const char* path, bool_t* out_stopped,
+                           char** err_msg) {
+  cJSON* extra = NULL;
+  cJSON* resp = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  if (out_stopped != NULL) *out_stopped = FALSE;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (h == NULL || path == NULL || path[0] == '\0') {
+    if (err_msg != NULL) *err_msg = xstrdup("empty session path");
+    return FALSE;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("out of memory");
+    return FALSE;
+  }
+  cJSON_AddStringToObject(extra, "path", path);
+  if (!remote_request_obj(h, "stop_session", extra, &line, err_msg)) goto done;
+  resp = cJSON_Parse(line);
+  if (resp == NULL) {
+    if (err_msg != NULL) *err_msg = xstrdup("remote returned invalid JSON");
+    goto done;
+  }
+  {
+    cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+    if (!cJSON_IsTrue(okv)) {
+      cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+      if (err_msg != NULL)
+        *err_msg = xstrdup(cJSON_IsString(ev) && ev->valuestring != NULL ? ev->valuestring
+                                                                         : "remote stop_session failed");
+      goto done;
+    }
+  }
+  if (out_stopped != NULL) {
+    cJSON* sv = cJSON_GetObjectItemCaseSensitive(resp, "stopped");
+    *out_stopped = cJSON_IsTrue(sv) ? TRUE : FALSE;
+  }
+  ok = TRUE;
+
+done:
   TKMEM_FREE(line);
   cJSON_Delete(resp);
   cJSON_Delete(extra);
@@ -1837,6 +1892,7 @@ bool_t remote_merge_catalog_host(catalog_t* c, const remote_host_t* h) {
           const char* cwd = NULL;
           const char* title = NULL;
           int64_t mtime = 0;
+          bool_t damaged = FALSE;
           if (!cJSON_IsObject(si)) continue;
           v = cJSON_GetObjectItemCaseSensitive(si, "path");
           if (cJSON_IsString(v)) p = v->valuestring;
@@ -1848,8 +1904,11 @@ bool_t remote_merge_catalog_host(catalog_t* c, const remote_host_t* h) {
           if (cJSON_IsString(v)) title = v->valuestring;
           v = cJSON_GetObjectItemCaseSensitive(si, "mtime_ms");
           if (cJSON_IsNumber(v)) mtime = (int64_t)v->valuedouble;
+          v = cJSON_GetObjectItemCaseSensitive(si, "damaged");
+          if (cJSON_IsTrue(v)) damaged = TRUE;
           if (p != NULL && p[0] != '\0') {
-            catalog_add_remote_session(proj, p, id, cwd == NULL ? dir : cwd, title, mtime);
+            catalog_add_remote_session_ex(proj, p, id, cwd == NULL ? dir : cwd, title, mtime,
+                                          damaged);
           }
         }
       }

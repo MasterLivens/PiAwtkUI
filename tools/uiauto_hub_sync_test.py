@@ -241,12 +241,13 @@ def main():
     node = shutil.which("node") or "node"
     fake_js = os.path.join(ROOT, "tools", "fakepi_hub.js")
 
-    wd = tempfile.mkdtemp(prefix="pigui_hubsync_")
+    wd = tempfile.mkdtemp(prefix="pigui_hubsync_", dir=os.path.dirname(args.bin))
     sessions_root = os.path.join(wd, "sessions")
     project = os.path.join(wd, "proj")
     appdata = os.path.join(wd, "localappdata")
     os.makedirs(sessions_root, exist_ok=True)
     os.makedirs(project, exist_ok=True)
+    os.makedirs(os.path.join(appdata, "piGui"), exist_ok=True)
     session_path = seed_session(
         sessions_root, project, "2026-01-01T00-00-01-000Z_sync1.jsonl",
         "sync1", "Sync Demo Session", "2026-01-01T00:00:01.000Z"

@@ -29,6 +29,21 @@ const history = [];
 let turnSeq = 0;
 let forkSeq = 0;
 let curSessionFile = sessionArg || "";
+if (!curSessionFile && process.env.FAKEPI_NEW_SESSION_FILE) {
+  curSessionFile = process.env.FAKEPI_NEW_SESSION_FILE;
+  try {
+    fs.mkdirSync(path.dirname(curSessionFile), { recursive: true });
+    if (!fs.existsSync(curSessionFile)) {
+      fs.writeFileSync(
+        curSessionFile,
+        JSON.stringify({ type: "session", version: 3, id: "ephemeral-1", cwd: process.cwd() }) + "\n",
+        "utf8"
+      );
+    }
+  } catch (e) {
+    /* ignore */
+  }
+}
 let curThinkingLevel = "medium";
 let pendingQuestionId = null;
 let pendingQuestionTurn = 0;

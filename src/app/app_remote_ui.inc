@@ -1039,30 +1039,39 @@ static bool_t remote_start_local_agent(int32_t port, const char* token, char** e
   }
   tk_snprintf(port_s, sizeof(port_s), "%d", (int)port);
   {
-    char* argv[] = {node == NULL ? (char*)"node" : node,
-                    script,
-                    (char*)"--port",
-                    port_s,
-                    (char*)"--token",
-                    (char*)token,
-                    (char*)"--bind",
-                    (char*)"0.0.0.0",
-                    NULL};
+    char* trash_dir = sessions_trash_dir();
+    char* argv[12];
+    int32_t argc = 0;
     tk_process_t* proc = tk_process_create();
     char* perr = NULL;
     char* adir = app_state_dir();
     char* alog = adir == NULL ? NULL : path_join(adir, "local-agent.log");
+    argv[argc++] = node == NULL ? (char*)"node" : node;
+    argv[argc++] = script;
+    argv[argc++] = (char*)"--port";
+    argv[argc++] = port_s;
+    argv[argc++] = (char*)"--token";
+    argv[argc++] = (char*)token;
+    argv[argc++] = (char*)"--bind";
+    argv[argc++] = (char*)"0.0.0.0";
+    if (trash_dir != NULL && trash_dir[0] != '\0') {
+      argv[argc++] = (char*)"--trash-dir";
+      argv[argc++] = trash_dir;
+    }
+    argv[argc] = NULL;
     if (proc == NULL || tk_process_start(proc, NULL, argv, NULL, alog, &perr) != RET_OK) {
       if (err_msg != NULL)
         *err_msg = xstrdupf("本机 agent 启动失败：%s", perr == NULL ? "?" : perr);
       TKMEM_FREE(perr);
       if (proc != NULL) tk_process_destroy(proc);
+      TKMEM_FREE(trash_dir);
       TKMEM_FREE(alog);
       TKMEM_FREE(adir);
       TKMEM_FREE(node);
       TKMEM_FREE(script);
       return FALSE;
     }
+    TKMEM_FREE(trash_dir);
     TKMEM_FREE(alog);
     TKMEM_FREE(adir);
     sleep_ms(200);
@@ -1950,7 +1959,9 @@ static ret_t on_local_qr(void* ctx, event_t* e) {
     return RET_OK;
   }
   remote_local_lan_ip(ip, sizeof(ip));
-  tk_snprintf(s_local_qr_url, sizeof(s_local_qr_url), "http://%s:%d/?token=%s", ip, (int)port,
+  /* token 放 URL fragment：浏览器不会随 HTTP GET 发到网络或写进访问日志，
+   * WebSocket 业务通道仍走 PIGUI2 + AES-256-GCM 加密。 */
+  tk_snprintf(s_local_qr_url, sizeof(s_local_qr_url), "http://%s:%d/#token=%s", ip, (int)port,
               token);
   TKMEM_FREE(port_s);
   TKMEM_FREE(token);

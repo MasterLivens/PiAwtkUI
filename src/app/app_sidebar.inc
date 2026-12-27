@@ -474,7 +474,11 @@ static ret_t on_row_enter(void* ctx, event_t* e) {
   widget_t* lb2 = row == NULL ? NULL : widget_lookup(row, "time", TRUE);
   widget_t* cbx = row == NULL ? NULL : widget_lookup(row, "cbx", TRUE);
   if (s == NULL || lb2 == NULL) return RET_OK;
-  set_text_safe(lb2, session_state_word(session_state_host(s->path, s->host_id)));
+  if (s->damaged) {
+    set_text_safe(lb2, TR("damaged"));
+  } else {
+    set_text_safe(lb2, session_state_word(session_state_host(s->path, s->host_id)));
+  }
   widget_invalidate_force(lb2, NULL);
   if (cbx != NULL && !s_sel_mode) {
     set_text_safe(cbx, sel_mark(FALSE));
@@ -493,7 +497,9 @@ static ret_t on_row_leave(void* ctx, event_t* e) {
   char when[64];
   marquee_stop();
   if (s == NULL || lb2 == NULL) return RET_OK;
-  if (session_state_host(s->path, s->host_id) == SS_BUSY)
+  if (s->damaged)
+    tk_snprintf(when, sizeof(when), "%s", TR("damaged"));
+  else if (session_state_host(s->path, s->host_id) == SS_BUSY)
     tk_snprintf(when, sizeof(when), "%s", TR("running"));
   else format_relative_time(s->mtime_ms, when, sizeof(when));
   set_text_safe(lb2, when);
@@ -649,6 +655,7 @@ static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
   const char* host = w == NULL ? NULL : row_prop_path(w, "phost");
   (void)ctx;
   if (host == NULL || host[0] == '\0') return RET_OK;
+  s_focus_path[0] = '\0';
   remote_host_toggle_collapse(host);
   mark_sidebar_dirty();
   return RET_OK;
@@ -851,12 +858,16 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     shown++;
     title = (s->title != NULL && *s->title != '\0') ? s->title : TR("(untitled session)");
     st = session_state_host(s->path, s->host_id);
-    if (st == SS_BUSY) {
+    if (s->damaged) {
+      tk_snprintf(when, sizeof(when), "%s", TR("damaged"));
+      tk_snprintf(label, sizeof(label), "[%s] %s", TR("damaged"), title);
+    } else if (st == SS_BUSY) {
       tk_snprintf(when, sizeof(when), "%s", TR("running"));
+      tk_snprintf(label, sizeof(label), "%s", title);
     } else {
       format_relative_time(s->mtime_ms, when, sizeof(when));
+      tk_snprintf(label, sizeof(label), "%s", title);
     }
-    tk_snprintf(label, sizeof(label), "%s", title);
     is_cur = (a.session_path != NULL && path_same(a.session_path, s->path) &&
               host_same_id(a.session_host, s->host_id))
                  ? TRUE
@@ -905,8 +916,13 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
                                  : (is_cur ? "side_item_active" : "side_item"));
     if (lbdot != NULL) {
       widget_set_name(lbdot, "dot");
-      widget_use_style(lbdot, session_dot_style(st));
-      set_text_safe(lbdot, session_dot_mark(st));
+      if (s->damaged) {
+        widget_use_style(lbdot, "dot_open");
+        set_text_safe(lbdot, "!");
+      } else {
+        widget_use_style(lbdot, session_dot_style(st));
+        set_text_safe(lbdot, session_dot_mark(st));
+      }
     }
     if (lb != NULL) {
       widget_use_style(lb, remote ? (is_cur ? "side_remote_session_active" : "side_remote_session")

@@ -29,6 +29,7 @@ const os = require("os");
 const path = require("path");
 const dgram = require("dgram");
 const crypto = require("crypto");
+const { StringDecoder } = require("string_decoder");
 const { spawn } = require("child_process");
 
 function argVal(name, dflt) {
@@ -38,7 +39,14 @@ function argVal(name, dflt) {
 const PORT = parseInt(argVal("--port", process.env.PIGUI_AGENT_PORT || "8765"), 10);
 const BIND = argVal("--bind", process.env.PIGUI_AGENT_BIND || "127.0.0.1");
 const TOKEN = argVal("--token", process.env.PIGUI_AGENT_TOKEN || "");
+if (!TOKEN || !String(TOKEN).trim()) {
+  console.error(
+    "pigui-agent: --token / PIGUI_AGENT_TOKEN is required (connections must authenticate and encrypt)"
+  );
+  process.exit(1);
+}
 const LOG_FILE = process.env.PIGUI_AGENT_LOG || "";
+const TRASH_DIR = argVal("--trash-dir", process.env.PIGUI_AGENT_TRASH_DIR || "");
 const MDNS_ENABLED = process.env.PIGUI_AGENT_MDNS !== "0" && !process.argv.includes("--no-mdns");
 const RELAY_ENABLED = process.env.PIGUI_AGENT_NO_RELAY !== "1" && !process.argv.includes("--no-relay");
 const RELAY_LIST_TIMEOUT_MS =
@@ -149,6 +157,7 @@ function makeDir(reqPath, reqName) {
 }
 
 function trashRoot() {
+  if (TRASH_DIR && String(TRASH_DIR).trim()) return path.resolve(expandHome(String(TRASH_DIR).trim()));
   const env = process.env.PIGUI_AGENT_TRASH_DIR;
   if (env && String(env).trim()) return path.resolve(expandHome(String(env).trim()));
   return path.join(agentHome(), ".pi", "agent", "trash");
@@ -252,7 +261,26 @@ function moveFileSync(src, dst) {
   }
 }
 
-function deleteSession(reqPath) {
+async function moveFileWithRetry(src, dst) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      moveFileSync(src, dst);
+      return;
+    } catch (e) {
+      lastErr = e;
+      const code = e && e.code;
+      if ((code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr;
+}
+
+async function deleteSessionAsync(reqPath) {
   if (!reqPath) return { ok: false, error: "session path is empty" };
   const root = sessionsRoot();
   const target = path.resolve(expandHome(String(reqPath)));
@@ -262,6 +290,15 @@ function deleteSession(reqPath) {
   const check = checkExistingInside(root, target);
   if (!check.ok) return check;
   const realTarget = check.real;
+  /* 若该会话正有共享 Hub 进程运行，必须先停止并等待子进程退出再移走文件，
+   * 避免 Windows 文件占用或 pi 退出前写回导致残缺文件复活。 */
+  const stopRes = await hubStopForPathAsync(
+    target !== realTarget ? [realTarget, target] : [realTarget],
+    4000
+  );
+  if (!stopRes.ok) {
+    return { ok: false, error: stopRes.error || "failed to stop active session process" };
+  }
   if (process.env.PIGUI_AGENT_PURGE === "1") {
     try {
       fs.unlinkSync(realTarget);
@@ -280,7 +317,7 @@ function deleteSession(reqPath) {
     const proj = path.basename(path.dirname(realTarget)) || "misc";
     const destDir = path.join(trashRoot(), stamp, proj);
     const dst = uniqueDestPath(destDir, path.basename(realTarget));
-    moveFileSync(realTarget, dst);
+    await moveFileWithRetry(realTarget, dst);
     logLine("delete session " + realTarget + " -> " + dst);
     return { ok: true, path: dst };
   } catch (e) {
@@ -343,7 +380,7 @@ function sanitizeTitle(text) {
 }
 
 function parseSessionFile(filePath) {
-  const info = { id: null, cwd: null, title: null, customName: null };
+  const info = { id: null, cwd: null, title: null, customName: null, hasHeader: false };
   let fd = -1;
   try {
     fd = fs.openSync(filePath, "r");
@@ -351,7 +388,8 @@ function parseSessionFile(filePath) {
     const headLen = Math.min(st.size, HEAD_BYTES);
     const head = Buffer.alloc(headLen);
     fs.readSync(fd, head, 0, headLen, 0);
-    let state = 0;
+    let gotHeader = false;
+    let gotTitle = false;
     for (const line of head.toString("utf8").split("\n")) {
       if (!line.startsWith("{")) continue;
       let rec;
@@ -360,11 +398,12 @@ function parseSessionFile(filePath) {
       } catch (e) {
         continue;
       }
-      if (state === 0 && rec.type === "session") {
+      if (!gotHeader && rec.type === "session") {
         if (typeof rec.id === "string") info.id = rec.id;
         if (typeof rec.cwd === "string") info.cwd = rec.cwd;
-        state = 1;
-      } else if (state === 1 && rec.type === "message") {
+        gotHeader = true;
+        info.hasHeader = true;
+      } else if (!gotTitle && rec.type === "message") {
         const msg = rec.message;
         if (msg && msg.role === "user") {
           if (typeof msg.content === "string") {
@@ -377,7 +416,7 @@ function parseSessionFile(filePath) {
               }
             }
           }
-          state = 2;
+          gotTitle = true;
         }
       } else if (rec.type === "session_info" && typeof rec.name === "string" && rec.name) {
         info.customName = sanitizeTitle(rec.name);
@@ -437,6 +476,8 @@ function scanSessions() {
     } catch (e) {
       continue;
     }
+    let siblingCwd = "";
+    const parsedEntries = [];
     for (const name of files) {
       if (!name.endsWith(".jsonl")) continue;
       const full = path.join(projDir, name);
@@ -448,21 +489,25 @@ function scanSessions() {
       }
       if (!st.isFile()) continue;
       const parsed = parseSessionFile(full);
-      const dir = parsed.cwd || projDir;
+      if (parsed.cwd && !siblingCwd) siblingCwd = parsed.cwd;
+      parsedEntries.push({ full, mtime: Math.floor(st.mtimeMs), parsed });
+    }
+    for (const item of parsedEntries) {
+      const dir = item.parsed.cwd || siblingCwd || projDir;
       const key = normKey(dir).toLowerCase();
       let proj = projectsByDir.get(key);
       if (!proj) {
         proj = { dir, name: path.basename(normKey(dir)) || dir, mtime_ms: 0, sessions: [] };
         projectsByDir.set(key, proj);
       }
-      const mtime = Math.floor(st.mtimeMs);
-      if (mtime > proj.mtime_ms) proj.mtime_ms = mtime;
+      if (item.mtime > proj.mtime_ms) proj.mtime_ms = item.mtime;
       proj.sessions.push({
-        path: full,
-        id: parsed.id || "",
+        path: item.full,
+        id: item.parsed.id || "",
         cwd: dir,
-        title: parsed.title || "",
-        mtime_ms: mtime,
+        title: item.parsed.title || "",
+        mtime_ms: item.mtime,
+        damaged: !item.parsed.hasHeader,
       });
     }
   }
@@ -1095,6 +1140,214 @@ function hubRemoveSubscriber(hub, sub) {
   }
 }
 
+function hubTotalSubscribers(hub) {
+  if (!hub) return 0;
+  return hub.subscribers.size + hub.pendingSubscribers.length;
+}
+
+function hubUnregister(hub) {
+  if (!hub) return;
+  for (const [k, v] of hubs.entries()) {
+    if (v === hub) hubs.delete(k);
+  }
+}
+
+function hubRebindSessionPath(hub, newPath) {
+  if (!hub || typeof newPath !== "string") return false;
+  const trimmed = newPath.trim();
+  if (!trimmed) return false;
+  const newKey = normalizeSessionKey(trimmed);
+  const oldKey = hub.key;
+  if (!hub.aliases) hub.aliases = new Set();
+  if (newKey === oldKey) {
+    hub.sessionPath = trimmed;
+    hub.aliases.clear();
+    hub.aliases.add(newKey);
+    return true;
+  }
+  const existing = hubs.get(newKey);
+  if (existing && existing !== hub && (!existing.exited || existing.stopping || existing.stuck)) {
+    /* 目标 key 已有别的活跃/停机中 Hub：不覆盖对方注册表项、不污染当前 hub.sessionPath，
+     * 仅在冲突分支把 newKey 记入 hub.aliases，确保后续 stop_session / delete_session 能一并停掉它。 */
+    hub.aliases.add(newKey);
+    logLine(`hub rebind skipped (conflict, alias recorded) ${oldKey} -> ${newKey}`);
+    return false;
+  }
+  if (hubs.get(oldKey) === hub) hubs.delete(oldKey);
+  hub.key = newKey;
+  hub.sessionPath = trimmed;
+  /* 成功迁移到新会话后清空旧 key 别名，避免后续删旧会话时误停已切到新会话的 Hub。 */
+  hub.aliases.clear();
+  hub.aliases.add(newKey);
+  hubs.set(newKey, hub);
+  logLine(`hub rebind ${oldKey} -> ${newKey}`);
+  return true;
+}
+
+function hubFindBlockedForKey(key) {
+  if (!key) return null;
+  for (const [k, hub] of hubs.entries()) {
+    if (!hub || (!hub.stopping && !hub.stuck)) continue;
+    if (k === key) return hub;
+    if (hub.sessionPath && normalizeSessionKey(hub.sessionPath) === key) return hub;
+    if (hub.aliases && hub.aliases.has(key)) return hub;
+  }
+  return null;
+}
+
+function hubStopOneAsync(hub, timeoutMs) {
+  if (!hub) return Promise.resolve({ ok: true, stopped: false });
+  logLine(`hub stop for deleted session key=${hub.key}`);
+  if (hub.idleTimer) {
+    clearTimeout(hub.idleTimer);
+    hub.idleTimer = null;
+  }
+  hub.stopping = true;
+  if (!hub.exited) {
+    hub.exited = true;
+    hub.exitCode = 0;
+    const waiting = hub.pendingSubscribers.slice();
+    hub.pendingSubscribers = [];
+    for (const s of waiting) {
+      if (!s.conn.closed) {
+        s.conn.sendJson({
+          type: "__hub",
+          op: "hello",
+          ok: false,
+          error: "session deleted",
+        });
+        s.conn.end();
+      }
+    }
+    hubBroadcast(hub, { type: "__process_exit", exitCode: 0, reason: "deleted" });
+    for (const s of hub.subscribers) {
+      try {
+        s.conn.end();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    hub.subscribers.clear();
+    hub.reqOwner.clear();
+    hub.pendingInputs = [];
+    hub.pendingUsers = [];
+  }
+  const child = hub.child;
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    hub.stopping = false;
+    hub.stuck = false;
+    hubUnregister(hub);
+    return Promise.resolve({ ok: true, stopped: true });
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let escTimer = null;
+    let hardTimer = null;
+    const finish = (ok, err) => {
+      if (settled) return;
+      settled = true;
+      if (escTimer) clearTimeout(escTimer);
+      if (hardTimer) clearTimeout(hardTimer);
+      child.removeListener("close", onExit);
+      child.removeListener("exit", onExit);
+      if (ok) {
+        hub.stopping = false;
+        hub.stuck = false;
+        hubUnregister(hub);
+        resolve({ ok: true, stopped: true });
+      } else {
+        /* 超时仍未退出：保留注册表中的停机/僵尸占位（stuck=true），阻止新订阅重复 spawn 第二个 pi；
+         * 等子进程后续真正 close/exit 时由 finishExit 自动摘除。 */
+        hub.stuck = true;
+        logLine(`hub stop timeout (stuck) key=${hub.key}`);
+        resolve({ ok: false, stopped: false, error: err });
+      }
+    };
+    const onExit = () => finish(true);
+    child.once("close", onExit);
+    child.once("exit", onExit);
+
+    try {
+      if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+    } catch (e) {
+      /* ignore */
+    }
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    } catch (e) {
+      /* ignore */
+    }
+    if (child.exitCode !== null || child.signalCode !== null) {
+      finish(true);
+      return;
+    }
+
+    const totalMs = Math.max(500, timeoutMs || 4000);
+    const escMs = Math.min(1500, Math.floor(totalMs / 2));
+    escTimer = setTimeout(() => {
+      if (settled || child.exitCode !== null || child.signalCode !== null) return;
+      try {
+        if (process.platform === "win32" && child.pid) {
+          spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch (e) {
+        /* ignore */
+      }
+    }, escMs);
+    if (escTimer.unref) escTimer.unref();
+
+    hardTimer = setTimeout(() => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        finish(true);
+      } else {
+        finish(false, "timeout waiting for active pi process to exit");
+      }
+    }, totalMs);
+    if (hardTimer.unref) hardTimer.unref();
+  });
+}
+
+async function hubStopForPathAsync(sessionPaths, timeoutMs) {
+  const list = Array.isArray(sessionPaths) ? sessionPaths : [sessionPaths];
+  const keys = new Set();
+  for (const p of list) {
+    if (p && String(p).trim()) keys.add(normalizeSessionKey(String(p).trim()));
+  }
+  if (keys.size === 0) return { ok: true, stopped: false };
+  const matched = new Set();
+  for (const [k, hub] of hubs.entries()) {
+    if (keys.has(k)) {
+      matched.add(hub);
+      continue;
+    }
+    if (hub && hub.sessionPath && keys.has(normalizeSessionKey(hub.sessionPath))) {
+      matched.add(hub);
+      continue;
+    }
+    if (hub && hub.aliases) {
+      for (const ak of hub.aliases) {
+        if (keys.has(ak)) {
+          matched.add(hub);
+          break;
+        }
+      }
+    }
+  }
+  if (matched.size === 0) return { ok: true, stopped: false };
+  const results = await Promise.all(
+    Array.from(matched).map((h) => hubStopOneAsync(h, timeoutMs || 4000))
+  );
+  for (const r of results) {
+    if (!r.ok) return { ok: false, stopped: false, error: r.error || "failed to stop hub" };
+  }
+  return { ok: true, stopped: true };
+}
+
 function hubWriteStdin(hub, line) {
   if (hub.exited) return false;
   if (hub.starting) {
@@ -1124,6 +1377,36 @@ function hubHandleClientInput(hub, sub, payload) {
   /* extension_ui_response 不是 RPC 命令，其 id 必须原样保留以匹配 pi 发出的 extension_ui_request.id */
   if (payload.type === "extension_ui_response") {
     hubWriteStdin(hub, JSON.stringify(payload) + "\n");
+    return;
+  }
+  /* 多订阅者（含等待就绪的 pendingSubscribers）共享同一 pi 进程时，
+   * 禁止原地 switch_session / new_session / fork / clone，避免把其他在线端的共享进程切走串台；
+   * 客户端应通过新 subscribe 订阅目标/新建会话。 */
+  if (
+    (payload.type === "switch_session" ||
+      payload.type === "new_session" ||
+      payload.type === "fork" ||
+      payload.type === "clone") &&
+    hubTotalSubscribers(hub) > 1
+  ) {
+    const hadId = Object.prototype.hasOwnProperty.call(payload, "id") && payload.id !== undefined;
+    const originalId = hadId ? payload.id : null;
+    const replyPayload = {
+      type: "response",
+      command: payload.type,
+      success: false,
+      error:
+        "cannot switch, fork, or start new session on a shared multi-subscriber hub; open a new subscription instead",
+    };
+    if (hadId) replyPayload.id = originalId;
+    if (!sub.conn.closed) {
+      sub.conn.sendJson({
+        type: "__hub",
+        op: "reply",
+        requestId: originalId,
+        payload: replyPayload,
+      });
+    }
     return;
   }
   const outPayload = Object.assign({}, payload);
@@ -1240,19 +1523,29 @@ function hubHandlePiLine(hub, line) {
         }
       }
 
-      if (
-        ev.command === "switch_session" &&
-        ev.success === true &&
-        !(ev.data && ev.data.cancelled) &&
-        owner.switchTarget &&
-        hub.subscribers.size <= 1
-      ) {
-        const newKey = normalizeSessionKey(owner.switchTarget);
-        if (newKey !== hub.key && !hubs.has(newKey)) {
-          if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
-          hub.key = newKey;
-          hub.sessionPath = owner.switchTarget;
-          hubs.set(newKey, hub);
+      if (ev.success === true && !(ev.data && ev.data.cancelled)) {
+        const respFile =
+          ev.data && typeof ev.data.sessionFile === "string" && ev.data.sessionFile.trim()
+            ? ev.data.sessionFile.trim()
+            : null;
+        let targetPath = null;
+        if (ev.command === "switch_session") {
+          targetPath = respFile || owner.switchTarget;
+        } else if (
+          ev.command === "get_state" ||
+          ev.command === "new_session" ||
+          ev.command === "fork" ||
+          ev.command === "clone"
+        ) {
+          targetPath = respFile;
+        }
+        /* ephemeral:* 首次获得真实 sessionFile，或单订阅者下发生会话切换/新建/分叉时，
+         * 将 Hub 注册表重绑定到最新路径，确保 delete_session 与其它端订阅能命中同一 Hub。 */
+        if (
+          targetPath &&
+          (String(hub.key || "").startsWith("ephemeral:") || hubTotalSubscribers(hub) <= 1)
+        ) {
+          hubRebindSessionPath(hub, targetPath);
         }
       }
 
@@ -1347,8 +1640,11 @@ function hubSpawn(key, cwd, sessionPath) {
     key,
     cwd,
     sessionPath,
+    aliases: new Set(sessionPath ? [normalizeSessionKey(sessionPath)] : []),
     child,
     starting: true,
+    stopping: false,
+    stuck: false,
     exited: false,
     exitCode: 0,
     seq: 0,
@@ -1370,6 +1666,9 @@ function hubSpawn(key, cwd, sessionPath) {
   logLine(`subscribe cwd=${cwd} session=${sessionPath || ""} cmd=${spec.cmd}`);
 
   const finishExit = (code) => {
+    hub.stopping = false;
+    hub.stuck = false;
+    hubUnregister(hub);
     if (hub.exited) return;
     hub.exited = true;
     hub.exitCode = typeof code === "number" ? code : -1;
@@ -1378,7 +1677,6 @@ function hubSpawn(key, cwd, sessionPath) {
       clearTimeout(hub.idleTimer);
       hub.idleTimer = null;
     }
-    if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
     if (hub.starting) {
       const waiting = hub.pendingSubscribers.slice();
       hub.pendingSubscribers = [];
@@ -1520,6 +1818,19 @@ function handleSubscribe(conn, req, leftover) {
       : "client-" + crypto.randomBytes(6).toString("hex");
   const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
 
+  const blockedHub = hubFindBlockedForKey(key);
+  if (blockedHub) {
+    conn.sendJson({
+      type: "__hub",
+      op: "hello",
+      ok: false,
+      error: blockedHub.stuck
+        ? "previous pi process for this session did not exit; retry or restart agent"
+        : "session is currently stopping; please retry shortly",
+    });
+    conn.end();
+    return;
+  }
   let hub = hubs.get(key);
   if (!hub || hub.exited) {
     hub = hubSpawn(key, cwd, sessionPath);
@@ -1541,8 +1852,9 @@ function handleSubscribe(conn, req, leftover) {
   };
 
   conn.onClose = () => hubRemoveSubscriber(hub, sub);
+  const subDecoder = new StringDecoder("utf8");
   conn.onData = (chunk) => {
-    const text = chunk.toString("utf8");
+    const text = subDecoder.write(chunk);
     if (!sub.ready) {
       sub.leftover += text;
       return;
@@ -2187,7 +2499,7 @@ function upstreamRequest(hostCfg, reqObj, timeoutMs) {
   return new Promise((resolve, reject) => {
     let up = null;
     let done = false;
-    let buf = "";
+    let buf = Buffer.alloc(0);
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
@@ -2212,10 +2524,12 @@ function upstreamRequest(hostCfg, reqObj, timeoutMs) {
         }
         up = client;
         up.onData = (chunk) => {
-          buf += chunk.toString("utf8");
-          const nl = buf.indexOf("\n");
+          /* 大响应可能被拆成多个 4MB 加密帧，必须先按字节拼接再按 UTF-8 解码，
+           * 否则多字节字符正好跨帧时会被破坏。 */
+          buf = Buffer.concat([buf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+          const nl = buf.indexOf(10);
           if (nl >= 0) {
-            const line = buf.slice(0, nl);
+            const line = buf.subarray(0, nl).toString("utf8");
             try {
               finish(null, JSON.parse(line));
             } catch (e) {
@@ -2233,13 +2547,14 @@ function upstreamRequest(hostCfg, reqObj, timeoutMs) {
 function handleRelaySubscribe(conn, hostCfg, req, leftover) {
   let up = null;
   let pendingClientBuf = leftover || "";
+  const clientDecoder = new StringDecoder("utf8");
   logLine(`relay subscribe host=${hostCfg.name} (${hostCfg.host}:${hostCfg.port}) session=${req.sessionPath || "(new)"}`);
 
   conn.onData = (chunk) => {
     if (up) {
       up.sendPlain(chunk);
     } else {
-      pendingClientBuf += chunk.toString("utf8");
+      pendingClientBuf += clientDecoder.write(chunk);
     }
   };
   conn.onClose = () => {
@@ -2378,7 +2693,7 @@ function handleWsConnection(ws) {
           ok: true,
           version: 1,
           protocol: 2,
-          capabilities: ["list_files", "upload_attachment", "shutdown"],
+          capabilities: ["list_files", "upload_attachment", "shutdown", "stop_session"],
           os: process.platform,
           hostname: os.hostname(),
           user,
@@ -2554,15 +2869,60 @@ function handleWsConnection(ws) {
         conn.end();
         return;
       }
-      if (action === "delete_session") {
-        let r;
-        try {
-          r = deleteSession(req.path);
-        } catch (e) {
-          r = { ok: false, error: String(e && e.message ? e.message : e) };
+      if (action === "stop_session") {
+        const reqPath = req.path ? String(req.path).trim() : "";
+        if (!reqPath) {
+          conn.sendJson({
+            type: "__agent_response",
+            action: "stop_session",
+            ok: false,
+            error: "session path is empty",
+          });
+          conn.end();
+          return;
         }
-        conn.sendJson(Object.assign({ type: "__agent_response", action: "delete_session" }, r));
-        conn.end();
+        const resolved = path.resolve(expandHome(reqPath));
+        const real = realpathOrNull(resolved);
+        const targets = real && real !== resolved ? [real, resolved] : [resolved];
+        hubStopForPathAsync(targets, 4000)
+          .then((r) => {
+            if (!conn.closed) {
+              conn.sendJson(Object.assign({ type: "__agent_response", action: "stop_session" }, r));
+              conn.end();
+            }
+          })
+          .catch((e) => {
+            if (!conn.closed) {
+              conn.sendJson({
+                type: "__agent_response",
+                action: "stop_session",
+                ok: false,
+                error: String(e && e.message ? e.message : e),
+              });
+              conn.end();
+            }
+          });
+        return;
+      }
+      if (action === "delete_session") {
+        deleteSessionAsync(req.path)
+          .then((r) => {
+            if (!conn.closed) {
+              conn.sendJson(Object.assign({ type: "__agent_response", action: "delete_session" }, r));
+              conn.end();
+            }
+          })
+          .catch((e) => {
+            if (!conn.closed) {
+              conn.sendJson({
+                type: "__agent_response",
+                action: "delete_session",
+                ok: false,
+                error: String(e && e.message ? e.message : e),
+              });
+              conn.end();
+            }
+          });
         return;
       }
       if (action === "undelete_session") {
@@ -2643,8 +3003,9 @@ function handleWsConnection(ws) {
     }
   }
 
+  const handshakeDecoder = new StringDecoder("utf8");
   conn.onData = (chunk) => {
-    plainText += chunk.toString("utf8");
+    plainText += handshakeDecoder.write(chunk);
     if (!subscribed) processLines();
   };
   ws.start();

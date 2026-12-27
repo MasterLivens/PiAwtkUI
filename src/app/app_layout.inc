@@ -16,28 +16,9 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
     if (queue_undo_promote()) return RET_STOP;
     return RET_OK;
   }
-  if (evt->ctrl) {
-    if (platform_env_get_bool("PIGUI_KEYDEBUG")) {
-      widget_t* t = ui_focus_widget();
-      log_debug("piGui: Ctrl+键 时焦点=%s / %s 打字中=%d\n", t == NULL ? "-" : widget_get_type(t),
-                t == NULL ? "-" : t->name, (int)ui_is_typing());
-    }
+  if (evt->ctrl && !evt->alt) {
+    /* 缩放快捷键不限制 Shift（美式键盘 Ctrl++ 即 Ctrl+Shift+=） */
     switch (evt->key) {
-      case TK_KEY_n:
-        new_chat();
-        return RET_STOP;
-      case TK_KEY_o:
-        add_folder_start();
-        return RET_STOP;
-      case TK_KEY_k:
-        if (pi_is_alive(a.pi)) pi_send_simple(a.pi, "compact");
-        return RET_STOP;
-      case TK_KEY_r:
-        catalog_rescan();
-        return RET_STOP;
-      case TK_KEY_d:
-        new_chat();
-        return RET_STOP;
       case TK_KEY_EQUAL:
       case TK_KEY_PLUS:
         scale_zoom(0.1f);
@@ -48,17 +29,53 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
       case TK_KEY_0:
         scale_reset();
         return RET_STOP;
+      default:
+        break;
+    }
+  }
+  if (evt->ctrl && !evt->alt && !evt->shift) {
+    bool_t typing = ui_is_typing();
+    if (platform_env_get_bool("PIGUI_KEYDEBUG")) {
+      widget_t* t = ui_focus_widget();
+      log_debug("piGui: Ctrl+键 时焦点=%s / %s 打字中=%d\n", t == NULL ? "-" : widget_get_type(t),
+                t == NULL ? "-" : t->name, (int)typing);
+    }
+    switch (evt->key) {
+      case TK_KEY_n:
+        /* 在输入框/过滤框打字时不截胡快捷键，避免打字或误触时突然清屏新建会话 */
+        if (!typing) {
+          new_chat();
+          return RET_STOP;
+        }
+        break;
+      case TK_KEY_o:
+        if (!typing) {
+          add_folder_start();
+          return RET_STOP;
+        }
+        break;
+      case TK_KEY_k:
+        if (!typing && pi_is_alive(a.pi)) {
+          pi_send_simple(a.pi, "compact");
+          return RET_STOP;
+        }
+        break;
+      case TK_KEY_r:
+        if (!typing) {
+          catalog_rescan();
+          return RET_STOP;
+        }
+        break;
       case TK_KEY_z:
-        /* 撤销最近一批删除（删不弹确认的代价就靠这个补回来） */
-        if (s_undo_n > 0) {
+        /* 仅在非打字状态下用 Ctrl+Z 撤销会话删除，避免劫持输入框里的文本撤回 */
+        if (!typing && s_undo_n > 0) {
           log_debug("piGui: Ctrl+Z 撤销刚才的删除（%d 个）\n", (int)s_undo_n);
           undo_last_delete();
           return RET_STOP;
         }
-        log_debug("piGui: Ctrl+Z：没有可撤销的删除\n");
         return RET_OK;
       case TK_KEY_a:
-        if (!ui_is_typing()) {
+        if (!typing) {
           char** list = NULL;
           int32_t n = sel_ordered_paths(&list, MAX_SEL), i;
           s_sel_mode = TRUE;
@@ -71,7 +88,7 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
         break;
       case TK_KEY_c:
         /* 聊天区有选区才接管：焦点在输入框/过滤框时让 mledit/edit 自己复制它自己的选区 */
-        if (!ui_is_typing() && chat_has_selection(&a.chat)) {
+        if (!typing && chat_has_selection(&a.chat)) {
           if (chat_copy_selection(&a.chat)) {
             log_debug("piGui: Ctrl+C 已复制聊天选区\n");
             state_flash(TR("Copied to clipboard"));
@@ -111,17 +128,44 @@ static ret_t on_key_shortcut(void* ctx, event_t* e) {
       }
       return RET_OK;
     case TK_KEY_DELETE:
-      if (s_sel_n > 0) {
+      /* 仅多选模式或焦点明确在会话行/会话列表本身（非项目头/按钮）时才允许 Delete 删会话，
+       * 且键盘删除一律弹确认防误删。 */
+      if (s_sel_mode && s_sel_n > 0) {
         log_debug("piGui: Del：删所勾选 %d 个\n", (int)s_sel_n);
-        delete_or_ask(s_sel, s_sel_n);
+        ask_delete(s_sel, s_sel_n);
         return RET_STOP;
       }
-      if (s_focus_path[0] != '\0') {
-        char* one[1];
-        one[0] = s_focus_path;
-        log_debug("piGui: Del：删焦点行\n");
-        delete_or_ask(one, 1);
-        return RET_STOP;
+      {
+        widget_t* t = ui_focus_widget();
+        const char* target_path = NULL;
+        bool_t on_non_session_row = FALSE;
+        while (t != NULL) {
+          if (t->name != NULL) {
+            if (tk_str_eq(t->name, "srow")) {
+              const char* sp = widget_get_prop_str(t, "spath", NULL);
+              target_path = (sp != NULL && sp[0] != '\0') ? sp : s_focus_path;
+              break;
+            }
+            if (tk_str_eq(t->name, "prow") || tk_str_eq(t->name, "pnew") ||
+                tk_str_eq(t->name, "phost_row") || tk_str_eq(t->name, "sec_local") ||
+                tk_str_eq(t->name, "sec_remote")) {
+              on_non_session_row = TRUE;
+              break;
+            }
+          }
+          if (t == a.sv_sessions && !on_non_session_row && s_focus_path[0] != '\0') {
+            target_path = s_focus_path;
+            break;
+          }
+          t = t->parent;
+        }
+        if (target_path != NULL && target_path[0] != '\0') {
+          char* one[1];
+          one[0] = (char*)target_path;
+          log_debug("piGui: Del：确认删焦点行 %s\n", target_path);
+          ask_delete(one, 1);
+          return RET_STOP;
+        }
       }
       return RET_OK;
     case TK_KEY_F2:

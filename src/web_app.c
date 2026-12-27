@@ -54,6 +54,7 @@ typedef struct _web_sess_item_t {
   char* proj;
   int32_t proj_idx;
   int64_t mtime_ms;
+  bool_t damaged;
 } web_sess_item_t;
 
 typedef struct _web_proj_item_t {
@@ -396,11 +397,19 @@ static void web_read_js_param(const char* name, char* out, int32_t cap) {
       {
         try {
           var key = UTF8ToString($0);
-          var params = new URLSearchParams(window.location.search || "");
-          var v = params.get(key);
-          if (v === null && window.parent && window.parent !== window) {
+          function findInLoc(loc) {
+            if (!loc) return null;
+            var v = new URLSearchParams(loc.search || "").get(key);
+            if (v === null || v === "") {
+              var h = String(loc.hash || "").replace(/^#/, "");
+              if (h) v = new URLSearchParams(h).get(key);
+            }
+            return v;
+          }
+          var v = findInLoc(window.location);
+          if ((v === null || v === "") && window.parent && window.parent !== window) {
             try {
-              v = new URLSearchParams(window.parent.location.search || "").get(key);
+              v = findInLoc(window.parent.location);
             } catch (e2) {}
           }
           if (v !== null && v !== "") {
@@ -3351,6 +3360,10 @@ static ret_t on_session_click(void* ctx, event_t* e) {
   (void)e;
   if (idx >= 0 && idx < g_web.n_sessions) {
     web_sess_item_t* s = &g_web.sessions[idx];
+    if (s->damaged) {
+      set_label_text(g_web.lb_state, "Damaged session (missing header) — delete from sidebar");
+      return RET_STOP;
+    }
     web_subscribe_session(s->cwd, s->path, s->title, s->proj, s->host_id, 0);
   }
   return RET_STOP;
@@ -3450,12 +3463,16 @@ static void web_render_host_projects(const char* want_host, int32_t sv_w, int32_
         }
 
         slb = label_create(srow, 14, 0, tk_max(40, row_w - 44), row_h);
-        style_text(slb, active ? "#F0F6FC" : "#9CA3AF", 13);
+        style_text(slb, s->damaged ? "#D9A05B" : (active ? "#F0F6FC" : "#9CA3AF"), 13);
         widget_set_style_str(slb, "normal:text_align_h", "left");
         widget_set_prop_bool(slb, WIDGET_PROP_ELLIPSES, TRUE);
         widget_set_sensitive(slb, FALSE);
-        tk_snprintf(stxt, sizeof(stxt), "%s %s", active ? "\xe2\x80\xa2" : "\xe2\x97\xa6",
-                    base_title);
+        if (s->damaged) {
+          tk_snprintf(stxt, sizeof(stxt), "! [Damaged] %s", base_title);
+        } else {
+          tk_snprintf(stxt, sizeof(stxt), "%s %s", active ? "\xe2\x80\xa2" : "\xe2\x97\xa6",
+                      base_title);
+        }
         set_label_text(slb, stxt);
 
         {
@@ -3755,6 +3772,7 @@ static void list_on_json(void* ctx, remote_async_t* c, const char* line) {
             xstrdup((pname != NULL && pname[0] != '\0') ? pname : dir_basename(pdir));
         g_web.sessions[g_web.n_sessions].proj_idx = pidx;
         g_web.sessions[g_web.n_sessions].mtime_ms = (int64_t)jnum(si, "mtime_ms", 0);
+        g_web.sessions[g_web.n_sessions].damaged = jbool(si, "damaged");
         g_web.n_sessions++;
       }
     }
@@ -4195,7 +4213,7 @@ static void web_apply_qr_payload(const char* raw) {
       bool_t secure = (strncmp(s, "https://", 8) == 0 || strncmp(s, "wss://", 6) == 0);
       const char* host_start = sep + 3;
       const char* host_end = host_start;
-      const char* q = strchr(host_start, '?');
+      const char* q = strpbrk(host_start, "?#");
       char host_buf[384];
       size_t hlen;
       while (*host_end != '\0' && *host_end != '/' && *host_end != '?' && *host_end != '#') {

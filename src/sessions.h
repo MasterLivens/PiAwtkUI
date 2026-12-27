@@ -15,6 +15,7 @@ typedef struct _session_info {
   char* title;
   char* host_id; /* NULL/空 = 本机；否则为 remote_host_t.name */
   int64_t mtime_ms;
+  bool_t damaged; /* TRUE = 缺失 {"type":"session"} 头，损坏不可打开（但可删除） */
 } session_info_t;
 
 typedef struct _project {
@@ -47,6 +48,8 @@ project_t* catalog_add_project_host(catalog_t* c, const char* dir, const char* h
 /** 把远程扫描到的一条会话加进项目（host_id 取自 project->host_id）。 */
 void catalog_add_remote_session(project_t* p, const char* path, const char* id, const char* cwd,
                                 const char* title, int64_t mtime_ms);
+void catalog_add_remote_session_ex(project_t* p, const char* path, const char* id, const char* cwd,
+                                   const char* title, int64_t mtime_ms, bool_t damaged);
 
 /**
  * @method sessions_path_same

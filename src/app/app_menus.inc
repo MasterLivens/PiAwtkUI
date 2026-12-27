@@ -180,25 +180,91 @@ static void delete_or_ask(char** paths, int32_t n) {
 
 /* 停一个会话的 pi（不动文件、不进撤销栈）。keep_sel=TRUE：多选里停完勾选还在。 */
 static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
-  int32_t i, stopped = 0, was_idle = 0;
+  int32_t i, stopped = 0, was_idle = 0, failed = 0;
+  char fail_msg[256] = "";
   for (i = 0; i < n; i++) {
-    const char* host = session_host_of_path(paths[i]);
-    worker_t* w = worker_find_host(paths[i], host);
-    if (w == NULL || !pi_is_alive(w->pi)) {
-      was_idle++;
-      continue;
+    const char* p = paths[i];
+    const char* host = session_host_of_path(p);
+    bool_t remote = (host != NULL && host[0] != '\0') ? TRUE : FALSE;
+    bool_t any_stopped = FALSE;
+    bool_t hub_failed = FALSE;
+    int32_t wi;
+    if (p == NULL || *p == '\0') continue;
+    for (wi = 0; wi < s_wk_n; wi++) {
+      worker_t* wk = &s_wk[wi];
+      if (wk->pi == NULL) continue;
+      if (wk->session_path != NULL && path_same(wk->session_path, p) &&
+          host_same_id(wk->host_id, host)) {
+        log_debug("piGui: 停会话的桌面连接 %s\n", p);
+        worker_close(wk);
+        any_stopped = TRUE;
+      }
     }
-    log_debug("piGui: 停会话的进程 %s\n", paths[i]);
-    worker_close(w);
-    stopped++;
+    /* Hub 模式（远端或本机服务在线）：worker_close 只断桌面 WS 订阅，必须同步调 stop_session
+     * 真正停掉 Hub 托管的共享 pi 进程并等待其退出。 */
+    if (remote) {
+      const remote_host_t* rh = remote_host_find(host);
+      char* err = NULL;
+      bool_t hub_stopped = FALSE;
+      if (rh != NULL) {
+        if (remote_stop_session(rh, p, &hub_stopped, &err)) {
+          if (hub_stopped) any_stopped = TRUE;
+        } else {
+          hub_failed = TRUE;
+          if (fail_msg[0] == '\0') {
+            if (err != NULL && strstr(err, "unknown action") != NULL) {
+              tk_snprintf(fail_msg, sizeof(fail_msg),
+                          TR("Remote agent is outdated (missing stop_session); please restart the remote agent."));
+            } else {
+              tk_snprintf(fail_msg, sizeof(fail_msg), TR("Could not stop remote session: %s"),
+                          err == NULL ? "?" : err);
+            }
+          }
+          log_warn("piGui: 停止远端 Hub 会话失败 %s: %s\n", p, err == NULL ? "?" : err);
+        }
+        TKMEM_FREE(err);
+      }
+    } else if (local_hub_is_running()) {
+      remote_host_t lh;
+      char* err = NULL;
+      bool_t hub_stopped = FALSE;
+      local_hub_fill_host(&lh);
+      if (remote_stop_session(&lh, p, &hub_stopped, &err)) {
+        if (hub_stopped) any_stopped = TRUE;
+      } else {
+        hub_failed = TRUE;
+        if (fail_msg[0] == '\0') {
+          if (err != NULL && strstr(err, "unknown action") != NULL) {
+            tk_snprintf(fail_msg, sizeof(fail_msg),
+                        TR("Local service is outdated (missing stop_session); please restart Local Service."));
+          } else {
+            tk_snprintf(fail_msg, sizeof(fail_msg), TR("Could not stop local Hub session: %s"),
+                        err == NULL ? "?" : err);
+          }
+        }
+        log_warn("piGui: 停止本机 Hub 会话失败 %s: %s\n", p, err == NULL ? "?" : err);
+      }
+      TKMEM_FREE(err);
+    }
+    if (hub_failed) {
+      failed++;
+    } else if (any_stopped) {
+      stopped++;
+    } else {
+      was_idle++;
+    }
   }
-  app_logf("步骤：停会话进程 停=%d 本来没开=%d", (int)stopped, (int)was_idle);
+  app_logf("步骤：停会话进程 停=%d 败=%d 本来没开=%d", (int)stopped, (int)failed, (int)was_idle);
   if (a.pi == NULL) set_state(TR("· disconnected"));
   update_header();
   catalog_rescan(); /* 保留折叠状态；内部会 refresh_sidebar_now 重建行 */
   (void)keep_sel;
   sel_refresh(); /* 同步多选条：计数/停止按钮禁用态/工具条显隐 */
   update_side_foot();
+  if (failed > 0 && fail_msg[0] != '\0') {
+    state_flash(fail_msg);
+    add_system_item(fail_msg);
+  }
   if (stopped > 0) {
     char msg[256];
     tk_snprintf(msg, sizeof(msg), TR("Stopped pi for %d session(s); session files are kept."),
@@ -213,7 +279,7 @@ static void do_stop(char** paths, int32_t n, bool_t keep_sel) {
     } else {
       add_system_item(msg);
     }
-  } else {
+  } else if (failed == 0) {
     add_system_item(TR("The session is not open; nothing to stop."));
   }
 }
@@ -288,10 +354,13 @@ static void ask_delete(char** paths, int32_t n) {
 static void do_delete(char** paths, int32_t n) {
   int32_t i, moved = 0, failed = 0, stopped = 0;
   bool_t remote_changed = FALSE;
+  bool_t deleted_active = FALSE;
   char trash[1024];
   char fail_msg[512];
+  char first_title[256];
   trash[0] = '\0';
   fail_msg[0] = '\0';
+  first_title[0] = '\0';
 
   undo_clear(); /* 「撤销刚才的删除」只记这一批：菜单里那条不该把上一次的也拖进来 */
 
@@ -299,32 +368,89 @@ static void do_delete(char** paths, int32_t n) {
     const char* p = paths[i];
     const char* host = NULL;
     bool_t remote = FALSE;
+    bool_t file_exists = TRUE;
+    bool_t is_active = FALSE;
     worker_t* w = NULL;
     char dst[1024];
     if (p == NULL || *p == '\0') continue;
+    /* 在 catalog_rescan 把条目清掉之前先把真实标题记下来 */
+    if (first_title[0] == '\0') session_title_of(p, first_title, sizeof(first_title));
     host = session_host_of_path(p);
     remote = (host != NULL && host[0] != '\0') ? TRUE : FALSE;
-    if (!remote && !path_exists(p)) {
-      failed++;
-      continue;
+    if (!remote) file_exists = path_exists(p);
+    is_active =
+        (a.session_path != NULL && path_same(a.session_path, p) && host_same_id(a.session_host, host))
+            ? TRUE
+            : FALSE;
+    /* 关闭所有匹配该路径的 worker（含后台与已退出但仍占槽位的前台 worker），
+     * 一律走 worker_close() 清理 owning worker，禁止绕过 worker 直接释放 a.pi 留下悬空指针。 */
+    {
+      int32_t wi;
+      for (wi = 0; wi < s_wk_n; wi++) {
+        worker_t* wk = &s_wk[wi];
+        bool_t match = FALSE;
+        if (wk->pi == NULL && !wk->fg) continue;
+        if (wk->session_path != NULL && path_same(wk->session_path, p) &&
+            host_same_id(wk->host_id, host)) {
+          match = TRUE;
+        } else if (is_active && wk->fg) {
+          match = TRUE;
+        }
+        if (match) {
+          log_debug("piGui: 删会话前先停它的进程 %s\n", p);
+          worker_close(wk);
+          stopped++;
+        }
+      }
+      if (is_active) {
+        w = fg_worker();
+        if (w != NULL) {
+          worker_close(w);
+          stopped++;
+        } else if (a.pi != NULL) {
+          /* 按指针反查 owning worker；绝不直接 destroy 无主指针，防止留下悬空 worker->pi */
+          bool_t closed_owner = FALSE;
+          for (wi = 0; wi < s_wk_n; wi++) {
+            if (s_wk[wi].pi == a.pi) {
+              worker_close(&s_wk[wi]);
+              stopped++;
+              closed_owner = TRUE;
+              break;
+            }
+          }
+          if (!closed_owner && a.pi != NULL) {
+            log_warn("piGui: do_delete 发现无主 a.pi 指针，仅置空不直接释放\n");
+            q_cancel_for_pi(a.pi);
+            if (s_q_owner == a.pi) queue_undo_clear();
+            a.pi = NULL;
+          }
+        }
+      }
     }
-    w = worker_find_host(p, host);
-    if (w != NULL && pi_is_alive(w->pi)) {
-      log_debug("piGui: 删会话前先停它的进程 %s\n", p);
-      worker_close(w);
-      stopped++;
+    if (s_focus_path[0] != '\0' && path_same(s_focus_path, p)) {
+      s_focus_path[0] = '\0';
     }
-    if (a.session_path != NULL && path_same(a.session_path, p) && host_same_id(a.session_host, host)) {
-      /* 正打开的就是被删的这个：界面回到“没有会话”的样子 */
+    if (is_active) {
+      /* 正打开的就是被删的这个：彻底清空会话与项目上下文，回到干净空态 */
+      deleted_active = TRUE;
+      TKMEM_FREE(a.cwd);
+      a.cwd = NULL;
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
       TKMEM_FREE(a.session_host);
       a.session_host = NULL;
       TKMEM_FREE(a.session_name);
       a.session_name = NULL;
+      TKMEM_FREE(a.usage_text);
+      a.usage_text = NULL;
+      TKMEM_FREE(a.usage_total_text);
+      a.usage_total_text = NULL;
       tr_clear(&(a.tr));
       a.cur_assistant = NULL;
       a.streaming = FALSE;
+      a.state_ready = FALSE;
+      a.run_started_ms = 0;
+      a.queue_count = 0;
       chat_rebuild(&(a.chat));
       update_header();
     }
@@ -350,11 +476,38 @@ static void do_delete(char** paths, int32_t n) {
       }
       TKMEM_FREE(rtrash);
       TKMEM_FREE(err);
-    } else if (sessions_delete_file(p, dst, sizeof(dst))) {
-      moved++;
-      undo_add_host(p, dst, NULL); /* 这一批记下来：右键菜单里有“撤销刚才的删除” */
     } else {
-      failed++;
+      bool_t hub_ok = TRUE;
+      /* 若本机服务在线，先请本机 Hub 停止并等待该会话共享 pi 进程退出（即便磁盘文件已不存在也要先停，
+       * 防止残留 pi 事后写回复活残缺文件）；停进程失败或旧服务不支持 stop_session 时一律拒绝移动文件。 */
+      if (local_hub_is_running()) {
+        remote_host_t lh;
+        char* err = NULL;
+        local_hub_fill_host(&lh);
+        if (!remote_stop_session(&lh, p, NULL, &err)) {
+          hub_ok = FALSE;
+          if (fail_msg[0] == '\0') {
+            if (err != NULL && strstr(err, "unknown action") != NULL) {
+              tk_snprintf(
+                  fail_msg, sizeof(fail_msg),
+                  TR("Local service is outdated (missing stop_session). Please restart Local Service in Remote Hosts before deleting."));
+            } else {
+              tk_snprintf(fail_msg, sizeof(fail_msg), TR("Could not stop local Hub session: %s"),
+                          err == NULL ? "?" : err);
+            }
+          }
+          log_warn("piGui: 删除前停止本机 Hub 会话失败 %s: %s\n", p, err == NULL ? "?" : err);
+        }
+        TKMEM_FREE(err);
+      }
+      if (!file_exists) {
+        failed++;
+      } else if (hub_ok && sessions_delete_file(p, dst, sizeof(dst))) {
+        moved++;
+        undo_add_host(p, dst, NULL);
+      } else {
+        failed++;
+      }
     }
     if (dst[0] != '\0' && trash[0] == '\0') {
       /* 报“这一批的目录”（trash/<时间戳>/…），说清这一批都在那儿 */
@@ -377,23 +530,20 @@ static void do_delete(char** paths, int32_t n) {
   update_header();
   update_side_foot();
 
-  /* 会话记录只写一句能扫读的：删了谁 / 删了几个。回收目录不写在这儿（太长，
-     而且用户要用的是“撤销”不是手动拾文件）；开发日志里有完整路径。 */
+  /* 会话记录只写一句能扫读的：删了谁 / 删了几个。刚删掉当前会话回到空态时，
+     只显示底部浮动撤销条，不往空对话里写系统行以免把居中空态页顶掉。 */
   if (moved > 0) {
     sb_t b;
-    char who[160];
     sb_init(&b);
     if (moved == 1) {
-      /* 名字用会话标题（不是文件名）：删完磁盘上就没有了，所以从 undo 栈里的原路径查 */
-      const char* orig = (s_undo_n > 0 && s_undo[0].from != NULL) ? s_undo[0].from : (char*)"?";
-      const char* nm = session_title_of(orig, who, sizeof(who));
-      sb_appendf(&b, TR("Deleted \"%s\""), (nm == NULL || nm[0] == '\0') ? "?" : nm);
+      const char* nm = first_title[0] != '\0' ? first_title : "?";
+      sb_appendf(&b, TR("Deleted \"%s\""), nm);
     } else {
       sb_appendf(&b, TR("Deleted %d sessions"), (int)moved);
     }
     if (stopped > 0) sb_append(&b, TR(" · pi closed for it"));
     if (failed > 0) sb_appendf(&b, TR(" (%d could not be deleted)"), (int)failed);
-    add_system_item(sb_str(&b));
+    if (!deleted_active && a.cwd != NULL) add_system_item(sb_str(&b));
     undo_bar_show(sb_str(&b)); /* 同句话飘在输入框上面（F02）：十秒、可暂停、可撤销 */
     sb_free(&b);
   } else {
@@ -907,9 +1057,14 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
     }
     /* 顺序和原型一致：打开 → 停止 → 删除 → 多选（状态不对的项直接不出现在菜单里）。
        项右边那小列是快捷键（Enter / Del / Ctrl+Z），和键盘 ↑↓+Enter 是同一条路。 */
-    menu_add_kbd("op", TR("Open"), s->path, NULL, "Enter");
-    if (s->host_id == NULL || s->host_id[0] == '\0')
-      menu_add_kbd("rn", TR("Rename…"), s->path, NULL, "F2"); /* 远端会话暂不支持改名，不显示误导入口 */
+    if (s->damaged) {
+      const char* why = TR("Session file is damaged (missing header) and cannot be opened.");
+      menu_add_dis("op", TR("Open"), why, NULL, "Enter", why);
+    } else {
+      menu_add_kbd("op", TR("Open"), s->path, NULL, "Enter");
+      if (s->host_id == NULL || s->host_id[0] == '\0')
+        menu_add_kbd("rn", TR("Rename…"), s->path, NULL, "F2"); /* 远端会话暂不支持改名，不显示误导入口 */
+    }
     menu_sep();
     if (st != SS_IDLE) {
       menu_add("st", st == SS_BUSY ? TR("Stop pi (will interrupt this run)") : TR("Stop pi"), s->path,

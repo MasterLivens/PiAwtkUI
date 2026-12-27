@@ -11,6 +11,7 @@
  */
 #include "test.h"
 #include "session_route.h"
+#include "sessions.h"
 
 static session_route_t decide(bool_t has_target, bool_t target_is_fg, bool_t target_bg,
                               bool_t fg_exists, bool_t fg_alive, bool_t fg_busy,
@@ -90,4 +91,76 @@ void test_session_route(void) {
   TEST_ASSERT_FALSE(session_sel_mode_keep(TRUE, -1));
   TEST_ASSERT_TRUE(session_sel_mode_keep(TRUE, 1));
   TEST_ASSERT_TRUE(session_sel_mode_keep(TRUE, 8));
+
+  /* 缺省 session 头的受损 .jsonl 仍能解析标题并继承同目录兄弟会话的 cwd，
+   * 不产生 --D--Work-...-- 假项目或 (untitled session) */
+  {
+    char* old_sdir = test_env_take("PI_CODING_AGENT_SESSION_DIR");
+    char* sess_root = xstrdupf("%s/sess_headerless_root", test_temp_dir());
+    char* proj_dir = xstrdupf("%s/RealProj", test_temp_dir());
+    char* encoded_sub = xstrdupf("%s/--D--Work-RealProj--", sess_root);
+    char* valid_file = xstrdupf("%s/2026-12-22T10-00-00-000Z_aaa.jsonl", encoded_sub);
+    char* broken_file = xstrdupf("%s/2026-12-22T12-50-37-743Z_bbb.jsonl", encoded_sub);
+    char* valid_body = NULL;
+    const char* broken_body =
+        "{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\","
+        "\"content\":[{\"type\":\"text\",\"text\":\"Recovered headerless title\"}]}}\n";
+    char* proj_dir_esc = NULL;
+    catalog_t cat;
+    int32_t i;
+    bool_t found_broken = FALSE;
+    bool_t found_valid = FALSE;
+
+    path_ensure_dir(proj_dir);
+    path_ensure_dir(encoded_sub);
+    /* 把反斜杠转成正斜杠写入 JSON，跨平台稳定 */
+    proj_dir_esc = xstrdup(proj_dir);
+    for (i = 0; proj_dir_esc[i] != '\0'; i++) {
+      if (proj_dir_esc[i] == '\\') proj_dir_esc[i] = '/';
+    }
+    valid_body = xstrdupf(
+        "{\"type\":\"session\",\"version\":3,\"id\":\"s-valid\",\"cwd\":\"%s\"}\n"
+        "{\"type\":\"message\",\"id\":\"m0\",\"message\":{\"role\":\"user\","
+        "\"content\":\"Normal session title\"}}\n",
+        proj_dir_esc);
+
+    TEST_ASSERT_TRUE(file_write(valid_file, valid_body, (uint32_t)strlen(valid_body)) == RET_OK);
+    TEST_ASSERT_TRUE(file_write(broken_file, broken_body, (uint32_t)strlen(broken_body)) == RET_OK);
+
+    test_env_set("PI_CODING_AGENT_SESSION_DIR", sess_root);
+    catalog_init(&cat);
+    catalog_scan(&cat);
+
+    /* 必须合并进同一个真实项目，绝不能多出一个 --D--Work-RealProj-- 假项目 */
+    TEST_ASSERT_INT_EQ(cat.n, 1);
+    if (cat.n == 1) {
+      project_t* p = cat.v[0];
+      TEST_ASSERT_STR_EQ(p->name, "RealProj");
+      TEST_ASSERT_INT_EQ(p->n, 2);
+      for (i = 0; i < p->n; i++) {
+        if (strstr(p->items[i]->path, "_bbb.jsonl") != NULL) {
+          found_broken = TRUE;
+          TEST_ASSERT_STR_EQ(p->items[i]->title, "Recovered headerless title");
+          TEST_ASSERT_TRUE(sessions_path_same(p->items[i]->cwd, proj_dir_esc));
+          TEST_ASSERT_TRUE(p->items[i]->damaged);
+        } else if (strstr(p->items[i]->path, "_aaa.jsonl") != NULL) {
+          found_valid = TRUE;
+          TEST_ASSERT_STR_EQ(p->items[i]->title, "Normal session title");
+          TEST_ASSERT_FALSE(p->items[i]->damaged);
+        }
+      }
+      TEST_ASSERT_TRUE(found_broken);
+      TEST_ASSERT_TRUE(found_valid);
+    }
+
+    catalog_free(&cat);
+    test_env_restore("PI_CODING_AGENT_SESSION_DIR", old_sdir);
+    TKMEM_FREE(valid_body);
+    TKMEM_FREE(proj_dir_esc);
+    TKMEM_FREE(broken_file);
+    TKMEM_FREE(valid_file);
+    TKMEM_FREE(encoded_sub);
+    TKMEM_FREE(proj_dir);
+    TKMEM_FREE(sess_root);
+  }
 }

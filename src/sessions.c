@@ -217,8 +217,8 @@ project_t* catalog_add_project(catalog_t* c, const char* dir) {
   return catalog_add_project_host(c, dir, NULL);
 }
 
-void catalog_add_remote_session(project_t* p, const char* path, const char* id, const char* cwd,
-                               const char* title, int64_t mtime_ms) {
+void catalog_add_remote_session_ex(project_t* p, const char* path, const char* id, const char* cwd,
+                                   const char* title, int64_t mtime_ms, bool_t damaged) {
   session_info_t* s;
   if (p == NULL || path == NULL) return;
   {
@@ -235,8 +235,14 @@ void catalog_add_remote_session(project_t* p, const char* path, const char* id, 
   s->title = (title != NULL && title[0] != '\0') ? xstrdup(title) : NULL;
   s->host_id = (p->host_id != NULL && p->host_id[0] != '\0') ? xstrdup(p->host_id) : NULL;
   s->mtime_ms = mtime_ms;
+  s->damaged = damaged;
   if (!project_push(p, s)) return;
   if (mtime_ms > p->mtime_ms) p->mtime_ms = mtime_ms;
+}
+
+void catalog_add_remote_session(project_t* p, const char* path, const char* id, const char* cwd,
+                               const char* title, int64_t mtime_ms) {
+  catalog_add_remote_session_ex(p, path, id, cwd, title, mtime_ms, FALSE);
 }
 
 static bool_t project_push(project_t* p, session_info_t* s) {
@@ -323,10 +329,14 @@ static void parse_session_head(const char* path, session_info_t* out) {
   char* p;
   char* line_end;
   char* custom_name = NULL;
-  int state = 0; /* 0=找 header，1=找首条用户消息 */
+  bool_t got_header = FALSE;
+  bool_t got_title = FALSE;
 
   f = fs_open_file(os_fs(), path, "rb");
-  if (f == NULL) return;
+  if (f == NULL) {
+    out->damaged = TRUE;
+    return;
+  }
   fsize = fs_file_size(f);
   buf = (char*)TKMEM_ALLOC(HEAD_BYTES + 1);
   if (buf == NULL) {
@@ -342,18 +352,18 @@ static void parse_session_head(const char* path, session_info_t* out) {
     line_end = strchr(p, '\n');
     if (line_end != NULL) *line_end = '\0';
     if (*p == '{') {
-      bool_t need_parse = (state < 2) || (strstr(p, "\"session_info\"") != NULL);
+      bool_t need_parse = (!got_header || !got_title) || (strstr(p, "\"session_info\"") != NULL);
       if (need_parse) {
         cJSON* rec = cJSON_Parse(p);
         if (rec != NULL) {
           cJSON* type = cJSON_GetObjectItemCaseSensitive(rec, "type");
-          if (state == 0 && cJSON_IsString(type) && tk_str_eq(type->valuestring, "session")) {
+          if (!got_header && cJSON_IsString(type) && tk_str_eq(type->valuestring, "session")) {
             cJSON* id = cJSON_GetObjectItemCaseSensitive(rec, "id");
             cJSON* cwd = cJSON_GetObjectItemCaseSensitive(rec, "cwd");
             if (cJSON_IsString(id)) out->id = xstrdup(id->valuestring);
             if (cJSON_IsString(cwd)) out->cwd = xstrdup(cwd->valuestring);
-            state = 1;
-          } else if (state == 1 && cJSON_IsString(type) && tk_str_eq(type->valuestring, "message")) {
+            got_header = TRUE;
+          } else if (!got_title && cJSON_IsString(type) && tk_str_eq(type->valuestring, "message")) {
             cJSON* msg = cJSON_GetObjectItemCaseSensitive(rec, "message");
             cJSON* role = msg == NULL ? NULL : cJSON_GetObjectItemCaseSensitive(msg, "role");
             if (cJSON_IsString(role) && tk_str_eq(role->valuestring, "user")) {
@@ -375,7 +385,7 @@ static void parse_session_head(const char* path, session_info_t* out) {
               }
               out->title = sanitize_title_utf8(title.p);
               sb_free(&title);
-              state = 2;
+              got_title = TRUE;
             }
           } else if (cJSON_IsString(type) && tk_str_eq(type->valuestring, "session_info")) {
             cJSON* name = cJSON_GetObjectItemCaseSensitive(rec, "name");
@@ -407,6 +417,7 @@ static void parse_session_head(const char* path, session_info_t* out) {
   fs_file_close(f);
   TKMEM_FREE(buf);
 
+  out->damaged = !got_header;
   if (custom_name != NULL) {
     TKMEM_FREE(out->title);
     out->title = custom_name;
@@ -422,42 +433,43 @@ static int session_cmp_mtime(const void* a, const void* b) {
   return tk_str_cmp(x->path, y->path);
 }
 
-/* 把一个会话文件收进目录表：会话属于哪个项目看 jsonl 里的 cwd，看不到才用所在目录。 */
-static void scan_add_session(catalog_t* c, const char* dir_utf8, const char* full,
-                             int64_t mtime_ms) {
-  session_info_t* s = TKMEM_ZALLOC(session_info_t);
-  if (s == NULL) return;
-  s->path = xstrdup(full);
-  s->mtime_ms = mtime_ms;
-  parse_session_head(full, s);
-  {
-    project_t* p = catalog_find_project(c, s->cwd != NULL ? s->cwd : dir_utf8);
-    if (p == NULL) {
-      p = TKMEM_ZALLOC(project_t);
-      if (p != NULL) {
-        p->dir = xstrdup(s->cwd != NULL ? s->cwd : dir_utf8);
-        p->name = xstrdup(dir_basename(p->dir));
-        if (!catalog_push(c, p)) p = NULL;
-      }
-    }
+/* 把一个会话文件收进目录表：会话属于哪个项目看 jsonl 里的 cwd，
+ * 若单条损坏文件缺头没有 cwd，则先继承同会话子目录里其他有效文件的真实 cwd，
+ * 避免侧栏冒出 `--D--Work-...--` 这类原始目录名假项目。 */
+static void catalog_insert_session(catalog_t* c, session_info_t* s, const char* fallback_dir) {
+  const char* pdir = (s->cwd != NULL && s->cwd[0] != '\0') ? s->cwd : fallback_dir;
+  project_t* p = catalog_find_project(c, pdir);
+  if (p == NULL) {
+    p = TKMEM_ZALLOC(project_t);
     if (p != NULL) {
-      if (s->mtime_ms > p->mtime_ms) p->mtime_ms = s->mtime_ms;
-      project_push(p, s);
-      c->total++;
-    } else {
-      session_info_free(s);
+      p->dir = xstrdup(pdir);
+      p->name = xstrdup(dir_basename(p->dir));
+      if (!catalog_push(c, p)) p = NULL;
     }
+  }
+  if (p != NULL) {
+    if (s->mtime_ms > p->mtime_ms) p->mtime_ms = s->mtime_ms;
+    project_push(p, s);
+    c->total++;
+  } else {
+    session_info_free(s);
   }
 }
 
 static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
   fs_dir_t* d = fs_open_dir(os_fs(), dir_utf8);
   fs_item_t item;
+  char* sibling_cwd = NULL;
+  session_info_t** orphans = NULL;
+  int32_t n_orphans = 0;
+  int32_t cap_orphans = 0;
+  int32_t i;
   if (d == NULL) return;
   while (fs_dir_read(d, &item) == RET_OK) {
     const char* name = item.name;
     size_t len = strlen(name);
     char* full;
+    session_info_t* s;
     if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
     if (len < 6 || strcmp(name + len - 6, ".jsonl") != 0) continue;
     full = path_join(dir_utf8, name);
@@ -466,15 +478,46 @@ static void scan_project_dir(catalog_t* c, const char* dir_utf8) {
       TKMEM_FREE(full);
       continue;
     }
-    {
+    s = TKMEM_ZALLOC(session_info_t);
+    if (s != NULL) {
       fs_stat_info_t fst;
-      int64_t mtime_ms = 0;
-      if (fs_stat(os_fs(), full, &fst) == RET_OK) mtime_ms = (int64_t)fst.mtime * 1000LL;
-      scan_add_session(c, dir_utf8, full, mtime_ms);
+      s->path = xstrdup(full);
+      if (fs_stat(os_fs(), full, &fst) == RET_OK) s->mtime_ms = (int64_t)fst.mtime * 1000LL;
+      parse_session_head(full, s);
+      if (s->cwd != NULL && s->cwd[0] != '\0') {
+        if (sibling_cwd == NULL) sibling_cwd = xstrdup(s->cwd);
+        catalog_insert_session(c, s, dir_utf8);
+      } else {
+        /* 缺 session 头的孤儿文件暂存，等本目录扫完后借用同目录正常会话的 cwd */
+        if (n_orphans == cap_orphans) {
+          int32_t nc = cap_orphans == 0 ? 4 : cap_orphans * 2;
+          session_info_t** nv =
+              (session_info_t**)TKMEM_REALLOC(orphans, sizeof(session_info_t*) * (size_t)nc);
+          if (nv != NULL) {
+            orphans = nv;
+            cap_orphans = nc;
+          }
+        }
+        if (n_orphans < cap_orphans) {
+          orphans[n_orphans++] = s;
+        } else {
+          catalog_insert_session(c, s, sibling_cwd != NULL ? sibling_cwd : dir_utf8);
+        }
+      }
     }
     TKMEM_FREE(full);
   }
   fs_dir_close(d);
+  for (i = 0; i < n_orphans; i++) {
+    session_info_t* s = orphans[i];
+    if (sibling_cwd != NULL) {
+      TKMEM_FREE(s->cwd);
+      s->cwd = xstrdup(sibling_cwd);
+    }
+    catalog_insert_session(c, s, sibling_cwd != NULL ? sibling_cwd : dir_utf8);
+  }
+  TKMEM_FREE(orphans);
+  TKMEM_FREE(sibling_cwd);
 }
 
 static void scan_root(catalog_t* c, const char* root) {

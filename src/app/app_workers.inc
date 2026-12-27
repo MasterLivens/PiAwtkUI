@@ -253,7 +253,8 @@ static void catalog_copy_project_into(catalog_t* dst, const project_t* sp) {
   for (j = 0; j < sp->n; j++) {
     const session_info_t* ss = sp->items[j];
     if (ss == NULL) continue;
-    catalog_add_remote_session(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms);
+    catalog_add_remote_session_ex(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms,
+                                  ss->damaged);
   }
 }
 
@@ -303,7 +304,8 @@ static void remote_catalog_cache_forget_session(const char* path) {
         if (dp == NULL) break;
         dp->added = FALSE;
       }
-      catalog_add_remote_session(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms);
+      catalog_add_remote_session_ex(dp, ss->path, ss->id, ss->cwd, ss->title, ss->mtime_ms,
+                                    ss->damaged);
     }
   }
   catalog_free(&s_rcat_cache);
@@ -1883,6 +1885,13 @@ static void open_session(session_info_t* s) {
   session_route_input_t ri;
   session_route_t route;
   if (s == NULL || s->path == NULL) return;
+  if (s->damaged) {
+    const char* msg = TR("Session file is damaged (missing header) and cannot be opened. You can delete it from the sidebar.");
+    log_warn("piGui: 拒绝打开缺头损坏会话 %s\n", s->path);
+    state_flash(msg);
+    add_system_item(msg);
+    return;
+  }
   a.side_focus_row = TRUE; /* 人主动切会话才滚到那一行（刷新时别老自动滚，见 refresh_sidebar_now） */
   a.hint_new_session = FALSE; /* 这是打开已有会话，不该带“新会话”提示 */
   log_debug("piGui: 打开会话 path=%s cwd=%s host=%s\n", s->path, s->cwd == NULL ? "?" : s->cwd,
@@ -1909,6 +1918,11 @@ static void open_session(session_info_t* s) {
     return;
   }
 
+  /* 若当前前台连接经由 Session Hub，不复用旧 Hub 发 switch_session（避免多端共享时串台），
+   * 直接按目标 sessionPath 订阅独立的 Hub。 */
+  if (route == SESSION_ROUTE_REUSE_SWITCH && fg != NULL && pi_is_hub(fg->pi)) {
+    route = SESSION_ROUTE_SPAWN_BOUND;
+  }
   if (route == SESSION_ROUTE_REUSE_SWITCH && fg != NULL) {
     /* 前台空闲、同一个项目：复用它的进程（没有东西在跑，不会打断什么） */
     queue_undo_clear(); /* 同一个进程换成另一个会话，旧会话的排队撤回状态不能带过去 */
@@ -2034,11 +2048,23 @@ static void new_chat(void) {
     if (!start_process_host(a.cwd, a.session_host)) return;
     return;
   }
-  if (fg_turn_active() && fg != NULL) {
+  if ((fg_turn_active() || (fg != NULL && pi_is_hub(fg->pi))) && fg != NULL) {
     char* err = NULL;
-    worker_t* nw = worker_slot(fg->cwd, NULL, fg->host_id); /* pi 自己新建会话文件 */
-    worker_demote();
+    char* saved_cwd = fg->cwd == NULL ? NULL : xstrdup(fg->cwd);
+    char* saved_host = fg->host_id == NULL ? NULL : xstrdup(fg->host_id);
+    bool_t was_busy = fg_turn_active();
+    bool_t close_old_hub = (!was_busy && pi_is_hub(fg->pi)) ? TRUE : FALSE;
+    worker_t* nw = NULL;
+    /* 保持 fg->fg == TRUE 直到新 worker 分配且启动成功，这样即使 worker_slot 满槽回收后台槽位，
+     * 也绝不会把当前 fg 误回收；任何一步失败都不会破坏旧前台会话。 */
+    nw = worker_slot(saved_cwd, NULL, saved_host); /* pi 自己新建会话文件 */
     if (nw != NULL && worker_launch(nw, &err)) {
+      if (close_old_hub && fg != nw) {
+        worker_close(fg);
+        fg = NULL;
+      } else {
+        worker_demote();
+      }
       nw->fg = TRUE;
       a.pi = nw->pi;
       queue_bar_update();
@@ -2047,9 +2073,14 @@ static void new_chat(void) {
       TKMEM_FREE(a.session_path);
       a.session_path = NULL;
       TKMEM_FREE(a.session_host);
-      a.session_host = fg->host_id == NULL ? NULL : xstrdup(fg->host_id);
+      a.session_host = saved_host;
+      saved_host = NULL;
       TKMEM_FREE(a.session_name);
       a.session_name = NULL;
+      TKMEM_FREE(a.usage_text);
+      a.usage_text = NULL;
+      TKMEM_FREE(a.usage_total_text);
+      a.usage_total_text = NULL;
       tr_clear(&(a.tr));
       a.cur_assistant = NULL;
       chat_rebuild(&(a.chat));
@@ -2061,13 +2092,15 @@ static void new_chat(void) {
       cmd_get_stats();
       mark_sidebar_dirty();
       composer_take_over();
+      TKMEM_FREE(saved_cwd);
       TKMEM_FREE(err);
       return;
     }
     add_system_item(err == NULL ? TR("Failed to start the session process") : err);
+    TKMEM_FREE(saved_cwd);
+    TKMEM_FREE(saved_host);
     TKMEM_FREE(err);
     if (nw != NULL) worker_close(nw);
-    worker_promote(fg);
     return;
   }
   queue_undo_clear(); /* 同一进程开新会话：旧会话的排队消息状态不能沿用 */
