@@ -120,6 +120,16 @@ set(MBEDTLS_MIN_SRC
 
 add_library(awtk_web_core STATIC ${AWTK_WEB_CORE_SRC} ${MBEDTLS_MIN_SRC})
 
+set(WEB_STYLE_SRC "${PIGUI_ROOT}/res/assets/default/raw/styles/default.xml")
+set(WEB_STYLE_INC "${CMAKE_CURRENT_BINARY_DIR}/default_style_xml.inc")
+add_custom_command(
+  OUTPUT "${WEB_STYLE_INC}"
+  COMMAND "${CMAKE_COMMAND}" "-DSRC_XML=${WEB_STYLE_SRC}" "-DDST_INC=${WEB_STYLE_INC}" -P "${CMAKE_CURRENT_SOURCE_DIR}/gen_style_inc.cmake"
+  DEPENDS "${WEB_STYLE_SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/gen_style_inc.cmake"
+  COMMENT "Generating default_style_xml.inc from default.xml"
+  VERBATIM
+)
+
 set(PIGUI_WEB_APP_SRC
   "${PIGUI_ROOT}/src/web_app.c"
   "${PIGUI_ROOT}/src/chat.c"
@@ -136,6 +146,7 @@ set(PIGUI_WEB_APP_SRC
   "${AWTK_3RD}/cjson/cJSON.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/web_stubs.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/assets_web_stub.c"
+  "${WEB_STYLE_INC}"
 )
 
 add_executable(pigui ${PIGUI_WEB_APP_SRC})

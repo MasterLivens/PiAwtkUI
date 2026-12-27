@@ -656,85 +656,109 @@ static ret_t on_remote_host_row_click(void* ctx, event_t* e) {
 
 static void sidebar_add_section_toggle(widget_t* sv, int32_t* y, const char* name,
                                        const char* text, const char* label_style,
-                                       bool_t collapsed, event_func_t on_click) {
+                                       bool_t collapsed, int32_t count, event_func_t on_click) {
   int32_t h = SC(24);
   int32_t row_w = sv->w - SC(20);
   widget_t* row = list_item_create(sv, SC(10), *y, row_w, h);
   if (row != NULL) {
     widget_t* lb;
+    widget_t* cnt;
     char buf[160];
     if (name != NULL) widget_set_name(row, name);
     widget_use_style(row, "side_section_row");
     if (on_click != NULL) widget_on(row, EVT_CLICK, on_click, NULL);
-    lb = label_create(row, SC(4), 0, tk_max(SC(20), row_w - SC(8)), h);
+    lb = label_create(row, SC(4), 0, tk_max(SC(20), row_w - SC(38)), h);
     if (lb != NULL) {
       widget_use_style(lb, label_style);
       widget_set_sensitive(lb, FALSE);
       tk_snprintf(buf, sizeof(buf), "%s %s", project_mark(collapsed), text == NULL ? "" : text);
       set_text_safe(lb, buf);
     }
+    if (count >= 0) {
+      char cbuf[24];
+      cnt = label_create(row, row_w - SC(34), 0, SC(28), h);
+      if (cnt != NULL) {
+        widget_use_style(cnt, "side_section_count");
+        widget_set_sensitive(cnt, FALSE);
+        tk_snprintf(cbuf, sizeof(cbuf), "%d", (int)count);
+        widget_set_text_utf8(cnt, cbuf);
+      }
+    }
   }
   *y += h + SC(2);
 }
 
 static widget_t* sidebar_add_remote_panel(widget_t* sv, int32_t y) {
-  int32_t x = SC(8);
-  int32_t w = sv->w - SC(16);
-  widget_t* panel = view_create(sv, x, y, w, SC(44));
-  widget_t* bar;
-  if (panel == NULL) return NULL;
-  widget_set_name(panel, "phost_panel");
-  widget_use_style(panel, "side_remote_panel");
-  widget_set_sensitive(panel, FALSE); /* 纯背景，不要挡住上面行的点击 */
-  bar = view_create(panel, 0, SC(6), SC(3), SC(20));
-  if (bar != NULL) {
-    widget_set_name(bar, "phost_bar");
-    widget_use_style(bar, "side_remote_panel_bar");
-  }
-  return panel;
+  int32_t x = SC(17);
+  widget_t* line = view_create(sv, x, y, 1, SC(20));
+  if (line == NULL) return NULL;
+  widget_set_name(line, "phost_tree_line");
+  widget_use_style(line, "side_tree_line_remote");
+  widget_set_sensitive(line, FALSE);
+  return line;
 }
 
 static void sidebar_finish_remote_panel(widget_t* panel, int32_t y, int32_t h) {
-  widget_t* bar;
   if (panel == NULL) return;
-  if (h < SC(36)) h = SC(36);
-  widget_move_resize(panel, SC(8), y, panel->parent == NULL ? panel->w : panel->parent->w - SC(16), h);
-  bar = widget_lookup(panel, "phost_bar", TRUE);
-  if (bar != NULL) widget_move_resize(bar, 0, SC(6), SC(3), tk_max(SC(8), h - SC(12)));
+  if (h <= SC(36)) {
+    widget_set_visible(panel, FALSE);
+    return;
+  }
+  widget_move_resize(panel, SC(19), y + SC(30), 1, tk_max(1, h - SC(34)));
 }
 
 static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool_t remote) {
-  int32_t row_x = remote ? SC(20) : SC(10);
-  int32_t row_w = sv->w - row_x - SC(remote ? 14 : 10);
-  int32_t btn = SC(24);
-  widget_t* row = list_item_create(sv, row_x, *y, row_w, SIDEBAR_HEAD_H);
+  int32_t row_x = remote ? SC(26) : SC(10);
+  int32_t row_w = sv->w - row_x - SC(10);
+  int32_t h = SC(30);
+  int32_t btn = SC(22);
+  bool_t open = !p->collapsed;
+  widget_t* row = list_item_create(sv, row_x, *y, row_w, h);
   widget_t* chev;
+  widget_t* icon = NULL;
   widget_t* lb;
   widget_t* plus;
+  int32_t text_x;
   char head[256];
 
   if (row == NULL) return;
-  chev = label_create(row, SC(5), 0, SC(16), SIDEBAR_HEAD_H);
+  chev = label_create(row, SC(4), 0, SC(14), h);
   if (chev != NULL) {
     widget_use_style(chev, remote ? "side_remote_chev" : "side_project_chev");
+    widget_set_sensitive(chev, FALSE);
     set_text_safe(chev, project_mark(p->collapsed));
+  }
+  if (!remote) {
+    icon = view_create(row, SC(20), (h - SC(16)) / 2, SC(16), SC(16));
+    if (icon != NULL) {
+      widget_set_sensitive(icon, FALSE);
+      widget_on(icon, EVT_AFTER_PAINT, on_side_folder_paint, (void*)(intptr_t)(open ? 1 : 0));
+    }
+    text_x = SC(40);
+  } else {
+    text_x = SC(20);
   }
   tk_snprintf(head, sizeof(head), "%s%s", p->name == NULL ? "?" : p->name,
               p->n == 0 ? TR("(no sessions)") : "");
-  lb = label_create(row, SC(22), 0, row_w - btn - SC(30), SIDEBAR_HEAD_H);
+  lb = label_create(row, text_x, 0, tk_max(SC(30), row_w - text_x - btn - SC(6)), h);
   widget_set_name(row, "prow");
   if (p->dir != NULL) widget_set_prop_str(row, "pdir", p->dir);
   if (p->host_id != NULL && p->host_id[0] != '\0') widget_set_prop_str(row, "phost", p->host_id);
-  widget_use_style(row, remote ? "side_project_row_remote" : "side_project_row");
+  if (remote) {
+    widget_use_style(row, open ? "side_project_row_remote_open" : "side_project_row_remote");
+  } else {
+    widget_use_style(row, open ? "side_project_row_open" : "side_project_row");
+  }
   if (lb != NULL) {
-    widget_use_style(lb, remote ? "side_remote_project" : "side_project");
+    widget_use_style(lb, remote ? "side_remote_project"
+                                : (open ? "side_project_open" : "side_project"));
     widget_set_prop_bool(lb, WIDGET_PROP_ELLIPSES, TRUE);
     set_text_safe(lb, head);
   }
   widget_on(row, EVT_CLICK, on_project_row_click, p);
   widget_on(row, EVT_CONTEXT_MENU, on_project_context, p);
 
-  plus = button_create(row, row_w - btn - SC(2), (SIDEBAR_HEAD_H - btn) / 2, btn, btn);
+  plus = button_create(row, row_w - btn - SC(4), (h - btn) / 2, btn, btn);
   if (plus != NULL) {
     widget_set_name(plus, "pnew");
     widget_use_style(plus, remote ? "side_remote_plus" : "side_plus");
@@ -742,17 +766,18 @@ static void sidebar_add_project_row(widget_t* sv, int32_t* y, project_t* p, bool
     widget_set_text_utf8(plus, "+");
     widget_on(plus, EVT_CLICK, on_project_row_new, p);
   }
-  *y += SIDEBAR_HEAD_H;
+  *y += h + SC(2);
 }
 
-/* 远程主机分组标题：放在远程工作区容器内，可点击折叠 */
+/* 远程主机分组标题：扁平树行 + 青绿色服务器矢量图标 + Remote 胶囊 */
 static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char* host_id) {
-  int32_t row_x = SC(14);
-  int32_t row_w = sv->w - row_x - SC(14);
-  int32_t h = SC(36);
+  int32_t row_x = SC(10);
+  int32_t row_w = sv->w - row_x - SC(10);
+  int32_t h = SC(30);
   bool_t collapsed = remote_host_is_collapsed(host_id);
   widget_t* row = list_item_create(sv, row_x, *y, row_w, h);
   widget_t* chev;
+  widget_t* srv;
   widget_t* name;
   widget_t* badge;
   if (row == NULL || host_id == NULL) return;
@@ -760,13 +785,18 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
   widget_set_prop_str(row, "phost", host_id);
   widget_use_style(row, "side_remote_head");
   widget_on(row, EVT_CLICK, on_remote_host_row_click, NULL);
-  chev = label_create(row, SC(9), 0, SC(16), h);
+  chev = label_create(row, SC(4), 0, SC(14), h);
   if (chev != NULL) {
     widget_use_style(chev, "side_remote_chev");
     widget_set_sensitive(chev, FALSE);
     set_text_safe(chev, project_mark(collapsed));
   }
-  name = label_create(row, SC(28), 0, row_w - SC(28) - SC(64), h);
+  srv = view_create(row, SC(20), (h - SC(16)) / 2, SC(16), SC(16));
+  if (srv != NULL) {
+    widget_set_sensitive(srv, FALSE);
+    widget_on(srv, EVT_AFTER_PAINT, on_side_server_paint, (void*)(intptr_t)0);
+  }
+  name = label_create(row, SC(40), 0, tk_max(SC(30), row_w - SC(40) - SC(58)), h);
   if (name != NULL) {
     widget_set_name(name, "phost_name");
     widget_use_style(name, "side_remote_host_name");
@@ -774,19 +804,21 @@ static void sidebar_add_remote_host_header(widget_t* sv, int32_t* y, const char*
     widget_set_sensitive(name, FALSE);
     set_text_safe(name, host_id);
   }
-  badge = label_create(row, row_w - SC(60), (h - SC(20)) / 2, SC(54), SC(20));
+  badge = label_create(row, row_w - SC(54), (h - SC(20)) / 2, SC(50), SC(20));
   if (badge != NULL) {
     widget_set_name(badge, "phost_badge");
     widget_use_style(badge, "side_remote_badge");
     widget_set_sensitive(badge, FALSE);
     set_text_safe(badge, TR("Remote"));
   }
-  *y += h + SC(4);
+  *y += h + SC(2);
 }
 
 static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_no, project_t* p,
                                         widget_t** cur_row, bool_t remote) {
   int32_t j;
+  int32_t tree_y0;
+  int32_t shown = 0;
   if (p != NULL) p->collapsed = project_is_collapsed(p);
   sidebar_add_project_row(sv, y, p, remote);
   if (platform_env_get_bool("PIGUI_ROWS"))
@@ -794,9 +826,10 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
               remote ? TR(" (remote)") : "", p->n, p->dir == NULL ? "?" : p->dir,
               p->added ? TR("(added)") : "");
   if (p->collapsed) {
-    *y += SC(4);
+    *y += SC(2);
     return;
   }
+  tree_y0 = *y;
   for (j = 0; j < p->n; j++) {
     session_info_t* s = p->items[j];
     char label[512];
@@ -815,6 +848,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     if (a.filter_text != NULL && *a.filter_text != '\0' &&
         (s->title == NULL || !str_contains_ci(s->title, a.filter_text)))
       continue;
+    shown++;
     title = (s->title != NULL && *s->title != '\0') ? s->title : TR("(untitled session)");
     st = session_state_host(s->path, s->host_id);
     if (st == SS_BUSY) {
@@ -827,9 +861,9 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
               host_same_id(a.session_host, s->host_id))
                  ? TRUE
                  : FALSE;
-    rx = remote ? SC(32) : SC(24);
-    rw = sv->w - rx - SC(remote ? 14 : 10);
-    h = SIDEBAR_ROW_H;
+    rx = remote ? SC(40) : SC(24);
+    rw = sv->w - rx - SC(10);
+    h = SC(28);
     show_sel = s_sel_mode ? TRUE : FALSE;
     show_focus = (!show_sel && s_focus_path[0] != '\0' && path_same(s_focus_path, s->path))
                      ? TRUE
@@ -838,7 +872,7 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     dot_x = SC(8) + left_w;
     dot_w = SC(14);
     xt = dot_x + dot_w;
-    tw = SC(76);
+    tw = SC(68);
     bar = SC(8);
     title_w = tk_max(SC(30), rw - xt - tw - bar);
 
@@ -867,13 +901,6 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     if (lb != NULL) widget_set_name(lb, "title");
     if (s->path != NULL) widget_set_prop_str(row, "spath", s->path);
     if (s->host_id != NULL && s->host_id[0] != '\0') widget_set_prop_str(row, "shost", s->host_id);
-    if (is_cur) {
-      widget_t* cur = view_create(row, 0, SC(6), SC(3), h - SC(12));
-      if (cur != NULL) {
-        widget_set_name(cur, "curmark");
-        widget_use_style(cur, "side_active_bar");
-      }
-    }
     widget_use_style(row, remote ? (is_cur ? "side_remote_item_active" : "side_remote_item")
                                  : (is_cur ? "side_item_active" : "side_item"));
     if (lbdot != NULL) {
@@ -890,8 +917,12 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     }
     if (lb2 != NULL) {
       widget_set_name(lb2, "time");
-      widget_use_style(lb2, remote ? (is_cur ? "side_remote_time_active" : "side_remote_time")
-                                   : (is_cur ? "side_time_active" : "side_time"));
+      if (st == SS_BUSY) {
+        widget_use_style(lb2, "side_time_busy");
+      } else {
+        widget_use_style(lb2, remote ? (is_cur ? "side_remote_time_active" : "side_remote_time")
+                                     : (is_cur ? "side_time_active" : "side_time"));
+      }
       widget_set_prop_bool(lb2, WIDGET_PROP_ELLIPSES, TRUE);
       widget_set_text_utf8(lb2, when);
     }
@@ -904,7 +935,15 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
     if (platform_env_get_bool("PIGUI_ROWS"))
       log_debug("piGui: 侧栏行 %d = 会话 %s%s 状态=%s 时间=%s\n", (*row_no)++, title,
                 remote ? TR(" (remote)") : "", session_state_word(st), when);
-    *y += h;
+    *y += h + SC(1);
+  }
+  if (shown > 0 && *y > tree_y0 + SC(4)) {
+    widget_t* line = view_create(sv, remote ? SC(33) : SC(18), tree_y0 + SC(2), 1,
+                                 tk_max(1, *y - tree_y0 - SC(6)));
+    if (line != NULL) {
+      widget_use_style(line, "side_tree_line");
+      widget_set_sensitive(line, FALSE);
+    }
   }
   *y += SC(4);
 }

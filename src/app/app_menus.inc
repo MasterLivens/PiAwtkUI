@@ -1290,8 +1290,15 @@ static void refresh_sidebar_now(void) {
   chat_destroy_rows(sv);
 
   /* 本机区域（点击「本机」标签一键折叠/展开全部本机项目与会话） */
-  sidebar_add_section_toggle(sv, &y, "sec_local", TR("Local"), "side_section", s_local_collapsed,
-                             on_local_section_click);
+  {
+    int32_t local_cnt = 0;
+    for (i = 0; i < a.catalog.n; i++) {
+      project_t* p = a.catalog.v[i];
+      if (p->host_id == NULL || p->host_id[0] == '\0') local_cnt++;
+    }
+    sidebar_add_section_toggle(sv, &y, "sec_local", TR("Local"), "side_section", s_local_collapsed,
+                               local_cnt, on_local_section_click);
+  }
   if (!s_local_collapsed) {
     for (i = 0; i < a.catalog.n; i++) {
       project_t* p = a.catalog.v[i];
@@ -1302,17 +1309,39 @@ static void refresh_sidebar_now(void) {
   /* 再按远端主机分组：点击「远端主机」可一键折叠/展开所有远端；每台机器也可独立折叠 */
   {
     bool_t any_remote = FALSE;
+    int32_t host_cnt = 0;
     int32_t first_group = TRUE;
     for (i = 0; i < a.catalog.n; i++) {
       project_t* p = a.catalog.v[i];
       int32_t k;
       bool_t seen = FALSE;
       if (p->host_id == NULL || p->host_id[0] == '\0') continue;
+      for (k = 0; k < i; k++) {
+        project_t* prev = a.catalog.v[k];
+        if (prev->host_id != NULL && tk_str_eq(prev->host_id, p->host_id)) {
+          seen = TRUE;
+          break;
+        }
+      }
+      if (!seen) host_cnt++;
+    }
+    for (i = 0; i < a.catalog.n; i++) {
+      project_t* p = a.catalog.v[i];
+      int32_t k;
+      bool_t seen = FALSE;
+      if (p->host_id == NULL || p->host_id[0] == '\0') continue;
       if (!any_remote) {
+        widget_t* sep;
         any_remote = TRUE;
+        y += SC(6);
+        sep = view_create(sv, SC(12), y, tk_max(SC(20), sv->w - SC(24)), 1);
+        if (sep != NULL) {
+          widget_use_style(sep, "hairline");
+          widget_set_sensitive(sep, FALSE);
+        }
         y += SC(8);
         sidebar_add_section_toggle(sv, &y, "sec_remote", TR("Remote hosts"), "side_section_remote",
-                                   s_remote_all_collapsed, on_remote_section_click);
+                                   s_remote_all_collapsed, host_cnt, on_remote_section_click);
         y += SC(2);
         if (s_remote_all_collapsed) break;
       }
@@ -1324,12 +1353,11 @@ static void refresh_sidebar_now(void) {
         }
       }
       if (seen) continue;
-      if (!first_group) y += SC(8);
+      if (!first_group) y += SC(4);
       first_group = FALSE;
       {
         int32_t gy = y;
         widget_t* panel = sidebar_add_remote_panel(sv, gy);
-        y += SC(4); /* 容器顶部内边距 */
         sidebar_add_remote_host_header(sv, &y, p->host_id);
         if (!remote_host_is_collapsed(p->host_id)) {
           for (k = 0; k < a.catalog.n; k++) {

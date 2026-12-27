@@ -3554,6 +3554,45 @@ static void q_option_add(widget_t* row, item_t* it, const char* text, int32_t in
   *py += h + (int32_t)(8 * s_chat_scale);
 }
 
+static ret_t on_fork_btn_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  canvas_t* c = (pe != NULL) ? pe->c : NULL;
+  vgcanvas_t* vg = (c != NULL) ? canvas_get_vgcanvas(c) : NULL;
+  (void)ctx;
+  if (w == NULL || vg == NULL) return RET_OK;
+  {
+    bool_t hot = (w->state != NULL && (tk_str_eq(w->state, WIDGET_STATE_OVER) ||
+                                       tk_str_eq(w->state, WIDGET_STATE_PRESSED)));
+    float_t cx = (float_t)w->w * 0.5f;
+    float_t cy = (float_t)w->h * 0.5f;
+    float_t r = tk_min((float_t)w->w, (float_t)w->h) * 0.23f;
+    float_t lw = tk_max(1.2f, 1.35f * s_chat_scale);
+    color_t col = hot ? color_init(0xE6, 0xED, 0xF3, 0xFF) : color_init(0x8B, 0x94, 0x9E, 0xFF);
+    vgcanvas_save(vg);
+    vgcanvas_translate(vg, (float_t)c->ox, (float_t)c->oy);
+    vgcanvas_set_antialias(vg, TRUE);
+    vgcanvas_set_stroke_color(vg, col);
+    vgcanvas_set_line_width(vg, lw);
+    vgcanvas_set_line_cap(vg, "round");
+    vgcanvas_set_line_join(vg, "round");
+    vgcanvas_begin_path(vg);
+    vgcanvas_move_to(vg, cx - r, cy + r * 0.65f);
+    vgcanvas_line_to(vg, cx + r, cy - r * 0.65f);
+    vgcanvas_move_to(vg, cx - r, cy - r * 0.65f);
+    vgcanvas_line_to(vg, cx + r, cy + r * 0.65f);
+    vgcanvas_move_to(vg, cx + r * 0.42f, cy - r * 0.65f);
+    vgcanvas_line_to(vg, cx + r, cy - r * 0.65f);
+    vgcanvas_line_to(vg, cx + r, cy - r * 0.08f);
+    vgcanvas_move_to(vg, cx + r * 0.42f, cy + r * 0.65f);
+    vgcanvas_line_to(vg, cx + r, cy + r * 0.65f);
+    vgcanvas_line_to(vg, cx + r, cy + r * 0.08f);
+    vgcanvas_stroke(vg);
+    vgcanvas_restore(vg);
+  }
+  return RET_OK;
+}
+
 static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
   int32_t inner_w = content_w - 2 * PAD;
   int32_t y = PAD;
@@ -3607,18 +3646,19 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
        还没回答完）不挂，只挂一轮最后那条最终回复。 */
     if (it->settled && !it->streaming && it->status != ST_ERROR && !is_blank_sb(&(it->text)) &&
         row_is_turn_final_assistant(it)) {
-      /* Fork 用图标表示（对比色按钮 + 分叉/切换图标），不占文字长度 */
-      int32_t bw = tk_max(30, (int32_t)(30 * s_chat_scale));
-      int32_t bh = tk_max(24, (int32_t)(24 * s_chat_scale));
-      widget_t* btn = button_create(row, PAD, y + (int32_t)(2 * s_chat_scale), bw, bh);
+      /* 低调深色描边小方块 + 矢量分叉/交叉箭头图标 */
+      int32_t bw = tk_max(26, (int32_t)(26 * s_chat_scale));
+      int32_t bh = tk_max(22, (int32_t)(22 * s_chat_scale));
+      widget_t* btn = button_create(row, PAD, y + (int32_t)(4 * s_chat_scale), bw, bh);
       if (btn != NULL) {
         widget_set_name(btn, "btn_fork");
         widget_use_style(btn, "fork_btn");
         style_scale_visit(btn);
-        widget_set_text_utf8(btn, "\xf0\x9f\x94\x80"); /* 🔀 分叉/换方向 */
+        widget_set_text_utf8(btn, "");
         widget_set_prop_str(btn, "tips", TR("Fork"));
+        widget_on(btn, EVT_AFTER_PAINT, on_fork_btn_paint, NULL);
         widget_on(btn, EVT_CLICK, on_fork_btn_click, it);
-        y += bh + (int32_t)(2 * s_chat_scale);
+        y += bh + (int32_t)(4 * s_chat_scale);
       }
     }
   } else if (it->type == IT_THINKING) {
@@ -4016,20 +4056,17 @@ void chat_layout(chat_view_t* cv) {
         int32_t sig;
         widget_t* grow;
 
-        /* 一轮运行中：自动展开过的过程组就保持展开，直到整轮结束。
-           以前是 open = proc_live，两步之间的空档（思考结束→工具开始、工具结束→下一次思考、
-           末尾文本开始流出）proc_live 会短暂变 FALSE，组就缩起来，下一步又张开，
-           内容高度和滚动条跟着一跳一跳。 */
+        /* 只有处于本轮末尾（后面尚未出现可见回复）且本轮仍在跑时，才保持自动展开；
+           一旦后面已经出现可见回复文字（!is_tail_group）或整轮结束，自动折叠回 [+]。 */
+        bool_t is_tail_group = (end == cv->tr->n - 1) ? TRUE : FALSE;
         if (first->group_toggled) {
           open = first->group_open;
         } else {
           if (proc_live) first->group_auto_open = TRUE;
-          if (!turn_live && !proc_live) first->group_auto_open = FALSE;
-          open = proc_live || (first->group_auto_open && turn_live);
+          if (!proc_live && (!turn_live || !is_tail_group)) first->group_auto_open = FALSE;
+          open = proc_live || (first->group_auto_open && turn_live && is_tail_group);
         }
-        /* 只有整轮里最后那一段（后面没有非空文字/别的条目）才算 Working：
-           中间夹了阶段汇报拆出的前一个过程组已经结束了，不能继续转小点。 */
-        live_hdr = proc_live || (open && turn_live && end == cv->tr->n - 1);
+        live_hdr = proc_live || (open && turn_live && is_tail_group);
 
         for (j = start + 1; j <= end; j++) cv->tr->v[j]->group_row = NULL;
         first->group_open = open;

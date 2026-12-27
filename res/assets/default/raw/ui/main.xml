@@ -11,35 +11,39 @@
          ℹ️ 关于
        在一个已打开的项目里新建会话用侧栏项目行右边的「+」（src/app.c 里动态建）。
        图标和字号以 src/app.c 的 s_rail_icons 为准，那边会再设一次。 -->
-  <view name="rail" x="0" y="0" w="56" h="100%" style="rail">
-    <button name="btn_folder" x="8" y="14" w="40" h="32" style="rail" text="📂" focusable="false"/>
-    <button name="btn_refresh" x="8" y="52" w="40" h="32" style="rail" text="🔄" focusable="false"/>
-    <button name="btn_lang" x="8" y="90" w="40" h="32" style="rail" text="🌐" focusable="false"/>
-    <button name="btn_remote" x="8" y="128" w="40" h="32" style="rail" text="🖥" focusable="false"/>
-    <button name="btn_about" x="8" y="700" w="40" h="32" style="rail" text="ℹ️" focusable="false"/>
+  <view name="rail" x="0" y="0" w="52" h="100%" style="rail">
+    <button name="btn_folder" x="8" y="14" w="36" h="34" style="rail" text="" focusable="false"/>
+    <button name="btn_refresh" x="8" y="54" w="36" h="34" style="rail" text="" focusable="false"/>
+    <button name="btn_lang" x="8" y="94" w="36" h="34" style="rail" text="" focusable="false"/>
+    <button name="btn_remote" x="8" y="134" w="36" h="34" style="rail" text="" focusable="false"/>
+    <button name="btn_about" x="8" y="700" w="36" h="34" style="rail" text="" focusable="false"/>
   </view>
 
   <!-- 项目 / 会话列表 -->
-  <view name="sidebar" x="56" y="0" w="300" h="100%" style="sidebar">
-    <label name="lb_side_title" x="16" y="14" w="140" h="28" style="side_action" text="Sessions"/>
-    <edit name="filter" x="14" y="50" w="-28" h="34" state="default"
+  <view name="sidebar" x="52" y="0" w="300" h="100%" style="sidebar">
+    <label name="lb_side_title" x="16" y="12" w="120" h="28" style="side_action" text="Sessions"/>
+    <label name="lb_side_remote" x="150" y="15" w="136" h="22" style="side_remote_top_badge"
+           text="" visible="false" sensitive="false" ellipses="true"/>
+    <edit name="filter" x="14" y="48" w="-28" h="34" style="side_filter" state="default"
           text="" tips="Filter sessions…" open_im_when_focused="true"/>
-    <scroll_view name="sessions" x="0" y="94" w="100%" h="-122"/>
+    <scroll_view name="sessions" x="0" y="92" w="100%" h="-122"/>
     <!-- 滚动条必须挂在 scroll_view 外面。scroll_view 绘子控件时是“整块按 -yoffset 平移再裁”
          （awtk/src/ext_widgets/scroll_view/scroll_view.c:540-577），条子挂在里面就跟着内容
          一起滚走：往上滚几屏后它完全滑到剪裁区外，界面上一个像素都不剩（实测滑块尺寸位置都算对了，
          就是看不见）。挂在外面、盖在右边 10 像素上才对。 -->
-    <scroll_bar_d name="bar_sessions" x="r" y="94" w="10" h="-122"/>
+    <scroll_bar_d name="bar_sessions" x="r" y="92" w="10" h="-122"/>
+    <view name="side_foot_sep" x="0" y="690" w="100%" h="1" style="hairline" sensitive="false"/>
     <label name="lb_side_foot" x="16" y="700" w="-32" h="20" style="foot" text=""/>
   </view>
 
   <!-- 会话内容 -->
-  <view name="content" x="356" y="0" w="-356" h="100%" style="content">
-    <view name="header" x="0" y="0" w="100%" h="52" style="header">
-      <label name="lb_project" x="18" y="0" w="200" h="52" style="brand" text="No session open"/>
-      <label name="lb_session" x="236" y="0" w="300" h="52" style="t_dim" text="" ellipses="true"/>
-      <label name="lb_usage" x="620" y="0" w="300" h="52" style="status" text="" ellipses="true"/>
-      <label name="lb_state" x="930" y="0" w="120" h="52" style="status" text="· not connected" ellipses="true"/>
+  <view name="content" x="352" y="0" w="-352" h="100%" style="content">
+    <view name="header" x="0" y="0" w="100%" h="50" style="header">
+      <label name="lb_project" x="18" y="0" w="200" h="50" style="brand" text="No session open"/>
+      <label name="lb_session" x="230" y="0" w="300" h="50" style="hdr_session" text="" ellipses="true"/>
+      <label name="lb_usage" x="620" y="12" w="200" h="26" style="hdr_pill" text="" visible="false" ellipses="true"/>
+      <label name="lb_total" x="830" y="12" w="110" h="26" style="hdr_pill" text="" visible="false" ellipses="true"/>
+      <label name="lb_state" x="950" y="12" w="120" h="26" style="hdr_pill_off" text="● Not connected" ellipses="true"/>
     </view>
 
     <scroll_view name="chat" x="0" y="52" w="100%" h="-240"/>
