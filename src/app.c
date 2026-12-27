@@ -120,6 +120,7 @@ static bool_t remote_host_is_collapsed(const char* host_id);
 
 static widget_t* s_btnClip = NULL;
 static widget_t* s_btnClipX = NULL;
+static widget_t* s_btnStop = NULL;
 static widget_t* s_lbAttach = NULL;
 static widget_t* s_wSidebar = NULL; /* 侧栏容器（多选工具条挂在它身上） */
 static widget_t* s_wComposer = NULL; /* 输入区（附件图标条挂在它身上） */
@@ -226,6 +227,8 @@ typedef struct _app {
   widget_t* lb_project;
   widget_t* lb_session;
   widget_t* lb_usage;
+  widget_t* lb_total;
+  widget_t* lb_side_remote;
   widget_t* lb_mode;
   widget_t* lb_side_foot;
 
@@ -236,6 +239,7 @@ typedef struct _app {
   char* last_dir;
   char* state_text;
   char* usage_text;
+  char* usage_total_text;
   char* model_label;
   char* filter_text;
   char* pending_send;
@@ -476,6 +480,8 @@ ret_t app_open(int argc, char* argv[]) {
   a.lb_project = widget_lookup(a.win, "lb_project", TRUE);
   a.lb_session = widget_lookup(a.win, "lb_session", TRUE);
   a.lb_usage = widget_lookup(a.win, "lb_usage", TRUE);
+  a.lb_total = widget_lookup(a.win, "lb_total", TRUE);
+  a.lb_side_remote = widget_lookup(a.win, "lb_side_remote", TRUE);
   a.lb_mode = widget_lookup(a.win, "lb_mode", TRUE);
   a.lb_side_foot = widget_lookup(a.win, "lb_side_foot", TRUE);
 
@@ -784,9 +790,8 @@ ret_t app_open(int argc, char* argv[]) {
            a.catalog.root == NULL ? "(读不到用户目录)" : a.catalog.root, (int)a.catalog.n,
            (int)a.catalog.total);
   refresh_sidebar_now();
-  add_system_item(
-      TR("Click the folder button (top of the left column) to pick a project folder, or the reload button to rescan sessions."));
   update_header();
+  empty_state_sync();
 
   /* 命令行：<项目目录> [--demo] [--no-max] */
   {
@@ -908,6 +913,7 @@ void app_close(void) {
   TKMEM_FREE(a.last_dir);
   TKMEM_FREE(a.state_text);
   TKMEM_FREE(a.usage_text);
+  TKMEM_FREE(a.usage_total_text);
   TKMEM_FREE(a.model_label);
   TKMEM_FREE(a.filter_text);
   TKMEM_FREE(a.pending_send);

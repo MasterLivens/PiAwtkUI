@@ -316,9 +316,9 @@ static ret_t on_chat_scroll(void* ctx, event_t* e) {
 /* AWTK 的 x/y 表达式只支持 c/m/r/b 与绝对值，不支持 "r-76" 这类偏移；
  * 主窗口的动态布局统一在这里按当前窗口尺寸算。 */
 /* 左侧竖栏的宽：那四个都是通用图标（不写字），所以不用跟着语言拉长。 */
-#define RAIL_W ((int32_t)(56 * app_scale()))
-#define HEADER_H ((int32_t)(52 * app_scale()))
-#define COMPOSER_H ((int32_t)(132 * app_scale()))
+#define RAIL_W ((int32_t)(52 * app_scale()))
+#define HEADER_H ((int32_t)(50 * app_scale()))
+#define COMPOSER_H ((int32_t)(128 * app_scale()))
 #define PAD_X ((int32_t)(24 * app_scale()))
 
 static widget_t* s_wRail = NULL;
@@ -326,13 +326,198 @@ static widget_t* s_wContent = NULL;
 static widget_t* s_wHeader = NULL;
 static widget_t* s_btnAbout = NULL;
 static widget_t* s_edFilter = NULL;
-static widget_t* s_btnStop = NULL;
 static widget_t* s_lbJump = NULL;
+static void pin_move_resize(widget_t* w, xy_t x, xy_t y, wh_t width, wh_t height);
 static widget_t* s_btnFolder = NULL;
 static widget_t* s_btnRefresh = NULL;
 static widget_t* s_btnLang = NULL;
 static widget_t* s_btnRemote = NULL;
 static widget_t* s_lbSideTitle = NULL;
+static widget_t* s_wSideFootSep = NULL;
+
+/* 未打开会话时的居中空态浮层（对齐新设计稿：图标盒 + 标题 + 副标题 + 两个动作按钮） */
+static widget_t* s_wEmpty = NULL;
+static widget_t* s_wEmptyIcon = NULL;
+static widget_t* s_lbEmptyTitle = NULL;
+static widget_t* s_lbEmptySub = NULL;
+static widget_t* s_btnEmptyFolder = NULL;
+static widget_t* s_btnEmptyRescan = NULL;
+
+static ret_t on_empty_open_folder(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  add_folder_start();
+  return RET_STOP;
+}
+
+static ret_t on_empty_rescan(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  catalog_rescan();
+  remote_catalog_refresh_async();
+  return RET_STOP;
+}
+
+static void empty_state_ensure(void) {
+  if (s_wEmpty != NULL || s_wContent == NULL) return;
+  s_wEmpty = view_create(s_wContent, 0, HEADER_H, SC(420), SC(240));
+  if (s_wEmpty == NULL) return;
+  widget_set_name(s_wEmpty, "empty_state");
+  s_wEmptyIcon = view_create(s_wEmpty, 0, 0, SC(52), SC(52));
+  if (s_wEmptyIcon != NULL) {
+    widget_set_name(s_wEmptyIcon, "empty_icon");
+    widget_use_style(s_wEmptyIcon, "empty_icon_box");
+    widget_set_sensitive(s_wEmptyIcon, FALSE);
+    widget_on(s_wEmptyIcon, EVT_AFTER_PAINT, on_empty_icon_paint, NULL);
+  }
+  s_lbEmptyTitle = label_create(s_wEmpty, 0, 0, SC(320), SC(30));
+  if (s_lbEmptyTitle != NULL) {
+    widget_set_name(s_lbEmptyTitle, "lb_empty_title");
+    widget_use_style(s_lbEmptyTitle, "empty_title");
+    widget_set_sensitive(s_lbEmptyTitle, FALSE);
+    widget_set_text_utf8(s_lbEmptyTitle, TR("No session open"));
+  }
+  s_lbEmptySub = label_create(s_wEmpty, 0, 0, SC(420), SC(24));
+  if (s_lbEmptySub != NULL) {
+    widget_set_name(s_lbEmptySub, "lb_empty_sub");
+    widget_use_style(s_lbEmptySub, "empty_sub");
+    widget_set_sensitive(s_lbEmptySub, FALSE);
+    widget_set_text_utf8(
+        s_lbEmptySub,
+        TR("Select a project folder from the left sidebar to start, or rescan sessions."));
+  }
+  s_btnEmptyFolder = button_create(s_wEmpty, 0, 0, SC(124), SC(36));
+  if (s_btnEmptyFolder != NULL) {
+    widget_set_name(s_btnEmptyFolder, "btn_empty_folder");
+    widget_use_style(s_btnEmptyFolder, "empty_btn");
+    widget_set_prop_bool(s_btnEmptyFolder, WIDGET_PROP_FOCUSABLE, FALSE);
+    widget_set_text_utf8(s_btnEmptyFolder, TR("Open Folder"));
+    widget_on(s_btnEmptyFolder, EVT_CLICK, on_empty_open_folder, NULL);
+  }
+  s_btnEmptyRescan = button_create(s_wEmpty, 0, 0, SC(148), SC(36));
+  if (s_btnEmptyRescan != NULL) {
+    widget_set_name(s_btnEmptyRescan, "btn_empty_rescan");
+    widget_use_style(s_btnEmptyRescan, "empty_btn");
+    widget_set_prop_bool(s_btnEmptyRescan, WIDGET_PROP_FOCUSABLE, FALSE);
+    widget_set_text_utf8(s_btnEmptyRescan, TR("Rescan Sessions"));
+    widget_on(s_btnEmptyRescan, EVT_CLICK, on_empty_rescan, NULL);
+  }
+  widget_set_visible(s_wEmpty, FALSE);
+  widget_set_sensitive(s_wEmpty, FALSE);
+  style_scale_apply_tree(s_wEmpty);
+}
+
+static void empty_state_layout(void) {
+  int32_t ew, eh, ex, ey;
+  int32_t box_sz, b1w, b2w, bh, gap, bx;
+  if (s_wEmpty == NULL || a.sv_chat == NULL) return;
+  ew = tk_min(SC(520), tk_max(SC(260), a.sv_chat->w - SC(48)));
+  eh = SC(210);
+  ex = a.sv_chat->x + tk_max(0, (a.sv_chat->w - ew) / 2);
+  ey = a.sv_chat->y + tk_max(SC(12), (a.sv_chat->h - eh) / 2 - SC(10));
+  widget_move_resize(s_wEmpty, ex, ey, ew, eh);
+  box_sz = SC(52);
+  if (s_wEmptyIcon != NULL)
+    widget_move_resize(s_wEmptyIcon, (ew - box_sz) / 2, SC(4), box_sz, box_sz);
+  if (s_lbEmptyTitle != NULL)
+    widget_move_resize(s_lbEmptyTitle, 0, SC(68), ew, SC(30));
+  if (s_lbEmptySub != NULL)
+    widget_move_resize(s_lbEmptySub, 0, SC(102), ew, SC(36));
+  bh = SC(36);
+  gap = SC(12);
+  b1w = btn_pref_w(s_btnEmptyFolder, SC(112));
+  b2w = btn_pref_w(s_btnEmptyRescan, SC(136));
+  if (b1w + gap + b2w > ew) {
+    b1w = tk_max(SC(80), (ew - gap) / 2);
+    b2w = b1w;
+  }
+  bx = (ew - (b1w + gap + b2w)) / 2;
+  if (s_btnEmptyFolder != NULL) widget_move_resize(s_btnEmptyFolder, bx, SC(150), b1w, bh);
+  if (s_btnEmptyRescan != NULL)
+    widget_move_resize(s_btnEmptyRescan, bx + b1w + gap, SC(150), b2w, bh);
+}
+
+static void empty_state_sync(void) {
+  bool_t show = (a.cwd == NULL && a.tr.n == 0 &&
+                 (s_wInstallBar == NULL || !s_wInstallBar->visible))
+                    ? TRUE
+                    : FALSE;
+  if (show) empty_state_ensure();
+  if (s_wEmpty == NULL) return;
+  if (s_lbEmptyTitle != NULL) widget_set_text_utf8(s_lbEmptyTitle, TR("No session open"));
+  if (s_lbEmptySub != NULL)
+    widget_set_text_utf8(
+        s_lbEmptySub,
+        TR("Select a project folder from the left sidebar to start, or rescan sessions."));
+  if (s_btnEmptyFolder != NULL) widget_set_text_utf8(s_btnEmptyFolder, TR("Open Folder"));
+  if (s_btnEmptyRescan != NULL) widget_set_text_utf8(s_btnEmptyRescan, TR("Rescan Sessions"));
+  widget_set_visible(s_wEmpty, show);
+  widget_set_sensitive(s_wEmpty, show);
+  if (show) {
+    empty_state_layout();
+    widget_invalidate_force(s_wEmpty, NULL);
+  }
+}
+
+static void layout_header_widgets(void) {
+  int32_t cw, pill_h, pill_y, right_x, proj_w, sess_x, sess_w;
+  if (s_wHeader == NULL) return;
+  cw = s_wHeader->w;
+  if (cw <= 0) return;
+  pill_h = SC(26);
+  pill_y = (HEADER_H - pill_h) / 2;
+  right_x = cw - PAD_X;
+
+  if (a.lb_state != NULL) {
+    int32_t sw = tk_min(SC(200), btn_pref_w(a.lb_state, SC(88)));
+    right_x -= sw;
+    pin_move_resize(a.lb_state, right_x, pill_y, sw, pill_h);
+    right_x -= SC(8);
+  }
+  if (a.lb_total != NULL && a.lb_total->visible) {
+    int32_t tw = tk_min(SC(150), btn_pref_w(a.lb_total, SC(86)));
+    if (right_x - tw > SC(260)) {
+      right_x -= tw;
+      pin_move_resize(a.lb_total, right_x, pill_y, tw, pill_h);
+      right_x -= SC(8);
+    } else {
+      widget_set_visible(a.lb_total, FALSE);
+    }
+  }
+  if (a.lb_usage != NULL && a.lb_usage->visible) {
+    int32_t uw = tk_min(SC(240), btn_pref_w(a.lb_usage, SC(120)));
+    if (right_x - uw > SC(220)) {
+      right_x -= uw;
+      pin_move_resize(a.lb_usage, right_x, pill_y, uw, pill_h);
+      right_x -= SC(10);
+    } else {
+      widget_set_visible(a.lb_usage, FALSE);
+    }
+  }
+
+  proj_w = SC(140);
+  if (a.lb_project != NULL) {
+    const wchar_t* ws = widget_get_text(a.lb_project);
+    if (ws != NULL && ws[0] != 0) {
+      if (a.lb_project->need_update_style) widget_update_style(a.lb_project);
+      proj_w = (int32_t)(widget_measure_text(a.lb_project, ws) + SC(8) + 0.5f);
+    }
+    proj_w = tk_max(SC(64), tk_min(SC(220), proj_w));
+    if (proj_w > right_x - SC(24)) proj_w = tk_max(SC(40), right_x - SC(24));
+    pin_move_resize(a.lb_project, SC(20), 0, proj_w, HEADER_H);
+  }
+  sess_x = SC(20) + proj_w + SC(6);
+  sess_w = tk_max(SC(40), right_x - sess_x - SC(6));
+  if (a.lb_session != NULL) {
+    widget_set_style_str(a.lb_session, "normal:text_align_v", "middle");
+    pin_move_resize(a.lb_session, sess_x, 0, sess_w, HEADER_H);
+  }
+  if (s_wSidebar != NULL && a.lb_side_remote != NULL && a.lb_side_remote->visible) {
+    int32_t rw = tk_min(SC(144), btn_pref_w(a.lb_side_remote, SC(88)));
+    int32_t rx = s_wSidebar->w - SC(14) - rw;
+    pin_move_resize(a.lb_side_remote, rx, SC(13), rw, SC(22));
+  }
+}
 
 static void cache_layout_widgets(void) {
   if (a.win == NULL) return;
@@ -347,6 +532,7 @@ static void cache_layout_widgets(void) {
   s_btnLang = widget_lookup(a.win, "btn_lang", TRUE);
   s_btnRemote = widget_lookup(a.win, "btn_remote", TRUE);
   s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
+  s_wSideFootSep = widget_lookup(a.win, "side_foot_sep", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
   if (a.sv_sessions != NULL) {
     /* 右键侧栏空白处 = 一个通用菜单（进多选 / 删选中的） */
@@ -549,14 +735,14 @@ static void relayout_window(void) {
   if (side_w > ww / 3) side_w = tk_max(SC(170), ww / 3);
 
   if (s_wRail != NULL) pin_move_resize(s_wRail, 0, 0, RAIL_W, wh);
-  if (s_btnAbout != NULL) pin_move_resize(s_btnAbout, SC(8), wh - SC(46), SC(40), SC(32));
+  if (s_btnAbout != NULL) pin_move_resize(s_btnAbout, SC(8), wh - SC(46), RAIL_W - SC(16), SC(34));
   {
-    /* 左侧图标栏的按钮也按比例排（XML 里是固定像素） */
+    /* 左侧图标栏的按钮也按比例排 */
     int32_t b_x = SC(8);
     int32_t b_w = RAIL_W - SC(16);
-    int32_t b_h = SC(32);
+    int32_t b_h = SC(34);
     int32_t gap = SC(6);
-    int32_t b_y = SC(14);
+    int32_t b_y = SC(12);
     if (s_btnFolder != NULL) pin_move_resize(s_btnFolder, b_x, b_y, b_w, b_h);
     if (s_btnRefresh != NULL) pin_move_resize(s_btnRefresh, b_x, b_y + (b_h + gap), b_w, b_h);
     if (s_btnLang != NULL) pin_move_resize(s_btnLang, b_x, b_y + (b_h + gap) * 2, b_w, b_h);
@@ -566,8 +752,15 @@ static void relayout_window(void) {
     pin_move_resize(s_lbSideTitle, SC(16), SC(10), side_w - SC(32), SC(28));
 
   if (s_wSidebar != NULL) pin_move_resize(s_wSidebar, RAIL_W, 0, side_w, wh);
-  if (s_edFilter != NULL)
+  if (s_edFilter != NULL) {
+    int32_t ml = SC(30);
+    widget_set_style_int(s_edFilter, "normal:margin_left", ml);
+    widget_set_style_int(s_edFilter, "empty:margin_left", ml);
+    widget_set_style_int(s_edFilter, "empty_focus:margin_left", ml);
+    widget_set_style_int(s_edFilter, "focused:margin_left", ml);
+    widget_set_style_int(s_edFilter, "over:margin_left", ml);
     pin_move_resize(s_edFilter, SC(14), SC(46), side_w - SC(28), SC(34));
+  }
   {
     /* 多选模式才露出来的那条（几个已选 + 删除 + 好了），会话列表跟着往下摊 */
     int32_t barH = 0;
@@ -618,33 +811,23 @@ static void relayout_window(void) {
     }
     if (a.sv_sessions != NULL) {
       pin_move_resize(a.sv_sessions, 0, SC(90) + barH, side_w,
-                      tk_max(SC(60), wh - SC(90) - barH - SC(52)));
+                      tk_max(SC(60), wh - SC(90) - barH - SC(40)));
       relayout_scroll_bar(a.sv_sessions);
     }
   }
+  if (s_wSideFootSep != NULL)
+    pin_move_resize(s_wSideFootSep, 0, wh - SC(36), side_w, 1);
   if (a.lb_side_foot != NULL)
-    pin_move_resize(a.lb_side_foot, SC(16), wh - SC(30), tk_max(SC(60), side_w - SC(32)), SC(24));
+    pin_move_resize(a.lb_side_foot, SC(16), wh - SC(29), tk_max(SC(60), side_w - SC(32)), SC(22));
 
   cx = RAIL_W + side_w;
   cw = tk_max(360, ww - cx);
   if (s_wContent != NULL) pin_move_resize(s_wContent, cx, 0, cw, wh);
 
-  if (a.lb_state != NULL) {
-    state_w = tk_min(SC(220), btn_pref_w(a.lb_state, SC(120)));
-  }
-  usage_w = tk_min(SC(400), tk_max(SC(120), cw / 3));
+  (void)state_w;
+  (void)usage_w;
   if (s_wHeader != NULL) pin_move_resize(s_wHeader, 0, 0, cw, HEADER_H);
-  if (a.lb_project != NULL)
-    pin_move_resize(a.lb_project, SC(18), 0, tk_min(SC(220), cw), HEADER_H);
-  if (a.lb_state != NULL) pin_move_resize(a.lb_state, cw - PAD_X - state_w, 0, state_w, HEADER_H);
-  if (a.lb_usage != NULL)
-    pin_move_resize(a.lb_usage, cw - PAD_X - state_w - SC(12) - usage_w, 0, usage_w, HEADER_H);
-  if (a.lb_session != NULL) {
-    widget_set_style_str(a.lb_session, "normal:text_align_v", "middle");
-    pin_move_resize(a.lb_session, SC(236), 0,
-                    tk_max(SC(60), cw - SC(236) - PAD_X - state_w - SC(12) - usage_w - SC(12)),
-                    HEADER_H);
-  }
+  layout_header_widgets();
 
   {
     int32_t max_col = SC(1180);
@@ -734,13 +917,21 @@ static void relayout_window(void) {
       }
     }
   }
-  btn_w = tk_max(btn_pref_w(a.btn_send, SC(76)), btn_pref_w(s_btnStop, SC(76)));
-  if (btn_w > comp_w / 3) btn_w = tk_max(SC(64), comp_w / 3);
-  btn_h = SC(38);
+  btn_w = tk_max(btn_pref_w(a.btn_send, SC(76)) + SC(18), btn_pref_w(s_btnStop, SC(76)));
+  if (btn_w > comp_w / 3) btn_w = tk_max(SC(68), comp_w / 3);
+  btn_h = SC(36);
   send_x = comp_w - SC(12) - btn_w;
   stop_x = send_x - SC(8) - btn_w;
-  if (a.btn_send != NULL) pin_move_resize(a.btn_send, send_x, row_y, btn_w, btn_h);
-  if (s_btnStop != NULL) pin_move_resize(s_btnStop, stop_x, row_y, btn_w, btn_h);
+  if (a.btn_send != NULL) {
+    widget_set_style_int(a.btn_send, "normal:margin_left", SC(24));
+    widget_set_style_int(a.btn_send, "over:margin_left", SC(24));
+    widget_set_style_int(a.btn_send, "pressed:margin_left", SC(24));
+    widget_set_style_int(a.btn_send, "normal:margin_right", SC(8));
+    widget_set_style_int(a.btn_send, "over:margin_right", SC(8));
+    widget_set_style_int(a.btn_send, "pressed:margin_right", SC(8));
+    pin_move_resize(a.btn_send, send_x, row_y + SC(1), btn_w, btn_h);
+  }
+  if (s_btnStop != NULL) pin_move_resize(s_btnStop, stop_x, row_y + SC(1), btn_w, btn_h);
 
   /* 刚删完飘那条「撤销」（F02）：坐在输入框上方，不推会话流（浮着） */
   if (s_wUndo != NULL) {
@@ -778,15 +969,15 @@ static void relayout_window(void) {
     int32_t b_limit = stop_x - SC(22);
     int32_t a_limit = s_comp_two_row ? (comp_w - SC(12)) : b_limit;
     int32_t chip_y = s_comp_two_row ? (row_y - s_comp_lines_a * SC(38)) : (row_y + SC(4));
-    int32_t think_w = tk_max(SC(70), tk_min(SC(120), in_w / 8));
-    int32_t clip_w = btn_pref_w(s_btnClip, SC(64));
+    int32_t think_w = tk_max(SC(70), tk_min(SC(120), btn_pref_w(a.cb_thinking, SC(76))));
+    int32_t clip_w = btn_pref_w(s_btnClip, SC(64)) + SC(18);
     int32_t clipx_w = btn_pref_w(s_btnClipX, SC(64));
     int32_t think_x, think_y, clip_x, clipx_x, mode_x, mode_w;
     int32_t show_clear = TRUE;
 
-    model_w = tk_min(SC(300), in_w / 3);
+    model_w = tk_min(tk_min(SC(320), in_w / 3 + SC(24)), btn_pref_w(a.cb_model, SC(88)) + SC(30));
     if (model_w > a_limit - SC(12)) model_w = a_limit - SC(12);
-    if (model_w < SC(60)) model_w = SC(60);
+    if (model_w < SC(68)) model_w = SC(68);
     if (s_comp_lines_a == 2) {
       /* 模型一排、思考一排 */
       think_x = SC(12);
@@ -801,21 +992,35 @@ static void relayout_window(void) {
     clip_x = s_comp_two_row ? SC(12) : (think_x + think_w + SC(8));
     clipx_x = clip_x + clip_w + SC(6);
     if (clipx_x + clipx_w > b_limit) {
-      clip_w = SC(48);
+      clip_w = SC(54);
       clipx_w = SC(48);
       clipx_x = clip_x + clip_w + SC(6);
     }
     if (clipx_x + clipx_w > b_limit) show_clear = FALSE; /* 窄到两个按钮塞不下：只留“附件” */
-    mode_x = clipx_x + clipx_w + SC(10);
+    mode_x = (a.n_attach > 0 && show_clear) ? (clipx_x + clipx_w + SC(12)) : (clip_x + clip_w + SC(14));
     mode_w = b_limit - mode_x;
 
-    if (a.cb_model != NULL) pin_move_resize(a.cb_model, SC(12), chip_y, model_w, SC(32));
+    if (a.cb_model != NULL) {
+      widget_set_style_int(a.cb_model, "normal:margin_left", SC(26));
+      widget_set_style_int(a.cb_model, "over:margin_left", SC(26));
+      widget_set_style_int(a.cb_model, "pressed:margin_left", SC(26));
+      widget_set_style_int(a.cb_model, "normal:margin_right", SC(20));
+      widget_set_style_int(a.cb_model, "over:margin_right", SC(20));
+      widget_set_style_int(a.cb_model, "pressed:margin_right", SC(20));
+      pin_move_resize(a.cb_model, SC(12), chip_y, model_w, SC(32));
+    }
     if (a.cb_thinking != NULL)
       pin_move_resize(a.cb_thinking, think_x, think_y, think_w, SC(32));
     if (s_btnClip != NULL) {
       if (clip_x + clip_w > b_limit) {
         widget_set_visible(s_btnClip, FALSE);
       } else {
+        widget_set_style_int(s_btnClip, "normal:margin_left", SC(24));
+        widget_set_style_int(s_btnClip, "over:margin_left", SC(24));
+        widget_set_style_int(s_btnClip, "pressed:margin_left", SC(24));
+        widget_set_style_int(s_btnClip, "normal:margin_right", SC(10));
+        widget_set_style_int(s_btnClip, "over:margin_right", SC(10));
+        widget_set_style_int(s_btnClip, "pressed:margin_right", SC(10));
         pin_move_resize(s_btnClip, clip_x, row_y + SC(4), clip_w, SC(32));
         widget_set_visible(s_btnClip, TRUE);
       }
@@ -833,6 +1038,7 @@ static void relayout_window(void) {
       if (mode_w < SC(60)) {
         widget_set_visible(a.lb_mode, FALSE);
       } else {
+        widget_set_style_int(a.lb_mode, "normal:margin_left", SC(22));
         widget_set_visible(a.lb_mode, TRUE);
         pin_move_resize(a.lb_mode, mode_x, row_y + SC(6), mode_w, SC(26));
       }
@@ -843,6 +1049,7 @@ static void relayout_window(void) {
     pin_move_resize(a.sv_chat, 0, HEADER_H, cw, tk_max(80, comp_y - HEADER_H - PAD_X));
     relayout_scroll_bar(a.sv_chat);
   }
+  empty_state_sync();
   if (s_lbJump != NULL) {
     int32_t jw = tk_min(tk_max(SC(120), cw - SC(40)), btn_pref_w(s_lbJump, SC(140)));
     pin_move_resize(s_lbJump, tk_max(0, cw - jw - SC(24)),
@@ -927,6 +1134,8 @@ static void demo_fill(void) {
 
   add_system_item_f(TR("Compacted context: %dk -> about %dk"), 38, 12);
   a.streaming = FALSE;
+  empty_state_sync();
+  update_header();
 }
 #endif /*PIGUI_DEMO_BUILT*/
 
@@ -1006,48 +1215,55 @@ static ret_t pump_timer(const timer_info_t* timer) {
     bool_t active = (a.streaming || a.chat.waiting || s_pi_inst != NULL || a.tr.pending > 0);
     if (active) {
       int64_t t = now_ms();
-      if (t - s_anim_ms >= 250) {
+      if (t - s_anim_ms >= 120) {
         s_anim_ms = t;
-        s_anim_f = (s_anim_f + 1) & 3;
-        if ((a.streaming || a.chat.waiting) && s_pi_inst == NULL) {
-          static const char* kDots[4] = {"● · ·", "· ● ·", "· · ●", "· ● ·"};
-          const char* phase = TR("waiting");
-          int64_t ref_ms = a.run_started_ms > 0 ? a.run_started_ms : t;
-          int32_t ti;
-          for (ti = a.tr.n - 1; ti >= 0; ti--) {
-            item_t* it = a.tr.v[ti];
-            if (it == NULL) continue;
-            if (it->type == IT_USER) break;
-            if (it->type == IT_TOOL && it->status == ST_RUNNING) {
-              phase = TR("running tool");
-              if (it->start_ms > 0) ref_ms = it->start_ms;
-              break;
+        s_spinner_frame = (s_spinner_frame + 1) % 12;
+        if (a.lb_mode != NULL && a.lb_mode->visible) widget_invalidate_force(a.lb_mode, NULL);
+        if ((s_spinner_frame & 1) == 0) {
+          s_anim_f = (s_anim_f + 1) & 3;
+          if ((a.streaming || a.chat.waiting) && s_pi_inst == NULL) {
+            const char* phase = TR("waiting");
+            int64_t ref_ms = a.run_started_ms > 0 ? a.run_started_ms : t;
+            int32_t ti;
+            for (ti = a.tr.n - 1; ti >= 0; ti--) {
+              item_t* it = a.tr.v[ti];
+              if (it == NULL) continue;
+              if (it->type == IT_USER) break;
+              if (it->type == IT_TOOL && it->status == ST_RUNNING) {
+                phase = TR("running tool");
+                if (it->start_ms > 0) ref_ms = it->start_ms;
+                break;
+              }
+              if (it->type == IT_THINKING && !it->settled && it->status == ST_RUNNING) {
+                phase = TR("thinking");
+                if (it->start_ms > 0) ref_ms = it->start_ms;
+                break;
+              }
+              if (it->type == IT_QUESTION && it->status == ST_RUNNING) {
+                phase = TR("waiting for you");
+                if (it->start_ms > 0) ref_ms = it->start_ms;
+                break;
+              }
+              if (it->type == IT_ASSISTANT && it->streaming && it->text.len > 0) {
+                phase = TR("writing");
+                break;
+              }
             }
-            if (it->type == IT_THINKING && !it->settled && it->status == ST_RUNNING) {
-              phase = TR("thinking");
-              if (it->start_ms > 0) ref_ms = it->start_ms;
-              break;
-            }
-            if (it->type == IT_QUESTION && it->status == ST_RUNNING) {
-              phase = TR("waiting for you");
-              if (it->start_ms > 0) ref_ms = it->start_ms;
-              break;
-            }
-            if (it->type == IT_ASSISTANT && it->streaming && it->text.len > 0) {
-              phase = TR("writing");
-              break;
+            {
+              int64_t el = t - ref_ms;
+              char sbuf[128];
+              if (el < 0) el = 0;
+              tk_snprintf(sbuf, sizeof(sbuf), "\xe2\x97\x8f %s %llds", phase,
+                          (long long)(el / 1000));
+              if (s_state_flash[0] == '\0' && a.lb_state != NULL) {
+                widget_use_style(a.lb_state, "hdr_pill_run");
+                set_text_safe(a.lb_state, sbuf);
+                layout_header_widgets();
+              }
             }
           }
-          {
-            int64_t el = t - ref_ms;
-            char sbuf[128];
-            if (el < 0) el = 0;
-            tk_snprintf(sbuf, sizeof(sbuf), "%s %s %llds", kDots[s_anim_f], phase,
-                        (long long)(el / 1000));
-            if (s_state_flash[0] == '\0') set_text_safe(a.lb_state, sbuf);
-          }
+          chat_tick_live(&(a.chat), a.streaming || a.chat.waiting, a.run_started_ms, s_anim_f);
         }
-        chat_tick_live(&(a.chat), a.streaming || a.chat.waiting, a.run_started_ms, s_anim_f);
       }
     }
   }
@@ -1056,6 +1272,7 @@ static ret_t pump_timer(const timer_info_t* timer) {
     if (a.sv_chat != NULL) chat_set_width(&(a.chat), a.sv_chat->w);
     chat_layout(&(a.chat));
     a.chat_dirty = FALSE;
+    empty_state_sync();
     /* 内容长高了但偏移没变时不会有 EVT_PAGE_CHANGING，这里补一次滑块；
        顺便把“回到底部”的显隐跟上（追底部时新消息多出来也不算打断阅读） */
     sv_sync_bar(a.sv_chat, a.chat.total_h);

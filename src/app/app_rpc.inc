@@ -274,6 +274,10 @@ static void q_cancel_for_pi(pi_t* pi) {
   }
 }
 
+static void layout_header_widgets(void);
+static void empty_state_sync(void);
+static char s_state_flash[256];
+
 static void update_header(void) {
   bool_t remote = (a.session_host != NULL && a.session_host[0] != '\0') ? TRUE : FALSE;
   widget_t* header = (a.win != NULL) ? widget_lookup(a.win, "header", TRUE) : NULL;
@@ -286,39 +290,95 @@ static void update_header(void) {
   if (a.lb_session != NULL) {
     sb_t s;
     sb_init(&s);
-    if (remote) {
-      sb_append(&s, a.session_host);
-      if (a.session_name != NULL && a.session_name[0] != '\0') {
-        sb_append(&s, "  ·  ");
+    if (a.cwd != NULL) {
+      if (remote) {
+        sb_append(&s, "\xe2\x80\xba  ");
+        sb_append(&s, a.session_host);
+        if (a.session_name != NULL && a.session_name[0] != '\0') {
+          sb_append(&s, "  \xe2\x80\xba  ");
+          sb_append(&s, a.session_name);
+        }
+      } else if (a.session_name != NULL && a.session_name[0] != '\0') {
+        sb_append(&s, "\xe2\x80\xba  ");
         sb_append(&s, a.session_name);
       }
-    } else if (a.session_name != NULL) {
-      sb_append(&s, a.session_name);
     }
-    if (a.pi != NULL && pi_is_alive(a.pi)) {
-      if (s.len > 0) sb_append(&s, "  ");
-      sb_append(&s, "");
-    }
+    widget_use_style(a.lb_session, "hdr_session");
     widget_set_text_utf8(a.lb_session, sb_str(&s));
     sb_free(&s);
   }
+  if (a.lb_side_remote != NULL) {
+    if (remote) {
+      char rbuf[160];
+      tk_snprintf(rbuf, sizeof(rbuf), "%s (%s)", a.session_host, TR("Remote"));
+      widget_set_text_utf8(a.lb_side_remote, rbuf);
+      widget_set_visible(a.lb_side_remote, TRUE);
+    } else {
+      widget_set_text_utf8(a.lb_side_remote, "");
+      widget_set_visible(a.lb_side_remote, FALSE);
+    }
+  }
   if (a.lb_state != NULL) {
-    widget_set_text_utf8(a.lb_state, a.state_text == NULL ? TR("· not connected") : a.state_text);
+    sb_t st;
+    const char* pstyle = "hdr_pill_off";
+    sb_init(&st);
+    if (s_state_flash[0] != '\0' && a.state_text != NULL &&
+        tk_str_eq(a.state_text, s_state_flash)) {
+      sb_append(&st, a.state_text);
+      pstyle = "hdr_pill_ready";
+    } else if (a.streaming) {
+      sb_append(&st, "\xe2\x97\x8f ");
+      sb_append(&st, TR("running"));
+      pstyle = "hdr_pill_run";
+    } else if (a.cwd != NULL && (a.state_ready || (a.pi != NULL && pi_is_alive(a.pi)))) {
+      const char* raw = a.state_text;
+      if (raw != NULL && raw[0] != '\0') {
+        /* 去掉老的前缀 "· "，统一用圆点徽章风格 */
+        if (strncmp(raw, "\xc2\xb7 ", 3) == 0) raw += 3;
+        sb_append(&st, "\xe2\x97\x8f ");
+        sb_append(&st, raw);
+      } else {
+        sb_append(&st, "\xe2\x97\x8f ");
+        sb_append(&st, TR("ready"));
+      }
+      pstyle = "hdr_pill_ready";
+    } else {
+      sb_append(&st, "\xe2\x97\x8f ");
+      sb_append(&st, TR("Not connected"));
+      pstyle = "hdr_pill_off";
+    }
+    widget_use_style(a.lb_state, pstyle);
+    widget_set_text_utf8(a.lb_state, sb_str(&st));
+    sb_free(&st);
   }
   if (a.lb_usage != NULL) {
-    widget_set_text_utf8(a.lb_usage, a.usage_text == NULL ? "" : a.usage_text);
+    bool_t has_u = (a.usage_text != NULL && a.usage_text[0] != '\0') ? TRUE : FALSE;
+    widget_use_style(a.lb_usage, "hdr_pill");
+    widget_set_text_utf8(a.lb_usage, has_u ? a.usage_text : "");
+    widget_set_visible(a.lb_usage, has_u);
+  }
+  if (a.lb_total != NULL) {
+    bool_t has_t = (a.usage_total_text != NULL && a.usage_total_text[0] != '\0') ? TRUE : FALSE;
+    widget_use_style(a.lb_total, "hdr_pill");
+    widget_set_text_utf8(a.lb_total, has_t ? a.usage_total_text : "");
+    widget_set_visible(a.lb_total, has_t);
+  }
+  if (s_btnStop != NULL) {
+    bool_t show_stop = (a.streaming || a.chat.waiting) ? TRUE : FALSE;
+    widget_set_visible(s_btnStop, show_stop);
+    widget_set_sensitive(s_btnStop, show_stop);
   }
   if (a.lb_mode != NULL) {
     sb_t s;
     sb_init(&s);
-    if (a.streaming) {
+    if (a.streaming || a.chat.waiting) {
       sb_appendf(&s, a.queue_count > 0 ? TR("running · %d queued") : TR("running…"), a.queue_count);
-    } else if (a.n_commands > 0) {
-      sb_appendf(&s, TR("%d commands"), a.n_commands);
     }
     widget_set_text_utf8(a.lb_mode, sb_str(&s));
     sb_free(&s);
   }
+  layout_header_widgets();
+  empty_state_sync();
 }
 
 static void set_state(const char* text) {
@@ -329,7 +389,6 @@ static void set_state(const char* text) {
 
 /* 状态行闪一句再回到原本那句（复制完成这类瞬时反馈用）。
  * 中间要是 pi 那边也改了状态行，就不插手了（下面这个判断就是防这个）。 */
-static char s_state_flash[256];
 static char s_state_saved[256];
 
 static ret_t state_flash_tick(const timer_info_t* info) {
@@ -836,12 +895,14 @@ static void pick_owned_free(void) {
 static void update_model_button(void) {
   if (a.cb_model == NULL) return;
   widget_set_text_utf8(a.cb_model, a.model_label == NULL ? TR("Model") : a.model_label);
+  if (a.win != NULL && a.win->w > 0) relayout_window();
 }
 
 static void update_thinking_button(void) {
   if (a.cb_thinking == NULL) return;
   widget_set_text_utf8(a.cb_thinking,
-                       a.thinking_level == NULL ? TR("Thinking level") : a.thinking_level);
+                       a.thinking_level == NULL ? TR("Thinking") : a.thinking_level);
+  if (a.win != NULL && a.win->w > 0) relayout_window();
 }
 
 /* ---------------- 界面语言 ----------------
@@ -877,39 +938,452 @@ static void i18n_apply_tree(widget_t* root) {
   if (root != NULL) widget_foreach(root, i18n_tree_visit, NULL);
 }
 
-/* 左侧竖栏全用通用图标，不写字：
- *   1）图标不跟着语言走 —— 万一换成了看不懂的语言，还能认得出入口换回来；
- *   2）竖栏不用为拉丁/西里尔字母拉长。
- * 写成 \x 转义的 UTF-8，免得编辑器改了源文件编码就把图标弄坏（彩色 emoji 走 Twemoji 回退）。
- * main.xml 里也写了同样的图标，这边再设一次是保险。 */
+/* 左侧竖栏 + 侧栏树 + 搜索框 + 空态：统一使用单色线框矢量图标（vgcanvas），
+ * 摆脱彩色 emoji 的杂乱色块，在 100%~200% DPI 下均保持锐利边缘。 */
+enum {
+  ICON_RAIL_FOLDER = 1,
+  ICON_RAIL_REFRESH = 2,
+  ICON_RAIL_GLOBE = 3,
+  ICON_RAIL_MONITOR = 4,
+  ICON_RAIL_INFO = 5,
+  ICON_FILTER_SEARCH = 6,
+  ICON_SIDE_FOLDER = 7,
+  ICON_SIDE_SERVER = 8,
+  ICON_EMPTY_FOLDER = 9,
+  ICON_CHIP_MODEL = 10,
+  ICON_CHIP_CLIP = 11,
+  ICON_BTN_SEND = 12,
+};
+
+static int32_t s_spinner_frame = 0;
+
+static void draw_vector_icon(canvas_t* c, int32_t kind, float_t cx, float_t cy, float_t sz,
+                             color_t col, float_t lw) {
+  vgcanvas_t* vg = (c != NULL) ? canvas_get_vgcanvas(c) : NULL;
+  float_t h = sz * 0.5f;
+  if (vg == NULL) return;
+  vgcanvas_save(vg);
+  vgcanvas_translate(vg, (float_t)c->ox, (float_t)c->oy);
+  vgcanvas_set_antialias(vg, TRUE);
+  vgcanvas_set_stroke_color(vg, col);
+  vgcanvas_set_fill_color(vg, col);
+  vgcanvas_set_line_width(vg, lw);
+  vgcanvas_set_line_cap(vg, "round");
+  vgcanvas_set_line_join(vg, "round");
+
+  switch (kind) {
+    case ICON_RAIL_FOLDER:
+    case ICON_SIDE_FOLDER: {
+      float_t x0 = cx - h * 0.92f, x1 = cx + h * 0.92f;
+      float_t y0 = cy - h * 0.72f, y1 = cy + h * 0.72f;
+      float_t tab_x = cx - h * 0.12f;
+      float_t tab_y = cy - h * 0.36f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, x0, y0 + h * 0.18f);
+      vgcanvas_line_to(vg, x0, y1 - h * 0.12f);
+      vgcanvas_line_to(vg, x1, y1 - h * 0.12f);
+      vgcanvas_line_to(vg, x1, tab_y);
+      vgcanvas_line_to(vg, tab_x, tab_y);
+      vgcanvas_line_to(vg, tab_x - h * 0.24f, y0);
+      vgcanvas_line_to(vg, x0 + h * 0.12f, y0);
+      vgcanvas_close_path(vg);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case ICON_RAIL_REFRESH: {
+      float_t r = h * 0.78f;
+      /* 上半弧 + 右上箭头 */
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, r, -2.55f, -0.35f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx + r * 0.96f, cy - r * 0.80f);
+      vgcanvas_line_to(vg, cx + r * 0.94f, cy - r * 0.28f);
+      vgcanvas_line_to(vg, cx + r * 0.44f, cy - r * 0.32f);
+      vgcanvas_stroke(vg);
+      /* 下半弧 + 左下箭头 */
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, r, 0.58f, 2.78f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - r * 0.96f, cy + r * 0.80f);
+      vgcanvas_line_to(vg, cx - r * 0.94f, cy + r * 0.28f);
+      vgcanvas_line_to(vg, cx - r * 0.44f, cy + r * 0.32f);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case ICON_RAIL_GLOBE: {
+      float_t r = h * 0.84f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, r, 0.0f, 6.283185f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - r, cy);
+      vgcanvas_line_to(vg, cx + r, cy);
+      vgcanvas_move_to(vg, cx, cy - r);
+      vgcanvas_line_to(vg, cx, cy + r);
+      vgcanvas_stroke(vg);
+      /* 两侧经线弧 */
+      vgcanvas_begin_path(vg);
+      vgcanvas_ellipse(vg, cx, cy, r * 0.48f, r);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case ICON_RAIL_MONITOR: {
+      float_t rw = sz * 0.88f, rh = sz * 0.58f;
+      float_t x0 = cx - rw * 0.5f, y0 = cy - h * 0.72f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_rounded_rect(vg, x0, y0, rw, rh, 2.0f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx, y0 + rh);
+      vgcanvas_line_to(vg, cx, cy + h * 0.76f);
+      vgcanvas_move_to(vg, cx - h * 0.46f, cy + h * 0.76f);
+      vgcanvas_line_to(vg, cx + h * 0.46f, cy + h * 0.76f);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case ICON_RAIL_INFO: {
+      float_t r = h * 0.84f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, r, 0.0f, 6.283185f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx, cy - h * 0.08f);
+      vgcanvas_line_to(vg, cx, cy + h * 0.42f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy - h * 0.36f, tk_max(1.0f, lw * 0.65f), 0.0f, 6.283185f, FALSE);
+      vgcanvas_fill(vg);
+      break;
+    }
+    case ICON_FILTER_SEARCH: {
+      float_t r = h * 0.62f;
+      float_t ox = cx - h * 0.14f, oy = cy - h * 0.14f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, ox, oy, r, 0.0f, 6.283185f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, ox + r * 0.72f, oy + r * 0.72f);
+      vgcanvas_line_to(vg, cx + h * 0.78f, cy + h * 0.78f);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case ICON_SIDE_SERVER: {
+      /* 双层机架服务器线框图标（远端主机标志） */
+      float_t rw = sz * 0.86f, rh = sz * 0.36f;
+      float_t x0 = cx - rw * 0.5f;
+      float_t y0 = cy - rh - sz * 0.06f;
+      float_t y1 = cy + sz * 0.06f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_rounded_rect(vg, x0, y0, rw, rh, 1.8f);
+      vgcanvas_rounded_rect(vg, x0, y1, rw, rh, 1.8f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, x0 + rw * 0.24f, y0 + rh * 0.5f, tk_max(0.9f, lw * 0.55f), 0.0f, 6.283185f, FALSE);
+      vgcanvas_arc(vg, x0 + rw * 0.24f, y1 + rh * 0.5f, tk_max(0.9f, lw * 0.55f), 0.0f, 6.283185f, FALSE);
+      vgcanvas_fill(vg);
+      break;
+    }
+    case ICON_EMPTY_FOLDER: {
+      /* 空态居中大号文件夹+分支节点图标 */
+      float_t x0 = cx - h * 0.90f, x1 = cx + h * 0.90f;
+      float_t y0 = cy - h * 0.72f, y1 = cy + h * 0.68f;
+      float_t tab_x = cx - h * 0.08f;
+      float_t tab_y = cy - h * 0.34f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, x0, y0 + h * 0.14f);
+      vgcanvas_line_to(vg, x0, y1);
+      vgcanvas_line_to(vg, x1, y1);
+      vgcanvas_line_to(vg, x1, tab_y);
+      vgcanvas_line_to(vg, tab_x, tab_y);
+      vgcanvas_line_to(vg, tab_x - h * 0.24f, y0);
+      vgcanvas_line_to(vg, x0 + h * 0.12f, y0);
+      vgcanvas_close_path(vg);
+      vgcanvas_stroke(vg);
+      /* 内部右下角节点分支示意 */
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - h * 0.18f, cy + h * 0.18f);
+      vgcanvas_line_to(vg, cx + h * 0.34f, cy - h * 0.04f);
+      vgcanvas_move_to(vg, cx - h * 0.18f, cy + h * 0.18f);
+      vgcanvas_line_to(vg, cx + h * 0.34f, cy + h * 0.36f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx - h * 0.22f, cy + h * 0.18f, lw * 1.15f, 0.0f, 6.283185f, FALSE);
+      vgcanvas_arc(vg, cx + h * 0.38f, cy - h * 0.05f, lw * 1.15f, 0.0f, 6.283185f, FALSE);
+      vgcanvas_arc(vg, cx + h * 0.38f, cy + h * 0.37f, lw * 1.15f, 0.0f, 6.283185f, FALSE);
+      vgcanvas_fill(vg);
+      break;
+    }
+    case ICON_CHIP_MODEL: {
+      /* 交叉椭圆原子/模型图标 */
+      float_t rx = h * 0.88f, ry = h * 0.38f;
+      vgcanvas_save(vg);
+      vgcanvas_translate(vg, cx, cy);
+      vgcanvas_rotate(vg, 0.58f);
+      vgcanvas_begin_path(vg);
+      vgcanvas_ellipse(vg, 0.0f, 0.0f, rx, ry);
+      vgcanvas_stroke(vg);
+      vgcanvas_rotate(vg, -1.16f);
+      vgcanvas_begin_path(vg);
+      vgcanvas_ellipse(vg, 0.0f, 0.0f, rx, ry);
+      vgcanvas_stroke(vg);
+      vgcanvas_restore(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, tk_max(1.0f, lw * 0.7f), 0.0f, 6.283185f, FALSE);
+      vgcanvas_fill(vg);
+      break;
+    }
+    case ICON_CHIP_CLIP: {
+      /* 简洁回形针图标 */
+      float_t r = h * 0.34f;
+      vgcanvas_save(vg);
+      vgcanvas_translate(vg, cx, cy);
+      vgcanvas_rotate(vg, -0.78f);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, -h * 0.55f, -r);
+      vgcanvas_line_to(vg, h * 0.45f, -r);
+      vgcanvas_arc(vg, h * 0.45f, 0.0f, r, -1.5708f, 1.5708f, FALSE);
+      vgcanvas_line_to(vg, -h * 0.35f, r);
+      vgcanvas_arc(vg, -h * 0.35f, r * 0.35f, r * 0.65f, 1.5708f, 4.7124f, FALSE);
+      vgcanvas_line_to(vg, h * 0.25f, -r * 0.3f);
+      vgcanvas_stroke(vg);
+      vgcanvas_restore(vg);
+      break;
+    }
+    case ICON_BTN_SEND: {
+      /* 简洁纸飞机发送图标 */
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - h * 0.85f, cy - h * 0.62f);
+      vgcanvas_line_to(vg, cx + h * 0.90f, cy);
+      vgcanvas_line_to(vg, cx - h * 0.85f, cy + h * 0.62f);
+      vgcanvas_line_to(vg, cx - h * 0.48f, cy);
+      vgcanvas_close_path(vg);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - h * 0.48f, cy);
+      vgcanvas_line_to(vg, cx + h * 0.25f, cy);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    default:
+      break;
+  }
+  vgcanvas_restore(vg);
+}
+
+static ret_t on_rail_icon_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  int32_t kind = (int32_t)(intptr_t)ctx;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  {
+    bool_t hot = (w->state != NULL && (tk_str_eq(w->state, WIDGET_STATE_OVER) ||
+                                       tk_str_eq(w->state, WIDGET_STATE_PRESSED)));
+    color_t col = hot ? color_init(0xF0, 0xF6, 0xFC, 0xFF) : color_init(0x8B, 0x94, 0x9E, 0xFF);
+    float_t sz = (float_t)SC(18);
+    float_t lw = tk_max(1.3f, 1.55f * app_scale());
+    draw_vector_icon(pe->c, kind, (float_t)w->w * 0.5f, (float_t)w->h * 0.5f, sz, col, lw);
+  }
+  return RET_OK;
+}
+
+static ret_t on_filter_icon_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  (void)ctx;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  draw_vector_icon(pe->c, ICON_FILTER_SEARCH, (float_t)SC(15), (float_t)w->h * 0.5f,
+                   (float_t)SC(13), color_init(0x6E, 0x76, 0x81, 0xFF),
+                   tk_max(1.2f, 1.35f * app_scale()));
+  return RET_OK;
+}
+
+static ret_t on_side_folder_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  bool_t open = ((intptr_t)ctx != 0) ? TRUE : FALSE;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  draw_vector_icon(pe->c, ICON_SIDE_FOLDER, (float_t)w->w * 0.5f, (float_t)w->h * 0.5f,
+                   (float_t)SC(13),
+                   open ? color_init(0xC9, 0xD1, 0xD9, 0xFF) : color_init(0x7D, 0x85, 0x90, 0xFF),
+                   tk_max(1.1f, 1.25f * app_scale()));
+  return RET_OK;
+}
+
+static ret_t on_side_server_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  bool_t offline = ((intptr_t)ctx != 0) ? TRUE : FALSE;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  draw_vector_icon(pe->c, ICON_SIDE_SERVER, (float_t)w->w * 0.5f, (float_t)w->h * 0.5f,
+                   (float_t)SC(14),
+                   offline ? color_init(0xF8, 0x71, 0x71, 0xFF) : color_init(0x2D, 0xD4, 0xBF, 0xFF),
+                   tk_max(1.15f, 1.3f * app_scale()));
+  return RET_OK;
+}
+
+static ret_t on_empty_icon_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  (void)ctx;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  draw_vector_icon(pe->c, ICON_EMPTY_FOLDER, (float_t)w->w * 0.5f, (float_t)w->h * 0.5f,
+                   (float_t)SC(26), color_init(0x8B, 0x94, 0x9E, 0xFF),
+                   tk_max(1.4f, 1.65f * app_scale()));
+  return RET_OK;
+}
+
+static ret_t on_model_btn_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  vgcanvas_t* vg = (pe != NULL && pe->c != NULL) ? canvas_get_vgcanvas(pe->c) : NULL;
+  (void)ctx;
+  if (w == NULL || pe == NULL || pe->c == NULL || w->w < SC(56)) return RET_OK;
+  {
+    bool_t hot = (w->state != NULL && (tk_str_eq(w->state, WIDGET_STATE_OVER) ||
+                                       tk_str_eq(w->state, WIDGET_STATE_PRESSED)));
+    color_t col = hot ? color_init(0xE6, 0xED, 0xF3, 0xFF) : color_init(0x8B, 0x94, 0x9E, 0xFF);
+    float_t lw = tk_max(1.1f, 1.25f * app_scale());
+    draw_vector_icon(pe->c, ICON_CHIP_MODEL, (float_t)SC(14), (float_t)w->h * 0.5f,
+                     (float_t)SC(12), col, lw);
+    /* 右侧小下拉箭头 ⌄ */
+    if (vg != NULL) {
+      float_t ax = (float_t)w->w - (float_t)SC(12);
+      float_t ay = (float_t)w->h * 0.5f;
+      float_t d = (float_t)SC(3);
+      vgcanvas_save(vg);
+      vgcanvas_translate(vg, (float_t)pe->c->ox, (float_t)pe->c->oy);
+      vgcanvas_set_antialias(vg, TRUE);
+      vgcanvas_set_stroke_color(vg, col);
+      vgcanvas_set_line_width(vg, lw);
+      vgcanvas_set_line_cap(vg, "round");
+      vgcanvas_set_line_join(vg, "round");
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, ax - d, ay - d * 0.5f);
+      vgcanvas_line_to(vg, ax, ay + d * 0.55f);
+      vgcanvas_line_to(vg, ax + d, ay - d * 0.5f);
+      vgcanvas_stroke(vg);
+      vgcanvas_restore(vg);
+    }
+  }
+  return RET_OK;
+}
+
+static ret_t on_clip_btn_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  (void)ctx;
+  if (w == NULL || pe == NULL || pe->c == NULL || w->w < SC(44)) return RET_OK;
+  {
+    bool_t hot = (w->state != NULL && (tk_str_eq(w->state, WIDGET_STATE_OVER) ||
+                                       tk_str_eq(w->state, WIDGET_STATE_PRESSED)));
+    color_t col = hot ? color_init(0xE6, 0xED, 0xF3, 0xFF) : color_init(0x8B, 0x94, 0x9E, 0xFF);
+    draw_vector_icon(pe->c, ICON_CHIP_CLIP, (float_t)SC(14), (float_t)w->h * 0.5f,
+                     (float_t)SC(12), col, tk_max(1.1f, 1.25f * app_scale()));
+  }
+  return RET_OK;
+}
+
+static ret_t on_send_btn_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  (void)ctx;
+  if (w == NULL || pe == NULL || pe->c == NULL || w->w < SC(56)) return RET_OK;
+  draw_vector_icon(pe->c, ICON_BTN_SEND, (float_t)SC(17), (float_t)w->h * 0.5f,
+                   (float_t)SC(12), color_init(0xFF, 0xFF, 0xFF, 0xFF),
+                   tk_max(1.25f, 1.4f * app_scale()));
+  return RET_OK;
+}
+
+static ret_t on_mode_spinner_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  vgcanvas_t* vg = (pe != NULL && pe->c != NULL) ? canvas_get_vgcanvas(pe->c) : NULL;
+  (void)ctx;
+  if (w == NULL || vg == NULL || !(a.streaming || a.chat.waiting)) return RET_OK;
+  {
+    float_t cx = (float_t)SC(9);
+    float_t cy = (float_t)w->h * 0.5f;
+    float_t r = (float_t)SC(6);
+    float_t lw = tk_max(1.3f, 1.5f * app_scale());
+    float_t a0 = (float_t)(s_spinner_frame % 12) * 0.5236f;
+    vgcanvas_save(vg);
+    vgcanvas_translate(vg, (float_t)pe->c->ox, (float_t)pe->c->oy);
+    vgcanvas_set_antialias(vg, TRUE);
+    vgcanvas_set_line_width(vg, lw);
+    vgcanvas_set_line_cap(vg, "round");
+    /* 底层淡圆环 */
+    vgcanvas_set_stroke_color(vg, color_init(0x23, 0x30, 0x42, 0xFF));
+    vgcanvas_begin_path(vg);
+    vgcanvas_arc(vg, cx, cy, r, 0.0f, 6.283185f, FALSE);
+    vgcanvas_stroke(vg);
+    /* 青蓝色旋转弧 */
+    vgcanvas_set_stroke_color(vg, color_init(0x38, 0xBD, 0xF8, 0xFF));
+    vgcanvas_begin_path(vg);
+    vgcanvas_arc(vg, cx, cy, r, a0, a0 + 2.2f, FALSE);
+    vgcanvas_stroke(vg);
+    vgcanvas_restore(vg);
+  }
+  return RET_OK;
+}
+
 static const struct {
   const char* name;
-  const char* icon;
+  int32_t kind;
 } s_rail_icons[] = {
-    {"btn_folder", "\xf0\x9f\x93\x82"}, /* 📂 选项目文件夹 */
-    {"btn_refresh", "\xf0\x9f\x94\x84"}, /* 🔄 重扫会话 */
-    {"btn_lang", "\xf0\x9f\x8c\x90"},    /* 🌐 界面语言 */
-    {"btn_remote", "\xf0\x9f\x96\xa5"}, /* 🖥 远端主机 */
-    {"btn_about", "\xe2\x84\xb9\xef\xb8\x8f"}, /* ℹ️ 关于 */
+    {"btn_folder", ICON_RAIL_FOLDER},
+    {"btn_refresh", ICON_RAIL_REFRESH},
+    {"btn_lang", ICON_RAIL_GLOBE},
+    {"btn_remote", ICON_RAIL_MONITOR},
+    {"btn_about", ICON_RAIL_INFO},
 };
-#define RAIL_ICON_FONT 18 /* 图标比文字大一号才看得清（100% 基准像素，字身 EM） */
 
 static void rail_apply_icons(widget_t* win) {
   int32_t i = 0;
+  widget_t* fl = NULL;
   if (win == NULL) return;
   for (i = 0; i < (int32_t)(sizeof(s_rail_icons) / sizeof(s_rail_icons[0])); i++) {
     widget_t* w = widget_lookup(win, s_rail_icons[i].name, TRUE);
-    if (w != NULL) widget_set_text_utf8(w, s_rail_icons[i].icon);
+    if (w != NULL) {
+      widget_set_text_utf8(w, "");
+      if (!widget_get_prop_bool(w, "pi_icon_bound", FALSE)) {
+        widget_set_prop_bool(w, "pi_icon_bound", TRUE);
+        widget_on(w, EVT_AFTER_PAINT, on_rail_icon_paint, (void*)(intptr_t)s_rail_icons[i].kind);
+      }
+    }
+  }
+  fl = widget_lookup(win, "filter", TRUE);
+  if (fl != NULL && !widget_get_prop_bool(fl, "pi_icon_bound", FALSE)) {
+    widget_set_prop_bool(fl, "pi_icon_bound", TRUE);
+    widget_on(fl, EVT_AFTER_PAINT, on_filter_icon_paint, NULL);
+  }
+  {
+    widget_t* wm = widget_lookup(win, "model", TRUE);
+    widget_t* wc = widget_lookup(win, "btn_clip", TRUE);
+    widget_t* ws = widget_lookup(win, "btn_send", TRUE);
+    widget_t* wmd = widget_lookup(win, "lb_mode", TRUE);
+    if (wm != NULL && !widget_get_prop_bool(wm, "pi_icon_bound", FALSE)) {
+      widget_set_prop_bool(wm, "pi_icon_bound", TRUE);
+      widget_on(wm, EVT_AFTER_PAINT, on_model_btn_paint, NULL);
+    }
+    if (wc != NULL && !widget_get_prop_bool(wc, "pi_icon_bound", FALSE)) {
+      widget_set_prop_bool(wc, "pi_icon_bound", TRUE);
+      widget_on(wc, EVT_AFTER_PAINT, on_clip_btn_paint, NULL);
+    }
+    if (ws != NULL && !widget_get_prop_bool(ws, "pi_icon_bound", FALSE)) {
+      widget_set_prop_bool(ws, "pi_icon_bound", TRUE);
+      widget_on(ws, EVT_AFTER_PAINT, on_send_btn_paint, NULL);
+    }
+    if (wmd != NULL && !widget_get_prop_bool(wmd, "pi_icon_bound", FALSE)) {
+      widget_set_prop_bool(wmd, "pi_icon_bound", TRUE);
+      widget_on(wmd, EVT_AFTER_PAINT, on_mode_spinner_paint, NULL);
+    }
   }
 }
 
 static void rail_icon_fonts(widget_t* win) {
-  int32_t i = 0;
-  if (win == NULL) return;
-  for (i = 0; i < (int32_t)(sizeof(s_rail_icons) / sizeof(s_rail_icons[0])); i++) {
-    widget_t* w = widget_lookup(win, s_rail_icons[i].name, TRUE);
-    if (w != NULL) widget_set_style_int(w, "font_size", RAIL_ICON_FONT);
-  }
+  (void)win;
 }
 
 /* 换语言后要重设的固定文案（名字对 main.xml）。左侧那四个是图标，不在这儿。

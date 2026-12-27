@@ -1346,8 +1346,9 @@ static void on_record(void* ctx, cJSON* rec) {
     } else if (tk_str_eq(command, "get_session_stats")) {
       cJSON* ctx = JGET(data, "contextUsage");
       cJSON* tokens = JGET(data, "tokens");
-      sb_t s;
+      sb_t s, stot;
       sb_init(&s);
+      sb_init(&stot);
       if (cJSON_IsObject(ctx)) {
         cJSON* v_tok = cJSON_GetObjectItemCaseSensitive(ctx, "tokens");
         cJSON* v_pct = cJSON_GetObjectItemCaseSensitive(ctx, "percent");
@@ -1365,12 +1366,14 @@ static void on_record(void* ctx, cJSON* rec) {
       }
       if (cJSON_IsObject(tokens)) {
         double total = jnum(tokens, "total", 0);
-        if (s.len > 0) sb_append(&s, "  ");
-        sb_appendf(&s, TR("total %.0fk"), total / 1000.0);
+        sb_appendf(&stot, TR("total %.0fk"), total / 1000.0);
       }
       TKMEM_FREE(a.usage_text);
       a.usage_text = xstrdup(sb_str(&s));
+      TKMEM_FREE(a.usage_total_text);
+      a.usage_total_text = xstrdup(sb_str(&stot));
       sb_free(&s);
+      sb_free(&stot);
       update_header();
     } else if (tk_str_eq(command, "get_commands")) {
       cJSON* cmds = JGET(data, "commands");

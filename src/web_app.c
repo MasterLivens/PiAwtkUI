@@ -493,11 +493,183 @@ static void web_subscribe_session(const char* cwd, const char* session_path, con
 static void web_fetch_sessions(void);
 static void web_picker_close(void);
 
+/* ==================== 矢量单色线框图标（与桌面端同源视觉） ==================== */
+
+enum {
+  WICON_REFRESH = 1,
+  WICON_MONITOR = 2,
+  WICON_LINK = 3,
+  WICON_SEARCH = 4,
+  WICON_SERVER = 5,
+  WICON_CLIP = 6,
+  WICON_SEND = 7,
+};
+
+static void web_draw_icon(canvas_t* c, int32_t kind, float_t cx, float_t cy, float_t sz,
+                          color_t col, float_t lw) {
+  vgcanvas_t* vg = (c != NULL) ? canvas_get_vgcanvas(c) : NULL;
+  float_t h = sz * 0.5f;
+  if (vg == NULL) return;
+  vgcanvas_save(vg);
+  vgcanvas_translate(vg, (float_t)c->ox, (float_t)c->oy);
+  vgcanvas_set_antialias(vg, TRUE);
+  vgcanvas_set_stroke_color(vg, col);
+  vgcanvas_set_fill_color(vg, col);
+  vgcanvas_set_line_width(vg, lw);
+  vgcanvas_set_line_cap(vg, "round");
+  vgcanvas_set_line_join(vg, "round");
+  switch (kind) {
+    case WICON_REFRESH: {
+      float_t r = h * 0.78f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, r, -2.55f, -0.35f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx + r * 0.96f, cy - r * 0.80f);
+      vgcanvas_line_to(vg, cx + r * 0.94f, cy - r * 0.28f);
+      vgcanvas_line_to(vg, cx + r * 0.44f, cy - r * 0.32f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, cx, cy, r, 0.58f, 2.78f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - r * 0.96f, cy + r * 0.80f);
+      vgcanvas_line_to(vg, cx - r * 0.94f, cy + r * 0.28f);
+      vgcanvas_line_to(vg, cx - r * 0.44f, cy + r * 0.32f);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case WICON_MONITOR: {
+      float_t rw = sz * 0.88f, rh = sz * 0.58f;
+      float_t x0 = cx - rw * 0.5f, y0 = cy - h * 0.72f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_rounded_rect(vg, x0, y0, rw, rh, 2.0f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx, y0 + rh);
+      vgcanvas_line_to(vg, cx, cy + h * 0.76f);
+      vgcanvas_move_to(vg, cx - h * 0.46f, cy + h * 0.76f);
+      vgcanvas_line_to(vg, cx + h * 0.46f, cy + h * 0.76f);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case WICON_LINK: {
+      float_t r = h * 0.36f;
+      vgcanvas_save(vg);
+      vgcanvas_translate(vg, cx, cy);
+      vgcanvas_rotate(vg, -0.78f);
+      vgcanvas_begin_path(vg);
+      vgcanvas_rounded_rect(vg, -h * 0.92f, -r, h * 0.96f, r * 2.0f, r);
+      vgcanvas_rounded_rect(vg, -h * 0.04f, -r, h * 0.96f, r * 2.0f, r);
+      vgcanvas_stroke(vg);
+      vgcanvas_restore(vg);
+      break;
+    }
+    case WICON_SEARCH: {
+      float_t r = h * 0.62f;
+      float_t ox = cx - h * 0.14f, oy = cy - h * 0.14f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, ox, oy, r, 0.0f, 6.283185f, FALSE);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, ox + r * 0.72f, oy + r * 0.72f);
+      vgcanvas_line_to(vg, cx + h * 0.78f, cy + h * 0.78f);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    case WICON_SERVER: {
+      float_t rw = sz * 0.86f, rh = sz * 0.36f;
+      float_t x0 = cx - rw * 0.5f;
+      float_t y0 = cy - rh - sz * 0.06f;
+      float_t y1 = cy + sz * 0.06f;
+      vgcanvas_begin_path(vg);
+      vgcanvas_rounded_rect(vg, x0, y0, rw, rh, 1.8f);
+      vgcanvas_rounded_rect(vg, x0, y1, rw, rh, 1.8f);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_arc(vg, x0 + rw * 0.24f, y0 + rh * 0.5f, 1.0f, 0.0f, 6.283185f, FALSE);
+      vgcanvas_arc(vg, x0 + rw * 0.24f, y1 + rh * 0.5f, 1.0f, 0.0f, 6.283185f, FALSE);
+      vgcanvas_fill(vg);
+      break;
+    }
+    case WICON_CLIP: {
+      float_t r = h * 0.34f;
+      vgcanvas_save(vg);
+      vgcanvas_translate(vg, cx, cy);
+      vgcanvas_rotate(vg, -0.78f);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, -h * 0.55f, -r);
+      vgcanvas_line_to(vg, h * 0.45f, -r);
+      vgcanvas_arc(vg, h * 0.45f, 0.0f, r, -1.5708f, 1.5708f, FALSE);
+      vgcanvas_line_to(vg, -h * 0.35f, r);
+      vgcanvas_arc(vg, -h * 0.35f, r * 0.35f, r * 0.65f, 1.5708f, 4.7124f, FALSE);
+      vgcanvas_line_to(vg, h * 0.25f, -r * 0.3f);
+      vgcanvas_stroke(vg);
+      vgcanvas_restore(vg);
+      break;
+    }
+    case WICON_SEND: {
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - h * 0.85f, cy - h * 0.62f);
+      vgcanvas_line_to(vg, cx + h * 0.90f, cy);
+      vgcanvas_line_to(vg, cx - h * 0.85f, cy + h * 0.62f);
+      vgcanvas_line_to(vg, cx - h * 0.48f, cy);
+      vgcanvas_close_path(vg);
+      vgcanvas_stroke(vg);
+      vgcanvas_begin_path(vg);
+      vgcanvas_move_to(vg, cx - h * 0.48f, cy);
+      vgcanvas_line_to(vg, cx + h * 0.25f, cy);
+      vgcanvas_stroke(vg);
+      break;
+    }
+    default:
+      break;
+  }
+  vgcanvas_restore(vg);
+}
+
+static ret_t on_web_rail_icon_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  int32_t kind = (int32_t)(intptr_t)ctx;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  {
+    bool_t hot = (w->state != NULL && (tk_str_eq(w->state, WIDGET_STATE_OVER) ||
+                                       tk_str_eq(w->state, WIDGET_STATE_PRESSED)));
+    color_t col = hot ? color_init(0xF0, 0xF6, 0xFC, 0xFF) : color_init(0x8B, 0x94, 0x9E, 0xFF);
+    web_draw_icon(pe->c, kind, (float_t)w->w * 0.5f, (float_t)w->h * 0.5f, 17.0f, col, 1.5f);
+  }
+  return RET_OK;
+}
+
+static ret_t on_web_filter_icon_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  (void)ctx;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  web_draw_icon(pe->c, WICON_SEARCH, 15.0f, (float_t)w->h * 0.5f, 13.0f,
+                color_init(0x6E, 0x76, 0x81, 0xFF), 1.35f);
+  return RET_OK;
+}
+
+static ret_t on_web_server_icon_paint(void* ctx, event_t* e) {
+  paint_event_t* pe = paint_event_cast(e);
+  widget_t* w = (e != NULL) ? WIDGET(e->target) : NULL;
+  bool_t online = ((intptr_t)ctx != 0) ? TRUE : FALSE;
+  if (pe == NULL || pe->c == NULL || w == NULL) return RET_OK;
+  web_draw_icon(pe->c, WICON_SERVER, (float_t)w->w * 0.5f, (float_t)w->h * 0.5f, 13.0f,
+                online ? color_init(0x2D, 0xD4, 0xBF, 0xFF) : color_init(0xF8, 0x71, 0x71, 0xFF),
+                1.25f);
+  return RET_OK;
+}
+
 /* ==================== 状态同步与响应式布局 ==================== */
 
 static void web_update_header(void) {
   char st[128];
   char mode_buf[96];
+  char sess_hdr[280];
+  const char* state_style = "hdr_pill_off";
   const char* sess_name =
       (g_web.cur_title != NULL && g_web.cur_title[0] != '\0')
           ? g_web.cur_title
@@ -509,31 +681,47 @@ static void web_update_header(void) {
           ? g_web.cur_proj_name
           : ((g_web.cur_cwd != NULL && g_web.cur_cwd[0] != '\0') ? dir_basename(g_web.cur_cwd)
                                                                  : "No session open");
-  char proj_hdr[256];
   if (g_web.cur_host_id != NULL && g_web.cur_host_id[0] != '\0') {
-    tk_snprintf(proj_hdr, sizeof(proj_hdr), "[%s] %s", g_web.cur_host_id, proj_name);
+    if (sess_name[0] != '\0') {
+      tk_snprintf(sess_hdr, sizeof(sess_hdr), "\xe2\x80\xba  %s  \xe2\x80\xba  %s",
+                  g_web.cur_host_id, sess_name);
+    } else {
+      tk_snprintf(sess_hdr, sizeof(sess_hdr), "\xe2\x80\xba  %s", g_web.cur_host_id);
+    }
+  } else if (sess_name[0] != '\0') {
+    tk_snprintf(sess_hdr, sizeof(sess_hdr), "\xe2\x80\xba  %s", sess_name);
   } else {
-    tk_snprintf(proj_hdr, sizeof(proj_hdr), "%s", proj_name);
+    sess_hdr[0] = '\0';
   }
 
-  /* 桌面顶栏文案 */
-  set_label_text(g_web.lb_project, proj_hdr);
-  set_label_text(g_web.lb_session, sess_name);
-  set_label_text(g_web.lb_usage, g_web.cur_usage_text);
+  /* 桌面顶栏文案与胶囊样式 */
+  set_label_text(g_web.lb_project, proj_name);
+  set_label_text(g_web.lb_session, sess_hdr);
+  if (g_web.lb_usage != NULL) {
+    widget_use_style(g_web.lb_usage, "hdr_pill");
+    set_label_text(g_web.lb_usage, g_web.cur_usage_text);
+  }
   if (g_web.sub_conn == NULL) {
     if (g_web.cur_session != NULL && g_web.cur_session[0] != '\0') {
-      tk_snprintf(st, sizeof(st), "· disconnected");
+      tk_snprintf(st, sizeof(st), "\xe2\x97\x8f Disconnected");
     } else {
-      tk_snprintf(st, sizeof(st), "· not connected");
+      tk_snprintf(st, sizeof(st), "\xe2\x97\x8f Not connected");
     }
+    state_style = "hdr_pill_off";
   } else if (!g_web.sub_hello_ok) {
-    tk_snprintf(st, sizeof(st), "· connecting...");
+    tk_snprintf(st, sizeof(st), "\xe2\x97\x8f Connecting...");
+    state_style = "hdr_pill";
   } else if (g_web.streaming) {
-    tk_snprintf(st, sizeof(st), "● working");
+    tk_snprintf(st, sizeof(st), "\xe2\x97\x8f running");
+    state_style = "hdr_pill_run";
   } else {
-    tk_snprintf(st, sizeof(st), "· ready");
+    tk_snprintf(st, sizeof(st), "\xe2\x97\x8f ready");
+    state_style = "hdr_pill_ready";
   }
-  set_label_text(g_web.lb_state, st);
+  if (g_web.lb_state != NULL) {
+    widget_use_style(g_web.lb_state, state_style);
+    set_label_text(g_web.lb_state, st);
+  }
 
   /* 桌面输入条底部 chip 文案 */
   set_label_text(g_web.btn_model,
@@ -588,6 +776,7 @@ static void web_update_header(void) {
   if (g_web.btn_stop != NULL) {
     widget_set_enable(g_web.btn_stop, g_web.streaming);
     widget_set_sensitive(g_web.btn_stop, g_web.streaming);
+    widget_set_visible(g_web.btn_stop, g_web.streaming);
   }
   if (g_web.btn_desk_reconn != NULL) {
     bool_t show_reconn = (g_web.cur_session != NULL && g_web.cur_session[0] != '\0' &&
@@ -670,29 +859,33 @@ static void web_relayout(void) {
     widget_move_resize(g_web.content, rail_w + side_w, 0, cw, h);
     widget_move_resize(g_web.desk_hdr, 0, 0, cw, hdr_h);
     {
-      int32_t right_x = cw - 16;
-      int32_t state_w = web_btn_pref_w(g_web.lb_state, 108);
-      int32_t usage_w = (g_web.cur_usage_text[0] != '\0') ? tk_min(260, web_btn_pref_w(g_web.lb_usage, 120)) : 0;
-      int32_t proj_w = tk_min(220, web_btn_pref_w(g_web.lb_project, 110));
+      int32_t right_x = cw - 18;
+      int32_t pill_h = 26;
+      int32_t pill_y = (hdr_h - pill_h) / 2;
+      int32_t state_w = tk_min(170, web_btn_pref_w(g_web.lb_state, 88) + 8);
+      int32_t usage_w = (g_web.cur_usage_text[0] != '\0')
+                            ? tk_min(240, web_btn_pref_w(g_web.lb_usage, 118) + 8)
+                            : 0;
+      int32_t proj_w = tk_min(220, web_btn_pref_w(g_web.lb_project, 88));
       if (g_web.btn_desk_reconn != NULL && g_web.btn_desk_reconn->visible) {
         int32_t rw = web_btn_pref_w(g_web.btn_desk_reconn, 84);
         right_x -= rw;
-        widget_move_resize(g_web.btn_desk_reconn, right_x, 10, rw, 32);
+        widget_move_resize(g_web.btn_desk_reconn, right_x, (hdr_h - 28) / 2, rw, 28);
         right_x -= 8;
       }
       right_x -= state_w;
-      if (g_web.lb_state != NULL) widget_move_resize(g_web.lb_state, right_x, 0, state_w, hdr_h);
+      if (g_web.lb_state != NULL) widget_move_resize(g_web.lb_state, right_x, pill_y, state_w, pill_h);
       if (usage_w > 0 && right_x - usage_w - 12 > 18 + proj_w + 40) {
-        right_x -= usage_w + 10;
+        right_x -= usage_w + 8;
         set_vis_sens(g_web.lb_usage, TRUE);
-        widget_move_resize(g_web.lb_usage, right_x, 0, usage_w, hdr_h);
+        widget_move_resize(g_web.lb_usage, right_x, pill_y, usage_w, pill_h);
       } else {
         set_vis_sens(g_web.lb_usage, FALSE);
       }
       if (g_web.lb_project != NULL) widget_move_resize(g_web.lb_project, 18, 0, proj_w, hdr_h);
       if (g_web.lb_session != NULL) {
-        int32_t sx = 18 + proj_w + 12;
-        int32_t sw = right_x - sx - 12;
+        int32_t sx = 18 + proj_w + 6;
+        int32_t sw = right_x - sx - 10;
         if (sw > 40) {
           set_vis_sens(g_web.lb_session, TRUE);
           widget_move_resize(g_web.lb_session, sx, 0, sw, hdr_h);
@@ -3202,11 +3395,13 @@ static void web_render_host_projects(const char* want_host, int32_t sv_w, int32_
       widget_t* plb;
       widget_t* pplus;
       char ptxt[192];
-      widget_use_style(prow, remote ? "side_project_row_remote" : "side_project_row");
+      widget_use_style(prow, remote ? (p->collapsed ? "side_project_row_remote"
+                                                    : "side_project_row_remote_open")
+                                    : (p->collapsed ? "side_project_row" : "side_project_row_open"));
       widget_on(prow, EVT_CLICK, on_project_toggle, (void*)(intptr_t)pi);
 
       plb = label_create(prow, 10, 0, tk_max(40, row_w - 42), 34);
-      style_text(plb, remote ? "#EAF4FF" : "#E6EDF3", 14);
+      style_text(plb, p->collapsed ? "#C9D1D9" : "#F0F6FC", 14);
       widget_set_style_str(plb, "normal:text_align_h", "left");
       widget_set_prop_bool(plb, WIDGET_PROP_ELLIPSES, TRUE);
       widget_set_sensitive(plb, FALSE);
@@ -3255,7 +3450,7 @@ static void web_render_host_projects(const char* want_host, int32_t sv_w, int32_
         }
 
         slb = label_create(srow, 14, 0, tk_max(40, row_w - 44), row_h);
-        style_text(slb, active ? "#F0F6FC" : (remote ? "#B8CDE6" : "#9FB0C9"), 13);
+        style_text(slb, active ? "#F0F6FC" : "#9CA3AF", 13);
         widget_set_style_str(slb, "normal:text_align_h", "left");
         widget_set_prop_bool(slb, WIDGET_PROP_ELLIPSES, TRUE);
         widget_set_sensitive(slb, FALSE);
@@ -3364,41 +3559,45 @@ static void web_rebuild_sessions_ui(void) {
           y += 8;
           gy = y;
         }
-        panel = view_create(g_web.sv_sessions, 8, gy, sv_w - 16, 44);
-        widget_use_style(panel, "side_remote_panel");
+        panel = view_create(g_web.sv_sessions, 12, gy, 1, 44);
+        widget_use_style(panel, "side_tree_line_remote");
         if (!h->online) {
-          widget_set_style_str(panel, "normal:border_color", "#4B2D3D");
+          style_bg(panel, "#4D2630");
         }
         widget_set_sensitive(panel, FALSE);
-        bar = view_create(panel, 0, 6, 3, 28);
-        widget_use_style(bar, "side_remote_panel_bar");
-        if (!h->online) {
-          style_bg(bar, "#B95264");
-        }
-        widget_set_sensitive(bar, FALSE);
+        bar = NULL;
 
         y += 4;
-        hrow = list_item_create(g_web.sv_sessions, 14, y, row_w, 34);
+        hrow = list_item_create(g_web.sv_sessions, 10, y, sv_w - 20, 32);
         widget_use_style(hrow, h->online ? "side_remote_head" : "side_remote_head_offline");
         widget_on(hrow, EVT_CLICK, on_host_toggle, (void*)(intptr_t)hi);
 
-        chev = label_create(hrow, 8, 0, 16, 34);
+        chev = label_create(hrow, 6, 0, 14, 32);
         widget_use_style(chev, "side_remote_chev");
         widget_set_sensitive(chev, FALSE);
         set_label_text(chev, h->collapsed ? "\xe2\x96\xb8" : "\xe2\x96\xbe");
 
-        hname = label_create(hrow, 26, 0, tk_max(40, row_w - 26 - 68), 34);
+        {
+          widget_t* srv = view_create(hrow, 22, 8, 16, 16);
+          if (srv != NULL) {
+            widget_set_sensitive(srv, FALSE);
+            widget_on(srv, EVT_AFTER_PAINT, on_web_server_icon_paint,
+                      (void*)(intptr_t)(h->online ? 1 : 0));
+          }
+        }
+
+        hname = label_create(hrow, 42, 0, tk_max(40, (sv_w - 20) - 42 - 62), 32);
         widget_use_style(hname, "side_remote_host_name");
-        style_text(hname, h->online ? "#EFF5F9" : "#E5B7BF", 14);
+        style_text(hname, h->online ? "#E6EDF3" : "#E5B7BF", 14);
         widget_set_prop_bool(hname, WIDGET_PROP_ELLIPSES, TRUE);
         widget_set_sensitive(hname, FALSE);
         set_label_text(hname, h->name != NULL ? h->name : "remote");
 
-        badge = label_create(hrow, row_w - 64, 7, 58, 20);
+        badge = label_create(hrow, (sv_w - 20) - 58, 6, 54, 20);
         widget_use_style(badge, h->online ? "side_remote_badge" : "side_remote_badge_offline");
         widget_set_sensitive(badge, FALSE);
         set_label_text(badge, h->online ? "Remote" : "Offline");
-        y += 38;
+        y += 36;
 
         if (!h->collapsed || g_web.filter_text[0] != '\0') {
           if (!h->online) {
@@ -3412,9 +3611,13 @@ static void web_rebuild_sessions_ui(void) {
             web_render_host_projects(h->name, sv_w, &y, &visible_sessions, TRUE);
           }
         }
-        ph = tk_max(42, y - gy + 2);
-        widget_move_resize(panel, 8, gy, sv_w - 16, ph);
-        widget_move_resize(bar, 0, 6, 3, tk_max(12, ph - 12));
+        ph = tk_max(38, y - gy + 2);
+        if (ph > 40) {
+          widget_move_resize(panel, 17, gy + 32, 1, tk_max(1, ph - 36));
+        } else {
+          widget_set_visible(panel, FALSE);
+        }
+        (void)bar;
         y = gy + ph;
       }
     }
@@ -4315,7 +4518,7 @@ ret_t application_init(void) {
   win = window_create(NULL, 0, 0, 0, 0);
   g_web.win = win;
   widget_use_style(win, "default");
-  style_bg(win, "#0C111A");
+  style_bg(win, "#0B0E14");
   widget_on(win, EVT_RESIZE, on_win_resize, NULL);
   widget_on(win, EVT_KEY_DOWN_BEFORE_CHILDREN, on_win_key_down, NULL);
   w = win->w > 0 ? win->w : 420;
@@ -4325,7 +4528,7 @@ ret_t application_init(void) {
   g_web.mobile_hdr = view_create(win, 0, 0, w, 52);
   widget_use_style(g_web.mobile_hdr, "header");
   g_web.btn_back = button_create(g_web.mobile_hdr, 8, 10, 68, 32);
-  style_btn(g_web.btn_back, "#21262D", "#E6EDF3", 6, 13);
+  style_btn(g_web.btn_back, "#161B26", "#E6EDF3", 7, 13);
   set_label_text(g_web.btn_back, "< Back");
   widget_on(g_web.btn_back, EVT_CLICK, on_btn_back, NULL);
 
@@ -4340,26 +4543,32 @@ ret_t application_init(void) {
   widget_set_prop_bool(g_web.hdr_status, WIDGET_PROP_ELLIPSES, TRUE);
 
   g_web.btn_reconn = button_create(g_web.mobile_hdr, w - 92, 10, 84, 32);
-  style_btn(g_web.btn_reconn, "#21262D", "#58A6FF", 6, 12);
+  style_btn(g_web.btn_reconn, "#161B26", "#60A5FA", 7, 12);
   set_label_text(g_web.btn_reconn, "Reconnect");
   widget_on(g_web.btn_reconn, EVT_CLICK, on_btn_reconnect, NULL);
 
-  /* 2) 宽屏桌面左侧图标栏（复刻桌面 main.xml rail） */
+  /* 2) 宽屏桌面左侧图标栏（单色矢量线框图标） */
   g_web.rail = view_create(win, 0, 0, 56, h);
   widget_use_style(g_web.rail, "rail");
   g_web.btn_rail_refresh = button_create(g_web.rail, 8, 14, 40, 32);
   widget_use_style(g_web.btn_rail_refresh, "rail");
-  set_label_text(g_web.btn_rail_refresh, "\xf0\x9f\x94\x84"); /* 🔄 */
+  set_label_text(g_web.btn_rail_refresh, "");
+  widget_on(g_web.btn_rail_refresh, EVT_AFTER_PAINT, on_web_rail_icon_paint,
+            (void*)(intptr_t)WICON_REFRESH);
   widget_on(g_web.btn_rail_refresh, EVT_CLICK, on_rail_refresh, NULL);
 
   g_web.btn_rail_hub = button_create(g_web.rail, 8, 52, 40, 32);
   widget_use_style(g_web.btn_rail_hub, "rail");
-  set_label_text(g_web.btn_rail_hub, "\xf0\x9f\x96\xa5"); /* 🖥 */
+  set_label_text(g_web.btn_rail_hub, "");
+  widget_on(g_web.btn_rail_hub, EVT_AFTER_PAINT, on_web_rail_icon_paint,
+            (void*)(intptr_t)WICON_MONITOR);
   widget_on(g_web.btn_rail_hub, EVT_CLICK, on_rail_hub, NULL);
 
   g_web.btn_rail_reconn = button_create(g_web.rail, 8, h - 46, 40, 32);
   widget_use_style(g_web.btn_rail_reconn, "rail");
-  set_label_text(g_web.btn_rail_reconn, "\xf0\x9f\x94\x97"); /* 🔗 */
+  set_label_text(g_web.btn_rail_reconn, "");
+  widget_on(g_web.btn_rail_reconn, EVT_AFTER_PAINT, on_web_rail_icon_paint,
+            (void*)(intptr_t)WICON_LINK);
   widget_on(g_web.btn_rail_reconn, EVT_CLICK, on_btn_reconnect, NULL);
 
   /* 3) 侧栏（宽屏桌面左栏 / 窄屏会话列表页共用） */
@@ -4372,7 +4581,8 @@ ret_t application_init(void) {
   g_web.ed_filter = edit_create(g_web.sidebar, 14, 50, 272, 34);
   edit_set_input_type(g_web.ed_filter, INPUT_TEXT);
   edit_set_tips(g_web.ed_filter, "Filter sessions...");
-  widget_use_style(g_web.ed_filter, "default");
+  widget_use_style(g_web.ed_filter, "side_filter");
+  widget_on(g_web.ed_filter, EVT_AFTER_PAINT, on_web_filter_icon_paint, NULL);
   widget_on(g_web.ed_filter, EVT_VALUE_CHANGING, on_filter_changed, NULL);
   widget_on(g_web.ed_filter, EVT_VALUE_CHANGED, on_filter_changed, NULL);
 
@@ -4410,19 +4620,17 @@ ret_t application_init(void) {
   set_label_text(g_web.lb_project, "No session open");
 
   g_web.lb_session = label_create(g_web.desk_hdr, 210, 0, 240, 52);
-  widget_use_style(g_web.lb_session, "t_dim");
-  widget_set_style_str(g_web.lb_session, "normal:text_align_h", "left");
-  widget_set_style_str(g_web.lb_session, "normal:text_align_v", "middle");
+  widget_use_style(g_web.lb_session, "hdr_session");
   widget_set_prop_bool(g_web.lb_session, WIDGET_PROP_ELLIPSES, TRUE);
 
-  g_web.lb_usage = label_create(g_web.desk_hdr, 460, 0, 180, 52);
-  widget_use_style(g_web.lb_usage, "status");
+  g_web.lb_usage = label_create(g_web.desk_hdr, 460, 13, 180, 26);
+  widget_use_style(g_web.lb_usage, "hdr_pill");
   widget_set_prop_bool(g_web.lb_usage, WIDGET_PROP_ELLIPSES, TRUE);
 
-  g_web.lb_state = label_create(g_web.desk_hdr, 640, 0, 110, 52);
-  widget_use_style(g_web.lb_state, "status");
+  g_web.lb_state = label_create(g_web.desk_hdr, 640, 13, 120, 26);
+  widget_use_style(g_web.lb_state, "hdr_pill_off");
   widget_set_prop_bool(g_web.lb_state, WIDGET_PROP_ELLIPSES, TRUE);
-  set_label_text(g_web.lb_state, "· not connected");
+  set_label_text(g_web.lb_state, "\xe2\x97\x8f Not connected");
 
   g_web.btn_desk_reconn = button_create(g_web.desk_hdr, 540, 10, 88, 32);
   widget_use_style(g_web.btn_desk_reconn, "chip");
@@ -4543,18 +4751,18 @@ ret_t application_init(void) {
   widget_on(g_web.btn_conn_cancel, EVT_CLICK, on_btn_conn_cancel, NULL);
 
   g_web.btn_connect = button_create(g_web.connect_card, 18, 188, w - 36, 42);
-  style_btn(g_web.btn_connect, "#238636", "#FFFFFF", 8, 15);
+  style_btn(g_web.btn_connect, "#3B82F6", "#FFFFFF", 8, 15);
   set_label_text(g_web.btn_connect, "Connect to Hub");
   widget_on(g_web.btn_connect, EVT_CLICK, on_btn_connect, NULL);
 
   g_web.btn_scan_qr = button_create(g_web.connect_card, 18, 242, w - 36, 40);
-  style_btn(g_web.btn_scan_qr, "#1F2937", "#E6EDF3", 8, 14);
-  widget_set_style_str(g_web.btn_scan_qr, "normal:border_color", "#3A4B6E");
+  style_btn(g_web.btn_scan_qr, "#161B26", "#E6EDF3", 8, 14);
+  widget_set_style_str(g_web.btn_scan_qr, "normal:border_color", "#252D3D");
   set_label_text(g_web.btn_scan_qr, "Scan QR Code");
   widget_on(g_web.btn_scan_qr, EVT_CLICK, on_btn_scan_qr, NULL);
 
   g_web.lb_conn_err = label_create(g_web.connect_card, 18, 294, w - 36, 44);
-  style_text(g_web.lb_conn_err, "#F85149", 13);
+  style_text(g_web.lb_conn_err, "#F87171", 13);
   label_set_line_wrap(g_web.lb_conn_err, TRUE);
   widget_set_style_str(g_web.lb_conn_err, "normal:text_align_h", "left");
 
@@ -4567,7 +4775,7 @@ ret_t application_init(void) {
   g_web.lb_picker_title = label_create(g_web.picker_card, 18, 14, 300, 26);
   widget_use_style(g_web.lb_picker_title, "t_head");
   g_web.sv_picker = scroll_view_create(g_web.picker_card, 12, 48, 336, 250);
-  style_bg(g_web.sv_picker, "#161C2C");
+  style_bg(g_web.sv_picker, "#121620");
   scroll_view_set_xslidable(g_web.sv_picker, FALSE);
   scroll_view_set_yslidable(g_web.sv_picker, TRUE);
   widget_on(g_web.sv_picker, EVT_WHEEL_BEFORE_CHILDREN, web_on_scroll_wheel, g_web.sv_picker);
@@ -4581,7 +4789,7 @@ ret_t application_init(void) {
   g_web.mention_popup = view_create(win, 0, 0, 380, 180);
   widget_use_style(g_web.mention_popup, "mention_menu");
   g_web.mention_sv = scroll_view_create(g_web.mention_popup, 4, 4, 372, 172);
-  style_bg(g_web.mention_sv, "#141C2D");
+  style_bg(g_web.mention_sv, "#121620");
   scroll_view_set_xslidable(g_web.mention_sv, FALSE);
   scroll_view_set_yslidable(g_web.mention_sv, TRUE);
   widget_on(g_web.mention_sv, EVT_WHEEL_BEFORE_CHILDREN, web_on_scroll_wheel, g_web.mention_sv);
