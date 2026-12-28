@@ -868,6 +868,15 @@ static void sidebar_add_project_entries(widget_t* sv, int32_t* y, int32_t* row_n
       format_relative_time(s->mtime_ms, when, sizeof(when));
       tk_snprintf(label, sizeof(label), "%s", title);
     }
+    {
+      const char* badge = agent_kind_badge(s->agent_kind);
+      if (badge[0] != '\0') {
+        char lbuf[640];
+        tk_snprintf(lbuf, sizeof(lbuf), "%s %s", badge, label);
+        tk_strncpy(label, lbuf, sizeof(label) - 1);
+        label[sizeof(label) - 1] = '\0';
+      }
+    }
     is_cur = (a.session_path != NULL && path_same(a.session_path, s->path) &&
               host_same_id(a.session_host, s->host_id))
                  ? TRUE

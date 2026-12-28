@@ -9,6 +9,9 @@
  * 进程上限 WORKER_MAX；满了先收空闲的后台进程，正在跑的不收。 */
 #define WORKER_MAX 10
 
+static void remote_approval_prompt(const char* approval_id, const char* requested_path,
+                                   const char* op);
+
 typedef struct _worker {
   pi_t* pi;
   char* cwd;
@@ -1469,6 +1472,15 @@ static void on_record(void* ctx, cJSON* rec) {
     log_info("piGui: 收到 __hub_resync，重新拉取会话状态与历史\n");
     cmd_get_state();
     cmd_get_messages();
+    return;
+  }
+
+  if (tk_str_eq(type, "__approval_request")) {
+    const char* aid = jstr(rec, "approvalId");
+    const char* rp = jstr(rec, "requestedPath");
+    const char* aop = jstr(rec, "op");
+    remote_approval_prompt(aid == NULL ? "" : aid, rp == NULL ? "" : rp,
+                           aop == NULL ? "rt_read" : aop);
     return;
   }
 

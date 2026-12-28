@@ -47,5 +47,6 @@
   <button name="btn_remote_refresh" x="166" y="550" w="116" h="38" style="default" text="Refresh all"/>
   <button name="btn_remote_add" x="294" y="550" w="110" h="38" style="send" text="Add host"/>
   <button name="btn_remote_copy" x="416" y="550" w="164" h="38" style="default" text="Copy agent command"/>
+  <button name="btn_remote_copy_mcp" x="584" y="550" w="168" h="38" style="default" text="Copy MCP config"/>
   <button name="btn_remote_close" x="764" y="550" w="108" h="38" style="default" text="Close"/>
 </dialog>

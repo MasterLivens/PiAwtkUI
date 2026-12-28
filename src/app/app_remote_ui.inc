@@ -2785,6 +2785,112 @@ static ret_t on_remote_reply_copy(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+static ret_t on_remote_reply_copy_mcp(void* ctx, event_t* e) {
+  char buf[1024];
+  char script[512];
+  const char* root = app_res_root();
+  char* p1 = NULL;
+  char* q = script;
+  (void)ctx;
+  (void)e;
+  if (root != NULL && root[0] != '\0') {
+    p1 = path_join(root, "../tools/pigui-mcp.js");
+    if (p1 == NULL || !path_exists(p1)) {
+      TKMEM_FREE(p1);
+      p1 = path_join(root, "../../tools/pigui-mcp.js");
+    }
+  }
+  if (p1 != NULL && path_exists(p1)) {
+    tk_strncpy(script, p1, sizeof(script) - 1);
+  } else {
+    tk_strncpy(script, "tools/pigui-mcp.js", sizeof(script) - 1);
+  }
+  script[sizeof(script) - 1] = '\0';
+  for (q = script; *q != '\0'; q++) {
+    if (*q == '\\') *q = '/';
+  }
+  tk_snprintf(buf, sizeof(buf),
+              "{\"mcpServers\":{\"pigui\":{\"command\":\"node\",\"args\":[\"%s\"]}}}",
+              script);
+  if (clip_set_text_utf8(buf)) state_flash(TR("Copied MCP config"));
+  TKMEM_FREE(p1);
+  return RET_OK;
+}
+
+/* ==================== M4.7：工作区外访问授权卡片 ==================== */
+static widget_t* s_approval_dlg = NULL;
+static char s_approval_id[96];
+
+static ret_t on_approval_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_approval_dlg = NULL;
+  return RET_OK;
+}
+
+static void remote_approval_send(bool_t allow) {
+  int32_t port;
+  char* err = NULL;
+  if (s_approval_id[0] == '\0') return;
+  local_service_load();
+  port = atoi(s_local_port);
+  if (port <= 0) port = REMOTE_DEFAULT_PORT;
+  if (!remote_approval_respond("127.0.0.1", port, s_local_token, s_approval_id, allow, &err)) {
+    app_logf("approval_respond failed: %s", err == NULL ? "?" : err);
+  }
+  TKMEM_FREE(err);
+  s_approval_id[0] = '\0';
+  if (s_approval_dlg != NULL) {
+    widget_t* d = s_approval_dlg;
+    s_approval_dlg = NULL;
+    window_close(d);
+  }
+}
+
+static ret_t on_approval_allow(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  remote_approval_send(TRUE);
+  return RET_OK;
+}
+
+static ret_t on_approval_deny(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  remote_approval_send(FALSE);
+  return RET_OK;
+}
+
+static void remote_approval_prompt(const char* approval_id, const char* requested_path,
+                                   const char* op) {
+  widget_t* dlg;
+  widget_t* ok;
+  widget_t* cancel;
+  char msg[640];
+  if (approval_id == NULL || approval_id[0] == '\0') return;
+  if (s_approval_dlg != NULL) return;
+  dlg = open_dialog("dlg_confirm");
+  if (dlg == NULL) return;
+  s_approval_dlg = dlg;
+  widget_on(dlg, EVT_DESTROY, on_approval_dlg_destroy, NULL);
+  tk_strncpy(s_approval_id, approval_id, sizeof(s_approval_id) - 1);
+  s_approval_id[sizeof(s_approval_id) - 1] = '\0';
+  set_dialog_text(dlg, "lb_title", TR("External access request"));
+  tk_snprintf(msg, sizeof(msg),
+              TR("An agent requests read access outside the workspace (or to a sensitive file):\n%s\n\nOperation: %s\n\nAllow once? (Not allowing keeps it blocked.)"),
+              requested_path == NULL ? "" : requested_path, op == NULL ? "rt_read" : op);
+  set_dialog_text(dlg, "lb_msg", msg);
+  widget_set_text_utf8(dlg, TR("External access request"));
+  ok = widget_lookup(dlg, "btn_ok", TRUE);
+  if (ok != NULL) {
+    widget_set_text_utf8(ok, TR("Allow once"));
+    widget_on(ok, EVT_CLICK, on_approval_allow, NULL);
+  }
+  cancel = widget_lookup(dlg, "btn_cancel", TRUE);
+  if (cancel != NULL) widget_on(cancel, EVT_CLICK, on_approval_deny, NULL);
+  dlg_fit(dlg);
+}
+
 static void remote_dlg_layout_local_btns(widget_t* dlg) {
   widget_t* card;
   widget_t* b_copy;
@@ -2868,6 +2974,8 @@ static ret_t on_btn_remote(void* ctx, event_t* e) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_add, NULL);
     b = widget_lookup(dlg, "btn_remote_copy", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_copy, NULL);
+    b = widget_lookup(dlg, "btn_remote_copy_mcp", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_copy_mcp, NULL);
     b = widget_lookup(dlg, "btn_remote_scan", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_remote_reply_scan, NULL);
   }

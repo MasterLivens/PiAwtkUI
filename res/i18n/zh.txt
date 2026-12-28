@@ -420,3 +420,11 @@ remote host not found=找不到远程主机
 Remote folder=远程文件夹
 Remote host:=远程主机：
 Could not delete remote session: %s=无法删除远程会话：%s
+Copy MCP config=复制 MCP 配置
+Copied MCP config=已复制 MCP 配置
+External access request=外部访问请求
+Allow once=允许一次
+An agent requests read access outside the workspace (or to a sensitive file):\n%s\n\nOperation: %s\n\nAllow once? (Not allowing keeps it blocked.)=Agent 请求读取工作区外（或敏感文件）内容：\n%s\n\n操作：%s\n\n是否允许一次？（不允许则保持拦截）
+Multi-agent review…=多 Agent 评审…
+
+Please run a heterogeneous multi-agent code review: call list_agents(includeRemote=true), then dispatch_task(mode=\"review\") to 1-3 available reviewers (agentKind != your own), collect structured findings with wait_turn, and iterate until APPROVE.=请发起异构多 Agent 代码评审：调用 list_agents(includeRemote=true)，对 1-3 个可用评审者（agentKind 与自身不同）并发 dispatch_task(mode=\"review\")，用 wait_turn 回收结构化意见，循环直到 APPROVE。

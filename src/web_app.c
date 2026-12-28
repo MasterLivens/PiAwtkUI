@@ -2949,7 +2949,11 @@ static void web_handle_pi_record(const cJSON* rec) {
     if (role != NULL && tk_str_eq(role, "user")) {
       item_t* it = tr_append(&(g_web.tr), IT_USER, NULL);
       if (it != NULL) {
+        const cJSON* meta = cJSON_GetObjectItemCaseSensitive(msg, "meta");
+        const cJSON* caller = meta == NULL ? NULL : cJSON_GetObjectItemCaseSensitive(meta, "caller");
         const cJSON* content = cJSON_GetObjectItemCaseSensitive(msg, "content");
+        if (cJSON_IsString(caller) && caller->valuestring != NULL)
+          sb_append(&(it->caller), caller->valuestring);
         content_to_text(content, &(it->text));
         web_collect_item_images(it, content);
         it->settled = TRUE;

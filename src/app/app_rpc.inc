@@ -1804,6 +1804,14 @@ static void on_message_start(cJSON* rec) {
     if (s_q_armed && !s_q_clear_pending) queue_undo_clear();
     item_t* it = add_item(IT_USER, NULL);
     if (it != NULL) {
+      cJSON* meta = JGET(msg, "meta");
+      cJSON* caller = meta == NULL ? NULL : JGET(meta, "caller");
+      if (!cJSON_IsString(caller)) {
+        cJSON* rmeta = JGET(rec, "meta");
+        caller = rmeta == NULL ? NULL : JGET(rmeta, "caller");
+      }
+      if (cJSON_IsString(caller) && caller->valuestring != NULL)
+        sb_append(&(it->caller), caller->valuestring);
       content_to_text(JGET(msg, "content"), &(it->text));
       item_set_images(it, JGET(msg, "content"));
       it->settled = TRUE;

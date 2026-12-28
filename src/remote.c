@@ -453,6 +453,26 @@ bool_t remote_hub_unwrap_line(const char* hub_json_line, int64_t* io_seq, bool_t
       if (out_need_resync != NULL) *out_need_resync = TRUE;
       if (out_pi_json != NULL) *out_pi_json = xstrdup("{\"type\":\"__hub_resync\"}");
     }
+  } else if (tk_str_eq(op, "approval_request")) {
+    cJSON* ap = cJSON_GetObjectItemCaseSensitive(root, "approval");
+    if (ap != NULL && out_pi_json != NULL) {
+      cJSON* ev = cJSON_CreateObject();
+      cJSON* idv = cJSON_GetObjectItemCaseSensitive(ap, "approvalId");
+      cJSON* pathv = cJSON_GetObjectItemCaseSensitive(ap, "requestedPath");
+      cJSON* opv2 = cJSON_GetObjectItemCaseSensitive(ap, "op");
+      cJSON_AddStringToObject(ev, "type", "__approval_request");
+      if (cJSON_IsString(idv)) cJSON_AddStringToObject(ev, "approvalId", idv->valuestring);
+      if (cJSON_IsString(pathv)) cJSON_AddStringToObject(ev, "requestedPath", pathv->valuestring);
+      if (cJSON_IsString(opv2)) cJSON_AddStringToObject(ev, "op", opv2->valuestring);
+      {
+        char* printed = cJSON_PrintUnformatted(ev);
+        if (printed != NULL) {
+          *out_pi_json = xstrdup(printed);
+          cJSON_free(printed);
+        }
+      }
+      cJSON_Delete(ev);
+    }
   } else {
     log_warn("piGui: 忽略未知 __hub op=%s\n", op);
   }
@@ -1072,6 +1092,42 @@ static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJS
   return TRUE;
 }
 
+bool_t remote_approval_respond(const char* host, int32_t port, const char* token,
+                               const char* approval_id, bool_t allow, char** err_msg) {
+  remote_host_t h;
+  cJSON* extra = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (port <= 0 || port > 65535 || approval_id == NULL || approval_id[0] == '\0') return FALSE;
+  memset(&h, 0, sizeof(h));
+  h.name = "local-service";
+  h.host = (char*)((host == NULL || host[0] == '\0') ? "127.0.0.1" : host);
+  h.port = port;
+  h.token = (char*)(token == NULL ? "" : token);
+  extra = cJSON_CreateObject();
+  if (extra == NULL) return FALSE;
+  cJSON_AddStringToObject(extra, "approvalId", approval_id);
+  cJSON_AddBoolToObject(extra, "allow", allow ? 1 : 0);
+  if (remote_request_obj(&h, "approval_respond", extra, &line, err_msg)) {
+    cJSON* resp = cJSON_Parse(line);
+    if (resp != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(resp, "ok");
+      ok = cJSON_IsTrue(okv) ? TRUE : FALSE;
+      if (!ok && err_msg != NULL) {
+        cJSON* ev = cJSON_GetObjectItemCaseSensitive(resp, "error");
+        *err_msg = xstrdup(cJSON_IsString(ev) ? ev->valuestring : "approval_respond failed");
+      }
+      cJSON_Delete(resp);
+    } else if (err_msg != NULL) {
+      *err_msg = xstrdup("invalid JSON from agent");
+    }
+    TKMEM_FREE(line);
+  }
+  cJSON_Delete(extra);
+  return ok;
+}
+
 bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg) {
   remote_host_t h;
   char* line = NULL;
@@ -1139,7 +1195,29 @@ bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg)
           if (cJSON_IsString(vu)) un = vu->valuestring;
           vr = cJSON_GetObjectItemCaseSensitive(resp, "session_root");
           if (cJSON_IsString(vr)) root = vr->valuestring;
-          *out_info = xstrdupf("agent v%d · %s · %s@%s\nsessions: %s", (int)ver, os, un, hn, root);
+          {
+            sb_t ag;
+            cJSON* runners = cJSON_GetObjectItemCaseSensitive(resp, "runners");
+            sb_init(&ag);
+            if (cJSON_IsArray(runners)) {
+              cJSON* ri = NULL;
+              cJSON_ArrayForEach(ri, runners) {
+                cJSON* rk = cJSON_GetObjectItemCaseSensitive(ri, "kind");
+                cJSON* ra = cJSON_GetObjectItemCaseSensitive(ri, "available");
+                if (cJSON_IsString(rk) && cJSON_IsTrue(ra)) {
+                  if (ag.len > 0) sb_append(&ag, " ");
+                  sb_append(&ag, rk->valuestring);
+                }
+              }
+            }
+            if (ag.len > 0) {
+              *out_info = xstrdupf("agent v%d · %s · %s@%s · %s\nsessions: %s", (int)ver, os, un, hn,
+                                   sb_str(&ag), root);
+            } else {
+              *out_info = xstrdupf("agent v%d · %s · %s@%s\nsessions: %s", (int)ver, os, un, hn, root);
+            }
+            sb_free(&ag);
+          }
         }
       } else if (err_msg != NULL) {
         cJSON* e = cJSON_GetObjectItemCaseSensitive(resp, "error");
@@ -1891,6 +1969,7 @@ bool_t remote_merge_catalog_host(catalog_t* c, const remote_host_t* h) {
           const char* id = NULL;
           const char* cwd = NULL;
           const char* title = NULL;
+          const char* agent_kind = NULL;
           int64_t mtime = 0;
           bool_t damaged = FALSE;
           if (!cJSON_IsObject(si)) continue;
@@ -1906,9 +1985,11 @@ bool_t remote_merge_catalog_host(catalog_t* c, const remote_host_t* h) {
           if (cJSON_IsNumber(v)) mtime = (int64_t)v->valuedouble;
           v = cJSON_GetObjectItemCaseSensitive(si, "damaged");
           if (cJSON_IsTrue(v)) damaged = TRUE;
+          v = cJSON_GetObjectItemCaseSensitive(si, "agent_kind");
+          if (cJSON_IsString(v)) agent_kind = v->valuestring;
           if (p != NULL && p[0] != '\0') {
-            catalog_add_remote_session_ex(proj, p, id, cwd == NULL ? dir : cwd, title, mtime,
-                                          damaged);
+            catalog_add_remote_session_ex2(proj, p, id, cwd == NULL ? dir : cwd, title, mtime,
+                                           damaged, agent_kind);
           }
         }
       }

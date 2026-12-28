@@ -3601,11 +3601,21 @@ static int32_t row_render(item_t* it, widget_t* row, int32_t content_w) {
   it->lb_body = NULL;
   it->lb_meta = NULL;
   it->lb_detail = NULL;
+  it->lb_caller = NULL;
   widget_destroy_children(row);
 
   if (it->type == IT_USER) {
-    widget_t* lb = add_label(row, "t_user", sb_str(&it->text));
+    widget_t* lb;
     int32_t h;
+    if (it->caller.len > 0 && !is_blank_sb(&(it->caller))) {
+      char cb[200];
+      widget_t* lbc;
+      tk_snprintf(cb, sizeof(cb), "\xe2\x86\xb3 %s", sb_str(&(it->caller)));
+      lbc = add_label(row, "t_meta", cb);
+      it->lb_caller = lbc;
+      if (lbc != NULL) y += label_layout(lbc, PAD, y, inner_w);
+    }
+    lb = add_label(row, "t_user", sb_str(&it->text));
     if (lb == NULL) {
       it->row_h = y;
       return content_w;

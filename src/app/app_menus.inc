@@ -1,4 +1,5 @@
 /* 确认框、右键菜单、下拉菜单、会话改名与聊天区复制 */
+static void send_current_text(const char* text);
 /* ---------- 确认框（M02 删 / M03 停）---------- */
 typedef struct _del_ctx {
   char** paths;
@@ -1062,8 +1063,10 @@ static void list_menu_for(bool_t on_session, session_info_t* s, project_t* p) {
       menu_add_dis("op", TR("Open"), why, NULL, "Enter", why);
     } else {
       menu_add_kbd("op", TR("Open"), s->path, NULL, "Enter");
-      if (s->host_id == NULL || s->host_id[0] == '\0')
+      if (s->host_id == NULL || s->host_id[0] == '\0') {
         menu_add_kbd("rn", TR("Rename…"), s->path, NULL, "F2"); /* 远端会话暂不支持改名，不显示误导入口 */
+        menu_add("mr", TR("Multi-agent review…"), s->path, NULL);
+      }
     }
     menu_sep();
     if (st != SS_IDLE) {
@@ -1250,6 +1253,17 @@ static void row_menu_act(const char* id) {
     if (act->path != NULL && catalog_find_session(act->path, &s) && s != NULL) open_session(s);
   } else if (tk_str_eq(act->id, "rn")) {
     rename_session_open(act->path);
+  } else if (tk_str_eq(act->id, "mr")) {
+    session_info_t* sm = NULL;
+    if (act->path != NULL && catalog_find_session(act->path, &sm) && sm != NULL) {
+      if (!(a.session_path != NULL && path_same(a.session_path, sm->path) &&
+            host_same_id(a.session_host, sm->host_id)))
+        open_session(sm);
+      send_current_text(
+          TR("Please run a heterogeneous multi-agent code review: call list_agents(includeRemote=true), "
+             "then dispatch_task(mode=\"review\") to 1-3 available reviewers (agentKind != your own), "
+             "collect structured findings with wait_turn, and iterate until APPROVE."));
+    }
   } else if (tk_str_eq(act->id, "d1")) {
     char* one[1];
     one[0] = act->path;

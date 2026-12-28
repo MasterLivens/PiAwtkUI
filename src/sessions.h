@@ -16,6 +16,7 @@ typedef struct _session_info {
   char* host_id; /* NULL/空 = 本机；否则为 remote_host_t.name */
   int64_t mtime_ms;
   bool_t damaged; /* TRUE = 缺失 {"type":"session"} 头，损坏不可打开（但可删除） */
+  char* agent_kind; /* 后端 Agent 类型（NULL/空 或 "pi" 表示 Pi，默认保持简洁） */
 } session_info_t;
 
 typedef struct _project {
@@ -50,6 +51,11 @@ void catalog_add_remote_session(project_t* p, const char* path, const char* id, 
                                 const char* title, int64_t mtime_ms);
 void catalog_add_remote_session_ex(project_t* p, const char* path, const char* id, const char* cwd,
                                    const char* title, int64_t mtime_ms, bool_t damaged);
+void catalog_add_remote_session_ex2(project_t* p, const char* path, const char* id, const char* cwd,
+                                    const char* title, int64_t mtime_ms, bool_t damaged,
+                                    const char* agent_kind);
+/** 后端 Agent 微章（非 Pi 返回如 "[Codex]"，Pi 返回 ""）。 */
+const char* agent_kind_badge(const char* agent_kind);
 
 /**
  * @method sessions_path_same

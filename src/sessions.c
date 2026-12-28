@@ -66,6 +66,7 @@ static void session_info_free(session_info_t* s) {
   TKMEM_FREE(s->cwd);
   TKMEM_FREE(s->title);
   TKMEM_FREE(s->host_id);
+  TKMEM_FREE(s->agent_kind);
   TKMEM_FREE(s);
 }
 
@@ -219,6 +220,12 @@ project_t* catalog_add_project(catalog_t* c, const char* dir) {
 
 void catalog_add_remote_session_ex(project_t* p, const char* path, const char* id, const char* cwd,
                                    const char* title, int64_t mtime_ms, bool_t damaged) {
+  catalog_add_remote_session_ex2(p, path, id, cwd, title, mtime_ms, damaged, NULL);
+}
+
+void catalog_add_remote_session_ex2(project_t* p, const char* path, const char* id, const char* cwd,
+                                    const char* title, int64_t mtime_ms, bool_t damaged,
+                                    const char* agent_kind) {
   session_info_t* s;
   if (p == NULL || path == NULL) return;
   {
@@ -234,10 +241,20 @@ void catalog_add_remote_session_ex(project_t* p, const char* path, const char* i
   s->cwd = xstrdup((cwd != NULL && cwd[0] != '\0') ? cwd : p->dir);
   s->title = (title != NULL && title[0] != '\0') ? xstrdup(title) : NULL;
   s->host_id = (p->host_id != NULL && p->host_id[0] != '\0') ? xstrdup(p->host_id) : NULL;
+  s->agent_kind = (agent_kind != NULL && agent_kind[0] != '\0') ? xstrdup(agent_kind) : NULL;
   s->mtime_ms = mtime_ms;
   s->damaged = damaged;
   if (!project_push(p, s)) return;
   if (mtime_ms > p->mtime_ms) p->mtime_ms = mtime_ms;
+}
+
+const char* agent_kind_badge(const char* agent_kind) {
+  if (agent_kind == NULL || agent_kind[0] == '\0') return "";
+  if (tk_str_eq(agent_kind, "pi")) return "";
+  if (tk_str_eq(agent_kind, "codex")) return "[Codex]";
+  if (tk_str_eq(agent_kind, "antigravity") || tk_str_eq(agent_kind, "agy")) return "[AGY]";
+  if (tk_str_eq(agent_kind, "hermes")) return "[Hermes]";
+  return "";
 }
 
 void catalog_add_remote_session(project_t* p, const char* path, const char* id, const char* cwd,
@@ -360,8 +377,10 @@ static void parse_session_head(const char* path, session_info_t* out) {
           if (!got_header && cJSON_IsString(type) && tk_str_eq(type->valuestring, "session")) {
             cJSON* id = cJSON_GetObjectItemCaseSensitive(rec, "id");
             cJSON* cwd = cJSON_GetObjectItemCaseSensitive(rec, "cwd");
+            cJSON* ak = cJSON_GetObjectItemCaseSensitive(rec, "agentKind");
             if (cJSON_IsString(id)) out->id = xstrdup(id->valuestring);
             if (cJSON_IsString(cwd)) out->cwd = xstrdup(cwd->valuestring);
+            if (cJSON_IsString(ak) && ak->valuestring[0] != '\0') out->agent_kind = xstrdup(ak->valuestring);
             got_header = TRUE;
           } else if (!got_title && cJSON_IsString(type) && tk_str_eq(type->valuestring, "message")) {
             cJSON* msg = cJSON_GetObjectItemCaseSensitive(rec, "message");

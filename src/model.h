@@ -43,6 +43,7 @@ typedef struct _item {
   sb_t args;    /* 工具输入（JSON 文本） */
   sb_t result;  /* 工具输出（文本） */
   sb_t images;  /* 这条消息/结果里带的图片文件（一行一个绝对路径；由 imgview.c 的收集器填） */
+  sb_t caller;  /* 跨端消息来源角标（Hub 广播 message_start 的 meta.caller，如 codex@local） */
   int64_t start_ms;
   int64_t end_ms;
 
@@ -51,6 +52,7 @@ typedef struct _item {
   widget_t* lb_body;
   widget_t* lb_meta;
   widget_t* lb_detail;
+  widget_t* lb_caller;
   int32_t row_h;
 
   /* 连续思考/工具过程分组折叠（仅挂在每组首条 item 上） */
