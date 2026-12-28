@@ -3254,10 +3254,13 @@ function buildAgyCmd(hub, opts, promptText, state) {
   const custom = process.env.PIGUI_AGY_CMD;
   const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "agy.exe" : "agy"];
   const args = base.slice();
-  const extra = ["-p", "--output-format", "json"];
-  if (hub.mode === "review") extra.push("--read-only");
+  const extra = ["--output-format", "json"];
+  if (hub.mode === "review") {
+    extra.push("--mode", "plan");
+    extra.push("--sandbox");
+  }
   if (state.threadId) extra.push("--conversation", state.threadId);
-  extra.push(promptText);
+  extra.push("-p", promptText);
   return { cmd: args[0], args: args.slice(1).concat(extra), shell: false };
 }
 

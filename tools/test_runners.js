@@ -406,14 +406,14 @@ async function main() {
     await runOne(port, token, wd, "antigravity", projDir, sFolder, "agy:", {});
     await runOne(port, token, wd, "hermes", projDir, sFolder, "hermes:", {});
 
-    // review 只读强制：Hermes 权限请求在 review 下必须被拒绝；Antigravity 携带 --read-only
+    // review 只读强制：Hermes 权限请求在 review 下必须被拒绝；Antigravity 使用 --mode plan/--sandbox
     {
       const hl = fs.readFileSync(logHermes, "utf8");
       assert.ok(hl.includes("perm_response") && hl.includes("reject_once"),
         "hermes review permission must be rejected (reject_once):\n" + hl);
       const al = fs.readFileSync(logAgy, "utf8");
-      assert.ok(al.includes("--read-only"), "antigravity review must pass --read-only:\n" + al);
-      console.log("  [ok] review read-only enforcement (hermes deny permission, antigravity --read-only)");
+      assert.ok(al.includes("--mode") && al.includes("plan") && al.includes("--sandbox"), "antigravity review must use plan mode/sandbox:\n" + al);
+      console.log("  [ok] review read-only enforcement (hermes deny permission, antigravity plan/sandbox)");
     }
 
     // 2. Codex review 模式必须带 read-only 沙箱
