@@ -1166,7 +1166,22 @@ bool_t remote_list_approvals(int32_t port, const char* token, const char* ui_non
   h.token = (char*)(token == NULL ? "" : token);
   extra = cJSON_CreateObject();
   if (extra == NULL) return FALSE;
-  if (ui_nonce != NULL && ui_nonce[0] != '\0') cJSON_AddStringToObject(extra, "uiNonce", ui_nonce);
+  if (ui_nonce != NULL && ui_nonce[0] != '\0') {
+    cJSON_AddStringToObject(extra, "uiNonce", ui_nonce);
+  } else {
+    /* 回退：读取 agent 写出的文件 nonce（外部启动的 agent） */
+    char* base = app_state_dir();
+    char* np = (base == NULL) ? NULL : xstrdupf("%s/agent-ui-nonce-%d", base, (int)port);
+    char* txt = (np == NULL) ? NULL : read_file_all(np, NULL);
+    TKMEM_FREE(base);
+    TKMEM_FREE(np);
+    if (txt != NULL) {
+      size_t n = strlen(txt);
+      while (n > 0 && (txt[n - 1] == '\n' || txt[n - 1] == '\r' || txt[n - 1] == ' ')) txt[--n] = '\0';
+      if (n > 0) cJSON_AddStringToObject(extra, "uiNonce", txt);
+      TKMEM_FREE(txt);
+    }
+  }
   if (remote_request_obj(&h, "list_approvals", extra, &line, err_msg)) {
     ok = TRUE;
     if (out_json != NULL) {

@@ -677,6 +677,8 @@ static remote_status_t s_remote_status[REMOTE_STATUS_MAX];
 static char s_local_port[16] = "";
 static char s_local_token[192] = "";
 static char s_local_ui_nonce[80] = "";
+static void ui_nonce_load_file(int32_t port);
+static void ui_nonce_save_file(int32_t port);
 static bool_t s_local_cfg_loaded = FALSE;
 static int32_t s_local_hub_port = REMOTE_DEFAULT_PORT;
 static char s_local_hub_token[192] = "";
@@ -1003,12 +1005,9 @@ static void local_service_load(void) {
     if (cJSON_IsString(v) && v->valuestring != NULL) {
       tk_strncpy(s_local_token, v->valuestring, sizeof(s_local_token) - 1);
     }
-    v = cJSON_GetObjectItemCaseSensitive(root, "uiNonce");
-    if (cJSON_IsString(v) && v->valuestring != NULL) {
-      tk_strncpy(s_local_ui_nonce, v->valuestring, sizeof(s_local_ui_nonce) - 1);
-    }
   }
   cJSON_Delete(root);
+  ui_nonce_load_file(atoi(s_local_port));
 }
 
 static void local_service_save_cfg(const char* port_s, const char* token) {
@@ -1028,7 +1027,6 @@ static void local_service_save_cfg(const char* port_s, const char* token) {
   }
   cJSON_AddNumberToObject(root, "port", atoi(port_s));
   cJSON_AddStringToObject(root, "token", token == NULL ? "" : token);
-  if (s_local_ui_nonce[0] != '\0') cJSON_AddStringToObject(root, "uiNonce", s_local_ui_nonce);
   text = cJSON_Print(root);
   cJSON_Delete(root);
   if (text != NULL) {
@@ -1040,10 +1038,40 @@ static void local_service_save_cfg(const char* port_s, const char* token) {
   tk_strncpy(s_local_token, token == NULL ? "" : token, sizeof(s_local_token) - 1);
 }
 
+static char* ui_nonce_file_path(int32_t port) {
+  char* base = app_state_dir();
+  char* p = (base == NULL) ? NULL : xstrdupf("%s/ui-nonce-%d", base, (int)port);
+  TKMEM_FREE(base);
+  return p;
+}
+
+static void ui_nonce_load_file(int32_t port) {
+  char* p = ui_nonce_file_path(port);
+  char* t = (p == NULL) ? NULL : read_file_all(p, NULL);
+  TKMEM_FREE(p);
+  if (t != NULL) {
+    size_t n = strlen(t);
+    while (n > 0 && (t[n - 1] == '\n' || t[n - 1] == '\r' || t[n - 1] == ' ' || t[n - 1] == '\t')) t[--n] = '\0';
+    if (n > 0 && n < sizeof(s_local_ui_nonce)) {
+      memcpy(s_local_ui_nonce, t, n);
+      s_local_ui_nonce[n] = '\0';
+    }
+    TKMEM_FREE(t);
+  }
+}
+
+static void ui_nonce_save_file(int32_t port) {
+  char* p = ui_nonce_file_path(port);
+  if (p != NULL) {
+    write_file_all(p, s_local_ui_nonce, strlen(s_local_ui_nonce));
+    TKMEM_FREE(p);
+  }
+}
+
 static void ensure_local_ui_nonce(void) {
   if (s_local_ui_nonce[0] == '\0') {
     remote_gen_token(s_local_ui_nonce, sizeof(s_local_ui_nonce));
-    local_service_save_cfg(s_local_port, s_local_token);
+    ui_nonce_save_file(atoi(s_local_port));
   }
 }
 
@@ -3020,7 +3048,7 @@ typedef struct _approval_poll_job_t {
 
 static approval_poll_job_t* s_appr_poll = NULL;
 static tk_thread_t* s_appr_thread = NULL;
-static char s_appr_last_id[96] = "";
+static tk_mutex_t* s_appr_lock = NULL;
 
 static void* approval_poll_thread(void* arg) {
   approval_poll_job_t* job = (approval_poll_job_t*)arg;
@@ -3028,20 +3056,39 @@ static void* approval_poll_thread(void* arg) {
   char* err = NULL;
   if (remote_list_approvals(job->port, job->token, job->nonce[0] != '\0' ? job->nonce : NULL,
                             &json, &err)) {
+    if (json != NULL && strstr(json, "\"ok\":false") != NULL) {
+      /* nonce 失配（外部启动 agent）→ 用文件 nonce 重试 */
+      TKMEM_FREE(json);
+      json = NULL;
+      TKMEM_FREE(err);
+      err = NULL;
+      if (!remote_list_approvals(job->port, job->token, NULL, &json, &err)) {
+        TKMEM_FREE(json);
+        json = NULL;
+      }
+    }
     job->json = json;
   } else {
     TKMEM_FREE(json);
   }
   TKMEM_FREE(err);
+  if (s_appr_lock != NULL) tk_mutex_lock(s_appr_lock);
   job->done = TRUE;
+  if (s_appr_lock != NULL) tk_mutex_unlock(s_appr_lock);
   return NULL;
 }
 
 static ret_t approval_poll_tick(const timer_info_t* timer) {
   (void)timer;
+  if (s_appr_lock == NULL) s_appr_lock = tk_mutex_create();
   if (s_appr_thread != NULL) {
     approval_poll_job_t* job = s_appr_poll;
-    if (job == NULL || !job->done) return RET_REPEAT;
+    bool_t done = FALSE;
+    if (job == NULL) return RET_REPEAT;
+    if (s_appr_lock != NULL) tk_mutex_lock(s_appr_lock);
+    done = job->done;
+    if (s_appr_lock != NULL) tk_mutex_unlock(s_appr_lock);
+    if (!done) return RET_REPEAT;
     tk_thread_join(s_appr_thread);
     tk_thread_destroy(s_appr_thread);
     s_appr_thread = NULL;
@@ -3058,8 +3105,6 @@ static ret_t approval_poll_tick(const timer_info_t* timer) {
             cJSON* pp = cJSON_GetObjectItemCaseSensitive(item, "requestedPath");
             cJSON* op = cJSON_GetObjectItemCaseSensitive(item, "op");
             if (!cJSON_IsString(idv) || idv->valuestring == NULL) continue;
-            if (tk_str_eq(idv->valuestring, s_appr_last_id)) continue;
-            tk_strncpy(s_appr_last_id, idv->valuestring, sizeof(s_appr_last_id) - 1);
             remote_approval_prompt(idv->valuestring,
                                    cJSON_IsString(pp) && pp->valuestring ? pp->valuestring : "",
                                    cJSON_IsString(op) && op->valuestring ? op->valuestring : "rt_read");

@@ -430,3 +430,74 @@ node tools/test_review_loop.js   PASSED
 5. M4 UI / Web / uiauto 回归仍未完成。
 
 上述前 4 项建议作为下一轮 P0/P1 修复，并补充真实 Pi 事件、depth 绕过、CODEX_HOME 认证保留、nonce 重启场景和受限握手负向测试。
+
+---
+
+# 第四轮复审（提交 `7fd6d5a`）
+
+> 复审日期：2026-12-28  
+> 本轮提交修复第三轮报告中的后端问题：原生 Pi `meta.caller`、depth 调用链、Codex `CODEX_HOME` 保留、UI nonce 持久化、审批轮询、ACP 权限默认拒绝、scoped 握手负向测试。4 个 Node 测试套件全部通过。
+
+## 1. 本轮确认修复
+
+- **原生 Pi `message_start(role=user)` 附加 `meta.caller`**：匹配到 owner 的原生用户消息现在也会调用 `hubAttachCallerMeta`；`fakepi_hub.js` 新增 `FAKEPI_NATIVE_USER_FIRST=1` 测试顺序。✔
+- **depth 调用链**：
+  - `tools/pigui-mcp.js` 读取 `PIGUI_DISPATCH_DEPTH`，以 `env+1` 作为下限，无法通过自报 `depth:0` 降级；
+  - Hub 为每个 Hub 签发 `delegateToken`，Runner 环境注入 `PIGUI_DISPATCH_TOKEN`，MCP 放在 `origin.delegateToken`，Hub 用该 token 查父深度并强制 `child >= parent + 1`；
+  - 新增 `PIGUI_DISPATCH_DEPTH floor enforced for delegated MCP` 测试。✔
+- **Codex 临时 `CODEX_HOME`**：先 `fs.cpSync` 复制原 `CODEX_HOME`（保留 `auth.json` 和已有 `config.toml`），再追加 `pigui-rt` MCP 配置；新增临时目录清理逻辑与测试断言保留 auth/原配置。✔
+- **审批 nonce 持久化**：桌面端把 `uiNonce` 存入 `local-service.json` 并在启动时加载；重启后可复用。✔（引入新安全问题，见 2.1）
+- **审批轮询**：新增 `list_approvals`（限 loopback + UI nonce），桌面端每 800ms 轮询并弹出授权卡片；关闭弹窗视为拒绝并发送 deny。✔（外部 agent 场景有 nonce 失配，见 2.2）
+- **Hermes ACP 权限**：review 模式改为默认拒绝，仅显式只读 kind/title 放行。✔
+- **scoped `PIGUI2-RT` 负向测试**：新增同 workspace 成功、ping 被拒、跨 workspace 被拒、错误 token 握手失败。✔
+
+## 2. 本轮剩余问题
+
+### 2.1 P1：UI nonce 写入 `local-service.json` 破坏审批隔离
+
+- 本轮把 `uiNonce` 持久化写入 `local-service.json`（`local_service_save_cfg`）。
+- 该文件正是本机所有 MCP/Agent 读取连接信息（端口、token）的地方，同用户本地 Agent 可直接读取 `uiNonce`。
+- 拿到 `uiNonce` 后，本地评审 Agent 即可从 loopback 调用 `approval_respond`，重新实现自审批，抵消上一轮“nonce 不落盘/仅桌面内存持有”的隔离目的。
+- 建议：不要把 UI nonce 与普通服务 token 放在同一可读文件；用 OS 用户级受保护存储/独立仅桌面进程可读的句柄（管道、临时 ACL 受限文件）或在 agent 启动时通过环境变量传入并避免持久化到 mcp 可读文件；轮询接口也需要重新设计为只接受桌面进程凭据。
+
+### 2.2 P1：外部启动本机 agent 时审批轮询 nonce 失配
+
+- 外部手动启动的 `pigui-agent`（没有 `PIGUI_UI_NONCE` env）会在启动时随机生成 `UI_NONCE` 并写 `agent-ui-nonce-<port>` 文件。
+- 桌面端 `local-service.json` 中可能没有 `uiNonce`；`approval_poll_tick` 调 `ensure_local_ui_nonce()` 生成一个新的 `s_local_ui_nonce` 并写回 `local-service.json`，随后 `list_approvals` 携带这个**新 nonce** 去请求。
+- Agent 端校验的是文件中的旧随机 nonce，拒绝 `list_approvals`；轮询永远失败，外部启动 agent 的授权卡片不会出现。
+- 另外 `remote_approval_respond` 有文件 nonce 回退，但 `remote_list_approvals` 没有对应的文件 nonce 回退逻辑。
+- 此外 `s_appr_last_id` 去重只记录最后一个 id；轮询线程 `job->done` 为非原子普通字段存在数据竞争（应加锁/原子）。
+
+### 2.3 P2：Codex 临时 `CODEX_HOME` 清理条件不完整
+
+- `hubScheduleIdle` 和 `hub.finishExit` 中的 `hub.runner.cleanup()` 调用被放在 `if (hub.tempCwd)` 块内。
+- 只有远端 cwd 缺失并使用临时 cwd 时才会执行 Codex `codexHome` 清理；本机 review 或远端 cwd 有效时，临时 `pigui-codex-home-*` 目录不会被 cleanup（只在进程退出时由 `process.on("exit")` 清理）。
+- 修复：将 `runner.cleanup()` 移出 `if (hub.tempCwd)` 条件。
+
+### 2.4 P2：depth 强制仍可被绕过（客户端自报/环境剥离）
+
+- 目前 `PIGUI_DISPATCH_DEPTH` 与 `PIGUI_DISPATCH_TOKEN` 都通过 Runner 环境变量传给子 Agent/MCP；Hub 只在 `origin.delegateToken` 存在且有效时提升 depth。
+- 被委派 Agent 若剥离环境变量或直接构造不带 `delegateToken` 的 WS `subscribe`，Hub 仍会接受 `origin.depth = 0`；服务端没有把调用者身份与父会话强绑定。
+- 对受控 MCP 路径已有效，但这种守卫属于“客户端配合”级别，不是 Hub 不可绕过的强制调用链；若要求严格安全，需要 Hub 侧以会话/凭证记录父链，禁止无 token 的 review 派发或要求所有派发经 MCP 服务签名。
+
+### 2.5 仍存在的其他问题
+
+- **回源直连网络模型**：仍依赖远端反向访问源主机 LAN IP:端口；scoped token 降低了权限风险，但跨 NAT/防火墙可用性未解决，测试仍用 `127.0.0.1`。
+- **Hermes/Antigravity 真实 CLI 验证**：`reject_once` 默认拒绝策略与 `agy --read-only`、helper shell 命令仍需真实 CLI 验证，fake CLI 只覆盖协议形状。
+- **M4 UI/回归**：M4.3 后端选择器、M4.5 主机+Agent 选择弹窗、M4.2 多格式配置复制、M4.4 Web 端 caller 渲染、M4.7 Web 端审批、uiauto 回归仍未完成。
+- **`open_workspace` 仍未真正绑定任务**：只校验 sessionPath 非空；MCP 传入合成 `auto@...` 字符串。
+- **`read_session` 的 needResync 历史补齐**仍未实现。
+
+## 3. 第四轮结论
+
+`7fd6d5a` 修复了第三轮列出的主要后端 P0/P1 项，4 个 Node 套件全部通过，质量继续提升。
+
+但当前仍有：
+
+1. UI nonce 持久化进 `local-service.json` 导致本地 Agent 可读取并自审批；
+2. 外部启动 agent 的审批轮询 nonce 失配；轮询线程存在数据竞争；
+3. Codex 临时 home 清理条件遗漏；
+4. depth 守卫仍依赖客户端配合，Hub 未完全强制调用链；
+5. M4 UI/Web/uiauto 与真实 CLI 验证仍未完成。
+
+结论：**尚需修复上述 P1/P2 问题并补齐 M4 与真实 CLI 验证后，才能达到可验收的异构/跨机多 Agent 评审闭环。**

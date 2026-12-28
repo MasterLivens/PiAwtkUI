@@ -1888,7 +1888,11 @@ function hubScheduleIdle(hub) {
         /* ignore */
       }
       hub.tempCwd = null;
-      if (typeof hub.runner === "object" && hub.runner && typeof hub.runner.cleanup === "function") { try { hub.runner.cleanup(); } catch (e) { /* ignore */ } }
+    }
+    if (typeof hub.runner === "object" && hub.runner && typeof hub.runner.cleanup === "function") {
+      try { hub.runner.cleanup(); } catch (e) {
+        /* ignore */
+      }
     }
     try {
       if (hub.child && hub.child.stdin) hub.child.stdin.end();
@@ -2525,7 +2529,11 @@ function hubSpawn(key, cwd, sessionPath, opts) {
         /* ignore */
       }
       hub.tempCwd = null;
-      if (typeof hub.runner === "object" && hub.runner && typeof hub.runner.cleanup === "function") { try { hub.runner.cleanup(); } catch (e) { /* ignore */ } }
+    }
+    if (typeof hub.runner === "object" && hub.runner && typeof hub.runner.cleanup === "function") {
+      try { hub.runner.cleanup(); } catch (e) {
+        /* ignore */
+      }
     }
     const errTail = (hub.stderrTail || "").trim();
     if (hub.idleTimer) {
@@ -3748,6 +3756,16 @@ function handleSubscribe(conn, req, leftover) {
     if (delegateTokens.has(tk)) {
       const parentDepth = delegateTokens.get(tk);
       origin.depth = Math.max(origin.depth, parentDepth + 1);
+    } else {
+      conn.sendJson({
+        type: "__hub",
+        op: "hello",
+        ok: false,
+        error: "invalid delegate token",
+        code: "INVALID_DELEGATE_TOKEN",
+      });
+      conn.end();
+      return;
     }
   }
   const subscribeOpts = { agentKind, mode, origin };
