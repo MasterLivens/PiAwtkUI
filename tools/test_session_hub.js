@@ -557,7 +557,7 @@ async function main() {
       assert.strictEqual(r.ok, true);
       assert.ok(Array.isArray(r.runners), "ping must return runners array");
       const kinds = r.runners.map((x) => x.kind);
-      assert.ok(kinds.includes("pi") && kinds.includes("codex") && kinds.includes("agy") && kinds.includes("hermes"));
+      assert.ok(kinds.includes("pi") && kinds.includes("codex") && kinds.includes("antigravity") && kinds.includes("hermes"));
       const piRun = r.runners.find((x) => x.kind === "pi");
       assert.strictEqual(piRun.available, true, "pi runner must be available (PIGUI_PI_CMD set)");
       assert.ok(Array.isArray(piRun.modes) && piRun.modes.includes("review") && piRun.modes.includes("edit"));
@@ -629,7 +629,7 @@ async function main() {
           clientId: "m0-state",
           agentKind: "pi",
           mode: "review",
-          origin: { clientKind: "mcp", caller: "codex@local", depth: "3.9" },
+          origin: { clientKind: "mcp", caller: "codex@local", depth: "1.9" },
         });
         const hSub = await cSub.nextJson();
         assert.strictEqual(hSub.ok, true);
@@ -638,7 +638,28 @@ async function main() {
         assert.strictEqual(hSub.running, false);
         assert.strictEqual(hSub.lastTurnEndSeq, 0);
         assert.ok(hSub.origin && hSub.origin.clientKind === "mcp" && hSub.origin.caller === "codex@local");
-        assert.strictEqual(hSub.origin.depth, 3, "depth must be floored to integer");
+        assert.strictEqual(hSub.origin.depth, 1, "depth must be floored to integer");
+
+        // depth 超过 MAX_DISPATCH_DEPTH（默认 1）必须被 Hub 拒绝
+        {
+          const cDeep = new TestWsClient(portM0, token);
+          await cDeep.handshake();
+          cDeep.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            cwd: projDirM0,
+            sessionPath: path.join(sFolderM0, "s_deep.jsonl"),
+            fromSeq: 0,
+            clientId: "m0-deep",
+            agentKind: "pi",
+            origin: { clientKind: "mcp", caller: "deep@local", depth: 2 },
+          });
+          const hDeep = await cDeep.nextJson();
+          assert.strictEqual(hDeep.op, "hello");
+          assert.strictEqual(hDeep.ok, false, "depth>MAX must be rejected");
+          assert.strictEqual(hDeep.code, "DEPTH_EXCEEDED");
+          await cDeep.waitClose(2000);
+        }
 
         cSub.sendJson({
           type: "__hub",

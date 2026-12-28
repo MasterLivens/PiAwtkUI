@@ -697,8 +697,8 @@ async function toolDispatchTask(args) {
   const prompt = String(args.prompt || "");
   if (!prompt) throw new Error("dispatch_task requires prompt");
   let depth = Number.isFinite(Number(args.depth)) ? Math.max(0, Math.floor(Number(args.depth))) : 0;
-  if (depth >= MAX_DISPATCH_DEPTH) {
-    throw new Error("dispatch depth limit reached (" + depth + " >= " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
+  if (depth > MAX_DISPATCH_DEPTH) {
+    throw new Error("dispatch depth limit reached (" + depth + " > " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
   }
   const caller = typeof args.caller === "string" ? args.caller : undefined;
 
@@ -812,8 +812,8 @@ async function toolSendMessage(args) {
   if (!message) throw new Error("send_message requires message");
   const mode = args.mode === "steer" || args.mode === "follow_up" ? args.mode : "prompt";
   let depth = Number.isFinite(Number(args.depth)) ? Math.max(0, Math.floor(Number(args.depth))) : 0;
-  if (depth >= MAX_DISPATCH_DEPTH) {
-    throw new Error("dispatch depth limit reached (" + depth + " >= " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
+  if (depth > MAX_DISPATCH_DEPTH) {
+    throw new Error("dispatch depth limit reached (" + depth + " > " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
   }
   const rec = getSession(hostId, sessionPath);
   if (!rec) throw new Error("session not open (call dispatch_task first): " + sessionPath);
@@ -943,7 +943,7 @@ const TOOL_DEFS = [
       required: ["cwd", "prompt"],
       properties: {
         hostId: { type: "string", description: "Target host name (omit for local)." },
-        agentKind: { type: "string", enum: ["pi", "codex", "agy", "hermes"], description: "Backend agent (default pi)." },
+        agentKind: { type: "string", enum: ["pi", "codex", "antigravity", "hermes"], description: "Backend agent (default pi)." },
         cwd: { type: "string", description: "Working directory for the task." },
         sessionPath: { type: "string", description: "Existing session file path (optional; a new one is generated if omitted)." },
         prompt: { type: "string", description: "Task prompt." },

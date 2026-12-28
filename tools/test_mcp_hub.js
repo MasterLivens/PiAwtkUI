@@ -542,7 +542,7 @@ async function main() {
     console.log("  [ok] read_session reports progress/seq");
 
     // 5. depth 递归防死循环拦截（默认 MAX_DISPATCH_DEPTH=1）
-    const dDeep = await mcp.call("dispatch_task", { cwd: projDir, sessionPath: path.join(sFolder, "deep.jsonl"), prompt: "x", depth: 1 });
+    const dDeep = await mcp.call("dispatch_task", { cwd: projDir, sessionPath: path.join(sFolder, "deep.jsonl"), prompt: "x", depth: 2 });
     assert.strictEqual(dDeep.isError, true, "depth>=MAX must be rejected");
     assert.ok(String(dDeep.raw.result.content[0].text).includes("depth limit"), "depth limit message expected");
     console.log("  [ok] dispatch depth recursion guard");

@@ -380,7 +380,7 @@ function sanitizeTitle(text) {
 }
 
 function parseSessionFile(filePath) {
-  const info = { id: null, cwd: null, title: null, customName: null, hasHeader: false };
+  const info = { id: null, cwd: null, title: null, customName: null, hasHeader: false, agentKind: null };
   let fd = -1;
   try {
     fd = fs.openSync(filePath, "r");
@@ -401,6 +401,7 @@ function parseSessionFile(filePath) {
       if (!gotHeader && rec.type === "session") {
         if (typeof rec.id === "string") info.id = rec.id;
         if (typeof rec.cwd === "string") info.cwd = rec.cwd;
+        if (typeof rec.agentKind === "string" && rec.agentKind) info.agentKind = rec.agentKind;
         gotHeader = true;
         info.hasHeader = true;
       } else if (!gotTitle && rec.type === "message") {
@@ -508,6 +509,7 @@ function scanSessions() {
         title: item.parsed.title || "",
         mtime_ms: item.mtime,
         damaged: !item.parsed.hasHeader,
+        agent_kind: item.parsed.agentKind || "pi",
       });
     }
   }
@@ -565,12 +567,18 @@ function buildPiSpawnArgs(cwd, sessionPath) {
 
 /* ==================== Runner 能力探测（多 Agent 后端） ==================== */
 
-const KNOWN_RUNNER_KINDS = ["pi", "codex", "agy", "hermes"];
+const KNOWN_RUNNER_KINDS = ["pi", "codex", "antigravity", "hermes"];
 const RUNNER_ENV_CMDS = {
   pi: "PIGUI_PI_CMD",
   codex: "PIGUI_CODEX_CMD",
-  agy: "PIGUI_AGY_CMD",
+  antigravity: "PIGUI_AGY_CMD",
   hermes: "PIGUI_HERMES_CMD",
+};
+const RUNNER_BIN_NAMES = {
+  pi: "pi",
+  codex: "codex",
+  antigravity: "agy",
+  hermes: "hermes",
 };
 
 function isExecutableFile(p) {
@@ -618,11 +626,12 @@ function probeRunner(kind) {
     return { kind, available: false, modes: ["review", "edit"] };
   }
   if (!KNOWN_RUNNER_KINDS.includes(kind)) return { kind, available: false, modes: [] };
-  const found = which(kind);
+  const bin = RUNNER_BIN_NAMES[kind] || kind;
+  const found = which(bin) || which(bin + ".cmd");
   return {
     kind,
     available: !!found,
-    cmd: found || kind,
+    cmd: found || bin,
     modes: ["review", "edit"],
   };
 }
@@ -1091,6 +1100,34 @@ const HUB_IDLE_MS = (() => {
   return Number.isFinite(v) && v >= 0 ? v : 5 * 60 * 1000;
 })();
 const HUB_MAX_STDOUT_LINE = 128 * 1024 * 1024;
+const MAX_DISPATCH_DEPTH = (() => {
+  const v = parseInt(process.env.PIGUI_MAX_DISPATCH_DEPTH || "1", 10);
+  return Number.isFinite(v) && v >= 0 ? v : 1;
+})();
+
+/* FR4：深度守卫与 reviewer 只读/回源提示注入（拼接到给子 Agent 的实际 prompt 前缀）。 */
+function decoratePrompt(hub, promptText) {
+  const parts = [];
+  const depth =
+    hub.origin && Number.isFinite(Number(hub.origin.depth)) ? Number(hub.origin.depth) : 0;
+  if (depth >= MAX_DISPATCH_DEPTH) {
+    parts.push(
+      "[委派约束] 你是被委派的执行/评审节点，请直接完成本轮任务并返回结果，禁止再次调用 dispatch_task 委派其他 Agent。"
+    );
+  }
+  if (hub.mode === "review") {
+    parts.push("[只读评审] 本轮为只读评审模式，禁止修改工作区文件；请输出结构化评审结论。");
+  }
+  if (hub.workspace && hub.workspace.workspaceId) {
+    parts.push(
+      "[只读回源] 只读回源文件位于源主机，必须通过 rt_ls / rt_read 访问（workspaceId=" +
+        hub.workspace.workspaceId +
+        "）；不得凭 diff 文本臆测。"
+    );
+  }
+  if (parts.length === 0) return promptText;
+  return parts.join("\n") + "\n\n" + promptText;
+}
 
 function secureMasterKey() {
   return crypto
@@ -1639,13 +1676,13 @@ function hubScheduleIdle(hub) {
     hub.exited = true;
     if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
     try {
-      hub.child.stdin.end();
+      if (hub.child && hub.child.stdin) hub.child.stdin.end();
     } catch (e) {
       /* ignore */
     }
     const killTimer = setTimeout(() => {
       try {
-        if (hub.child.exitCode === null && !hub.child.killed) hub.child.kill();
+        if (hub.child && hub.child.exitCode === null && !hub.child.killed) hub.child.kill();
       } catch (e) {
         /* ignore */
       }
@@ -2273,9 +2310,12 @@ function hubSpawn(key, cwd, sessionPath, opts) {
   return hub;
 }
 
-/* Runner 工厂：按 agentKind 选择后端驱动。codex / agy / hermes 在 M2 实现，未实现时返回 null。 */
+/* Runner 工厂：按 agentKind 选择后端驱动。 */
 function createRunner(kind, hub, opts) {
   if (kind === "pi") return createPiRunner(hub, opts);
+  if (kind === "codex") return createCodexRunner(hub, opts);
+  if (kind === "antigravity") return createAntigravityRunner(hub, opts);
+  if (kind === "hermes") return createAcpRunner(hub, opts);
   return null;
 }
 
@@ -2406,6 +2446,790 @@ function createPiRunner(hub, opts) {
   return runner;
 }
 
+/* ==================== M2：多后端 Runner 公共辅助（.jsonl 落盘 + 事件归一化） ==================== */
+
+function ensureSessionHeader(sessionPath, agentKind, cwd) {
+  if (!sessionPath) return;
+  try {
+    if (fs.existsSync(sessionPath) && fs.statSync(sessionPath).size > 0) return;
+    fs.mkdirSync(path.dirname(sessionPath), { recursive: true });
+    const header = {
+      type: "session",
+      version: 3,
+      id: "sess-" + crypto.randomBytes(6).toString("hex"),
+      cwd: cwd || "",
+      agentKind: agentKind || "pi",
+    };
+    fs.writeFileSync(sessionPath, JSON.stringify(header) + "\n", "utf8");
+  } catch (e) {
+    logLine("ensureSessionHeader failed: " + (e && e.message ? e.message : String(e)));
+  }
+}
+
+let sessionMsgSeq = 0;
+function appendSessionMessage(sessionPath, message) {
+  if (!sessionPath || !message) return;
+  try {
+    const rec = {
+      type: "message",
+      id: "msg-" + Date.now().toString(36) + "-" + ++sessionMsgSeq,
+      parentId: null,
+      message,
+    };
+    fs.appendFileSync(sessionPath, JSON.stringify(rec) + "\n", "utf8");
+  } catch (e) {
+    logLine("appendSessionMessage failed: " + (e && e.message ? e.message : String(e)));
+  }
+}
+
+function runnerRespond(hub, req, data, opts) {
+  const o = opts || {};
+  const payload = {
+    type: "response",
+    id: req.id,
+    command: req.type,
+    success: o.success !== false,
+    data: data || {},
+  };
+  if (o.error) payload.error = o.error;
+  piRunnerHandleLine(hub, JSON.stringify(payload));
+}
+
+/* 向 piRunnerHandleLine 发一条真实 user message_start：若 Hub 刚合成了 user 消息，
+ * 会被 pendingUsers 匹配并抑制，从而保持与 pi 完全一致的单条用户消息去重语义。 */
+function runnerEmitUserMessage(hub, text) {
+  piRunnerHandleLine(
+    hub,
+    JSON.stringify({
+      type: "message_start",
+      message: { role: "user", content: [{ type: "text", text }] },
+    })
+  );
+}
+
+/* 非 Pi Runner 的 assistant 流式文本累积器（统一输出 pi 兼容事件）。 */
+function createStreamState(hub) {
+  return {
+    started: false,
+    text: "",
+    start() {
+      if (this.started) return;
+      this.started = true;
+      hubBroadcast(hub, { type: "message_start", message: { role: "assistant", content: [] } });
+    },
+    delta(d) {
+      if (!d) return;
+      this.start();
+      this.text += d;
+      hubBroadcast(hub, {
+        type: "message_update",
+        message: { role: "assistant", content: [] },
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: d },
+      });
+    },
+    end() {
+      if (!this.started && !this.text) return null;
+      this.start();
+      const asst = { role: "assistant", content: [{ type: "text", text: this.text }] };
+      hubBroadcast(hub, { type: "message_end", message: asst });
+      this.started = false;
+      this.text = "";
+      return asst;
+    },
+  };
+}
+
+function spawnSpecEnv(specEnv) {
+  return Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" }, specEnv || {});
+}
+
+/* 通用“按轮 spawn” Runner：Codex / Antigravity 复用。
+ * cfg.buildCommand(hub, opts, promptText, state) -> { cmd, args, shell?, env?, stdin? }
+ * cfg.onEvent(hub, ev, turnCtx, stream, state) -> void
+ */
+function createTurnBasedRunner(kind, hub, opts, cfg) {
+  const stream = createStreamState(hub);
+  const state = { child: null, threadId: null, turnActive: false, destroyed: false };
+
+  function finishTurn(code) {
+    if (!state.turnActive) return;
+    state.turnActive = false;
+    const asst = stream.end();
+    if (asst) appendSessionMessage(hub.sessionPath, asst);
+    hub.child = null;
+    state.child = null;
+    hubBroadcast(hub, { type: "agent_settled", aborted: false, exitCode: typeof code === "number" ? code : 0 });
+    if (hub.subscribers.size === 0) hubScheduleIdle(hub);
+  }
+
+  function translateLine(line, turnCtx) {
+    const trimmed = String(line || "").trim();
+    if (!trimmed) return;
+    let ev;
+    try {
+      ev = JSON.parse(trimmed);
+    } catch (e) {
+      return;
+    }
+    cfg.onEvent(hub, ev, turnCtx, stream, state);
+  }
+
+  function startTurn(req) {
+    const promptText = typeof req.message === "string" ? req.message : "";
+    runnerRespond(hub, req, { disposition: "started" });
+    runnerEmitUserMessage(hub, promptText);
+    appendSessionMessage(hub.sessionPath, { role: "user", content: [{ type: "text", text: promptText }] });
+    hubBroadcast(hub, { type: "agent_start" });
+    state.turnActive = true;
+
+    const spec = cfg.buildCommand(hub, opts, decoratePrompt(hub, promptText), state);
+    let child;
+    try {
+      child = spawn(spec.cmd, spec.args, {
+        cwd: hub.cwd,
+        env: spawnSpecEnv(spec.env),
+        shell: spec.shell === true,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (e) {
+      stream.delta("failed to spawn " + kind + ": " + (e && e.message ? e.message : String(e)));
+      finishTurn(-1);
+      return;
+    }
+    state.child = child;
+    hub.child = child;
+    const turnCtx = { reqId: req.id, promptText };
+    if (spec.stdin != null) {
+      try {
+        child.stdin.write(spec.stdin);
+        child.stdin.end();
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let idx;
+      while ((idx = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        translateLine(line, turnCtx);
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      hub.stderrTail = (hub.stderrTail + String(chunk)).slice(-1024);
+    });
+    child.on("error", (err) => {
+      stream.delta("\n[" + kind + " error] " + (err && err.message ? err.message : String(err)));
+      finishTurn(-1);
+    });
+    child.on("close", (code) => {
+      if (buf.trim()) translateLine(buf, turnCtx);
+      finishTurn(typeof code === "number" ? code : 0);
+    });
+  }
+
+  function abortTurn() {
+    if (state.child && state.child.exitCode === null) {
+      try {
+        state.child.kill();
+      } catch (e) {
+        /* ignore */
+      }
+      if (state.child.stdin && !state.child.stdin.destroyed) {
+        try {
+          state.child.stdin.end();
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    }
+    if (state.turnActive) {
+      state.turnActive = false;
+      const asst = stream.end();
+      if (asst) appendSessionMessage(hub.sessionPath, asst);
+      hub.child = null;
+      state.child = null;
+      hubBroadcast(hub, { type: "agent_settled", aborted: true });
+    }
+  }
+
+  return {
+    kind,
+    start() {
+      ensureSessionHeader(hub.sessionPath, kind, hub.cwd);
+      hub.starting = false;
+      const waiting = hub.pendingSubscribers.slice();
+      hub.pendingSubscribers = [];
+      for (const s of waiting) {
+        if (s.conn.closed) continue;
+        hub.subscribers.add(s);
+        hubCompleteSubscribe(hub, s);
+      }
+      const inputs = hub.pendingInputs.slice();
+      hub.pendingInputs = [];
+      for (const line of inputs) hubWriteStdin(hub, line);
+      if (hub.subscribers.size === 0) hubScheduleIdle(hub);
+    },
+    sendInput(line) {
+      let req;
+      try {
+        req = JSON.parse(line);
+      } catch (e) {
+        return false;
+      }
+      if (!req || typeof req !== "object") return false;
+      const t = req.type;
+      if (t === "prompt" || t === "steer" || t === "follow_up") {
+        if (state.turnActive) {
+          runnerRespond(hub, req, { disposition: "queued" });
+          return true;
+        }
+        startTurn(req);
+        return true;
+      }
+      if (t === "abort") {
+        abortTurn();
+        runnerRespond(hub, req, {});
+        return true;
+      }
+      if (t === "get_state") {
+        runnerRespond(hub, req, {
+          sessionFile: hub.sessionPath || null,
+          sessionId: agentKindSessionId(hub),
+          isStreaming: state.turnActive,
+          messageCount: 0,
+        });
+        return true;
+      }
+      if (t === "get_messages") {
+        runnerRespond(hub, req, { messages: [] });
+        return true;
+      }
+      runnerRespond(hub, req, {});
+      return true;
+    },
+    stop(timeoutMs) {
+      state.destroyed = true;
+      if (state.child) return stopChildProcess(state.child, timeoutMs);
+      return Promise.resolve({ ok: true });
+    },
+    handleLine(line) {
+      translateLine(line, null);
+    },
+  };
+}
+
+function agentKindSessionId(hub) {
+  return (hub.agentKind || "pi") + "-" + (hub.sessionPath ? path.basename(hub.sessionPath) : hub.key);
+}
+
+/* ---------------- CodexRunner（codex exec --json，按轮 spawn + thread_id resume） ---------------- */
+
+function buildCodexCmd(hub, opts, promptText, state) {
+  const custom = process.env.PIGUI_CODEX_CMD;
+  const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "codex.cmd" : "codex"];
+  const args = base.slice();
+  const review = hub.mode === "review";
+  const extra = [];
+  if (state.threadId) {
+    extra.push("exec", "resume", state.threadId, "--json");
+  } else {
+    extra.push("exec", "--json");
+  }
+  if (review) extra.push("--sandbox", "read-only");
+  extra.push(promptText);
+  return {
+    cmd: args[0],
+    args: args.slice(1).concat(extra),
+    shell: process.platform === "win32" && !(custom && custom.trim()),
+  };
+}
+
+function codexOnEvent(hub, ev, ctx, stream, state) {
+  if (!ev || typeof ev !== "object") return;
+  const t = ev.type;
+  if (t === "thread.started" || t === "thread_started") {
+    const tid = ev.thread_id || ev.threadId;
+    if (tid) state.threadId = tid;
+    return;
+  }
+  if (t === "item.delta" || t === "agent_message_delta" || t === "message.delta" || t === "response.output_text.delta") {
+    stream.delta(ev.delta || ev.text || "");
+    return;
+  }
+  if (t === "item.completed" || t === "item.complete") {
+    const item = ev.item || {};
+    const itype = item.type || item.item_type || "";
+    if (itype === "agent_message" || itype === "assistant_message" || itype === "message") {
+      if (item.text) stream.delta(item.text);
+      else if (item.content) stream.delta(extractMessageText(item.content));
+      return;
+    }
+    if (itype === "command_execution" || itype === "tool_call") {
+      const callId = item.id || item.call_id || "tc-" + ++state.toolSeq;
+      const toolName = item.name || "command";
+      hubBroadcast(hub, {
+        type: "tool_execution_start",
+        toolCallId: callId,
+        toolName,
+        args: item.command ? { command: item.command } : (item.arguments || {}),
+      });
+      hubBroadcast(hub, {
+        type: "tool_execution_end",
+        toolCallId: callId,
+        toolName,
+        result: { content: [{ type: "text", text: String(item.output != null ? item.output : item.aggregated_output != null ? item.aggregated_output : "") }] },
+        isError: typeof item.exit_code === "number" && item.exit_code !== 0,
+      });
+      return;
+    }
+    return;
+  }
+  if (t === "turn.completed" || t === "turn_completed") {
+    const asst = stream.end();
+    if (asst) appendSessionMessage(hub.sessionPath, asst);
+    return;
+  }
+  if (t === "turn.failed" || t === "error") {
+    const msg =
+      (ev.error && (ev.error.message || ev.error)) || ev.message || ev.error || "codex error";
+    stream.delta("\n[codex error] " + String(msg));
+    return;
+  }
+  /* 透传 pi 兼容事件（message_start/update/end、tool_execution_*、agent_settled 等） */
+  if (
+    t === "message_start" ||
+    t === "message_update" ||
+    t === "message_end" ||
+    t === "tool_execution_start" ||
+    t === "tool_execution_end" ||
+    t === "agent_start" ||
+    t === "agent_end" ||
+    t === "agent_settled"
+  ) {
+    piRunnerHandleLine(hub, JSON.stringify(ev));
+    return;
+  }
+}
+
+function createCodexRunner(hub, opts) {
+  const runner = createTurnBasedRunner("codex", hub, opts, {
+    buildCommand: buildCodexCmd,
+    onEvent: codexOnEvent,
+  });
+  return runner;
+}
+
+/* ---------------- AntigravityRunner（agy -p --output-format json，按轮 spawn） ---------------- */
+
+function buildAgyCmd(hub, opts, promptText, state) {
+  const custom = process.env.PIGUI_AGY_CMD;
+  const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "agy.exe" : "agy"];
+  const args = base.slice();
+  const extra = ["-p", "--output-format", "json"];
+  if (state.threadId) extra.push("--conversation", state.threadId);
+  extra.push(promptText);
+  return { cmd: args[0], args: args.slice(1).concat(extra), shell: false };
+}
+
+function agyOnEvent(hub, ev, ctx, stream, state) {
+  if (!ev || typeof ev !== "object") return;
+  if (Array.isArray(ev)) {
+    for (const item of ev) agyOnEvent(hub, item, ctx, stream, state);
+    return;
+  }
+  const t = ev.type;
+  if (ev.conversationId || ev.conversation_id) {
+    state.threadId = ev.conversationId || ev.conversation_id;
+  }
+  if (t === "message.delta" || t === "text_delta" || t === "item.delta") {
+    stream.delta(ev.delta || ev.text || "");
+    return;
+  }
+  if (t === "tool_call" || t === "tool.started") {
+    hubBroadcast(hub, {
+      type: "tool_execution_start",
+      toolCallId: ev.id || "tc-" + ++state.toolSeq,
+      toolName: ev.name || ev.tool || "tool",
+      args: ev.args || ev.arguments || {},
+    });
+    return;
+  }
+  if (t === "tool_result" || t === "tool.completed") {
+    hubBroadcast(hub, {
+      type: "tool_execution_end",
+      toolCallId: ev.id || "tc-" + ++state.toolSeq,
+      toolName: ev.tool || ev.name || "tool",
+      result: { content: [{ type: "text", text: String(ev.output != null ? ev.output : ev.result != null ? ev.result : "") }] },
+      isError: !!ev.isError || !!ev.error,
+    });
+    return;
+  }
+  if (t === "turn.completed" || t === "done" || t === "agent_end") {
+    const asst = stream.end();
+    if (asst) appendSessionMessage(hub.sessionPath, asst);
+    return;
+  }
+  if (t === "error") {
+    stream.delta("\n[antigravity error] " + String(ev.message || ev.error || "unknown"));
+    return;
+  }
+  /* 单对象/最终结果形态：{text|response|content} 或 {message:{role,content}} */
+  if (typeof ev.text === "string") {
+    stream.delta(ev.text);
+    return;
+  }
+  if (typeof ev.response === "string") {
+    stream.delta(ev.response);
+    return;
+  }
+  if (ev.message && typeof ev.message === "object") {
+    if (ev.message.role === "assistant" || ev.message.role === "model") {
+      const txt = extractMessageText(ev.message.content);
+      if (txt) stream.delta(txt);
+    }
+    return;
+  }
+  if (Array.isArray(ev.tool_calls)) {
+    for (const tc of ev.tool_calls) {
+      hubBroadcast(hub, {
+        type: "tool_execution_start",
+        toolCallId: tc.id || "tc-" + ++state.toolSeq,
+        toolName: tc.name || "tool",
+        args: tc.arguments || tc.args || {},
+      });
+      hubBroadcast(hub, {
+        type: "tool_execution_end",
+        toolCallId: tc.id || "tc-" + state.toolSeq,
+        toolName: tc.name || "tool",
+        result: { content: [{ type: "text", text: String(tc.output || tc.result || "") }] },
+        isError: !!tc.isError,
+      });
+    }
+    return;
+  }
+  if (
+    t === "message_start" ||
+    t === "message_update" ||
+    t === "message_end" ||
+    t === "tool_execution_start" ||
+    t === "tool_execution_end" ||
+    t === "agent_start" ||
+    t === "agent_end" ||
+    t === "agent_settled"
+  ) {
+    piRunnerHandleLine(hub, JSON.stringify(ev));
+  }
+}
+
+function createAntigravityRunner(hub, opts) {
+  return createTurnBasedRunner("antigravity", hub, opts, {
+    buildCommand: buildAgyCmd,
+    onEvent: agyOnEvent,
+  });
+}
+
+/* ---------------- AcpRunner（hermes acp，长驻 JSON-RPC 2.0 进程） ---------------- */
+
+function createAcpRunner(hub, opts) {
+  const stream = createStreamState(hub);
+  const state = {
+    child: null,
+    sessionId: null,
+    nextId: 1,
+    pending: new Map(),
+    ready: false,
+    suppressHistory: false,
+    turnActive: false,
+    turnReq: null,
+    queued: [],
+    buf: "",
+    toolSeq: 0,
+  };
+
+  function sendMsg(obj) {
+    if (!state.child || !state.child.stdin || !state.child.stdin.writable) return false;
+    try {
+      state.child.stdin.write(JSON.stringify(obj) + "\n");
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function rpc(method, params, onResult) {
+    const id = state.nextId++;
+    if (onResult) state.pending.set(id, onResult);
+    sendMsg({ jsonrpc: "2.0", id, method, params: params || {} });
+  }
+
+  function finishAcpTurn(stopReason) {
+    if (!state.turnActive) return;
+    state.turnActive = false;
+    const asst = stream.end();
+    if (asst) appendSessionMessage(hub.sessionPath, asst);
+    hubBroadcast(hub, { type: "agent_settled", aborted: stopReason === "cancelled", stopReason: stopReason || "end" });
+    const req = state.turnReq;
+    state.turnReq = null;
+    if (req) runnerRespond(hub, req, { stopReason: stopReason || "end" });
+    /* 处理排队中的 prompt */
+    if (state.queued.length > 0) {
+      const next = state.queued.shift();
+      sendPrompt(next);
+    } else if (hub.subscribers.size === 0) {
+      hubScheduleIdle(hub);
+    }
+  }
+
+  function sendPrompt(req) {
+    const text = typeof req.message === "string" ? req.message : "";
+    runnerEmitUserMessage(hub, text);
+    appendSessionMessage(hub.sessionPath, { role: "user", content: [{ type: "text", text }] });
+    hubBroadcast(hub, { type: "agent_start" });
+    state.turnActive = true;
+    state.turnReq = req;
+    const decorated = decoratePrompt(hub, text);
+    rpc("session/prompt", { sessionId: state.sessionId, prompt: [{ type: "text", text: decorated }] }, (resp) => {
+      if (resp && resp.error) {
+        stream.delta("\n[hermes error] " + (resp.error.message || JSON.stringify(resp.error)));
+        finishAcpTurn("error");
+        return;
+      }
+      const stopReason = resp && resp.result && resp.result.stopReason;
+      finishAcpTurn(stopReason || "end");
+    });
+  }
+
+  function handleAcpUpdate(params) {
+    if (state.suppressHistory) return;
+    const p = params || {};
+    const upd = p.update || p;
+    const kind = upd.sessionUpdate || upd.type || "";
+    if (kind === "agent_message_chunk" || kind === "agent_message" || kind === "message_chunk") {
+      const content = upd.content || upd;
+      const txt = extractMessageText(content) || content.text || "";
+      if (txt) stream.delta(txt);
+      return;
+    }
+    if (kind === "agent_thought_chunk" || kind === "thought") {
+      return; /* 思考块可按需扩展；当前统一忽略 */
+    }
+    if (kind === "tool_call") {
+      const callId = upd.toolCallId || upd.id || "tc-" + ++state.toolSeq;
+      const toolName = upd.title || upd.name || upd.kind || "tool";
+      hubBroadcast(hub, {
+        type: "tool_execution_start",
+        toolCallId: callId,
+        toolName,
+        args: upd.rawInput || upd.input || upd.args || {},
+      });
+      return;
+    }
+    if (kind === "tool_call_update" || kind === "tool_result") {
+      const callId = upd.toolCallId || upd.id || "tc-" + state.toolSeq;
+      const toolName = upd.title || upd.name || "tool";
+      hubBroadcast(hub, {
+        type: "tool_execution_end",
+        toolCallId: callId,
+        toolName,
+        result: { content: [{ type: "text", text: String(upd.rawOutput != null ? upd.rawOutput : upd.output != null ? upd.output : "") }] },
+        isError: upd.status === "error" || !!upd.isError,
+      });
+      return;
+    }
+  }
+
+  function handleLine(line) {
+    const trimmed = String(line || "").trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (e) {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    /* 响应（有 id 且 result/error） */
+    if (msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined) && msg.method === undefined) {
+      const cb = state.pending.get(msg.id);
+      if (cb) {
+        state.pending.delete(msg.id);
+        cb(msg);
+      }
+      return;
+    }
+    /* 服务端发起的请求（有 id + method） */
+    if (msg.id !== undefined && msg.method !== undefined) {
+      if (msg.method === "session/request_permission") {
+        sendMsg({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "allow_once" } } });
+      } else {
+        sendMsg({ jsonrpc: "2.0", id: msg.id, result: {} });
+      }
+      return;
+    }
+    /* 通知 */
+    if (msg.method === "session/update") {
+      handleAcpUpdate(msg.params);
+      return;
+    }
+    if (msg.method === "session/load" || msg.method === "session/resume") {
+      /* 历史回放阶段：屏蔽重复更新（在响应回调里解除） */
+      return;
+    }
+  }
+
+  function markReadyAndFlush() {
+    if (hub.exited) return;
+    hub.starting = false;
+    const waiting = hub.pendingSubscribers.slice();
+    hub.pendingSubscribers = [];
+    for (const s of waiting) {
+      if (s.conn.closed) continue;
+      hub.subscribers.add(s);
+      hubCompleteSubscribe(hub, s);
+    }
+    const inputs = hub.pendingInputs.slice();
+    hub.pendingInputs = [];
+    for (const line of inputs) hubWriteStdin(hub, line);
+    if (hub.subscribers.size === 0) hubScheduleIdle(hub);
+  }
+
+  const runner = {
+    kind: "hermes",
+    start() {
+      ensureSessionHeader(hub.sessionPath, "hermes", hub.cwd);
+      const custom = process.env.PIGUI_HERMES_CMD;
+      const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "hermes.cmd" : "hermes"];
+      const args = base.slice(1).concat(["acp"]);
+      let child;
+      try {
+        child = spawn(base[0], args, {
+          cwd: hub.cwd,
+          env: spawnSpecEnv(),
+          shell: process.platform === "win32" && !(custom && custom.trim()),
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      } catch (e) {
+        logLine("hermes spawn failed: " + (e && e.message ? e.message : String(e)));
+        markReadyAndFlush();
+        return;
+      }
+      state.child = child;
+      hub.child = child;
+      logLine(`subscribe cwd=${hub.cwd} session=${hub.sessionPath || ""} agentKind=hermes cmd=${base[0]}`);
+
+      child.on("error", (err) => {
+        logLine("hermes spawn error: " + (err && err.message ? err.message : String(err)));
+        if (hub.exited) return;
+        hub.finishExit(-1);
+      });
+
+      child.on("spawn", () => {
+        if (hub.exited) return;
+        markReadyAndFlush();
+        rpc("initialize", { protocolVersion: 1, clientCapabilities: {} }, (resp) => {
+          rpc("session/new", { cwd: hub.cwd, mcpServers: [] }, (r2) => {
+            if (r2 && r2.result && r2.result.sessionId) {
+              state.sessionId = r2.result.sessionId;
+            } else {
+              state.sessionId = "acp-session";
+            }
+            state.ready = true;
+            const q = state.queued.slice();
+            state.queued.length = 0;
+            for (const req of q) sendPrompt(req);
+          });
+        });
+      });
+
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        state.buf += chunk;
+        let idx;
+        while ((idx = state.buf.indexOf("\n")) >= 0) {
+          const line = state.buf.slice(0, idx);
+          state.buf = state.buf.slice(idx + 1);
+          handleLine(line);
+        }
+      });
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => {
+        hub.stderrTail = (hub.stderrTail + String(chunk)).slice(-1024);
+      });
+      child.on("exit", (code) => {
+        hub.exitCode = typeof code === "number" ? code : -1;
+      });
+      child.on("close", (code) => {
+        if (state.buf.trim()) handleLine(state.buf);
+        state.buf = "";
+        hub.finishExit(typeof code === "number" ? code : hub.exitCode);
+      });
+    },
+    sendInput(line) {
+      let req;
+      try {
+        req = JSON.parse(line);
+      } catch (e) {
+        return false;
+      }
+      if (!req || typeof req !== "object") return false;
+      const t = req.type;
+      if (t === "prompt" || t === "steer" || t === "follow_up") {
+        if (!state.ready || !state.sessionId) {
+          state.queued.push(req);
+          runnerRespond(hub, req, { disposition: "started" });
+          runnerEmitUserMessage(hub, typeof req.message === "string" ? req.message : "");
+          return true;
+        }
+        if (state.turnActive) {
+          state.queued.push(req);
+          runnerRespond(hub, req, { disposition: "queued" });
+          return true;
+        }
+        runnerRespond(hub, req, { disposition: "started" });
+        sendPrompt(req);
+        return true;
+      }
+      if (t === "abort") {
+        if (state.sessionId) {
+          rpc("session/cancel", { sessionId: state.sessionId });
+        }
+        finishAcpTurn("cancelled");
+        runnerRespond(hub, req, {});
+        return true;
+      }
+      if (t === "get_state") {
+        runnerRespond(hub, req, {
+          sessionFile: hub.sessionPath || null,
+          sessionId: state.sessionId || agentKindSessionId(hub),
+          isStreaming: state.turnActive,
+          messageCount: 0,
+        });
+        return true;
+      }
+      if (t === "get_messages") {
+        runnerRespond(hub, req, { messages: [] });
+        return true;
+      }
+      runnerRespond(hub, req, {});
+      return true;
+    },
+    stop(timeoutMs) {
+      return stopChildProcess(state.child, timeoutMs);
+    },
+    handleLine(line) {
+      handleLine(line);
+    },
+  };
+  return runner;
+}
+
 function handleSubscribe(conn, req, leftover) {
   const cwd = req.cwd;
   const rawSession = req.sessionPath;
@@ -2444,6 +3268,33 @@ function handleSubscribe(conn, req, leftover) {
         }
       : null;
   const subscribeOpts = { agentKind, mode, origin };
+
+  if (origin && origin.depth > MAX_DISPATCH_DEPTH) {
+    conn.sendJson({
+      type: "__hub",
+      op: "hello",
+      ok: false,
+      error: "dispatch depth exceeded (depth=" + origin.depth + " > max=" + MAX_DISPATCH_DEPTH + ")",
+      code: "DEPTH_EXCEEDED",
+    });
+    conn.end();
+    return;
+  }
+
+  /* 请求了非 Pi 后端但本机不可用时快速失败，不静默降级为 pi。 */
+  if (agentKind !== "pi") {
+    const probe = probeRunner(agentKind);
+    if (!probe || !probe.available) {
+      conn.sendJson({
+        type: "__hub",
+        op: "hello",
+        ok: false,
+        error: "runner not available for agentKind=" + agentKind,
+      });
+      conn.end();
+      return;
+    }
+  }
 
   /* FR7.1：review 派发携带 workspace 时，必须确认远端能访问相同 commit 仓库（本地同 commit 或 rt 回源）。 */
   const workspace =
