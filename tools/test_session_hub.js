@@ -548,6 +548,140 @@ async function main() {
       console.log("  [ok] mkdir + list_dirs over encrypted WS");
     }
 
+    // 6b. M0：Runner 能力探测（ping.runners）+ list_agents + 房间状态追踪（agentKind/running/lastTurnEndSeq）+ 未知后端快速失败
+    {
+      const c = new TestWsClient(port, token);
+      await c.handshake();
+      c.sendJson({ type: "__agent", action: "ping" });
+      const r = await c.nextJson();
+      assert.strictEqual(r.ok, true);
+      assert.ok(Array.isArray(r.runners), "ping must return runners array");
+      const kinds = r.runners.map((x) => x.kind);
+      assert.ok(kinds.includes("pi") && kinds.includes("codex") && kinds.includes("agy") && kinds.includes("hermes"));
+      const piRun = r.runners.find((x) => x.kind === "pi");
+      assert.strictEqual(piRun.available, true, "pi runner must be available (PIGUI_PI_CMD set)");
+      assert.ok(Array.isArray(piRun.modes) && piRun.modes.includes("review") && piRun.modes.includes("edit"));
+      await c.waitClose(2000);
+      console.log("  [ok] ping exposes runners capability probe");
+
+      const cA = new TestWsClient(port, token);
+      await cA.handshake();
+      cA.sendJson({ type: "__agent", action: "list_agents" });
+      const rA = await cA.nextJson();
+      assert.strictEqual(rA.ok, true);
+      assert.strictEqual(rA.hostId, "");
+      assert.ok(Array.isArray(rA.runners) && Array.isArray(rA.hubs));
+      await cA.waitClose(2000);
+      console.log("  [ok] list_agents returns local runners + hubs");
+
+      // 未实现的 codex 后端必须快速失败而不是静默降级为 pi
+      const cBad = new TestWsClient(port, token);
+      await cBad.handshake();
+      cBad.sendJson({
+        type: "__agent",
+        action: "subscribe",
+        cwd: projDir,
+        sessionPath: path.join(sFolder, "s_codex.jsonl"),
+        fromSeq: 0,
+        clientId: "codex-probe",
+        agentKind: "codex",
+      });
+      const rBad = await cBad.nextJson();
+      assert.strictEqual(rBad.op, "hello");
+      assert.strictEqual(rBad.ok, false);
+      assert.ok(String(rBad.error).includes("runner not available"), "expected runner-not-available: " + rBad.error);
+      await cBad.waitClose(2000);
+      console.log("  [ok] ping runners + list_agents local + unknown agentKind fails fast");
+    }
+
+    // 6c. M0：房间状态追踪（agentKind/mode/origin 透传 + running/lastTurnEndSeq）+ origin depth 归一化（独立 agent 隔离 fakepi 日志）
+    {
+      const wdM0 = path.join(wd, "host_m0");
+      const sessionsDirM0 = path.join(wdM0, "sessions");
+      const projDirM0 = path.join(wdM0, "proj_m0");
+      const sFolderM0 = path.join(sessionsDirM0, "proj_m0");
+      fs.mkdirSync(sFolderM0, { recursive: true });
+      fs.mkdirSync(projDirM0, { recursive: true });
+      const sAgents = path.join(sFolderM0, "s_agents.jsonl");
+      fs.writeFileSync(
+        sAgents,
+        JSON.stringify({ type: "session", version: 3, id: "s-agents", cwd: projDirM0 }) + "\n"
+      );
+      const fakeLogM0 = path.join(wdM0, "fakepi_m0.log");
+      const portM0 = await getFreePort();
+      const agentM0 = await startAgent(portM0, token, {
+        PIGUI_AGENT_SESSION_DIR: sessionsDirM0,
+        PIGUI_AGENT_HOME: wdM0,
+        PIGUI_AGENT_NO_WEB: "1",
+        PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
+        FAKEPI_LOG: fakeLogM0,
+        PIGUI_AGENT_IDLE_MS: "400",
+      });
+      try {
+        const cSub = new TestWsClient(portM0, token);
+        await cSub.handshake();
+        cSub.sendJson({
+          type: "__agent",
+          action: "subscribe",
+          cwd: projDirM0,
+          sessionPath: sAgents,
+          fromSeq: 0,
+          clientId: "m0-state",
+          agentKind: "pi",
+          mode: "review",
+          origin: { clientKind: "mcp", caller: "codex@local", depth: "3.9" },
+        });
+        const hSub = await cSub.nextJson();
+        assert.strictEqual(hSub.ok, true);
+        assert.strictEqual(hSub.agentKind, "pi");
+        assert.strictEqual(hSub.mode, "review");
+        assert.strictEqual(hSub.running, false);
+        assert.strictEqual(hSub.lastTurnEndSeq, 0);
+        assert.ok(hSub.origin && hSub.origin.clientKind === "mcp" && hSub.origin.caller === "codex@local");
+        assert.strictEqual(hSub.origin.depth, 3, "depth must be floored to integer");
+
+        cSub.sendJson({
+          type: "__hub",
+          op: "input",
+          clientId: "m0-state",
+          payload: { type: "prompt", id: "m0-p1", message: "turn for state tracking" },
+        });
+        await collectUntil(cSub, (m) => m.op === "event" && m.event && m.event.type === "agent_settled");
+
+        const cSub2 = new TestWsClient(portM0, token);
+        await cSub2.handshake();
+        cSub2.sendJson({
+          type: "__agent",
+          action: "subscribe",
+          cwd: projDirM0,
+          sessionPath: sAgents,
+          fromSeq: 0,
+          clientId: "m0-state-2",
+        });
+        const hSub2 = await cSub2.nextJson();
+        assert.strictEqual(hSub2.ok, true);
+        assert.strictEqual(hSub2.agentKind, "pi");
+        assert.strictEqual(hSub2.running, false, "running must be false after agent_settled");
+        assert.ok(hSub2.lastTurnEndSeq > 0, "lastTurnEndSeq must advance after a turn");
+        cSub2.close();
+
+        const cAg = new TestWsClient(portM0, token);
+        await cAg.handshake();
+        cAg.sendJson({ type: "__agent", action: "list_agents" });
+        const rAg = await cAg.nextJson();
+        const hubEntry = (rAg.hubs || []).find((h) => h.sessionPath === sAgents);
+        assert.ok(hubEntry, "active hub must appear in list_agents");
+        assert.strictEqual(hubEntry.agentKind, "pi");
+        assert.strictEqual(hubEntry.running, false);
+        assert.ok(hubEntry.seq > 0);
+        await cAg.waitClose(2000);
+        await cSub.close();
+        console.log("  [ok] room state tracking (agentKind/running/lastTurnEndSeq) + origin depth normalization");
+      } finally {
+        try { agentM0.kill(); } catch (e) { /* ignore */ }
+      }
+    }
+
     // 7. 两端订阅同一 session：单 pi 进程 + 用户消息合成与去重 + 流式同步 + 响应隔离
     const clientA = new TestWsClient(port, token);
     const clientB = new TestWsClient(port, token);
@@ -1255,6 +1389,56 @@ async function main() {
           );
           await cLocal.waitClose(2000);
           console.log("  [ok] relay list_sessions aggregates remote-b, marks offline-c, filters self-loop, leaks zero tokens");
+        }
+
+        // 12a-2. M0：list_agents(includeRemote) 聚合远端 Runner 能力 + subscribe 透传 agentKind/mode/origin
+        {
+          const c = new TestWsClient(portA, token);
+          await c.handshake();
+          c.sendJson({ type: "__agent", action: "list_agents", includeRemote: true });
+          const r = await c.nextJson(5000);
+          const rawStr = JSON.stringify(r);
+          assert.strictEqual(r.ok, true);
+          assert.ok(!rawStr.includes(tokenB), "remote tokenB must NEVER leak in list_agents");
+          assert.ok(!rawStr.includes("offline-secret-token"), "offline token must NEVER leak");
+          assert.ok(Array.isArray(r.hosts), "hosts must be array");
+          assert.strictEqual(r.hosts.some((h) => h.hostId === "self-loop"), false, "self-loop filtered");
+          const hb = r.hosts.find((h) => h.hostId === "remote-b");
+          const hc = r.hosts.find((h) => h.hostId === "offline-c");
+          assert.ok(hb && hb.online === true && Array.isArray(hb.runners), "remote-b must be online with runners");
+          assert.ok(hc && hc.online === false && hc.error, "offline-c must be offline with error");
+          await c.waitClose(2000);
+          console.log("  [ok] list_agents includeRemote aggregates remote-b runners, marks offline-c, leaks zero tokens");
+
+          // 经 1 跳中继订阅远端并透传 agentKind/mode/origin
+          const sessionPathB3 = path.join(sFolderB, "b_agents.jsonl");
+          fs.writeFileSync(
+            sessionPathB3,
+            JSON.stringify({ type: "session", version: 3, id: "b-agents", cwd: projDirB }) + "\n"
+          );
+          const rc = new TestWsClient(portA, token);
+          await rc.handshake();
+          rc.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            hostId: "remote-b",
+            cwd: projDirB,
+            sessionPath: sessionPathB3,
+            fromSeq: 0,
+            clientId: "relay-m0",
+            agentKind: "pi",
+            mode: "review",
+            origin: { clientKind: "mcp", caller: "antigravity@local", depth: 1 },
+          });
+          const hello = await rc.nextJson(4000);
+          assert.strictEqual(hello.op, "hello");
+          assert.strictEqual(hello.ok, true);
+          assert.strictEqual(hello.agentKind, "pi");
+          assert.strictEqual(hello.mode, "review", "mode must be forwarded through relay");
+          assert.ok(hello.origin && hello.origin.caller === "antigravity@local" && hello.origin.depth === 1,
+            "origin must be forwarded through relay");
+          await rc.close();
+          console.log("  [ok] relay subscribe forwards agentKind/mode/origin to remote hub");
         }
 
         // 12b. subscribe 中继 + prompt 流式同步 + 断线 fromSeq 补发

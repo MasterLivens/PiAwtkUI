@@ -563,6 +563,89 @@ function buildPiSpawnArgs(cwd, sessionPath) {
   return { cmd: process.platform === "win32" ? "pi.cmd" : "pi", args: extra, shell: process.platform === "win32" };
 }
 
+/* ==================== Runner 能力探测（多 Agent 后端） ==================== */
+
+const KNOWN_RUNNER_KINDS = ["pi", "codex", "agy", "hermes"];
+const RUNNER_ENV_CMDS = {
+  pi: "PIGUI_PI_CMD",
+  codex: "PIGUI_CODEX_CMD",
+  agy: "PIGUI_AGY_CMD",
+  hermes: "PIGUI_HERMES_CMD",
+};
+
+function isExecutableFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch (e) {
+    return false;
+  }
+}
+
+/* 在 PATH 中查找可执行文件（Windows 下按 PATHEXT 依次尝试 .EXE/.CMD/.BAT/.COM）。 */
+function which(cmdName) {
+  if (!cmdName) return null;
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  const exts =
+    process.platform === "win32"
+      ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+      : [""];
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const full = path.join(dir, cmdName + ext);
+      if (isExecutableFile(full)) return full;
+    }
+  }
+  return null;
+}
+
+/* 探测单个 Agent 后端的可用性（pi 走 launcher/命令，其余走 PATH 或环境变量覆盖）。 */
+function probeRunner(kind) {
+  const envCmd = RUNNER_ENV_CMDS[kind] && process.env[RUNNER_ENV_CMDS[kind]];
+  if (envCmd && String(envCmd).trim()) {
+    const parts = splitCommandLine(String(envCmd).trim());
+    return {
+      kind,
+      available: true,
+      cmd: parts.length > 0 ? parts[0] : String(envCmd).trim(),
+      modes: ["review", "edit"],
+    };
+  }
+  if (kind === "pi") {
+    const home = os.homedir();
+    const launcher = path.join(home, ".pi", "agent", "bin", "pi-launcher.js");
+    if (fs.existsSync(launcher)) return { kind, available: true, modes: ["review", "edit"] };
+    if (which("pi") || which("pi.cmd")) return { kind, available: true, modes: ["review", "edit"] };
+    return { kind, available: false, modes: ["review", "edit"] };
+  }
+  if (!KNOWN_RUNNER_KINDS.includes(kind)) return { kind, available: false, modes: [] };
+  const found = which(kind);
+  return {
+    kind,
+    available: !!found,
+    cmd: found || kind,
+    modes: ["review", "edit"],
+  };
+}
+
+function probeRunners() {
+  return KNOWN_RUNNER_KINDS.map(probeRunner);
+}
+
+/* 聚合本机当前在线 Runner 能力与活跃房间（供 ping / list_agents 返回）。 */
+function localAgents() {
+  const hubsList = [];
+  for (const [k, hub] of hubs.entries()) {
+    if (!hub) continue;
+    hubsList.push({
+      sessionPath: hub.sessionPath || "",
+      agentKind: hub.agentKind || "pi",
+      running: !!hub.running,
+      seq: hub.seq || 0,
+    });
+  }
+  return { runners: probeRunners(), hubs: hubsList };
+}
+
 const SECURE_MASTER_LABEL = "piGui-agent-v2";
 const SECURE_MAX_FRAME = 16 * 1024 * 1024;
 const SECURE_CHUNK_SIZE = 4 * 1024 * 1024;
@@ -1071,8 +1154,21 @@ function extractMessageText(content) {
   return "";
 }
 
+function hubTrackTurn(hub, eventObj, seq) {
+  if (!eventObj || typeof eventObj !== "object") return;
+  const t = eventObj.type;
+  if (t === "agent_start") {
+    hub.running = true;
+  } else if (t === "agent_end" || t === "agent_settled") {
+    hub.running = false;
+    hub.turnCount += 1;
+    hub.lastTurnEndSeq = seq;
+  }
+}
+
 function hubBroadcast(hub, eventObj) {
   const seq = ++hub.seq;
+  hubTrackTurn(hub, eventObj, seq);
   let bytes = 0;
   try {
     bytes = JSON.stringify(eventObj).length;
@@ -1239,7 +1335,32 @@ function hubStopOneAsync(hub, timeoutMs) {
     hubUnregister(hub);
     return Promise.resolve({ ok: true, stopped: true });
   }
+  const stopper =
+    hub.runner && typeof hub.runner.stop === "function"
+      ? hub.runner.stop(timeoutMs)
+      : stopChildProcess(child, timeoutMs);
+  return stopper.then((r) => {
+    if (r && r.ok) {
+      hub.stopping = false;
+      hub.stuck = false;
+      hubUnregister(hub);
+      return { ok: true, stopped: true };
+    }
+    /* 超时仍未退出：保留注册表中的停机/僵尸占位（stuck=true），阻止新订阅重复 spawn 第二个进程；
+     * 等子进程后续真正 close/exit 时由 finishExit 自动摘除。 */
+    hub.stuck = true;
+    logLine(`hub stop timeout (stuck) key=${hub.key}`);
+    return { ok: false, stopped: false, error: (r && r.error) || "timeout waiting for active process to exit" };
+  });
+}
+
+/* 停止一个子进程（stdin end → kill → 平台差异强杀 → 超时判定），Runner 复用。 */
+function stopChildProcess(child, timeoutMs) {
   return new Promise((resolve) => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+      resolve({ ok: true });
+      return;
+    }
     let settled = false;
     let escTimer = null;
     let hardTimer = null;
@@ -1250,18 +1371,7 @@ function hubStopOneAsync(hub, timeoutMs) {
       if (hardTimer) clearTimeout(hardTimer);
       child.removeListener("close", onExit);
       child.removeListener("exit", onExit);
-      if (ok) {
-        hub.stopping = false;
-        hub.stuck = false;
-        hubUnregister(hub);
-        resolve({ ok: true, stopped: true });
-      } else {
-        /* 超时仍未退出：保留注册表中的停机/僵尸占位（stuck=true），阻止新订阅重复 spawn 第二个 pi；
-         * 等子进程后续真正 close/exit 时由 finishExit 自动摘除。 */
-        hub.stuck = true;
-        logLine(`hub stop timeout (stuck) key=${hub.key}`);
-        resolve({ ok: false, stopped: false, error: err });
-      }
+      resolve(ok ? { ok: true } : { ok: false, error: err });
     };
     const onExit = () => finish(true);
     child.once("close", onExit);
@@ -1305,7 +1415,7 @@ function hubStopOneAsync(hub, timeoutMs) {
       if (child.exitCode !== null || child.signalCode !== null) {
         finish(true);
       } else {
-        finish(false, "timeout waiting for active pi process to exit");
+        finish(false, "timeout waiting for active process to exit");
       }
     }, totalMs);
     if (hardTimer.unref) hardTimer.unref();
@@ -1353,6 +1463,9 @@ function hubWriteStdin(hub, line) {
   if (hub.starting) {
     hub.pendingInputs.push(line);
     return true;
+  }
+  if (hub.runner && typeof hub.runner.sendInput === "function") {
+    return hub.runner.sendInput(line);
   }
   if (!hub.child || !hub.child.stdin || !hub.child.stdin.writable) return false;
   try {
@@ -1465,7 +1578,7 @@ function hubHandleClientLine(hub, sub, line) {
   hubHandleClientInput(hub, sub, msg);
 }
 
-function hubHandlePiLine(hub, line) {
+function piRunnerHandleLine(hub, line) {
   const trimmed = line.trim();
   if (!trimmed) return;
   let ev;
@@ -1596,6 +1709,11 @@ function hubCompleteSubscribe(hub, sub) {
     clientId: sub.clientId,
     sessionPath: hub.sessionPath,
     needResync,
+    agentKind: hub.agentKind || "pi",
+    running: !!hub.running,
+    lastTurnEndSeq: hub.lastTurnEndSeq || 0,
+    mode: hub.mode || "edit",
+    origin: hub.origin || null,
     controller: null,
   });
 
@@ -1623,25 +1741,23 @@ function hubCompleteSubscribe(hub, sub) {
   }
 }
 
-function hubSpawn(key, cwd, sessionPath) {
-  const spec = buildPiSpawnArgs(cwd, sessionPath);
-  const childEnv = Object.assign({}, process.env, {
-    PYTHONIOENCODING: "utf-8",
-    PYTHONUTF8: "1",
-  });
-  const child = spawn(spec.cmd, spec.args, {
-    cwd,
-    env: childEnv,
-    shell: spec.shell === true,
-    windowsHide: true,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
+function hubSpawn(key, cwd, sessionPath, opts) {
+  const o = opts || {};
+  const agentKind = KNOWN_RUNNER_KINDS.includes(o.agentKind) ? o.agentKind : "pi";
+  const mode = o.mode === "review" ? "review" : "edit";
   const hub = {
     key,
     cwd,
     sessionPath,
     aliases: new Set(sessionPath ? [normalizeSessionKey(sessionPath)] : []),
-    child,
+    agentKind,
+    mode,
+    origin: o.origin && typeof o.origin === "object" ? o.origin : null,
+    running: false,
+    lastTurnEndSeq: 0,
+    turnCount: 0,
+    runner: null,
+    child: null,
     starting: true,
     stopping: false,
     stuck: false,
@@ -1663,14 +1779,15 @@ function hubSpawn(key, cwd, sessionPath) {
     stderrTail: "",
   };
   hubs.set(key, hub);
-  logLine(`subscribe cwd=${cwd} session=${sessionPath || ""} cmd=${spec.cmd}`);
 
-  const finishExit = (code) => {
+  /* 房间级收尾：进程退出（含启动前退出）时广播 __process_exit 并清理请求映射。 */
+  hub.finishExit = (code) => {
     hub.stopping = false;
     hub.stuck = false;
     hubUnregister(hub);
     if (hub.exited) return;
     hub.exited = true;
+    hub.running = false;
     hub.exitCode = typeof code === "number" ? code : -1;
     const errTail = (hub.stderrTail || "").trim();
     if (hub.idleTimer) {
@@ -1687,7 +1804,8 @@ function hubSpawn(key, cwd, sessionPath) {
             op: "hello",
             ok: false,
             error:
-              "pi exited before ready (code " +
+              (hub.agentKind === "pi" ? "pi" : hub.agentKind) +
+              " exited before ready (code " +
               hub.exitCode +
               (errTail ? "): " + errTail : ")"),
           });
@@ -1703,6 +1821,44 @@ function hubSpawn(key, cwd, sessionPath) {
     hub.pendingInputs = [];
     hub.pendingUsers = [];
   };
+
+  const runner = createRunner(agentKind, hub, o);
+  if (!runner) {
+    hubs.delete(key);
+    hub.starting = false;
+    hub.exited = true;
+    hub.exitCode = -1;
+    return null;
+  }
+  hub.runner = runner;
+  runner.start();
+  return hub;
+}
+
+/* Runner 工厂：按 agentKind 选择后端驱动。codex / agy / hermes 在 M2 实现，未实现时返回 null。 */
+function createRunner(kind, hub, opts) {
+  if (kind === "pi") return createPiRunner(hub, opts);
+  return null;
+}
+
+function createPiRunner(hub, opts) {
+  const runner = {
+    kind: "pi",
+    start() {
+      const spec = buildPiSpawnArgs(hub.cwd, hub.sessionPath);
+      const childEnv = Object.assign({}, process.env, {
+        PYTHONIOENCODING: "utf-8",
+        PYTHONUTF8: "1",
+      });
+      const child = spawn(spec.cmd, spec.args, {
+        cwd: hub.cwd,
+        env: childEnv,
+        shell: spec.shell === true,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      hub.child = child;
+      logLine(`subscribe cwd=${hub.cwd} session=${hub.sessionPath || ""} agentKind=pi cmd=${spec.cmd}`);
 
   child.on("error", (err) => {
     logLine("hub spawn error: " + (err && err.message ? err.message : String(err)));
@@ -1763,7 +1919,7 @@ function hubSpawn(key, cwd, sessionPath) {
     while ((idx = hub.stdoutBuf.indexOf("\n")) >= 0) {
       const line = hub.stdoutBuf.slice(0, idx);
       hub.stdoutBuf = hub.stdoutBuf.slice(idx + 1);
-      hubHandlePiLine(hub, line);
+      piRunnerHandleLine(hub, line);
     }
     if (hub.stdoutBuf.length > HUB_MAX_STDOUT_LINE) {
       logLine("hub drop oversized stdout line");
@@ -1785,15 +1941,31 @@ function hubSpawn(key, cwd, sessionPath) {
     hub.exitCode = typeof code === "number" ? code : -1;
   });
 
-  child.on("close", (code) => {
-    if (hub.stdoutBuf.trim()) {
-      hubHandlePiLine(hub, hub.stdoutBuf);
-      hub.stdoutBuf = "";
-    }
-    finishExit(typeof code === "number" ? code : hub.exitCode);
-  });
-
-  return hub;
+      child.on("close", (code) => {
+        if (hub.stdoutBuf.trim()) {
+          piRunnerHandleLine(hub, hub.stdoutBuf);
+          hub.stdoutBuf = "";
+        }
+        hub.finishExit(typeof code === "number" ? code : hub.exitCode);
+      });
+    },
+    sendInput(line) {
+      if (!hub.child || !hub.child.stdin || !hub.child.stdin.writable) return false;
+      try {
+        hub.child.stdin.write(line);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    },
+    stop(timeoutMs) {
+      return stopChildProcess(hub.child, timeoutMs);
+    },
+    handleLine(line) {
+      return piRunnerHandleLine(hub, line);
+    },
+  };
+  return runner;
 }
 
 function handleSubscribe(conn, req, leftover) {
@@ -1818,6 +1990,23 @@ function handleSubscribe(conn, req, leftover) {
       : "client-" + crypto.randomBytes(6).toString("hex");
   const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
 
+  const agentKind =
+    typeof req.agentKind === "string" && KNOWN_RUNNER_KINDS.includes(req.agentKind.trim())
+      ? req.agentKind.trim()
+      : "pi";
+  const mode = req.mode === "review" ? "review" : "edit";
+  const origin =
+    req.origin && typeof req.origin === "object"
+      ? {
+          clientKind: typeof req.origin.clientKind === "string" ? req.origin.clientKind : undefined,
+          caller: typeof req.origin.caller === "string" ? req.origin.caller : undefined,
+          depth: Number.isFinite(Number(req.origin.depth))
+            ? Math.max(0, Math.floor(Number(req.origin.depth)))
+            : 0,
+        }
+      : null;
+  const subscribeOpts = { agentKind, mode, origin };
+
   const blockedHub = hubFindBlockedForKey(key);
   if (blockedHub) {
     conn.sendJson({
@@ -1833,7 +2022,17 @@ function handleSubscribe(conn, req, leftover) {
   }
   let hub = hubs.get(key);
   if (!hub || hub.exited) {
-    hub = hubSpawn(key, cwd, sessionPath);
+    hub = hubSpawn(key, cwd, sessionPath, subscribeOpts);
+    if (!hub) {
+      conn.sendJson({
+        type: "__hub",
+        op: "hello",
+        ok: false,
+        error: "runner not available for agentKind=" + agentKind,
+      });
+      conn.end();
+      return;
+    }
   } else {
     logLine(`subscribe reuse cwd=${cwd} session=${sessionPath || ""} subscribers=${hub.subscribers.size}`);
   }
@@ -2587,6 +2786,10 @@ function handleRelaySubscribe(conn, hostCfg, req, leftover) {
         clientId: req.clientId || "",
       };
       if (req.sessionPath) fwd.sessionPath = req.sessionPath;
+      if (req.agentKind) fwd.agentKind = req.agentKind;
+      if (req.mode === "review" || req.mode === "edit") fwd.mode = req.mode;
+      if (req.origin && typeof req.origin === "object") fwd.origin = req.origin;
+      if (req.workspace && typeof req.workspace === "object") fwd.workspace = req.workspace;
       up.sendJson(fwd);
       if (pendingClientBuf) {
         up.sendPlain(pendingClientBuf);
@@ -2693,11 +2896,71 @@ function handleWsConnection(ws) {
           ok: true,
           version: 1,
           protocol: 2,
-          capabilities: ["list_files", "upload_attachment", "shutdown", "stop_session"],
+          capabilities: ["list_files", "upload_attachment", "shutdown", "stop_session", "list_agents"],
+          runners: probeRunners(),
           os: process.platform,
           hostname: os.hostname(),
           user,
           session_root: sessionsRoot(),
+        });
+        conn.end();
+        return;
+      }
+      if (action === "list_agents") {
+        const self = localAgents();
+        if (RELAY_ENABLED && req.includeRemote === true) {
+          const hosts = loadRegisteredHosts();
+          Promise.all(
+            hosts.map((h) =>
+              upstreamRequest(
+                h,
+                { type: "__agent", action: "list_agents", includeRemote: false },
+                RELAY_LIST_TIMEOUT_MS
+              )
+                .then((resp) => ({ host: h, ok: !!(resp && resp.ok), resp }))
+                .catch((err) => ({
+                  host: h,
+                  ok: false,
+                  error: err && err.message ? err.message : String(err),
+                }))
+            )
+          ).then((results) => {
+            if (conn.closed) return;
+            const remoteHosts = [];
+            for (const r of results) {
+              remoteHosts.push({
+                hostId: r.host.name,
+                name: r.host.name,
+                online: !!(r.ok && r.resp),
+                runners: r.resp && Array.isArray(r.resp.runners) ? r.resp.runners : [],
+                hubs: r.resp && Array.isArray(r.resp.hubs) ? r.resp.hubs : [],
+                error: r.ok ? undefined : r.error || (r.resp && r.resp.error) || "offline",
+              });
+            }
+            conn.sendJson({
+              type: "__agent_response",
+              action: "list_agents",
+              ok: true,
+              hostId: "",
+              hostname: os.hostname(),
+              online: true,
+              runners: self.runners,
+              hubs: self.hubs,
+              hosts: remoteHosts,
+            });
+            conn.end();
+          });
+          return;
+        }
+        conn.sendJson({
+          type: "__agent_response",
+          action: "list_agents",
+          ok: true,
+          hostId: "",
+          hostname: os.hostname(),
+          online: true,
+          runners: self.runners,
+          hubs: self.hubs,
         });
         conn.end();
         return;
