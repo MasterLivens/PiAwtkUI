@@ -30,7 +30,7 @@ const path = require("path");
 const dgram = require("dgram");
 const crypto = require("crypto");
 const { StringDecoder } = require("string_decoder");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 
 function argVal(name, dflt) {
   const i = process.argv.indexOf(name);
@@ -644,6 +644,305 @@ function localAgents() {
     });
   }
   return { runners: probeRunners(), hubs: hubsList };
+}
+
+/* ==================== 只读回源工作区（rt_ls / rt_read + workspaceId） ==================== */
+
+const WORKSPACE_TTL_MS =
+  parseInt(process.env.PIGUI_WORKSPACE_TTL_MS || String(60 * 60 * 1000), 10) || 60 * 60 * 1000;
+const WORKSPACE_QUOTA_BYTES =
+  parseInt(process.env.PIGUI_WORKSPACE_QUOTA || String(16 * 1024 * 1024), 10) || 16 * 1024 * 1024;
+const WORKSPACE_MAX_COUNT = 200;
+const RT_LS_DEFAULT_DEPTH = 1;
+const RT_LS_MAX_DEPTH = 3;
+const RT_LS_MAX_ENTRIES = 5000;
+const RT_READ_DEFAULT_LIMIT = 400;
+const RT_READ_MAX_LIMIT = 2000;
+const RT_READ_DEFAULT_MAX_BYTES = 128 * 1024;
+const RT_READ_MAX_BYTES = 256 * 1024;
+const SENSITIVE_NAME_RE = /(^|\/)(\.env(\.|$)|id_rsa|id_ed25519|id_dsa|id_ecdsa|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$)/i;
+const ALLOWED_TEXT_EXTS = new Set([
+  ".c", ".h", ".cc", ".cpp", ".hpp", ".cxx", ".hxx", ".m", ".mm", ".js", ".mjs", ".cjs", ".ts",
+  ".tsx", ".jsx", ".py", ".rb", ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".php", ".sh",
+  ".bat", ".ps1", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml",
+  ".html", ".css", ".scss", ".less", ".vue", ".sql", ".cmake", ".mk", ".gradle", ".dockerfile",
+  ".gitignore", ".gitattributes", "makefile", "dockerfile", "cmakelists.txt", ".rc", ".in",
+]);
+
+const workspaces = new Map(); /* workspaceId -> { root, repoRoot, commit, treeDigest, mode, sessionPath, createdAt, quotaLeft, fileSet } */
+
+function gitCmd(cwd, args, timeoutMs) {
+  try {
+    return spawnSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+      timeout: timeoutMs || 10000,
+    });
+  } catch (e) {
+    return null;
+  }
+}
+
+/* 源仓库快照：HEAD commit + 未提交改动摘要（treeDigest，对文件级改动敏感）。 */
+function gitSnapshot(cwd) {
+  const snap = { isRepo: false, commit: "", treeDigest: "", dirty: false };
+  const head = gitCmd(cwd, ["rev-parse", "HEAD"], 5000);
+  if (!head || head.status !== 0 || !head.stdout || !String(head.stdout).trim()) return snap;
+  snap.isRepo = true;
+  snap.commit = String(head.stdout).trim();
+  const h = crypto.createHash("sha256");
+  h.update("commit=" + snap.commit + "\n");
+  const st = gitCmd(cwd, ["status", "--porcelain=v1"], 10000);
+  const raw = (st && st.stdout) ? String(st.stdout) : "";
+  if (raw.trim()) snap.dirty = true;
+  h.update(raw);
+  for (const line of raw.split("\n")) {
+    const p = line.slice(3).trim().split(" -> ").pop().trim();
+    if (!p) continue;
+    try {
+      const s = fs.statSync(path.join(cwd, p));
+      h.update(p + ":" + s.size + ":" + Math.floor(s.mtimeMs) + "\n");
+    } catch (e) {
+      h.update(p + ":gone\n");
+    }
+  }
+  snap.treeDigest = h.digest("hex");
+  return snap;
+}
+
+/* 签发 workspaceId：绑定 源仓库路径 + commit + treeDigest + 访问范围 + 会话，只读句柄不可伪造。 */
+function createWorkspace(req) {
+  const rawCwd = String(req.cwd || "").trim();
+  if (!rawCwd || rawCwd.includes("\0")) return { ok: false, error: "invalid cwd" };
+  const repoRoot = path.resolve(expandHome(rawCwd));
+  let st;
+  try {
+    st = fs.statSync(repoRoot);
+  } catch (e) {
+    return { ok: false, error: "cwd not found" };
+  }
+  if (!st.isDirectory()) return { ok: false, error: "cwd is not a directory" };
+
+  const snap = gitSnapshot(repoRoot);
+  if (!snap.isRepo) return { ok: false, error: "not a git repository" };
+
+  /* 访问范围：默认仓库根；scope 给子目录时必须在仓库内。 */
+  let root = repoRoot;
+  const rawScope = String(req.scope || "").trim();
+  if (rawScope && rawScope !== "." && rawScope !== "/") {
+    const s = path.resolve(repoRoot, rawScope);
+    const rel = path.relative(repoRoot, s);
+    if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+      return { ok: false, error: "scope escapes repository root" };
+    }
+    root = s;
+  }
+
+  const workspaceId = "ws_" + crypto.randomBytes(18).toString("hex");
+  const ws = {
+    workspaceId,
+    repoRoot,
+    root,
+    commit: snap.commit,
+    treeDigest: snap.treeDigest,
+    mode: req.mode === "review" ? "review" : "edit",
+    sessionPath: typeof req.sessionPath === "string" ? req.sessionPath : "",
+    createdAt: Date.now(),
+    quotaLeft: WORKSPACE_QUOTA_BYTES,
+    fileSet: null,
+  };
+  workspaces.set(workspaceId, ws);
+  if (workspaces.size > WORKSPACE_MAX_COUNT) {
+    let oldest = null;
+    for (const [k, v] of workspaces.entries()) {
+      if (!oldest || v.createdAt < oldest.createdAt) oldest = { k, v };
+    }
+    if (oldest) workspaces.delete(oldest.k);
+  }
+  logLine(`open_workspace id=${workspaceId} root=${root} commit=${snap.commit.slice(0, 8)}`);
+  return {
+    ok: true,
+    workspace: {
+      workspaceId,
+      commit: snap.commit,
+      treeDigest: snap.treeDigest,
+      root,
+      scope: path.relative(repoRoot, root).split(path.sep).join("/") || ".",
+    },
+  };
+}
+
+/* 校验 workspaceId 并确认源仓库 commit/treeDigest 未变化（变化即失效）。 */
+function resolveWorkspace(workspaceId) {
+  const id = String(workspaceId || "").trim();
+  if (!id) return { ok: false, code: "WORKSPACE_NOT_FOUND" };
+  const ws = workspaces.get(id);
+  if (!ws) return { ok: false, code: "WORKSPACE_NOT_FOUND" };
+  if (Date.now() - ws.createdAt > WORKSPACE_TTL_MS) {
+    workspaces.delete(id);
+    return { ok: false, code: "WORKSPACE_EXPIRED" };
+  }
+  if (ws.mode !== "review") return { ok: false, code: "READONLY_MODE_ONLY" };
+  const snap = gitSnapshot(ws.repoRoot);
+  if (snap.commit !== ws.commit || snap.treeDigest !== ws.treeDigest) {
+    workspaces.delete(id);
+    return { ok: false, code: "COMMIT_MISMATCH" };
+  }
+  return { ok: true, ws };
+}
+
+/* 相对 ws.root 的路径解析 + 词法/realpath 双重校验，拒绝越界与 symlink 逃逸。 */
+function workspaceSafePath(ws, relPath) {
+  const raw = String(relPath || "").trim();
+  if (!raw || raw.includes("\0")) return { ok: false, code: "NOT_FOUND" };
+  if (path.isAbsolute(raw)) return { ok: false, code: "OUT_OF_WORKSPACE" };
+  if (raw.includes(".git")) return { ok: false, code: "OUT_OF_WORKSPACE" };
+  const rootResolved = path.resolve(ws.root);
+  const target = path.resolve(rootResolved, raw);
+  const rel = path.relative(rootResolved, target);
+  if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
+    return { ok: false, code: "OUT_OF_WORKSPACE" };
+  }
+  if (fs.existsSync(target)) {
+    const targetReal = realpathOrNull(target);
+    const rootReal = realpathOrNull(rootResolved);
+    if (!targetReal || !rootReal) return { ok: false, code: "NOT_FOUND" };
+    const rrel = path.relative(rootReal, targetReal);
+    if (rrel === ".." || rrel.startsWith(".." + path.sep) || path.isAbsolute(rrel)) {
+      return { ok: false, code: "OUT_OF_WORKSPACE" };
+    }
+  } else {
+    const parentCheck = checkDestinationInside(rootResolved, target);
+    if (!parentCheck.ok) return { ok: false, code: "OUT_OF_WORKSPACE" };
+  }
+  return { ok: true, target, relPath: rel.split(path.sep).join("/") };
+}
+
+/* 受控文件集：git 跟踪文件 + 未跟踪文件，裁剪到 ws.root 内（相对 ws.root 的 POSIX 路径）。 */
+function workspaceFileSet(ws) {
+  if (ws.fileSet) return ws.fileSet;
+  const set = new Set();
+  const prefix = (() => {
+    const r = path.relative(ws.repoRoot, ws.root).split(path.sep).join("/");
+    return r && r !== "." ? r.replace(/\/+$/, "") + "/" : "";
+  })();
+  const tracked = gitCmd(ws.repoRoot, ["ls-files", "--"], 10000);
+  const untracked = gitCmd(ws.repoRoot, ["ls-files", "--others", "--exclude-standard", "--"], 10000);
+  const all = ((tracked && tracked.stdout) || "") + "\n" + ((untracked && untracked.stdout) || "");
+  for (const line of all.split("\n")) {
+    const rel = line.trim().replace(/\\/g, "/");
+    if (!rel) continue;
+    if (prefix && !rel.startsWith(prefix)) continue;
+    const within = prefix ? rel.slice(prefix.length) : rel;
+    if (!within || within === "." || within.includes("..")) continue;
+    set.add(within);
+  }
+  ws.fileSet = set;
+  return set;
+}
+
+function isSensitivePath(p) {
+  return SENSITIVE_NAME_RE.test(String(p || ""));
+}
+
+function isTextFilePath(p) {
+  const lower = String(p || "").toLowerCase();
+  const base = lower.split("/").pop() || "";
+  const ext = path.extname(base);
+  if (ext && ALLOWED_TEXT_EXTS.has(ext)) return true;
+  return ALLOWED_TEXT_EXTS.has(base);
+}
+
+function rtLs(ws, req) {
+  const sp = workspaceSafePath(ws, req.path || ".");
+  if (!sp.ok) return { ok: false, code: sp.code };
+  let depth = Number.isFinite(Number(req.depth)) ? Math.floor(Number(req.depth)) : RT_LS_DEFAULT_DEPTH;
+  if (depth < 1) depth = 1;
+  if (depth > RT_LS_MAX_DEPTH) depth = RT_LS_MAX_DEPTH;
+  const maxEntries = Math.min(RT_LS_MAX_ENTRIES, Number.isFinite(Number(req.maxEntries)) ? Math.floor(Number(req.maxEntries)) : RT_LS_MAX_ENTRIES);
+
+  const fileSet = workspaceFileSet(ws);
+  const base = sp.relPath;
+  const prefix = base && base !== "." ? base.replace(/\/+$/, "") + "/" : "";
+  const dirs = new Set();
+  const entries = [];
+  for (const f of fileSet) {
+    if (prefix && !f.startsWith(prefix)) continue;
+    const rel = prefix ? f.slice(prefix.length) : f;
+    if (!rel) continue;
+    const parts = rel.split("/");
+    if (parts.length > depth) {
+      /* 更深层仅聚合为目录条目 */
+      dirs.add(parts[0]);
+      continue;
+    }
+    const full = path.join(ws.root, f.split("/").join(path.sep));
+    let size;
+    try {
+      size = fs.statSync(full).size;
+    } catch (e) {
+      size = 0;
+    }
+    entries.push({ path: f, type: "file", size });
+    /* 中间目录 */
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+    if (entries.length >= maxEntries) break;
+  }
+  const dirEntries = Array.from(dirs).sort().map((d) => ({ path: d, type: "dir" }));
+  const merged = dirEntries.concat(entries).sort((a, b) => a.path.localeCompare(b.path));
+  const truncated = entries.length >= maxEntries;
+  return { ok: true, workspaceId: ws.workspaceId, commit: ws.commit, entries: merged.slice(0, maxEntries), truncated };
+}
+
+function rtRead(ws, req) {
+  const sp = workspaceSafePath(ws, req.path || ".");
+  if (!sp.ok) return { ok: false, code: sp.code };
+  const rel = sp.relPath;
+  if (isSensitivePath(rel)) return { ok: false, code: "NEED_USER_APPROVAL", approvalId: null, requestedPath: path.resolve(ws.root, rel) };
+  const fileSet = workspaceFileSet(ws);
+  if (!fileSet.has(rel)) return { ok: false, code: "OUT_OF_WORKSPACE" };
+  if (!isTextFilePath(rel)) return { ok: false, code: "NOT_TEXT" };
+  let st;
+  try {
+    st = fs.statSync(sp.target);
+  } catch (e) {
+    return { ok: false, code: "NOT_FOUND" };
+  }
+  if (!st.isFile()) return { ok: false, code: "NOT_FOUND" };
+  const maxBytes = Math.min(RT_READ_MAX_BYTES, Number.isFinite(Number(req.maxBytes)) ? Math.floor(Number(req.maxBytes)) : RT_READ_DEFAULT_MAX_BYTES);
+  if (st.size > maxBytes) return { ok: false, code: "TOO_LARGE" };
+  let offset = Number.isFinite(Number(req.offset)) ? Math.floor(Number(req.offset)) : 1;
+  if (offset < 1) offset = 1;
+  let limit = Number.isFinite(Number(req.limit)) ? Math.floor(Number(req.limit)) : RT_READ_DEFAULT_LIMIT;
+  if (limit < 1) limit = 1;
+  if (limit > RT_READ_MAX_LIMIT) limit = RT_READ_MAX_LIMIT;
+
+  let content = "";
+  try {
+    content = fs.readFileSync(sp.target, "utf8");
+  } catch (e) {
+    return { ok: false, code: "NOT_TEXT" };
+  }
+  if (ws.quotaLeft < st.size) return { ok: false, code: "QUOTA_EXCEEDED" };
+  ws.quotaLeft -= st.size;
+  const lines = content.split("\n");
+  let totalLines = lines.length;
+  if (totalLines > 0 && lines[totalLines - 1] === "") totalLines -= 1;
+  const end = Math.min(totalLines, offset - 1 + limit);
+  const sliced = lines.slice(offset - 1, end).join("\n");
+  return {
+    ok: true,
+    workspaceId: ws.workspaceId,
+    commit: ws.commit,
+    path: rel,
+    content: sliced,
+    offset,
+    lines: end - (offset - 1),
+    totalLines,
+    truncated: end < lines.length,
+  };
 }
 
 const SECURE_MASTER_LABEL = "piGui-agent-v2";
@@ -2962,6 +3261,31 @@ function handleWsConnection(ws) {
           runners: self.runners,
           hubs: self.hubs,
         });
+        conn.end();
+        return;
+      }
+      if (action === "open_workspace") {
+        let r;
+        try {
+          r = createWorkspace(req);
+        } catch (e) {
+          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        }
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "open_workspace" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "rt_ls") {
+        const rw = resolveWorkspace(req.workspaceId);
+        const r = rw.ok ? rtLs(rw.ws, req) : { ok: false, code: rw.code };
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "rt_ls" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "rt_read") {
+        const rw = resolveWorkspace(req.workspaceId);
+        const r = rw.ok ? rtRead(rw.ws, req) : { ok: false, code: rw.code };
+        conn.sendJson(Object.assign({ type: "__agent_response", action: "rt_read" }, r));
         conn.end();
         return;
       }

@@ -13,7 +13,7 @@ const fs = require("fs");
 const net = require("net");
 const os = require("os");
 const path = require("path");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 const AGENT_JS = path.join(ROOT, "res", "assets", "default", "raw", "agent", "pigui-agent.js");
@@ -680,6 +680,128 @@ async function main() {
       } finally {
         try { agentM0.kill(); } catch (e) { /* ignore */ }
       }
+    }
+
+    // 6d. M0：只读回源工作区（open_workspace / rt_ls / rt_read + 路径逃逸 / 敏感文件 / 非文本 / commit 失效拦截）
+    {
+      const wsRepo = path.join(wd, "ws_repo");
+      fs.mkdirSync(wsRepo, { recursive: true });
+      const runGit = (args) => {
+        const r = spawnSync("git", args, { cwd: wsRepo, encoding: "utf8", windowsHide: true });
+        if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || ""));
+        return String(r.stdout || "").trim();
+      };
+      runGit(["init", "-q"]);
+      runGit(["config", "user.email", "test@example.com"]);
+      runGit(["config", "user.name", "Test"]);
+      fs.writeFileSync(path.join(wsRepo, "main.c"), "int main(){return 0;}\nline2\nline3\nline4\n");
+      fs.writeFileSync(path.join(wsRepo, "README.md"), "# ws repo\n");
+      fs.mkdirSync(path.join(wsRepo, "src"));
+      fs.writeFileSync(path.join(wsRepo, "src", "util.c"), "// util\n");
+      runGit(["add", "-A"]);
+      runGit(["commit", "-q", "-m", "init"]);
+
+      const c = new TestWsClient(port, token);
+      await c.handshake();
+      c.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review" });
+      const r = await c.nextJson();
+      assert.strictEqual(r.ok, true, "open_workspace must succeed: " + JSON.stringify(r));
+      assert.ok(r.workspace && r.workspace.workspaceId, "workspaceId missing");
+      assert.ok(r.workspace.commit && r.workspace.treeDigest, "commit/treeDigest missing");
+      const wsId = r.workspace.workspaceId;
+      await c.waitClose(2000);
+
+      const c1 = new TestWsClient(port, token);
+      await c1.handshake();
+      c1.sendJson({ type: "__agent", action: "rt_ls", workspaceId: wsId, path: "", depth: 2 });
+      const r1 = await c1.nextJson();
+      assert.strictEqual(r1.ok, true, "rt_ls root must succeed: " + JSON.stringify(r1));
+      assert.ok(r1.entries.some((e) => e.path === "main.c" && e.type === "file"), "main.c missing in rt_ls");
+      assert.ok(r1.entries.some((e) => e.path === "src" && e.type === "dir"), "src dir missing in rt_ls");
+      await c1.waitClose(2000);
+
+      const c2 = new TestWsClient(port, token);
+      await c2.handshake();
+      c2.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: "main.c", offset: 2, limit: 2 });
+      const r2 = await c2.nextJson();
+      assert.strictEqual(r2.ok, true, "rt_read must succeed: " + JSON.stringify(r2));
+      assert.strictEqual(r2.totalLines, 4);
+      assert.strictEqual(r2.content, "line2\nline3");
+      await c2.waitClose(2000);
+
+      const c3 = new TestWsClient(port, token);
+      await c3.handshake();
+      c3.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: "../outside.txt" });
+      const r3 = await c3.nextJson();
+      assert.strictEqual(r3.ok, false);
+      assert.strictEqual(r3.code, "OUT_OF_WORKSPACE");
+      await c3.waitClose(2000);
+
+      const c4 = new TestWsClient(port, token);
+      await c4.handshake();
+      c4.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: ".git/config" });
+      const r4 = await c4.nextJson();
+      assert.strictEqual(r4.ok, false);
+      assert.ok(["OUT_OF_WORKSPACE", "NOT_FOUND"].includes(r4.code), "expected .git block, got " + r4.code);
+      await c4.waitClose(2000);
+
+      // 新增敏感文件并 commit（旧 workspace 因 commit 变化失效）
+      fs.writeFileSync(path.join(wsRepo, ".env"), "SECRET=1\n");
+      runGit(["add", "-A"]);
+      runGit(["commit", "-q", "-m", "add env"]);
+      const c5 = new TestWsClient(port, token);
+      await c5.handshake();
+      c5.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review" });
+      const r5 = await c5.nextJson();
+      assert.strictEqual(r5.ok, true);
+      const wsId2 = r5.workspace.workspaceId;
+      await c5.waitClose(2000);
+
+      const c6 = new TestWsClient(port, token);
+      await c6.handshake();
+      c6.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId2, path: ".env" });
+      const r6 = await c6.nextJson();
+      assert.strictEqual(r6.ok, false);
+      assert.strictEqual(r6.code, "NEED_USER_APPROVAL");
+      await c6.waitClose(2000);
+
+      // 二进制/非文本拒绝
+      fs.writeFileSync(path.join(wsRepo, "img.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, 0]));
+      runGit(["add", "-A"]);
+      runGit(["commit", "-q", "-m", "add png"]);
+      const c7 = new TestWsClient(port, token);
+      await c7.handshake();
+      c7.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review" });
+      const r7 = await c7.nextJson();
+      const wsId3 = r7.workspace.workspaceId;
+      await c7.waitClose(2000);
+      const c8 = new TestWsClient(port, token);
+      await c8.handshake();
+      c8.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId3, path: "img.png" });
+      const r8 = await c8.nextJson();
+      assert.strictEqual(r8.ok, false);
+      assert.strictEqual(r8.code, "NOT_TEXT");
+      await c8.waitClose(2000);
+
+      // 旧 workspace 在 commit 变化后失效
+      const c9 = new TestWsClient(port, token);
+      await c9.handshake();
+      c9.sendJson({ type: "__agent", action: "rt_ls", workspaceId: wsId2, path: "" });
+      const r9 = await c9.nextJson();
+      assert.strictEqual(r9.ok, false);
+      assert.strictEqual(r9.code, "COMMIT_MISMATCH");
+      await c9.waitClose(2000);
+
+      // 不存在 workspace
+      const c10 = new TestWsClient(port, token);
+      await c10.handshake();
+      c10.sendJson({ type: "__agent", action: "rt_read", workspaceId: "ws_deadbeef", path: "main.c" });
+      const r10 = await c10.nextJson();
+      assert.strictEqual(r10.ok, false);
+      assert.strictEqual(r10.code, "WORKSPACE_NOT_FOUND");
+      await c10.waitClose(2000);
+
+      console.log("  [ok] rt_ls/rt_read read-only workspace + path-escape/sensitive/non-text/commit-mismatch guards");
     }
 
     // 7. 两端订阅同一 session：单 pi 进程 + 用户消息合成与去重 + 流式同步 + 响应隔离
