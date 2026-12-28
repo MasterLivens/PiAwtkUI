@@ -1,0 +1,35 @@
+# AGENTS.md 示例（项目根目录）
+
+本项目支持通过 piGui MCP 进行异构多 Agent 协作（评审 / 修驳 / 复审闭环）。
+
+## 何时触发多 Agent 评审
+
+- 完成一次非平凡的实现或修复后（产生 `git diff` / commit），在提交前发起评审。
+- 需要跨主机评审时使用 `hostId`；本机评审省略 `hostId`。
+
+## 评审流程（编写方 Agent）
+
+1. 调用 `list_agents({ includeRemote: true })` 选择可用评审节点（`pi` / `codex` / `antigravity` / `hermes`）。
+2. 并发调用 `dispatch_task({ agentKind, hostId?, cwd, mode: "review", prompt })`，
+   prompt 中附带目标描述、改动清单与「统一评审输出契约」。
+3. `wait_turn` 回收结论，按 P0/P1/P2/Nit 归并去重。
+4. 有疑问用 `send_message` 在原会话追问；确认有效的问题修复后把新 diff 发回原会话复审。
+5. 直到评审方 `APPROVE` 或无 P0/P1 问题。
+
+## 评审输出契约
+
+```markdown
+## Review Verdict: APPROVE | REQUEST_CHANGES | COMMENT
+### Summary
+- 一句话总体评价
+### Findings
+1. **[P0|P1|P2|Nit]** `path:line` — 问题标题
+   - **问题**：具体缺陷与触发条件
+   - **建议**：明确修复思路或补丁示例
+```
+
+## 约束
+
+- `mode: "review"` 时禁止修改工作区文件，只输出结论。
+- 禁止递归派发：当被委派为执行/评审节点时直接完成本轮任务，不再调用 `dispatch_task`。
+- 跨机评审需保证远端可访问相同 commit 仓库，或通过 `rt_ls` / `rt_read` 只读回源。

@@ -40,6 +40,17 @@ function handle(msg) {
     const promptBlock = (params.prompt && params.prompt[0]) || {};
     const text = promptBlock.text || "";
     log(`acp prompt session=${sessionId} text=${text}`);
+    if (text.includes("REVIEW_VERDICT_MODE")) {
+      const approved = /FIXED/.test(text);
+      const body = approved
+        ? "## Review Verdict: APPROVE\n\n### Summary\n- hermes 复审通过\n\n### Findings\n- （无）"
+        : "## Review Verdict: REQUEST_CHANGES\n\n### Summary\n- hermes 发现 P2 建议\n\n### Findings\n1. **[P2]** `main.c:3` — 命名不清晰\n   - **问题**：变量名模糊\n   - **建议**：重命名为 indexCount";
+      setTimeout(() => {
+        notify({ sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: body } } });
+        send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      }, 20);
+      return;
+    }
     setTimeout(() => {
       notify({
         sessionId,

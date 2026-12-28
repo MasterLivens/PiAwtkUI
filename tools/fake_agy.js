@@ -19,6 +19,16 @@ function out(obj) {
 const prompt = args[args.length - 1] || "";
 log(`agy args=${JSON.stringify(args)} prompt=${prompt}`);
 
+if (prompt.includes("REVIEW_VERDICT_MODE")) {
+  const approved = /FIXED/.test(prompt);
+  const body = approved
+    ? "## Review Verdict: APPROVE\n\n### Summary\n- antigravity 复审通过\n\n### Findings\n- （无）"
+    : "## Review Verdict: REQUEST_CHANGES\n\n### Summary\n- antigravity 发现 P1 问题\n\n### Findings\n1. **[P1]** `main.c:2` — 边界条件错误\n   - **问题**：off-by-one\n   - **建议**：修正范围判断";
+  out({ conversationId: "conv-review" });
+  out({ text: body });
+  process.exit(0);
+}
+
 out({ conversationId: "conv-1" });
 out({ type: "message.delta", delta: "agy:" });
 out({ type: "message.delta", delta: prompt });

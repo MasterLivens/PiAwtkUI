@@ -24,6 +24,18 @@ const threadId = isResume ? args[args.indexOf("resume") + 1] : "fake-thread-1";
 
 log(`codex args=${JSON.stringify(args)} prompt=${prompt} sandbox=${sandbox} resume=${isResume}`);
 
+if (prompt.includes("REVIEW_VERDICT_MODE")) {
+  const approved = /FIXED/.test(prompt);
+  const verdict = approved ? "APPROVE" : "REQUEST_CHANGES";
+  const body = approved
+    ? "## Review Verdict: APPROVE\n\n### Summary\n- 修复已确认，无 P0/P1 问题\n\n### Findings\n- （无）"
+    : "## Review Verdict: REQUEST_CHANGES\n\n### Summary\n- 发现 1 处 P1 问题\n\n### Findings\n1. **[P1]** `main.c:3` — 缺少边界检查\n   - **问题**：索引可能越界\n   - **建议**：增加上限判断";
+  out({ type: "thread.started", thread_id: "fake-thread-review" });
+  out({ type: "item.delta", delta: body });
+  out({ type: "turn.completed" });
+  process.exit(0);
+}
+
 out({ type: "thread.started", thread_id: threadId });
 out({ type: "item.delta", delta: "codex:" });
 out({ type: "item.delta", delta: prompt });
