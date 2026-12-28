@@ -676,6 +676,7 @@ typedef struct _remote_status_t {
 static remote_status_t s_remote_status[REMOTE_STATUS_MAX];
 static char s_local_port[16] = "";
 static char s_local_token[192] = "";
+static char s_local_ui_nonce[80] = "";
 static bool_t s_local_cfg_loaded = FALSE;
 static int32_t s_local_hub_port = REMOTE_DEFAULT_PORT;
 static char s_local_hub_token[192] = "";
@@ -1002,6 +1003,10 @@ static void local_service_load(void) {
     if (cJSON_IsString(v) && v->valuestring != NULL) {
       tk_strncpy(s_local_token, v->valuestring, sizeof(s_local_token) - 1);
     }
+    v = cJSON_GetObjectItemCaseSensitive(root, "uiNonce");
+    if (cJSON_IsString(v) && v->valuestring != NULL) {
+      tk_strncpy(s_local_ui_nonce, v->valuestring, sizeof(s_local_ui_nonce) - 1);
+    }
   }
   cJSON_Delete(root);
 }
@@ -1023,6 +1028,7 @@ static void local_service_save_cfg(const char* port_s, const char* token) {
   }
   cJSON_AddNumberToObject(root, "port", atoi(port_s));
   cJSON_AddStringToObject(root, "token", token == NULL ? "" : token);
+  if (s_local_ui_nonce[0] != '\0') cJSON_AddStringToObject(root, "uiNonce", s_local_ui_nonce);
   text = cJSON_Print(root);
   cJSON_Delete(root);
   if (text != NULL) {
@@ -1034,11 +1040,10 @@ static void local_service_save_cfg(const char* port_s, const char* token) {
   tk_strncpy(s_local_token, token == NULL ? "" : token, sizeof(s_local_token) - 1);
 }
 
-static char s_local_ui_nonce[80] = "";
-
 static void ensure_local_ui_nonce(void) {
   if (s_local_ui_nonce[0] == '\0') {
     remote_gen_token(s_local_ui_nonce, sizeof(s_local_ui_nonce));
+    local_service_save_cfg(s_local_port, s_local_token);
   }
 }
 
@@ -2922,10 +2927,16 @@ static ret_t on_remote_reply_copy_mcp(void* ctx, event_t* e) {
 static widget_t* s_approval_dlg = NULL;
 static char s_approval_id[96];
 
+static void remote_approval_send(bool_t allow);
+
 static ret_t on_approval_dlg_destroy(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
   s_approval_dlg = NULL;
+  /* 用户直接关窗：视为拒绝并回传 approval_respond */
+  if (s_approval_id[0] != '\0') {
+    remote_approval_send(FALSE);
+  }
   return RET_OK;
 }
 
@@ -2938,7 +2949,12 @@ static void remote_approval_send(bool_t allow) {
   if (port <= 0) port = REMOTE_DEFAULT_PORT;
   if (!remote_approval_respond_ex("127.0.0.1", port, s_local_token, s_approval_id, allow,
                                   s_local_ui_nonce[0] != '\0' ? s_local_ui_nonce : NULL, &err)) {
-    app_logf("approval_respond failed: %s", err == NULL ? "?" : err);
+    TKMEM_FREE(err);
+    err = NULL;
+    /* 回退：外部启动的 agent 可能使用文件 nonce */
+    if (!remote_approval_respond("127.0.0.1", port, s_local_token, s_approval_id, allow, &err)) {
+      app_logf("approval_respond failed: %s", err == NULL ? "?" : err);
+    }
   }
   TKMEM_FREE(err);
   s_approval_id[0] = '\0';
@@ -2991,6 +3007,90 @@ static void remote_approval_prompt(const char* approval_id, const char* requeste
   cancel = widget_lookup(dlg, "btn_cancel", TRUE);
   if (cancel != NULL) widget_on(cancel, EVT_CLICK, on_approval_deny, NULL);
   dlg_fit(dlg);
+}
+
+/* ==================== 本机常驻审批轮询（无会话订阅时也能弹授权卡片） ==================== */
+typedef struct _approval_poll_job_t {
+  int32_t port;
+  char token[192];
+  char nonce[80];
+  char* json;
+  bool_t done;
+} approval_poll_job_t;
+
+static approval_poll_job_t* s_appr_poll = NULL;
+static tk_thread_t* s_appr_thread = NULL;
+static char s_appr_last_id[96] = "";
+
+static void* approval_poll_thread(void* arg) {
+  approval_poll_job_t* job = (approval_poll_job_t*)arg;
+  char* json = NULL;
+  char* err = NULL;
+  if (remote_list_approvals(job->port, job->token, job->nonce[0] != '\0' ? job->nonce : NULL,
+                            &json, &err)) {
+    job->json = json;
+  } else {
+    TKMEM_FREE(json);
+  }
+  TKMEM_FREE(err);
+  job->done = TRUE;
+  return NULL;
+}
+
+static ret_t approval_poll_tick(const timer_info_t* timer) {
+  (void)timer;
+  if (s_appr_thread != NULL) {
+    approval_poll_job_t* job = s_appr_poll;
+    if (job == NULL || !job->done) return RET_REPEAT;
+    tk_thread_join(s_appr_thread);
+    tk_thread_destroy(s_appr_thread);
+    s_appr_thread = NULL;
+    s_appr_poll = NULL;
+    if (job->json != NULL && s_approval_dlg == NULL) {
+      cJSON* root = cJSON_Parse(job->json);
+      if (root != NULL) {
+        cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+        cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, "approvals");
+        if (cJSON_IsTrue(okv) && cJSON_IsArray(arr)) {
+          cJSON* item = NULL;
+          cJSON_ArrayForEach(item, arr) {
+            cJSON* idv = cJSON_GetObjectItemCaseSensitive(item, "approvalId");
+            cJSON* pp = cJSON_GetObjectItemCaseSensitive(item, "requestedPath");
+            cJSON* op = cJSON_GetObjectItemCaseSensitive(item, "op");
+            if (!cJSON_IsString(idv) || idv->valuestring == NULL) continue;
+            if (tk_str_eq(idv->valuestring, s_appr_last_id)) continue;
+            tk_strncpy(s_appr_last_id, idv->valuestring, sizeof(s_appr_last_id) - 1);
+            remote_approval_prompt(idv->valuestring,
+                                   cJSON_IsString(pp) && pp->valuestring ? pp->valuestring : "",
+                                   cJSON_IsString(op) && op->valuestring ? op->valuestring : "rt_read");
+            break;
+          }
+        }
+        cJSON_Delete(root);
+      }
+    }
+    TKMEM_FREE(job->json);
+    TKMEM_FREE(job);
+    return RET_REPEAT;
+  }
+  if (!s_local_hub_ready) return RET_REPEAT;
+  ensure_local_ui_nonce();
+  {
+    approval_poll_job_t* job = TKMEM_ZALLOC(approval_poll_job_t);
+    if (job == NULL) return RET_REPEAT;
+    job->port = s_local_hub_port > 0 ? s_local_hub_port : REMOTE_DEFAULT_PORT;
+    tk_strncpy(job->token, s_local_hub_token, sizeof(job->token) - 1);
+    tk_strncpy(job->nonce, s_local_ui_nonce, sizeof(job->nonce) - 1);
+    s_appr_poll = job;
+    s_appr_thread = tk_thread_create(approval_poll_thread, job);
+    if (s_appr_thread == NULL || tk_thread_start(s_appr_thread) != RET_OK) {
+      if (s_appr_thread != NULL) tk_thread_destroy(s_appr_thread);
+      s_appr_thread = NULL;
+      s_appr_poll = NULL;
+      TKMEM_FREE(job);
+    }
+  }
+  return RET_REPEAT;
 }
 
 static void remote_dlg_layout_local_btns(widget_t* dlg) {

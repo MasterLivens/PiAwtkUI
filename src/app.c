@@ -495,6 +495,7 @@ ret_t app_open(int argc, char* argv[]) {
   widget_add_timer(a.win, scale_fixup_timer, 150); /* 画过一遍之后再补一次（见函数注释） */
   widget_add_timer(a.win, remote_catalog_tick, 150);
   widget_add_timer(a.win, remote_probe_tick, 100);
+  widget_add_timer(a.win, approval_poll_tick, 800);
   relayout_window();
   chat_init(&(a.chat), a.sv_chat, &(a.tr));
   if (a.sv_chat != NULL) widget_on(a.sv_chat, EVT_CONTEXT_MENU, on_chat_context, NULL);

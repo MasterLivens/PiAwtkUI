@@ -33,16 +33,20 @@ if (delayMs > 0) {
 log(`codex args=${JSON.stringify(args)} prompt=${prompt} sandbox=${sandbox} resume=${isResume}`);
 {
   let mcpInjected = false;
+  let authKept = false;
+  let prevKept = false;
   try {
     if (process.env.CODEX_HOME) {
       const cp = require("path");
       const cfg = fs.readFileSync(cp.join(process.env.CODEX_HOME, "config.toml"), "utf8");
       mcpInjected = cfg.includes("pigui-rt") && cfg.includes("mcp_optional_startup_grace_ms");
+      prevKept = cfg.includes("USER_CFG_MARKER");
+      authKept = fs.existsSync(cp.join(process.env.CODEX_HOME, "auth.json"));
     }
   } catch (e) {
     /* ignore */
   }
-  log(`codx_mcp=${mcpInjected}`);
+  log(`codx_mcp=${mcpInjected} codx_auth=${authKept} codx_prev=${prevKept}`);
 }
 
 function readRtIfRequested(prompt) {

@@ -268,11 +268,14 @@ class TestWsClient {
     this.socket.write(wsEncodeClientFrame(opcode, payload, fin, masked));
   }
 
-  async handshake() {
+  async handshake(scopedWorkspaceId) {
     await this.connectWs();
     const cnonce = crypto.randomBytes(16).toString("hex");
     const master = secureMaster(this.token);
-    this.sendRawFrame(0x1, Buffer.from(`PIGUI2 ${cnonce}`, "utf8"));
+    const helloLine = scopedWorkspaceId
+      ? `PIGUI2-RT ${scopedWorkspaceId} ${cnonce}`
+      : `PIGUI2 ${cnonce}`;
+    this.sendRawFrame(0x1, Buffer.from(helloLine, "utf8"));
     const f = await this.nextFrame();
     assert.strictEqual(f.opcode, 0x1);
     const resp = f.payload.toString("utf8").trim();
@@ -732,7 +735,61 @@ async function main() {
       assert.ok(r.workspace && r.workspace.workspaceId, "workspaceId missing");
       assert.ok(r.workspace.commit && r.workspace.treeDigest, "commit/treeDigest missing");
       const wsId = r.workspace.workspaceId;
+      assert.ok(r.workspace.rtToken, "rtToken missing from workspace");
+      const rtToken = r.workspace.rtToken;
       await c.waitClose(2000);
+
+      // 受限 PIGUI2-RT 凭证：仅能对绑定 workspace 调用 rt_ls/rt_read
+      {
+        const c2w = new TestWsClient(port, token);
+        await c2w.handshake();
+        c2w.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review", sessionPath: "t-session-2" });
+        const r2w = await c2w.nextJson();
+        assert.strictEqual(r2w.ok, true);
+        const wsId2 = r2w.workspace.workspaceId;
+        await c2w.waitClose(2000);
+
+        {
+          const sc = new TestWsClient(port, rtToken);
+          await sc.handshake(wsId);
+          sc.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: "main.c" });
+          const rSc = await sc.nextJson();
+          assert.strictEqual(rSc.ok, true, "scoped rt_read own workspace must succeed: " + JSON.stringify(rSc));
+          await sc.waitClose(2000);
+        }
+        {
+          const sc2 = new TestWsClient(port, rtToken);
+          await sc2.handshake(wsId);
+          sc2.sendJson({ type: "__agent", action: "ping" });
+          const rPing = await sc2.nextJson();
+          assert.strictEqual(rPing.ok, false, "scoped connection must not call ping");
+          assert.strictEqual(rPing.code, "READONLY_MODE_ONLY");
+          await sc2.waitClose(2000);
+        }
+        {
+          const sc3 = new TestWsClient(port, rtToken);
+          await sc3.handshake(wsId);
+          sc3.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId2, path: "main.c" });
+          const rCross = await sc3.nextJson();
+          assert.strictEqual(rCross.ok, false, "scoped connection must not read other workspace");
+          assert.strictEqual(rCross.code, "READONLY_MODE_ONLY");
+          await sc3.waitClose(2000);
+        }
+
+        // 错误凭证（用主 token 当 scoped token）应握手失败
+        {
+          const badSc = new TestWsClient(port, token);
+          let failed = false;
+          try {
+            await badSc.handshake(wsId);
+          } catch (e) {
+            failed = true;
+          }
+          assert.strictEqual(failed, true, "scoped handshake with wrong token must fail");
+          try { badSc.close(); } catch (e) { /* ignore */ }
+        }
+        console.log("  [ok] scoped PIGUI2-RT credential restricted to bound workspace rt tools");
+      }
 
       const c1 = new TestWsClient(port, token);
       await c1.handshake();

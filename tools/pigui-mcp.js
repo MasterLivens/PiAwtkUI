@@ -695,6 +695,17 @@ function ok(obj) {
   return { ok: true, ...obj };
 }
 
+/* 委派子 Agent 的 MCP 进程继承 PIGUI_DISPATCH_DEPTH，深度强制 ≥ env+1，无法自报降级。 */
+function effectiveDepth(requested) {
+  let d = Number.isFinite(Number(requested)) ? Math.max(0, Math.floor(Number(requested))) : 0;
+  const raw = process.env.PIGUI_DISPATCH_DEPTH;
+  if (raw !== undefined && raw !== null && String(raw).trim() !== "" && Number.isFinite(Number(raw))) {
+    const envD = Math.max(0, Math.floor(Number(raw)));
+    d = Math.max(d, envD + 1);
+  }
+  return d;
+}
+
 async function toolListAgents(args) {
   const includeRemote = args && args.includeRemote === true;
   const hostCfg = localHubConfig();
@@ -738,7 +749,7 @@ async function toolDispatchTask(args) {
   const remoteCwd = typeof args.remoteCwd === "string" && args.remoteCwd.trim() ? args.remoteCwd.trim() : cwd;
   const prompt = String(args.prompt || "");
   if (!prompt) throw new Error("dispatch_task requires prompt");
-  let depth = Number.isFinite(Number(args.depth)) ? Math.max(0, Math.floor(Number(args.depth))) : 0;
+  let depth = effectiveDepth(args.depth);
   if (depth > MAX_DISPATCH_DEPTH) {
     throw new Error("dispatch depth limit reached (" + depth + " > " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
   }
@@ -766,6 +777,7 @@ async function toolDispatchTask(args) {
     caller: caller || (hostId ? "mcp@" + hostId : "mcp@local"),
     depth,
   };
+  if (process.env.PIGUI_DISPATCH_TOKEN) origin.delegateToken = process.env.PIGUI_DISPATCH_TOKEN;
 
   const subscribeReq = {
     type: "__agent",
@@ -961,7 +973,7 @@ async function toolSendMessage(args) {
   const message = String(args.message || "");
   if (!message) throw new Error("send_message requires message");
   const mode = args.mode === "steer" || args.mode === "follow_up" ? args.mode : "prompt";
-  let depth = Number.isFinite(Number(args.depth)) ? Math.max(0, Math.floor(Number(args.depth))) : 0;
+  let depth = effectiveDepth(args.depth);
   if (depth > MAX_DISPATCH_DEPTH) {
     throw new Error("dispatch depth limit reached (" + depth + " > " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
   }

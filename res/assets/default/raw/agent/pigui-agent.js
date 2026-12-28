@@ -1782,6 +1782,7 @@ function createSecureConn(ws, opts) {
 /* ==================== Session Hub ==================== */
 
 const hubs = new Map();
+const delegateTokens = new Map(); /* delegateToken -> hub depth（Hub 侧强制维护调用链深度） */
 let ephemeralSeq = 0;
 
 function normalizeSessionKey(sessionPath) {
@@ -1879,6 +1880,7 @@ function hubScheduleIdle(hub) {
     logLine(`hub idle recycle key=${hub.key}`);
     hub.exited = true;
     if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
+    if (hub.delegateToken) delegateTokens.delete(hub.delegateToken);
     if (hub.tempCwd) {
       try {
         fs.rmSync(hub.tempCwd, { recursive: true, force: true });
@@ -1886,6 +1888,7 @@ function hubScheduleIdle(hub) {
         /* ignore */
       }
       hub.tempCwd = null;
+      if (typeof hub.runner === "object" && hub.runner && typeof hub.runner.cleanup === "function") { try { hub.runner.cleanup(); } catch (e) { /* ignore */ } }
     }
     try {
       if (hub.child && hub.child.stdin) hub.child.stdin.end();
@@ -1924,6 +1927,7 @@ function hubTotalSubscribers(hub) {
 
 function hubUnregister(hub) {
   if (!hub) return;
+  if (hub.delegateToken) delegateTokens.delete(hub.delegateToken);
   for (const [k, v] of hubs.entries()) {
     if (v === hub) hubs.delete(k);
   }
@@ -2304,12 +2308,15 @@ function piRunnerHandleLine(hub, line) {
       hub.pendingUsers.splice(idx, 1);
       return;
     }
+    let matchedOwner = null;
     for (const owner of hub.reqOwner.values()) {
       if (owner.promptText !== null && !owner.sawRealUserMsg && owner.promptText === text) {
         owner.sawRealUserMsg = true;
+        matchedOwner = owner;
         break;
       }
     }
+    if (matchedOwner && matchedOwner.origin) hubAttachCallerMeta(ev, matchedOwner.origin);
     hubBroadcast(hub, ev);
     return;
   }
@@ -2470,6 +2477,7 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     useRt: !!o.useRt,
     rt: o.rt && typeof o.rt === "object" ? o.rt : null,
     tempCwd: typeof o.tempCwd === "string" && o.tempCwd ? o.tempCwd : null,
+    delegateToken: "dlg_" + crypto.randomBytes(12).toString("hex"),
     running: false,
     lastTurnEndSeq: 0,
     turnCount: 0,
@@ -2496,6 +2504,10 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     stderrTail: "",
   };
   hubs.set(key, hub);
+  delegateTokens.set(
+    hub.delegateToken,
+    hub.origin && Number.isFinite(Number(hub.origin.depth)) ? Number(hub.origin.depth) : 0
+  );
 
   /* 房间级收尾：进程退出（含启动前退出）时广播 __process_exit 并清理请求映射。 */
   hub.finishExit = (code) => {
@@ -2513,6 +2525,7 @@ function hubSpawn(key, cwd, sessionPath, opts) {
         /* ignore */
       }
       hub.tempCwd = null;
+      if (typeof hub.runner === "object" && hub.runner && typeof hub.runner.cleanup === "function") { try { hub.runner.cleanup(); } catch (e) { /* ignore */ } }
     }
     const errTail = (hub.stderrTail || "").trim();
     if (hub.idleTimer) {
@@ -2574,7 +2587,7 @@ function createPiRunner(hub, opts) {
     kind: "pi",
     start() {
       const spec = buildPiSpawnArgs(hub.cwd, hub.sessionPath);
-      const childEnv = Object.assign(childBaseEnv(), {
+      const childEnv = Object.assign(childBaseEnv(), runtimeEnvForHub(hub), {
         PYTHONIOENCODING: "utf-8",
         PYTHONUTF8: "1",
       });
@@ -2821,6 +2834,7 @@ function runtimeEnvForHub(hub) {
   if (hub.origin && Number.isFinite(Number(hub.origin.depth))) {
     env.PIGUI_DISPATCH_DEPTH = String(Number(hub.origin.depth));
   }
+  if (hub.delegateToken) env.PIGUI_DISPATCH_TOKEN = hub.delegateToken;
   if (hub.rt && hub.rt.workspaceId) {
     env.PIGUI_RT_WORKSPACE_ID = hub.rt.workspaceId;
     if (hub.rt.host) env.PIGUI_RT_HUB_HOST = hub.rt.host;
@@ -3029,8 +3043,28 @@ function createTurnBasedRunner(kind, hub, opts, cfg) {
     },
     stop(timeoutMs) {
       state.destroyed = true;
+      if (state.codexHome) {
+        try {
+          fs.rmSync(state.codexHome, { recursive: true, force: true });
+        } catch (e) {
+          /* ignore */
+        }
+        codexTempHomes.delete(state.codexHome);
+        state.codexHome = null;
+      }
       if (state.child) return stopChildProcess(state.child, timeoutMs);
       return Promise.resolve({ ok: true });
+    },
+    cleanup() {
+      if (state.codexHome) {
+        try {
+          fs.rmSync(state.codexHome, { recursive: true, force: true });
+        } catch (e) {
+          /* ignore */
+        }
+        codexTempHomes.delete(state.codexHome);
+        state.codexHome = null;
+      }
     },
     handleLine(line) {
       translateLine(line, null);
@@ -3044,29 +3078,60 @@ function agentKindSessionId(hub) {
 
 /* ---------------- CodexRunner（codex exec --json，按轮 spawn + thread_id resume） ---------------- */
 
+const codexTempHomes = new Set();
+process.on("exit", () => {
+  for (const d of codexTempHomes) {
+    try {
+      fs.rmSync(d, { recursive: true, force: true });
+    } catch (e) {
+      /* ignore */
+    }
+  }
+});
+
 function writeCodexRtHome(hub) {
   const helper = findRtHelperPath();
   if (!hub.rt || !hub.rt.workspaceId || !helper) return null;
   try {
+    const baseHome =
+      process.env.CODEX_HOME && String(process.env.CODEX_HOME).trim()
+        ? String(process.env.CODEX_HOME).trim()
+        : path.join(os.homedir(), ".codex");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pigui-codex-home-"));
+    /* 保留原有认证/配置（auth.json、模型/供应商等），再增量写入 pigui-rt MCP。 */
+    try {
+      if (baseHome && fs.existsSync(baseHome)) {
+        fs.cpSync(baseHome, dir, { recursive: true, force: true });
+      }
+    } catch (e) {
+      /* ignore copy errors, still write minimal config */
+    }
     const host = hub.rt.host || "127.0.0.1";
     const port = String(hub.rt.port || "");
     const tok = hub.rt.rtToken || hub.rt.token || "";
     const fwd = (s) => String(s).replace(/\\/g, "/");
-    const cfg = [
-      "mcp_optional_startup_grace_ms = 0",
-      "",
-      "[mcp_servers.pigui-rt]",
-      'command = ' + JSON.stringify(process.execPath),
-      "args = [\"" + fwd(helper) + "\", \"mcp\"]",
-      "[mcp_servers.pigui-rt.env]",
-      "PIGUI_LOCAL_HUB_HOST = \"" + fwd(host) + "\"",
-      "PIGUI_LOCAL_HUB_PORT = \"" + fwd(port) + "\"",
-      "PIGUI_LOCAL_HUB_TOKEN = \"" + fwd(tok) + "\"",
-      "PIGUI_LOCAL_HUB_SCOPE = \"" + fwd(hub.rt.workspaceId) + "\"",
-      "",
-    ].join("\n");
-    fs.writeFileSync(path.join(dir, "config.toml"), cfg, "utf8");
+    const cfgPath = path.join(dir, "config.toml");
+    let prev = "";
+    try {
+      prev = fs.readFileSync(cfgPath, "utf8");
+    } catch (e) {
+      prev = "";
+    }
+    const add = [];
+    if (!/mcp_optional_startup_grace_ms\s*=/.test(prev)) add.push("mcp_optional_startup_grace_ms = 0");
+    add.push("");
+    add.push("[mcp_servers.pigui-rt]");
+    add.push('command = ' + JSON.stringify(process.execPath));
+    add.push("args = [\"" + fwd(helper) + "\", \"mcp\"]");
+    add.push("[mcp_servers.pigui-rt.env]");
+    add.push("PIGUI_LOCAL_HUB_HOST = \"" + fwd(host) + "\"");
+    add.push("PIGUI_LOCAL_HUB_PORT = \"" + fwd(port) + "\"");
+    add.push("PIGUI_LOCAL_HUB_TOKEN = \"" + fwd(tok) + "\"");
+    add.push("PIGUI_LOCAL_HUB_SCOPE = \"" + fwd(hub.rt.workspaceId) + "\"");
+    add.push("");
+    const sep = prev.length > 0 && !prev.endsWith("\n") ? "\n" : "";
+    fs.writeFileSync(cfgPath, prev + sep + add.join("\n"), "utf8");
+    codexTempHomes.add(dir);
     return dir;
   } catch (e) {
     return null;
@@ -3415,13 +3480,20 @@ function createAcpRunner(hub, opts) {
     /* 服务端发起的请求（有 id + method） */
     if (msg.id !== undefined && msg.method !== undefined) {
       if (msg.method === "session/request_permission") {
-        /* review 模式：按工具类型区分——写/执行/删除/网络一律拒绝，只读放行 */
+        /* review 模式：默认拒绝，仅显式只读类工具放行（避免未知/本地化标题误判为只读） */
         let outcome = "allow_once";
         if (hub.mode === "review") {
           const tc = (msg.params && msg.params.toolCall) || {};
-          const label = (String(tc.kind || "") + " " + String(tc.title || tc.name || tc.toolCallId || "")).toLowerCase();
-          const writeish = /(write|edit|delete|remove|create|mkdir|exec|run|shell|bash|command|terminal|apply|patch|move|rename|upload|chmod|network|fetch)/;
-          if (writeish.test(label)) outcome = "reject_once";
+          const kind = String(tc.kind || "").trim().toLowerCase();
+          const title = String(tc.title || tc.name || tc.toolCallId || "").toLowerCase();
+          const readKinds = new Set(["read", "search", "think"]);
+          if (kind) {
+            outcome = readKinds.has(kind) ? "allow_once" : "reject_once";
+          } else {
+            const readonlyTitle = /(read|view|cat|list|grep|search|find|stat|show|open_file|get_)/;
+            const writeTitle = /(write|edit|delete|remove|create|mkdir|exec|run|shell|bash|command|terminal|apply|patch|move|rename|upload|chmod|network|fetch)/;
+            outcome = readonlyTitle.test(title) && !writeTitle.test(title) ? "allow_once" : "reject_once";
+          }
         }
         sendMsg({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome } } });
       } else {
@@ -3670,6 +3742,14 @@ function handleSubscribe(conn, req, leftover) {
       : "client-" + crypto.randomBytes(6).toString("hex");
   const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
 
+  /* Hub 侧根据父会话 delegateToken 强制维护真实调用链深度（不信任客户端自报值）。 */
+  if (origin && req.origin && typeof req.origin.delegateToken === "string") {
+    const tk = req.origin.delegateToken;
+    if (delegateTokens.has(tk)) {
+      const parentDepth = delegateTokens.get(tk);
+      origin.depth = Math.max(origin.depth, parentDepth + 1);
+    }
+  }
   const subscribeOpts = { agentKind, mode, origin };
   if (tempCwd) subscribeOpts.tempCwd = tempCwd;
 
@@ -4806,6 +4886,34 @@ function handleWsConnection(ws) {
           auditLogLine("approval_decision " + id + " " + a.decision + " " + a.absPath);
           conn.sendJson({ type: "__agent_response", action: "approval_respond", ok: true, approvalId: id, granted: a.granted });
         }
+        conn.end();
+        return;
+      }
+      if (action === "list_approvals") {
+        const peerLa = ws.socket ? ws.socket.remoteAddress : "";
+        const nonceLa = typeof req.uiNonce === "string" ? req.uiNonce : "";
+        if (!isLoopbackAddr(peerLa) || nonceLa !== UI_NONCE) {
+          conn.sendJson({ type: "__agent_response", action: "list_approvals", ok: false, error: "list_approvals requires local UI" });
+          conn.end();
+          return;
+        }
+        const nowLa = Date.now();
+        const list = [];
+        for (const [k, a] of pendingApprovals.entries()) {
+          if (a.used || a.granted || a.decision || nowLa > a.expiresAt) {
+            if (nowLa > a.expiresAt || a.used) pendingApprovals.delete(k);
+            continue;
+          }
+          list.push({
+            approvalId: a.approvalId,
+            requestedPath: a.requestedPath,
+            op: a.op,
+            workspaceId: a.workspaceId,
+            sessionPath: a.sessionPath,
+            expiresAt: a.expiresAt,
+          });
+        }
+        conn.sendJson({ type: "__agent_response", action: "list_approvals", ok: true, approvals: list });
         conn.end();
         return;
       }

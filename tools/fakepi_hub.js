@@ -213,6 +213,13 @@ function handleCommand(req) {
     }
     const t = ++turnSeq;
     logLine(`prompt turn=${t} text=${text}`);
+    const nativeFirst = process.env.FAKEPI_NATIVE_USER_FIRST === "1";
+    const userMsg = { role: "user", content: [{ type: "text", text }] };
+    if (nativeFirst) {
+      send({ type: "agent_start" });
+      send({ type: "message_start", message: userMsg });
+      send({ type: "message_end", message: userMsg });
+    }
     send({
       type: "response",
       id: req.id,
@@ -220,8 +227,6 @@ function handleCommand(req) {
       success: true,
       data: { disposition: "started" },
     });
-
-    const userMsg = { role: "user", content: [{ type: "text", text }] };
     history.push(userMsg);
 
     if (text.includes("ask_question")) {
@@ -246,8 +251,10 @@ function handleCommand(req) {
 
     send({ type: "agent_start" });
     /* 真实 pi 会发一条 role=user 的 message_start，Hub 应抑制它避免重复 */
-    send({ type: "message_start", message: userMsg });
-    send({ type: "message_end", message: userMsg });
+    if (!nativeFirst) {
+      send({ type: "message_start", message: userMsg });
+      send({ type: "message_end", message: userMsg });
+    }
     send({ type: "message_start", message: { role: "assistant", content: [] } });
     send({
       type: "message_update",

@@ -1150,6 +1150,35 @@ bool_t remote_approval_respond(const char* host, int32_t port, const char* token
   return remote_approval_respond_ex(host, port, token, approval_id, allow, NULL, err_msg);
 }
 
+bool_t remote_list_approvals(int32_t port, const char* token, const char* ui_nonce,
+                             char** out_json, char** err_msg) {
+  remote_host_t h;
+  cJSON* extra = NULL;
+  char* line = NULL;
+  bool_t ok = FALSE;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (out_json != NULL) *out_json = NULL;
+  if (port <= 0 || port > 65535) return FALSE;
+  memset(&h, 0, sizeof(h));
+  h.name = "local-service";
+  h.host = (char*)"127.0.0.1";
+  h.port = port;
+  h.token = (char*)(token == NULL ? "" : token);
+  extra = cJSON_CreateObject();
+  if (extra == NULL) return FALSE;
+  if (ui_nonce != NULL && ui_nonce[0] != '\0') cJSON_AddStringToObject(extra, "uiNonce", ui_nonce);
+  if (remote_request_obj(&h, "list_approvals", extra, &line, err_msg)) {
+    ok = TRUE;
+    if (out_json != NULL) {
+      *out_json = line;
+      line = NULL;
+    }
+    TKMEM_FREE(line);
+  }
+  cJSON_Delete(extra);
+  return ok;
+}
+
 bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg) {
   remote_host_t h;
   char* line = NULL;

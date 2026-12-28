@@ -464,6 +464,7 @@ async function main() {
     PIGUI_AGENT_RELAY_LIST_TIMEOUT_MS: "1200",
     PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
     FAKEPI_LOG: fakeLog,
+    FAKEPI_NATIVE_USER_FIRST: "1",
     PIGUI_UI_NONCE_FILE: path.join(wd, "ui-nonce"),
     PIGUI_AGENT_IDLE_MS: "500",
   });
@@ -583,6 +584,28 @@ async function main() {
     assert.strictEqual(dDeep.isError, true, "depth>=MAX must be rejected");
     assert.ok(String(dDeep.raw.result.content[0].text).includes("depth limit"), "depth limit message expected");
     console.log("  [ok] dispatch depth recursion guard");
+
+    // 被委派子 Agent 的 MCP（PIGUI_DISPATCH_DEPTH=1）即使自报 depth=0 也必须被拦截
+    {
+      const mcp2 = new McpClient([], {
+        LOCALAPPDATA: lsBase,
+        PIGUI_RT_HUB_HOST: "127.0.0.1",
+        PIGUI_DISPATCH_DEPTH: "1",
+      });
+      try {
+        const d0 = await mcp2.call("dispatch_task", {
+          cwd: projDir,
+          sessionPath: path.join(sFolder, "deep2.jsonl"),
+          prompt: "x",
+          depth: 0,
+        });
+        assert.strictEqual(d0.isError, true, "delegated agent cannot lower depth below env+1");
+        assert.ok(String(d0.raw.result.content[0].text).includes("depth limit"));
+      } finally {
+        mcp2.close();
+      }
+      console.log("  [ok] PIGUI_DISPATCH_DEPTH floor enforced for delegated MCP");
+    }
 
     const intr = await mcp.call("interrupt_session", { sessionPath });
     assert.strictEqual(intr.parsed.ok, true);

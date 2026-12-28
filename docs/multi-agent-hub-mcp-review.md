@@ -337,3 +337,96 @@ node tools/test_review_loop.js   PASSED
 5. depth 守卫仍可被自报 depth 绕过。
 
 建议下一轮优先完成：将回源请求改为经现有 1 跳中继代理 + 受限 workspace 凭证（避免直连和明文暴露 token）、随远端部署与发布包携带 `pigui-rt.js/pigui-mcp.js`、为 Codex/Antigravity 注入真实 MCP 工具并在真实 CLI 上验证、修复 `hub.origin` 每消息来源、常驻审批通知通道与 nonce 隔离，最后补齐 M4 UI 与 uiauto 回归。
+
+---
+
+# 第三轮复审（提交 `e59157f`）
+
+> 复审日期：2026-12-28  
+> 说明：本轮提交主要修复第二轮报告中的非 UI 问题：受限回源凭证、远端部署/打包、Codex/ACP 工具注入、审批 nonce、per-input caller、MCP 队列语义等。4 个 Node 测试套件仍全部通过。
+
+## 1. 本轮已确认修复
+
+- **受限回源凭证**：`open_workspace` 生成独立 `rtToken`；源 Hub 支持 `PIGUI2-RT <workspaceId> <cnonce>` 握手，连接被限制为只能对绑定 workspace 调用 `rt_ls` / `rt_read`；远端不再拿到源 Hub 主 token；`pigui-rt.js mcp` 在 `PIGUI_LOCAL_HUB_SCOPE` 下只暴露并允许这两个工具。✔
+- **远端部署与打包**：SSH POSIX / Windows PowerShell 部署会把 `pigui-rt.js`、`pigui-mcp.js` 写到远端 agent 同目录；`tools/pack.ps1` 也加入两个工具文件；`findRtHelperPath()` 支持同目录查找。✔
+- **Runner 工具注入**：
+  - Codex 远端 review 会生成临时 `CODEX_HOME/config.toml` 注入 `pigui-rt` MCP；
+  - ACP `mcpServers.env` 改为 `{name,value}` 数组，且就绪后只发送第一条排队 prompt；
+  - Antigravity 提示词中追加 helper 调用命令；
+  - Hermes 权限请求区分只读/写入（写入关键词拒绝）。✔（仍有兼容性/分类风险，见下）
+- **审批 nonce**：桌面端生成 `PIGUI_UI_NONCE` 传给本机 agent，并在子 Runner 环境中剥离；`approval_respond_ex` 直接带内存 nonce，外部启动 agent 回退读 nonce 文件。✔（存在重启失配问题，见下）
+- **per-input `meta.caller`**：改为按发起 input 的订阅者 `origin` 附加元数据，人工输入不再被旧 Hub origin 误标；测试覆盖人类直接输入。✔（真实 Pi 原生事件路径仍未覆盖，见下）
+- **MCP 会话队列**：`wait_turn` 引入 `lastConsumedSeq`，避免无 `fromSeq` 时取到上一轮遗留结束事件；`read_session` 清空队列并按 `eventLog + fromSeq/limit` 返回；`ensureSessionOpen` 找不到会话时明确报错；队列有 1000 上限。✔
+- **临时目录清理**：远端回源临时 `cwd` 在 Hub 空闲回收/退出时删除。✔
+
+## 2. 本轮剩余问题
+
+### P0/P1
+
+#### 2.1 真实 Pi 的原生 user `message_start` 仍未附加 `meta.caller`
+
+- `hubAttachCallerMeta` 目前只在一个地方调用：`piRunnerHandleLine` 对 `response` 合成用户消息时（约 2337 行）。
+- 真实 Pi 若先发原生 `message_start(role=user)`，代码路径（约 2299 行）只是匹配 `owner.sawRealUserMsg = true`，随后直接 `hubBroadcast(hub, ev)`，没有附加 `meta.caller/clientKind/depth`。
+- 结果取决于 Pi 事件顺序：先 response 则元数据来自合成消息，先原生事件则丢失 caller；`fakepi.js` 从来不发送原生用户消息，因此测试未暴露。
+- 修复：在匹配到 owner 的原生 user `message_start` 分支同样调用 `hubAttachCallerMeta(ev, owner.origin)` 后再广播。
+
+#### 2.2 depth 守卫仍可被自报值绕过，提交声称的 `PIGUI_DISPATCH_DEPTH` 未在 MCP 侧实现
+
+- `runtimeEnvForHub` 只把 `PIGUI_DISPATCH_DEPTH` 注入 Runner 子进程环境。
+- 但 `tools/pigui-mcp.js` 中没有任何读取 `PIGUI_DISPATCH_DEPTH` 的代码，仍只看 `args.depth` 与 `PIGUI_MAX_DISPATCH_DEPTH`。
+- 被委派 Agent 调用 `dispatch_task(depth: 0)` 仍可重新开始一轮 depth=0 的派发，Hub 也仅校验客户端自报的 `origin.depth`。
+- 修复：MCP 以 `PIGUI_DISPATCH_DEPTH` 作为 depth 下限/自动递增；Hub 侧按父会话身份强制维护真实调用链深度。
+
+#### 2.3 远端 Codex 临时 `CODEX_HOME` 会丢失用户认证与配置
+
+- `writeCodexRtHome()` 创建空临时目录，只写入一个只包含 `pigui-rt` MCP 配置的 `config.toml`，然后设置 `CODEX_HOME` 指向该目录。
+- 真实 Codex 的用户认证（如 `auth.json`）、原有配置（模型/提供商/审批策略等）都在默认 `CODEX_HOME` 下；替换成空目录后可能直接变成未登录或配置丢失，导致远端 Codex review 无法运行。
+- 假 `fake_codex.js` 只检查 config.toml 是否包含 pigui-rt，不校验认证/完整配置，因此测试通过。
+- 该临时 `pigui-codex-home-*` 目录也未在 Runner 结束时清理。
+- 修复：复制/链接原 `CODEX_HOME` 的认证与配置后增量写入 MCP 配置，或用 Codex 的 `-c` 配置覆盖/独立 profile，并在停止时清理临时目录。
+
+#### 2.4 桌面重启后审批 nonce 失配
+
+- 桌面端 `s_local_ui_nonce` 是进程内随机生成的；只在 `remote_start_local_agent()` 真正启动新 agent 时通过环境变量传入。
+- 现有产品支持本机 agent 跨桌面重启存活（`remote_shutdown_local` 相关逻辑）；如果桌面重启时旧本机 agent 仍在运行，新桌面进程会生成一个**新的** nonce 并用于 `approval_respond_ex`，而运行中的 agent 仍持有旧 nonce。
+- 同时 agent 在设置了 `PIGUI_UI_NONCE` 时不会写 nonce 文件（`writeUiNonceFile` 直接返回），没有文件回退；结果审批请求永远 `approval_respond requires local UI nonce`，只能等超时。
+- 修复：nonce 持久化复用（如随 local-service.json 保存或从 agent 安全的本地接口读取），或桌面启动时先探测已有 agent 并复用其 nonce。
+
+#### 2.5 审批通知仍只发给 Hub 订阅者
+
+- `broadcastApprovalRequest` 仍只遍历 `hubs` 的 `subscribers/pendingSubscribers`。
+- 若源主机 piGui 当前未订阅任何会话，审批请求没有任何接收方，UI 不会弹卡片，远端请求只能超时拒绝。
+- 需要独立于会话 Hub 的常驻控制连接/本机事件通道。
+
+#### 2.6 回源直连模型仍依赖远端反向访问源主机
+
+- 本轮改为 scoped token 后权限风险显著降低，但网络模型仍是远端 Runner 直接连接源主机的 LAN IP + 端口。
+- 在 NAT/防火墙/跨网段场景远端可能无法反向访问源主机；测试中仍通过 `PIGUI_RT_HUB_HOST=127.0.0.1` 同机绕过。
+- 与文档“单入口、1 跳中继”原则不一致；若无法保证双向直连，应把 rt_ls/rt_read 请求经现有中继连接代理回源。
+
+#### 2.7 只读/权限分类仍有真实 CLI 兼容性风险
+
+- Hermes ACP 依据 `toolCall.kind/title/name` 的关键词正则判断是否写操作；被本地化标题、未知工具名或 `kind` 缺失时可能误判为只读放行，或把只读工具误拒。
+- Antigravity 的 `--read-only` 参数与 `PIGUI_REVIEW_READONLY=1` 仍只在 fake CLI 上验证；真实 `agy` 是否支持、只读沙箱内能否运行 helper 命令访问网络均未知。
+
+### P2
+
+- 受限 `PIGUI2-RT` 握手及越权拒绝（主 token 访问、跨 workspace、非 rt 工具）没有专门自动化测试；目前只通过 helper E2E 间接覆盖。
+- `open_workspace` 仍只检查 `sessionPath` 非空，未验证其属于真实 dispatch 任务；MCP 传的仍是 `auto@<cwd>#<timestamp>` 合成值。
+- `read_session` 依赖当前 MCP 连接的 `eventLog`；若重连时 `hello.needResync=true`（环形缓冲已覆盖不到），MCP 未实现通过 `get_entries/get_messages` 补齐历史，只返回已有事件。
+- M4 UI/回归仍缺失：M4.3 新建会话后端选择器、M4.5 主机+Agent 选择弹窗、M4.2 多格式配置复制、M4.4 Web 端 caller 渲染、M4.7 Web 端审批卡片、uiauto 回归测试；`pack.ps1` 已补工具文件，但 M4.2 的格式选择仍未实现。
+- 真实 Pi review 仍仅 prompt 约束（本轮未变化，文档已标注）。
+
+## 3. 第三轮结论
+
+`e59157f` 相比上一轮又修复了大量实际阻断项：scoped rt 凭证、远端部署/打包、Codex/ACP MCP 注入、审批 nonce 传递、per-input caller、MCP 会话队列语义等，方向正确、测试全部通过。
+
+但距离“可验收”仍差：
+
+1. 真实 Pi 原生消息路径 `meta.caller` 未补；depth 守卫自报绕过且 MCP 未实现 `PIGUI_DISPATCH_DEPTH`；
+2. 远端 Codex 使用空 `CODEX_HOME` 会丢失认证/配置；
+3. 桌面重启后审批 nonce 失配 + 审批通知依赖会话订阅；
+4. 回源仍依赖远端反向直连源主机，未走 1 跳中继；
+5. M4 UI / Web / uiauto 回归仍未完成。
+
+上述前 4 项建议作为下一轮 P0/P1 修复，并补充真实 Pi 事件、depth 绕过、CODEX_HOME 认证保留、nonce 重启场景和受限握手负向测试。

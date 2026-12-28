@@ -56,6 +56,9 @@ bool_t remote_approval_respond(const char* host, int32_t port, const char* token
 bool_t remote_approval_respond_ex(const char* host, int32_t port, const char* token,
                                   const char* approval_id, bool_t allow, const char* ui_nonce,
                                   char** err_msg);
+/** 拉取本机 Hub 待审批列表（loopback + uiNonce）；out_json 返回原始响应 JSON（调用方 TKMEM_FREE）。 */
+bool_t remote_list_approvals(int32_t port, const char* token, const char* ui_nonce,
+                             char** out_json, char** err_msg);
 
 /** 远程目录项（list_dirs 返回）。 */
 typedef struct _remote_dir_t {

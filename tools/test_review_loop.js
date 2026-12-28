@@ -242,8 +242,13 @@ async function main() {
   fs.mkdirSync(sFolderB, { recursive: true });
   fs.mkdirSync(projDirB, { recursive: true });
   const tokenB = "remotebtoken9876543210fedcba";
+  const codexBase = path.join(wdB, "codex_base");
+  fs.mkdirSync(codexBase, { recursive: true });
+  fs.writeFileSync(path.join(codexBase, "auth.json"), JSON.stringify({ token: "dummy-auth" }), "utf8");
+  fs.writeFileSync(path.join(codexBase, "config.toml"), "# USER_CFG_MARKER\nmodel = \"test-model\"\n", "utf8");
   const portB = await getFreePort();
   const agentB = await startAgent(portB, tokenB, {
+    CODEX_HOME: codexBase,
     PIGUI_AGENT_SESSION_DIR: sessionsDirB, PIGUI_AGENT_HOME: wdB, PIGUI_AGENT_NO_WEB: "1",
     PIGUI_AGENT_IDLE_MS: "800",
     PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
@@ -370,6 +375,8 @@ async function main() {
       );
       const clog = fs.readFileSync(path.join(wdB, "codex_b.log"), "utf8");
       assert.ok(clog.includes("codx_mcp=true"), "codex must receive injected CODEX_HOME mcp config:\n" + clog);
+      assert.ok(clog.includes("codx_auth=true"), "codex temp home must preserve auth.json:\n" + clog);
+      assert.ok(clog.includes("codx_prev=true"), "codex temp home must preserve existing config:\n" + clog);
       console.log("  [ok] remote Codex review gets injected CODEX_HOME pigui-rt MCP + reads source file");
     }
 
