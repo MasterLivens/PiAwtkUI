@@ -819,6 +819,32 @@ static char* remote_agent_script_b64(void) {
   return b64;
 }
 
+static char* remote_tool_b64(const char* name) {
+  const char* root = app_res_root();
+  char* cands[4];
+  int32_t i;
+  char* data = NULL;
+  char* out = NULL;
+  cands[0] = (root != NULL && root[0] != '\0') ? xstrdupf("%s/../tools/%s", root, name) : NULL;
+  cands[1] = (root != NULL && root[0] != '\0') ? xstrdupf("%s/../../tools/%s", root, name) : NULL;
+  cands[2] = xstrdupf("tools/%s", name);
+  cands[3] = NULL;
+  for (i = 0; i < 3; i++) {
+    size_t len = 0;
+    if (cands[i] == NULL) continue;
+    data = read_file_all(cands[i], &len);
+    if (data != NULL && len > 0) {
+      out = base64_encode(data, (int32_t)len);
+      TKMEM_FREE(data);
+      break;
+    }
+    TKMEM_FREE(data);
+    data = NULL;
+  }
+  for (i = 0; i < 3; i++) TKMEM_FREE(cands[i]);
+  return out;
+}
+
 static char* remote_ps_encoded(const char* script) {
   size_t i, n;
   unsigned char* buf;
@@ -1008,6 +1034,58 @@ static void local_service_save_cfg(const char* port_s, const char* token) {
   tk_strncpy(s_local_token, token == NULL ? "" : token, sizeof(s_local_token) - 1);
 }
 
+static char s_local_ui_nonce[80] = "";
+
+static void ensure_local_ui_nonce(void) {
+  if (s_local_ui_nonce[0] == '\0') {
+    remote_gen_token(s_local_ui_nonce, sizeof(s_local_ui_nonce));
+  }
+}
+
+/* 与 pi.c 的 pi_env_set 同逻辑：给子进程环境表设置/替换一个键。 */
+static char** ui_env_set(char** env, const char* key, const char* value) {
+  size_t klen = strlen(key);
+  int32_t n = 0;
+  int32_t i = 0;
+  char* item = NULL;
+  char** ne = NULL;
+  if (env != NULL) {
+    while (env[n] != NULL) n++;
+    for (i = 0; i < n;) {
+      const char* e = env[i];
+      bool_t match = TRUE;
+      size_t j;
+      for (j = 0; j < klen; j++) {
+        char a = e[j];
+        char b = key[j];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) {
+          match = FALSE;
+          break;
+        }
+      }
+      if (match && e[klen] == '=') {
+        TKMEM_FREE(env[i]);
+        memmove(&env[i], &env[i + 1], sizeof(char*) * (size_t)(n - i));
+        n--;
+      } else {
+        i++;
+      }
+    }
+  }
+  item = xstrdupf("%s=%s", key, value);
+  if (item == NULL) return env;
+  ne = (char**)TKMEM_REALLOC(env, sizeof(char*) * (size_t)(n + 2));
+  if (ne == NULL) {
+    TKMEM_FREE(item);
+    return env;
+  }
+  ne[n] = item;
+  ne[n + 1] = NULL;
+  return ne;
+}
+
 static bool_t remote_start_local_agent(int32_t port, const char* token, char** err_msg) {
   char* node = pi_find_node_bin();
   char* script = NULL;
@@ -1044,6 +1122,7 @@ static bool_t remote_start_local_agent(int32_t port, const char* token, char** e
     int32_t argc = 0;
     tk_process_t* proc = tk_process_create();
     char* perr = NULL;
+    char** child_env = NULL;
     char* adir = app_state_dir();
     char* alog = adir == NULL ? NULL : path_join(adir, "local-agent.log");
     argv[argc++] = node == NULL ? (char*)"node" : node;
@@ -1059,7 +1138,11 @@ static bool_t remote_start_local_agent(int32_t port, const char* token, char** e
       argv[argc++] = trash_dir;
     }
     argv[argc] = NULL;
-    if (proc == NULL || tk_process_start(proc, NULL, argv, NULL, alog, &perr) != RET_OK) {
+    ensure_local_ui_nonce();
+    child_env = platform_create_child_env(NULL);
+    child_env = ui_env_set(child_env, "PIGUI_UI_NONCE", s_local_ui_nonce);
+    if (proc == NULL || tk_process_start(proc, NULL, argv, child_env, alog, &perr) != RET_OK) {
+      if (child_env != NULL) platform_free_env(child_env);
       if (err_msg != NULL)
         *err_msg = xstrdupf("本机 agent 启动失败：%s", perr == NULL ? "?" : perr);
       TKMEM_FREE(perr);
@@ -1071,6 +1154,7 @@ static bool_t remote_start_local_agent(int32_t port, const char* token, char** e
       TKMEM_FREE(script);
       return FALSE;
     }
+    if (child_env != NULL) platform_free_env(child_env);
     TKMEM_FREE(trash_dir);
     TKMEM_FREE(alog);
     TKMEM_FREE(adir);
@@ -1253,17 +1337,31 @@ static bool_t remote_start_agent(const char* host_input, int32_t port, const cha
   if (out_info != NULL) *out_info = NULL;
   if (err_msg != NULL) *err_msg = NULL;
   app_logf("步骤：启动远端服务 host=%s port=%d local=%d", host_input, (int)port, (int)local);
-  b64 = remote_agent_script_b64();
-  if (b64 == NULL) {
-    if (err_msg != NULL) *err_msg = xstrdup("找不到内置的 pigui-agent.js（资源缺失）");
-    return FALSE;
+  {
+    char* b64_agent = remote_agent_script_b64();
+    char* b64_rt = remote_tool_b64("pigui-rt.js");
+    char* b64_mcp = remote_tool_b64("pigui-mcp.js");
+    if (b64_agent == NULL) {
+      TKMEM_FREE(b64_rt);
+      TKMEM_FREE(b64_mcp);
+      if (err_msg != NULL) *err_msg = xstrdup("找不到内置的 pigui-agent.js（资源缺失）");
+      return FALSE;
+    }
+    b64 = xstrdupf("{\"agent\":\"%s\",\"rt\":\"%s\",\"mcp\":\"%s\"}", b64_agent,
+                   b64_rt == NULL ? "" : b64_rt, b64_mcp == NULL ? "" : b64_mcp);
+    TKMEM_FREE(b64_agent);
+    TKMEM_FREE(b64_rt);
+    TKMEM_FREE(b64_mcp);
+    if (b64 == NULL) return FALSE;
   }
   bootstrap = xstrdupf(
       "const fs=require('fs'),os=require('os'),p=require('path'),cp=require('child_process');"
       "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{"
-      "const f=p.join(os.homedir(),'.pi','agent','bin','pigui-agent.js');"
-      "fs.mkdirSync(p.dirname(f),{recursive:true});"
-      "fs.writeFileSync(f,Buffer.from(d.trim(),'base64'));"
+      "let j;try{j=JSON.parse(d.trim());}catch(e){j={agent:d.trim()};}"
+      "const dir=p.join(os.homedir(),'.pi','agent','bin');fs.mkdirSync(dir,{recursive:true});"
+      "const f=p.join(dir,'pigui-agent.js');fs.writeFileSync(f,Buffer.from(j.agent||'','base64'));"
+      "if(j.rt)fs.writeFileSync(p.join(dir,'pigui-rt.js'),Buffer.from(j.rt,'base64'));"
+      "if(j.mcp)fs.writeFileSync(p.join(dir,'pigui-mcp.js'),Buffer.from(j.mcp,'base64'));"
       "try{const out=cp.execSync('ps -eo pid=,args=',{encoding:'utf8'});"
       "for(const l of out.split(/\\r?\\n/)){const m=/^\\s*(\\d+)\\s+(.*)$/.exec(l);"
       "if(m&&+m[1]>1&&+m[1]!==process.pid&&m[2].includes('pigui-agent.js')&&!m[2].includes('PIGUI_AGENT_STARTED'))"
@@ -1317,10 +1415,13 @@ static bool_t remote_start_agent(const char* host_input, int32_t port, const cha
     if (!started) {
       /* POSIX shell 不行就试 Windows 远端 PowerShell（-EncodedCommand 避开 cmd 引号问题） */
       char* ps_script = xstrdupf(
-          "$ErrorActionPreference='Stop';$b=[Console]::In.ReadToEnd();"
-          "$f=Join-Path $env:USERPROFILE '.pi\\agent\\bin\\pigui-agent.js';"
-          "New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null;"
-          "[IO.File]::WriteAllBytes($f,[Convert]::FromBase64String($b.Trim()));"
+          "$ErrorActionPreference='Stop';$a=[Console]::In.ReadToEnd();"
+          "$j=$a|ConvertFrom-Json;$dir=Join-Path $env:USERPROFILE '.pi\\agent\\bin';"
+          "New-Item -ItemType Directory -Force $dir | Out-Null;"
+          "$f=Join-Path $dir 'pigui-agent.js';"
+          "[IO.File]::WriteAllBytes($f,[Convert]::FromBase64String($j.agent));"
+          "if($j.rt){[IO.File]::WriteAllBytes((Join-Path $dir 'pigui-rt.js'),[Convert]::FromBase64String($j.rt));}"
+          "if($j.mcp){[IO.File]::WriteAllBytes((Join-Path $dir 'pigui-mcp.js'),[Convert]::FromBase64String($j.mcp));}"
           "try{Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
           "Where-Object {$_.CommandLine -like '*pigui-agent.js*' -and $_.ProcessId -ne $PID} | "
           "ForEach-Object {Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue};"
@@ -2835,7 +2936,8 @@ static void remote_approval_send(bool_t allow) {
   local_service_load();
   port = atoi(s_local_port);
   if (port <= 0) port = REMOTE_DEFAULT_PORT;
-  if (!remote_approval_respond("127.0.0.1", port, s_local_token, s_approval_id, allow, &err)) {
+  if (!remote_approval_respond_ex("127.0.0.1", port, s_local_token, s_approval_id, allow,
+                                  s_local_ui_nonce[0] != '\0' ? s_local_ui_nonce : NULL, &err)) {
     app_logf("approval_respond failed: %s", err == NULL ? "?" : err);
   }
   TKMEM_FREE(err);

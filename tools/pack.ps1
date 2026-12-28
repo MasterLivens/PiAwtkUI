@@ -224,6 +224,12 @@ if (Test-Path "res\i18n") {
 $agentSrc = "res\assets\default\raw\agent\pigui-agent.js"
 if (-not (Test-Path $agentSrc)) { throw "找不到 $agentSrc（发布包必须包含远程会话代理）" }
 Copy-Item $agentSrc (Join-Path $stage "pigui-agent.js") -Force
+# MCP 桥与回源 helper（供“复制 MCP 配置”与远端部署使用）
+if (Test-Path "tools\pigui-mcp.js") {
+  New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools") | Out-Null
+  Copy-Item "tools\pigui-mcp.js" (Join-Path $stage "tools\pigui-mcp.js") -Force
+  if (Test-Path "tools\pigui-rt.js") { Copy-Item "tools\pigui-rt.js" (Join-Path $stage "tools\pigui-rt.js") -Force }
+}
 Copy-Item README.md $stage
 if (Test-Path README.zh-CN.md) { Copy-Item README.zh-CN.md $stage } else { Write-Warning "没有 README.zh-CN.md（中文说明没进包）" }
 Copy-Item THIRD-PARTY.md $stage

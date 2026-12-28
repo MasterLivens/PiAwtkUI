@@ -1092,8 +1092,9 @@ static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJS
   return TRUE;
 }
 
-bool_t remote_approval_respond(const char* host, int32_t port, const char* token,
-                               const char* approval_id, bool_t allow, char** err_msg) {
+bool_t remote_approval_respond_ex(const char* host, int32_t port, const char* token,
+                                  const char* approval_id, bool_t allow, const char* ui_nonce,
+                                  char** err_msg) {
   remote_host_t h;
   cJSON* extra = NULL;
   char* line = NULL;
@@ -1109,8 +1110,10 @@ bool_t remote_approval_respond(const char* host, int32_t port, const char* token
   if (extra == NULL) return FALSE;
   cJSON_AddStringToObject(extra, "approvalId", approval_id);
   cJSON_AddBoolToObject(extra, "allow", allow ? 1 : 0);
-  {
-    /* 读取本机 UI nonce（agent-ui-nonce-<port>），作为本地 UI 授权凭证 */
+  if (ui_nonce != NULL && ui_nonce[0] != '\0') {
+    cJSON_AddStringToObject(extra, "uiNonce", ui_nonce);
+  } else {
+    /* 回退：读取文件形式的 UI nonce（外部启动的 agent） */
     char* base = app_state_dir();
     char* np = (base == NULL) ? NULL : xstrdupf("%s/agent-ui-nonce-%d", base, (int)port);
     char* txt = (np == NULL) ? NULL : read_file_all(np, NULL);
@@ -1140,6 +1143,11 @@ bool_t remote_approval_respond(const char* host, int32_t port, const char* token
   }
   cJSON_Delete(extra);
   return ok;
+}
+
+bool_t remote_approval_respond(const char* host, int32_t port, const char* token,
+                               const char* approval_id, bool_t allow, char** err_msg) {
+  return remote_approval_respond_ex(host, port, token, approval_id, allow, NULL, err_msg);
 }
 
 bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg) {

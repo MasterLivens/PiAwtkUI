@@ -207,3 +207,133 @@ node tools/test_review_loop.js   PASSED
 - M4 多项 UI 需求缺失或无效。
 
 建议按上述优先级修复并补充覆盖真实跨机路径、权限拦截、审批安全与 UI 行为的自动化测试后，再重新评审验收。
+
+---
+
+# 第二轮复审（提交 `9dfc316`）
+
+> 复审日期：2026-12-28  
+> 说明：提交 `9dfc316` 修复了首轮评审的大部分后端问题，但 M4 交互明确标注为 deferred（延后），跨机回源桥在真实部署与真实 CLI 下仍存在阻断性问题。
+
+## 1. 复审测试结果
+
+以下 4 个 Node 测试套件在 `9dfc316` 下全部通过：
+
+```text
+node tools/test_session_hub.js   PASSED
+node tools/test_mcp_hub.js       PASSED
+node tools/test_runners.js       PASSED
+node tools/test_review_loop.js   PASSED
+```
+
+测试新增了 `meta.caller`、`fromSeq/limit`、auto sessionPath、UI nonce、rt_ls 授权、`.github` 路径、远端 `RT_CONTENT` 回源等断言，但部分断言仍依赖假 CLI 与单机环境，不能代表真实跨机部署。
+
+## 2. 首轮问题修复状态
+
+| 首轮问题 | 状态 | 说明 |
+| --- | --- | --- |
+| P0-1 远端 rt 回源未接入 Runner | **部分修复，真实场景仍阻断** | 新增 `tools/pigui-rt.js` 桥与远端 Runner 环境变量/ACP MCP 注入；但存在部署缺失、CLI 接入不完整、反向连通性与令牌过度授权问题，见 3.1 |
+| P0-2 非 Codex Runner review 只读 | **部分修复** | Hermes 对 `session/request_permission` 返回 `reject_once`；Antigravity 加 `--read-only` 与 `PIGUI_REVIEW_READONLY=1`；真实 CLI 兼容性未验证，见 3.2 |
+| P0-3 审批绕过 / symlink / rt_ls 授权 / `.git` 误杀 | **基本修复，残留风险** | 增加 loopback + UI nonce 校验、realpath 绑定、`rt_ls` 授权流、路径分段 `.git` 校验；但 nonce 文件权限与审批通知通道仍有问题，见 3.3 |
+| P0-4 `meta.caller` 未写入 | **已修复主路径，语义仍有 bug** | Hub 统一注入 `meta.caller/clientKind/depth`；但复用会话时 `hub.origin` 全局共享导致人类消息可能被误标为外部 Agent，见 3.4 |
+| P2-1 MCP `wait_turn/read_session/send_message` 语义 | **部分修复，有新问题** | fromSeq/limit、超时保留部分事件、autoSession、send_message depth 已实现；但有队列内存增长与旧事件串轮风险，见 3.5 |
+| P2-2 按轮 Runner 队列丢消息 | **已修复** | turn-based 与 ACP 均保留并消费队列；ACP 就绪前多条排队并发发送为边缘问题 |
+| P2-3 默认 sessionPath 路径 | **已修复** | 目标 Hub 在 `sessionsRoot()` 下自动生成会话文件 |
+| P2-4 `open_workspace` 暴露面 | **部分修复** | 限制 localhost 且要求 `sessionPath`，但未真正绑定任务/会话，见 3.6 |
+| P2-5 M4 UI 缺失 | **未修复（提交说明明确延后）** | M4.2/M4.3/M4.4 Web/M4.5/M4.7 Web/打包与 uiauto 仍缺失，见 3.7 |
+| P2-6 treeDigest / 清理 | **基本修复** | 文件内容哈希已加；临时 cwd 与部分清理仍有遗留 |
+
+## 3. 本轮发现的问题
+
+### 3.1 P0：远端 rt 回源桥在真实部署与真实 CLI 下仍不可用
+
+1. **远端部署不携带 helper/mcp 文件**
+   - 远端部署脚本只把 `pigui-agent.js` 单个文件写入远端 `~/.pi/agent/bin/pigui-agent.js`。
+   - `tools/pigui-rt.js`、`tools/pigui-mcp.js` 没有随远端部署复制；`pack.ps1` 也仍未把二者打进发布包。
+   - `findRtHelperPath()` 在开发仓库中能通过 `__dirname`/`cwd` 找到工具，但在真实远端机器上大概率返回空 → `PIGUI_RT_HELPER` 未注入 → Hermes 不会注册 `pigui-rt` MCP，Codex/Antigravity 无桥可用。测试依赖仓库路径。
+
+2. **Codex / Antigravity 没有可调用的工具注入**
+   - `createTurnBasedRunner` 只给子进程加 `PIGUI_RT_*` 环境变量，没有配置 MCP 服务器，也没有在提示词中给出 helper 调用方式。
+   - `decoratePrompt` 仍只写“必须通过 rt_ls / rt_read 访问”，但 Codex/Antigravity 的真实 CLI 并不知道这两个名字对应什么工具。
+   - Codex `--sandbox read-only` 通常限制网络；`tools/pigui-rt.js` 需要访问源 Hub WebSocket，沙箱内执行 helper 可能直接失败。应通过 Codex MCP 配置（沙箱外）注入，而不是依赖 shell 调用。
+   - 假 CLI 用自定义 `READ_RT_FILE:` 模式直接 `spawnSync` helper，未验证真实模型工具调用。
+
+3. **Antigravity `--read-only` 参数未经真实 CLI 验证**
+   - 若真实 `agy` 不支持 `--read-only`，review 模式会直接启动失败；`PIGUI_REVIEW_READONLY=1` 是否被 `agy` 识别也未知。
+
+4. **直连回源违背“单入口 1 跳中继”网络模型**
+   - 源 Hub 把 LAN 地址、端口和**源 Hub 完整 token** 通过 `subscribe.rt` 下发给远端，远端 Runner 直接回连源 Hub。
+   - 需要远端反向访问源主机端口（NAT/防火墙下可能不可达；测试用 `PIGUI_RT_HUB_HOST=127.0.0.1` 同机绕过）。
+   - 完整 Hub token 进入远端子进程环境变量，远端机器上的 Agent/进程可读取并直连源 Hub 调用任意鉴权 action（list_sessions/delete_session/rt_read 等），权限范围远大于只读回源。应改为经现有加密中继代理，或签发仅限该 workspaceId 的只读临时凭证。
+
+5. **ACP `mcpServers` 结构未按真实 Hermes 验证**
+   - `[ { name, command, args, env } ]` 的字段格式（尤其 `env` 是对象还是数组）需对照真实 ACP/Hermes 规范验证；假 CLI 不做 schema 校验。
+
+6. **`pigui-rt.js mcp` 暴露了完整 pigui-mcp 的 8 个工具**
+   - 注给远端评审的 MCP 实际是完整 `pigui-mcp.js`，包含 `dispatch_task`/`send_message`/`interrupt_session` 等，不仅限于 `rt_ls/rt_read`。
+   - 应提供仅含 `rt_ls/rt_read` 且绑定 workspaceId 的受限 MCP。
+
+### 3.2 P1：只读保护仍有真实 CLI 兼容性风险
+
+- Hermes ACP 对所有 `session/request_permission` 一律 `reject_once`。若真实 Hermes 对**只读操作**也发权限请求，评审将无法读取仓库；应按工具类型/权限种类区分，允许只读、拒绝写/执行。
+- Antigravity 的只读依赖未验证的 `--read-only` 参数与 `PIGUI_REVIEW_READONLY` 环境变量。
+- Pi Runner 仍仅靠 prompt 约束（文档已承认，但仍是验收缺口）。
+
+### 3.3 P1：审批机制残留风险
+
+- **nonce 文件对同用户本地 Agent 可读**：`agent-ui-nonce-<port>` 位于用户数据目录，权限 0600 在 Windows 上基本无效；本机以同一 OS 用户运行的评审 Agent 可读取 nonce 并调用 `approval_respond` 自审批。至少应将 nonce 放在仅本机 UI 持有的通道/内存（如启动时经受限 pipe/环境传给桌面进程），或要求审批请求先由 UI 展示确认。
+- **审批通知只广播给 Hub 订阅者**：若源主机 piGui 当前没有订阅任何会话，`broadcastApprovalRequest` 没有任何接收者，审批卡片不会出现，只能超时拒绝。需要独立于会话订阅的常驻控制连接或本机服务事件通道。
+- **`PIGUI_UI_NONCE` 环境变量覆盖时不会写 nonce 文件**，C 桌面端读取文件为空，会无法提交审批；启动流程需明确一致行为。
+- **`rt_ls` 已支持授权**，`realpath` 绑定与 `.github` 放行也已在测试中验证，这部分修复正确。
+
+### 3.4 P1：`meta.caller` 来源角标在复用会话时错标人类消息
+
+- `hub.origin` 是 Hub 级共享字段；MCP 订阅后 `hub.origin` 为 `{caller: "mcp@local", ...}`。
+- 之后桌面端用户在同一会话输入消息（不带 origin 的普通 input）时，`hubAttachCallerMeta` 仍会按旧的 `hub.origin` 给人类消息打上 `meta.caller = mcp@local`。
+- 多个订阅者（人类桌面端 + 外部 MCP）共享同一 Hub 时，无法区分每条输入的来源。
+- 应按**每条 input 的发起 client/sub**记录来源，而不是依赖 Hub 级 `hub.origin`；外部 MCP 输入的 meta 只在本次输入消息上携带，人类输入消息不应带外部 caller 或需标记为 human。
+
+### 3.5 P2：MCP 会话事件队列的新问题
+
+- `read_session` 改为读取 `sess.eventLog` 后不再清空 `sess.queue`；`openHubSession.onData` 在无 waiter 时仍不断 `queue.push(msg)`，长时间会话会内存增长，`queue` 与 `eventLog` 双份堆积。
+- 因为队列不再被 `read_session` 消费，之后调用**不带 `fromSeq`** 的 `wait_turn` 可能直接取到上一轮遗留的 `agent_settled`/`agent_end`，返回过期的轮次结果。建议 `wait_turn` 未给 `fromSeq` 时记录上次消费 seq，或始终要求基于 `startSeq/fromSeq`。
+- `ensureSessionOpen` 在会话不存在时会按 `dirname(sessionPath)` 新建一个会话，而不是返回明确错误，可能掩盖路径写错。
+
+### 3.6 P2：`open_workspace` 绑定流于形式
+
+- 现在要求 localhost 且 `sessionPath` 非空，但任意本机 token 客户端仍可传任意假 sessionPath 为任意 git 仓库签发 workspaceId。
+- MCP 远端 review 时传入的 `signSession` 是 `auto@<cwd>#<timestamp>` 合成字符串，并非远端最终生成的自动 session 路径，未真正与会话关联。
+- 建议只在 `dispatch_task` 内部签发并绑定源/目标 session，或使用一次性 dispatch token。
+
+### 3.7 M4 UI 与打包仍未完成
+
+`9dfc316` 提交说明明确“UI interactions deferred”，首轮报告中的 M4 缺口仍全部存在：
+
+- M4.3 新建会话选择后端 Agent：仍缺失。
+- M4.2 多格式 MCP 配置复制（Antigravity/Codex/Hermes/Pi）：仍只复制通用 `mcpServers` JSON；`pack.ps1` 未打包 `tools/pigui-mcp.js` 与 `tools/pigui-rt.js`。
+- M4.4 Web 端 caller 角标：仍未渲染；且如上存在错标问题。
+- M4.5 多 Agent 评审弹窗（勾选主机+Agent）：仍只有注入通用 prompt 的右键菜单。
+- M4.7 Web 端审批卡片：仍缺失；已有弹窗时新请求会被丢弃；关闭弹窗不发送拒绝。
+- M4.6 uiauto 回归测试：未新增。
+- 桌面端 C 代码本轮增加了 nonce 读取，但未重新跑 C 编译/uiauto 验证（提交说明称已 rebuild，评审环境未复验）。
+
+### 3.8 其他细节
+
+- 远端缺 `cwd` 时会创建 `os.tmpdir()/pigui-agent-cwd-*`，Hub 结束后未清理，长期运行会遗留临时目录。
+- ACP 在 `session/new` 完成后用 `for (const req of q) sendPrompt(req)` 一次性发送所有就绪前排队的 prompt，多条时并发 `session/prompt` 可能串轮；应只取第一条，其余继续排队。
+- depth 守卫仍信任调用方传入的 `depth`：被委派会话的 Agent 再调用 `dispatch_task(depth: 0)` 可绕开递归限制；Hub 未基于父子会话/凭证强制维护真实调用链深度。
+- `gitSnapshot` 对 >8MB 的改动文件退回 size+mtime 元数据哈希，仍非内容哈希（边界情况）。
+
+## 4. 第二轮结论
+
+相比首轮，`9dfc316` 实质修复了：`meta.caller` 主路径注入、审批 realpath/rt_ls 授权/`.git` 误杀、auto sessionPath、Runner 队列丢消息、MCP fromSeq 基础语义、远端 cwd 回退等，质量明显提升。
+
+但当前仍**不能通过验收**：
+
+1. 远端 rt 回源桥依赖本地 tools 文件、未注入到 Codex/Antigravity 的真实工具链，且直连源 Hub 的设计在跨机网络与令牌权限上不成立；
+2. 审批 nonce 仍可被同用户本地 Agent 读取，审批通知在无会话订阅时丢失；
+3. `meta.caller` 在复用会话场景会把人类消息误标为外部 Agent；
+4. M4 UI、打包与回归测试仍未完成；
+5. depth 守卫仍可被自报 depth 绕过。
+
+建议下一轮优先完成：将回源请求改为经现有 1 跳中继代理 + 受限 workspace 凭证（避免直连和明文暴露 token）、随远端部署与发布包携带 `pigui-rt.js/pigui-mcp.js`、为 Codex/Antigravity 注入真实 MCP 工具并在真实 CLI 上验证、修复 `hub.origin` 每消息来源、常驻审批通知通道与 nonce 隔离，最后补齐 M4 UI 与 uiauto 回归。

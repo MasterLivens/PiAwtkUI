@@ -31,6 +31,19 @@ if (delayMs > 0) {
 }
 
 log(`codex args=${JSON.stringify(args)} prompt=${prompt} sandbox=${sandbox} resume=${isResume}`);
+{
+  let mcpInjected = false;
+  try {
+    if (process.env.CODEX_HOME) {
+      const cp = require("path");
+      const cfg = fs.readFileSync(cp.join(process.env.CODEX_HOME, "config.toml"), "utf8");
+      mcpInjected = cfg.includes("pigui-rt") && cfg.includes("mcp_optional_startup_grace_ms");
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  log(`codx_mcp=${mcpInjected}`);
+}
 
 function readRtIfRequested(prompt) {
   const m = /READ_RT_FILE:(\S+)/.exec(prompt || "");

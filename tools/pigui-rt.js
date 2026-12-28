@@ -20,6 +20,7 @@ const env = Object.assign({}, process.env, {
   PIGUI_LOCAL_HUB_HOST: process.env.PIGUI_RT_HUB_HOST || process.env.PIGUI_LOCAL_HUB_HOST || "127.0.0.1",
   PIGUI_LOCAL_HUB_PORT: process.env.PIGUI_RT_HUB_PORT || process.env.PIGUI_LOCAL_HUB_PORT || "",
   PIGUI_LOCAL_HUB_TOKEN: process.env.PIGUI_RT_HUB_TOKEN || process.env.PIGUI_LOCAL_HUB_TOKEN || "",
+  PIGUI_LOCAL_HUB_SCOPE: process.env.PIGUI_RT_WORKSPACE_ID || process.env.PIGUI_LOCAL_HUB_SCOPE || "",
 });
 
 const mode = process.argv[2] || "";

@@ -787,8 +787,10 @@ function createWorkspace(req) {
   }
 
   const workspaceId = "ws_" + crypto.randomBytes(18).toString("hex");
+  const rtToken = "rt_" + crypto.randomBytes(24).toString("hex");
   const ws = {
     workspaceId,
+    rtToken,
     repoRoot,
     root,
     commit: snap.commit,
@@ -812,6 +814,7 @@ function createWorkspace(req) {
     ok: true,
     workspace: {
       workspaceId,
+      rtToken,
       commit: snap.commit,
       treeDigest: snap.treeDigest,
       root,
@@ -1272,6 +1275,14 @@ function decoratePrompt(hub, promptText) {
         hub.workspace.workspaceId +
         "）；不得凭 diff 文本臆测。"
     );
+    if (hub.rt && hub.rt.workspaceId) {
+      const helper = findRtHelperPath();
+      if (helper) {
+        parts.push(
+          "[回源命令] 可用命令：node \"" + helper + "\" ls <相对路径> ；node \"" + helper + "\" read <相对路径> [offset] [limit]（环境变量已配置 workspace/token）。"
+        );
+      }
+    }
   }
   if (parts.length === 0) return promptText;
   return parts.join("\n") + "\n\n" + promptText;
@@ -1558,11 +1569,12 @@ function createWsConn(socket, head) {
 /* ==================== WebSocket 之上的 PIGUI2 加密层 ====================
  * 握手阶段使用 WS text 帧（HMAC 证明双方持有同一 token，token 不经网络传输）；
  * 握手完成后所有业务 JSONL 均经 WS binary 帧承载 AES-256-GCM 加密帧。 */
-function createSecureConn(ws) {
+function createSecureConn(ws, opts) {
   const state = {
     ws,
     established: false,
     closed: false,
+    scopedWorkspaceId: null,
     sendKey: null,
     recvKey: null,
     sendSeq: 0,
@@ -1571,7 +1583,7 @@ function createSecureConn(ws) {
     onReady: null,
     onClose: null,
   };
-  const master = secureMasterKey();
+  let master = secureMasterKey();
   let phase = 0;
   let cnonce = "";
   let snonce = "";
@@ -1679,14 +1691,35 @@ function createSecureConn(ws) {
     }
     const line = msg.toString("utf8").trim();
     if (phase === 0) {
+      let helloNonce = null;
       const m = /^PIGUI2 ([0-9a-f]{32})$/.exec(line);
-      if (!m) {
+      if (m) {
+        helloNonce = m[1];
+      } else {
+        const mrt = /^PIGUI2-RT (\S+) ([0-9a-f]{32})$/.exec(line);
+        if (mrt && opts && typeof opts.resolveRtToken === "function") {
+          const tok = opts.resolveRtToken(mrt[1]);
+          if (!tok) {
+            ws.sendText("PIGUI2-ERR unauthorized");
+            ws.close(1008);
+            fail("bad rt hello");
+            return;
+          }
+          master = crypto
+            .createHmac("sha256", SECURE_MASTER_LABEL)
+            .update(String(tok), "utf8")
+            .digest();
+          state.scopedWorkspaceId = mrt[1];
+          helloNonce = mrt[2];
+        }
+      }
+      if (!helloNonce) {
         ws.sendText("PIGUI2-ERR protocol");
         ws.close(1008);
         fail("bad hello");
         return;
       }
-      cnonce = m[1];
+      cnonce = helloNonce;
       snonce = crypto.randomBytes(16).toString("hex");
       const proof = secureHmacHex(master, "piGui-v2-server", cnonce, snonce);
       if (!ws.sendText("PIGUI2-OK " + snonce + " " + proof)) {
@@ -1783,10 +1816,9 @@ function hubTrackTurn(hub, eventObj, seq) {
   }
 }
 
-function hubAttachCallerMeta(hub, ev) {
+function hubAttachCallerMeta(ev, origin) {
   if (!ev || typeof ev !== "object") return ev;
   if (ev.type !== "message_start" || !ev.message || ev.message.role !== "user") return ev;
-  const origin = hub && hub.origin ? hub.origin : null;
   if (!origin) return ev;
   const caller = typeof origin.caller === "string" ? origin.caller : undefined;
   const clientKind = typeof origin.clientKind === "string" ? origin.clientKind : undefined;
@@ -1808,7 +1840,6 @@ function hubAttachCallerMeta(hub, ev) {
 }
 
 function hubBroadcast(hub, eventObj) {
-  hubAttachCallerMeta(hub, eventObj);
   const seq = ++hub.seq;
   hubTrackTurn(hub, eventObj, seq);
   let bytes = 0;
@@ -1848,6 +1879,14 @@ function hubScheduleIdle(hub) {
     logLine(`hub idle recycle key=${hub.key}`);
     hub.exited = true;
     if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
+    if (hub.tempCwd) {
+      try {
+        fs.rmSync(hub.tempCwd, { recursive: true, force: true });
+      } catch (e) {
+        /* ignore */
+      }
+      hub.tempCwd = null;
+    }
     try {
       if (hub.child && hub.child.stdin) hub.child.stdin.end();
     } catch (e) {
@@ -2208,6 +2247,7 @@ function hubHandleClientInput(hub, sub, payload) {
     hadId,
     switchTarget,
     promptText,
+    origin: sub.origin || null,
     sawRealUserMsg: false,
   });
 
@@ -2287,13 +2327,15 @@ function piRunnerHandleLine(hub, line) {
       if (owner.promptText !== null && ev.success === true && !owner.sawRealUserMsg) {
         const disp = ev.data && typeof ev.data.disposition === "string" ? ev.data.disposition : "";
         if (disp !== "queued" && disp !== "handled") {
-          hubBroadcast(hub, {
+          const uev = {
             type: "message_start",
             message: {
               role: "user",
               content: [{ type: "text", text: owner.promptText }],
             },
-          });
+          };
+          hubAttachCallerMeta(uev, owner.origin || null);
+          hubBroadcast(hub, uev);
           hub.pendingUsers.push({
             msgText: owner.promptText,
             hubId: ev.id,
@@ -2427,6 +2469,7 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     repoAccess: o.repoAccess === "local" || o.repoAccess === "rt" ? o.repoAccess : "auto",
     useRt: !!o.useRt,
     rt: o.rt && typeof o.rt === "object" ? o.rt : null,
+    tempCwd: typeof o.tempCwd === "string" && o.tempCwd ? o.tempCwd : null,
     running: false,
     lastTurnEndSeq: 0,
     turnCount: 0,
@@ -2463,6 +2506,14 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     hub.exited = true;
     hub.running = false;
     hub.exitCode = typeof code === "number" ? code : -1;
+    if (hub.tempCwd) {
+      try {
+        fs.rmSync(hub.tempCwd, { recursive: true, force: true });
+      } catch (e) {
+        /* ignore */
+      }
+      hub.tempCwd = null;
+    }
     const errTail = (hub.stderrTail || "").trim();
     if (hub.idleTimer) {
       clearTimeout(hub.idleTimer);
@@ -2523,7 +2574,7 @@ function createPiRunner(hub, opts) {
     kind: "pi",
     start() {
       const spec = buildPiSpawnArgs(hub.cwd, hub.sessionPath);
-      const childEnv = Object.assign({}, process.env, {
+      const childEnv = Object.assign(childBaseEnv(), {
         PYTHONIOENCODING: "utf-8",
         PYTHONUTF8: "1",
       });
@@ -2747,6 +2798,8 @@ function findRtHelperPath() {
     }
   }
   const cands = [
+    path.resolve(__dirname, "pigui-rt.js"),
+    path.resolve(__dirname, "tools/pigui-rt.js"),
     path.resolve(__dirname, "../../../../../tools/pigui-rt.js"),
     path.resolve(__dirname, "../../../../tools/pigui-rt.js"),
     path.resolve(process.cwd(), "tools/pigui-rt.js"),
@@ -2761,25 +2814,37 @@ function findRtHelperPath() {
   return "";
 }
 
-/* 将 review 只读标志与远端回源桥（rt hub 连接信息 + helper 路径）注入 Runner 子进程环境。 */
+/* 将 review 只读标志、深度与远端回源桥（受限 rtToken + helper 路径）注入 Runner 子进程环境。 */
 function runtimeEnvForHub(hub) {
   const env = {};
   if (hub.mode === "review") env.PIGUI_REVIEW_READONLY = "1";
+  if (hub.origin && Number.isFinite(Number(hub.origin.depth))) {
+    env.PIGUI_DISPATCH_DEPTH = String(Number(hub.origin.depth));
+  }
   if (hub.rt && hub.rt.workspaceId) {
     env.PIGUI_RT_WORKSPACE_ID = hub.rt.workspaceId;
     if (hub.rt.host) env.PIGUI_RT_HUB_HOST = hub.rt.host;
     if (hub.rt.port) env.PIGUI_RT_HUB_PORT = String(hub.rt.port);
-    if (hub.rt.token) env.PIGUI_RT_HUB_TOKEN = hub.rt.token;
+    if (hub.rt.rtToken) env.PIGUI_RT_HUB_TOKEN = hub.rt.rtToken;
+    else if (hub.rt.token) env.PIGUI_RT_HUB_TOKEN = hub.rt.token;
     const helper = findRtHelperPath();
     if (helper) env.PIGUI_RT_HELPER = helper;
   }
   return env;
 }
 
+function childBaseEnv() {
+  const e = Object.assign({}, process.env);
+  /* 不向子 Agent 泄露本地 UI 审批 nonce */
+  delete e.PIGUI_UI_NONCE;
+  delete e.PIGUI_UI_NONCE_FILE;
+  return e;
+}
+
 function spawnSpecEnv(specEnv, extraEnv) {
   return Object.assign(
     {},
-    process.env,
+    childBaseEnv(),
     { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
     extraEnv || {},
     specEnv || {}
@@ -2979,6 +3044,35 @@ function agentKindSessionId(hub) {
 
 /* ---------------- CodexRunner（codex exec --json，按轮 spawn + thread_id resume） ---------------- */
 
+function writeCodexRtHome(hub) {
+  const helper = findRtHelperPath();
+  if (!hub.rt || !hub.rt.workspaceId || !helper) return null;
+  try {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pigui-codex-home-"));
+    const host = hub.rt.host || "127.0.0.1";
+    const port = String(hub.rt.port || "");
+    const tok = hub.rt.rtToken || hub.rt.token || "";
+    const fwd = (s) => String(s).replace(/\\/g, "/");
+    const cfg = [
+      "mcp_optional_startup_grace_ms = 0",
+      "",
+      "[mcp_servers.pigui-rt]",
+      'command = ' + JSON.stringify(process.execPath),
+      "args = [\"" + fwd(helper) + "\", \"mcp\"]",
+      "[mcp_servers.pigui-rt.env]",
+      "PIGUI_LOCAL_HUB_HOST = \"" + fwd(host) + "\"",
+      "PIGUI_LOCAL_HUB_PORT = \"" + fwd(port) + "\"",
+      "PIGUI_LOCAL_HUB_TOKEN = \"" + fwd(tok) + "\"",
+      "PIGUI_LOCAL_HUB_SCOPE = \"" + fwd(hub.rt.workspaceId) + "\"",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(dir, "config.toml"), cfg, "utf8");
+    return dir;
+  } catch (e) {
+    return null;
+  }
+}
+
 function buildCodexCmd(hub, opts, promptText, state) {
   const custom = process.env.PIGUI_CODEX_CMD;
   const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "codex.cmd" : "codex"];
@@ -2992,9 +3086,15 @@ function buildCodexCmd(hub, opts, promptText, state) {
   }
   if (review) extra.push("--sandbox", "read-only");
   extra.push(promptText);
+  let env;
+  if (hub.rt && hub.rt.workspaceId) {
+    if (!state.codexHome) state.codexHome = writeCodexRtHome(hub);
+    if (state.codexHome) env = { CODEX_HOME: state.codexHome };
+  }
   return {
     cmd: args[0],
     args: args.slice(1).concat(extra),
+    env,
     shell: process.platform === "win32" && !(custom && custom.trim()),
   };
 }
@@ -3315,8 +3415,14 @@ function createAcpRunner(hub, opts) {
     /* 服务端发起的请求（有 id + method） */
     if (msg.id !== undefined && msg.method !== undefined) {
       if (msg.method === "session/request_permission") {
-        /* review 模式强制只读：拒绝写/执行类权限请求，不得无条件 allow_once。 */
-        const outcome = hub.mode === "review" ? "reject_once" : "allow_once";
+        /* review 模式：按工具类型区分——写/执行/删除/网络一律拒绝，只读放行 */
+        let outcome = "allow_once";
+        if (hub.mode === "review") {
+          const tc = (msg.params && msg.params.toolCall) || {};
+          const label = (String(tc.kind || "") + " " + String(tc.title || tc.name || tc.toolCallId || "")).toLowerCase();
+          const writeish = /(write|edit|delete|remove|create|mkdir|exec|run|shell|bash|command|terminal|apply|patch|move|rename|upload|chmod|network|fetch)/;
+          if (writeish.test(label)) outcome = "reject_once";
+        }
         sendMsg({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome } } });
       } else {
         sendMsg({ jsonrpc: "2.0", id: msg.id, result: {} });
@@ -3388,17 +3494,17 @@ function createAcpRunner(hub, opts) {
           const rtEnv = runtimeEnvForHub(hub);
           const mcpServers = [];
           if (hub.rt && hub.rt.workspaceId && rtEnv.PIGUI_RT_HELPER) {
-            const envObj = {
-              PIGUI_RT_WORKSPACE_ID: hub.rt.workspaceId,
-              PIGUI_RT_HUB_HOST: hub.rt.host || "127.0.0.1",
-              PIGUI_RT_HUB_PORT: String(hub.rt.port || ""),
-              PIGUI_RT_HUB_TOKEN: hub.rt.token || "",
-            };
+            const envArr = [
+              { name: "PIGUI_RT_WORKSPACE_ID", value: hub.rt.workspaceId },
+              { name: "PIGUI_RT_HUB_HOST", value: hub.rt.host || "127.0.0.1" },
+              { name: "PIGUI_RT_HUB_PORT", value: String(hub.rt.port || "") },
+              { name: "PIGUI_RT_HUB_TOKEN", value: hub.rt.rtToken || hub.rt.token || "" },
+            ];
             mcpServers.push({
               name: "pigui-rt",
               command: process.execPath,
               args: [rtEnv.PIGUI_RT_HELPER, "mcp"],
-              env: envObj,
+              env: envArr,
             });
           }
           rpc("session/new", { cwd: hub.cwd, mcpServers }, (r2) => {
@@ -3408,9 +3514,10 @@ function createAcpRunner(hub, opts) {
               state.sessionId = "acp-session";
             }
             state.ready = true;
-            const q = state.queued.slice();
-            state.queued.length = 0;
-            for (const req of q) sendPrompt(req);
+            if (state.queued.length > 0 && !state.turnActive) {
+              const next = state.queued.shift();
+              sendPrompt(next);
+            }
           });
         });
       });
@@ -3522,12 +3629,14 @@ function handleSubscribe(conn, req, leftover) {
 
   let cwd = req.cwd;
   let cwdMissing = !cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory();
+  let tempCwd = null;
   const hasWorkspace = !!(req.workspace && typeof req.workspace === "object");
   if (cwdMissing) {
     /* 跨机路径不可用时，若携带只读回源 workspace，则落到远端临时工作目录。 */
     if (hasWorkspace) {
       try {
         cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pigui-agent-cwd-"));
+        tempCwd = cwd;
         cwdMissing = false;
       } catch (e) {
         /* ignore */
@@ -3562,6 +3671,7 @@ function handleSubscribe(conn, req, leftover) {
   const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
 
   const subscribeOpts = { agentKind, mode, origin };
+  if (tempCwd) subscribeOpts.tempCwd = tempCwd;
 
   if (origin && origin.depth > MAX_DISPATCH_DEPTH) {
     conn.sendJson({
@@ -3645,6 +3755,7 @@ function handleSubscribe(conn, req, leftover) {
         workspaceId: workspace.workspaceId,
         host: typeof req.rt.host === "string" ? req.rt.host : "127.0.0.1",
         port: Number.isFinite(Number(req.rt.port)) ? Number(req.rt.port) : 0,
+        rtToken: typeof req.rt.rtToken === "string" ? req.rt.rtToken : "",
         token: typeof req.rt.token === "string" ? req.rt.token : "",
       };
     }
@@ -3691,6 +3802,7 @@ function handleSubscribe(conn, req, leftover) {
     conn,
     clientId,
     fromSeq,
+    origin: subscribeOpts.origin || null,
     ready: false,
     inBuf: "",
     leftover: leftover || "",
@@ -4508,7 +4620,14 @@ function gracefulShutdown(reason) {
 }
 
 function handleWsConnection(ws) {
-  const conn = createSecureConn(ws);
+  const conn = createSecureConn(ws, {
+    resolveRtToken: (wid) => {
+      const w = workspaces.get(String(wid || ""));
+      if (!w || !w.rtToken) return null;
+      if (Date.now() - w.createdAt > WORKSPACE_TTL_MS) return null;
+      return w.rtToken;
+    },
+  });
   let subscribed = false;
   let plainText = "";
 
@@ -4532,6 +4651,21 @@ function handleWsConnection(ws) {
         return;
       }
       const action = req.action;
+      /* 受限回源连接（PIGUI2-RT）：仅允许对该 workspaceId 调用 rt_ls / rt_read */
+      if (conn.scopedWorkspaceId) {
+        const allowed = action === "rt_ls" || action === "rt_read";
+        if (!allowed || String(req.workspaceId || "") !== conn.scopedWorkspaceId) {
+          conn.sendJson({
+            type: "__agent_response",
+            action,
+            ok: false,
+            code: "READONLY_MODE_ONLY",
+            error: "scoped rt connection may only call rt_ls/rt_read for its workspace",
+          });
+          conn.end();
+          return;
+        }
+      }
       if (action === "ping") {
         let user = "";
         try {

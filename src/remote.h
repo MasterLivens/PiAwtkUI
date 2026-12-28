@@ -53,6 +53,9 @@ bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg);
 /** 向本机/远端 Hub 发送 approval_respond（allow/deny），用于工作区外访问授权。 */
 bool_t remote_approval_respond(const char* host, int32_t port, const char* token,
                                const char* approval_id, bool_t allow, char** err_msg);
+bool_t remote_approval_respond_ex(const char* host, int32_t port, const char* token,
+                                  const char* approval_id, bool_t allow, const char* ui_nonce,
+                                  char** err_msg);
 
 /** 远程目录项（list_dirs 返回）。 */
 typedef struct _remote_dir_t {

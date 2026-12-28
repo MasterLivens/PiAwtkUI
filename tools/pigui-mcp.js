@@ -356,7 +356,10 @@ function connectUpstream(hostCfg, timeoutMs) {
         const expectedAccept = crypto.createHash("sha1").update(wsKey + WS_GUID).digest("base64");
         if (!headText.includes(expectedAccept)) return fail("upstream ws accept mismatch");
         upgraded = true;
-        sock.write(wsEncodeClientFrame(0x1, Buffer.from("PIGUI2 " + cnonce, "utf8")));
+        const helloFrame = hostCfg.scope
+          ? "PIGUI2-RT " + hostCfg.scope + " " + cnonce
+          : "PIGUI2 " + cnonce;
+        sock.write(wsEncodeClientFrame(0x1, Buffer.from(helloFrame, "utf8")));
       }
       processServerFrames();
     });
@@ -452,6 +455,7 @@ function localHubConfig() {
     host: (process.env.PIGUI_LOCAL_HUB_HOST || "127.0.0.1").trim() || "127.0.0.1",
     port,
     token,
+    scope: (process.env.PIGUI_LOCAL_HUB_SCOPE || "").trim(),
   };
 }
 
@@ -547,6 +551,7 @@ function openHubSession(hostCfg, subscribeReq, timeoutMs) {
                 clearTimeout(w.timer);
                 w.resolve(msg);
               } else {
+                if (sess.queue.length > 1000) sess.queue.shift();
                 sess.queue.push(msg);
               }
             }
@@ -782,7 +787,7 @@ async function toolDispatchTask(args) {
         workspaceId: workspace.workspaceId,
         host: pickAdvertiseHost(),
         port: hostCfg.port,
-        token: hostCfg.token,
+        rtToken: workspace.rtToken || "",
       };
     }
   }
@@ -802,7 +807,15 @@ async function toolDispatchTask(args) {
   const finalSession = (hello && hello.sessionPath) || explicitSession || "";
 
   const key = sessionKey(hostId, finalSession);
-  sessions.set(key, { hostId, hostCfg, cwd: hostId ? remoteCwd : cwd, sessionPath: finalSession, agentKind, sess });
+  sessions.set(key, {
+    hostId,
+    hostCfg,
+    cwd: hostId ? remoteCwd : cwd,
+    sessionPath: finalSession,
+    agentKind,
+    lastConsumedSeq: hello.seq || 0,
+    sess,
+  });
   sess.sendInput({ type: "prompt", message: prompt });
   return ok({
     hostId,
@@ -810,7 +823,15 @@ async function toolDispatchTask(args) {
     sessionPath: finalSession,
     startSeq: hello.seq || 0,
     depth,
-    workspace,
+    workspace: workspace
+      ? {
+          workspaceId: workspace.workspaceId,
+          commit: workspace.commit,
+          treeDigest: workspace.treeDigest,
+          root: workspace.root,
+          scope: workspace.scope,
+        }
+      : undefined,
   });
 }
 
@@ -844,7 +865,12 @@ async function resolveCwdForSession(hostId, sessionPath) {
 async function ensureSessionOpen(hostId, sessionPath, fromSeq) {
   let rec = getSession(hostId, sessionPath);
   if (rec) return rec;
-  const cwd = (await resolveCwdForSession(hostId, sessionPath)) || path.dirname(sessionPath);
+  const cwd = await resolveCwdForSession(hostId, sessionPath);
+  if (!cwd) {
+    throw new Error(
+      "session not found in list_sessions and not open in this MCP process: " + sessionPath
+    );
+  }
   const subReq = {
     type: "__agent",
     action: "subscribe",
@@ -865,7 +891,15 @@ async function ensureSessionOpen(hostId, sessionPath, fromSeq) {
     sess.close();
     throw new Error("reopen session rejected: " + (hello && hello.error ? hello.error : "unknown"));
   }
-  rec = { hostId, hostCfg: localHubConfig(), cwd, sessionPath, agentKind: hello.agentKind || "pi", sess };
+  rec = {
+    hostId,
+    hostCfg: localHubConfig(),
+    cwd,
+    sessionPath,
+    agentKind: hello.agentKind || "pi",
+    lastConsumedSeq: hello.seq || 0,
+    sess,
+  };
   sessions.set(sessionKey(hostId, sessionPath), rec);
   return rec;
 }
@@ -895,21 +929,30 @@ async function toolWaitTurn(args) {
       ? Math.max(0, Math.floor(Number(args.fromSeq)))
       : null;
   const rec = await ensureSessionOpen(hostId, sessionPath, fromSeq == null ? 0 : fromSeq);
-  if (fromSeq != null) {
-    const already = rec.sess.findTurnEndAfter(fromSeq);
-    if (already) return buildTurnResult(already);
+  const baseSeq =
+    fromSeq != null
+      ? fromSeq
+      : rec.lastConsumedSeq != null
+        ? rec.lastConsumedSeq
+        : rec.sess.hello
+          ? rec.sess.hello.seq || 0
+          : 0;
+  const already = rec.sess.findTurnEndAfter(baseSeq);
+  if (already) {
+    const out0 = buildTurnResult(already);
+    rec.lastConsumedSeq = Math.max(rec.lastConsumedSeq || 0, out0.lastSeq || 0);
+    return out0;
   }
   const res = await rec.sess.collectUntil(
     (m) => m.op === "event" && isTurnEndEvent(m.event),
     timeoutMs,
-    fromSeq
+    baseSeq
   );
-  if (res.timedOut) {
-    const out = buildTurnResult(res.items, "timeout");
-    out.error = "wait_turn timeout";
-    return out;
-  }
-  return buildTurnResult(res.items);
+  const out = res.timedOut
+    ? Object.assign(buildTurnResult(res.items, "timeout"), { error: "wait_turn timeout" })
+    : buildTurnResult(res.items);
+  rec.lastConsumedSeq = Math.max(rec.lastConsumedSeq || 0, baseSeq, out.lastSeq || 0);
+  return out;
 }
 
 async function toolSendMessage(args) {
@@ -934,6 +977,8 @@ async function toolReadSession(args) {
   const fromSeq = Number.isFinite(Number(args.fromSeq)) ? Math.max(0, Math.floor(Number(args.fromSeq))) : 0;
   const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.floor(Number(args.limit))) : 200;
   const rec = await ensureSessionOpen(hostId, sessionPath, fromSeq);
+  /* eventLog 为权威记录，清空等待队列避免长时间会话双份堆积 */
+  rec.sess.queue.length = 0;
   const items = rec.sess.eventLog
     .filter((e) => e.seq > fromSeq)
     .slice(0, limit)
@@ -1163,6 +1208,9 @@ function rpcError(id, code, message) {
 }
 
 async function handleCall(id, name, args) {
+  if (process.env.PIGUI_LOCAL_HUB_SCOPE && name !== "rt_ls" && name !== "rt_read") {
+    return rpcError(id, -32602, "tool not allowed on scoped rt connection: " + name);
+  }
   const fn = TOOLS[name];
   if (!fn) return rpcError(id, -32602, "unknown tool: " + name);
   try {
@@ -1193,7 +1241,9 @@ function handleRequest(msg) {
     return rpcResult(id, {});
   }
   if (method === "tools/list") {
-    return rpcResult(id, { tools: TOOL_DEFS });
+    const scoped = !!(process.env.PIGUI_LOCAL_HUB_SCOPE && process.env.PIGUI_LOCAL_HUB_SCOPE.trim());
+    const list = scoped ? TOOL_DEFS.filter((t) => t.name === "rt_ls" || t.name === "rt_read") : TOOL_DEFS;
+    return rpcResult(id, { tools: list });
   }
   if (method === "tools/call") {
     return handleCall(id, msg.params && msg.params.name, msg.params && msg.params.arguments);

@@ -525,6 +525,7 @@ async function main() {
       "message_start must carry meta.caller: " + JSON.stringify(userStarts[0].event.message)
     );
     console.log("  [ok] message_start carries meta.caller (M4.4/P0-4)");
+
     console.log("  [ok] dispatch_task streams events to another subscriber");
 
     const w1 = await mcp.call("wait_turn", { sessionPath, timeoutMs: 8000 });
@@ -546,6 +547,30 @@ async function main() {
       assert.strictEqual(rsIncr.parsed.events.length, 0, "read_session fromSeq must return only newer events");
     }
     console.log("  [ok] send_message multi-turn interaction");
+
+    // 人类客户端（无 origin）在同一复用 Hub 输入，不应被误标为外部 Agent
+    {
+      watcher.jsonLines.length = 0;
+      watcher.sendJson({
+        type: "__hub",
+        op: "input",
+        clientId: "mcp-watcher",
+        payload: { type: "prompt", id: "human-1", message: "human direct msg" },
+      });
+      const hmsgs = await collectUntil(
+        watcher,
+        (m) => m.op === "event" && m.event && m.event.type === "agent_settled"
+      );
+      const hu = hmsgs.find(
+        (m) => m.op === "event" && m.event && m.event.type === "message_start" && m.event.message && m.event.message.role === "user" && JSON.stringify(m.event.message.content).includes("human direct msg")
+      );
+      assert.ok(hu, "human user message_start missing");
+      assert.ok(
+        !hu.event.message.meta || !hu.event.message.meta.caller,
+        "human message must not carry external caller: " + JSON.stringify(hu.event.message)
+      );
+      console.log("  [ok] human input in reused hub is not mislabeled as external caller");
+    }
 
     // 4. read_session + interrupt_session
     const rs = await mcp.call("read_session", { sessionPath });

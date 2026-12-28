@@ -248,6 +248,7 @@ async function main() {
     PIGUI_AGENT_IDLE_MS: "800",
     PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
     PIGUI_CODEX_CMD: `"${process.execPath}" "${FAKE_CODEX_JS}"`,
+    FAKECODEX_LOG: path.join(wdB, "codex_b.log"),
     PIGUI_AGY_CMD: `"${process.execPath}" "${FAKE_AGY_JS}"`,
     PIGUI_HERMES_CMD: `"${process.execPath}" "${FAKE_HERMES_JS}"`,
   });
@@ -351,6 +352,26 @@ async function main() {
     assert.strictEqual(rls.parsed.ok, true);
     assert.ok(rls.parsed.entries.some((e) => e.path === "main.c"));
     console.log("  [ok] remote cross-host review via rt backsource (workspace + rt_ls)");
+
+    // 远端 Codex review：通过临时 CODEX_HOME 注入受限 pigui-rt MCP，并真实读取源文件
+    {
+      const remoteCodexSession = path.join(sFolderB, "remote_codex_review.jsonl");
+      const dC = await mcp.call("dispatch_task", {
+        hostId: "remote-b", agentKind: "codex", cwd: projDir,
+        remoteCwd: nonexistentRemoteCwd, sessionPath: remoteCodexSession,
+        prompt: reviewPrompt + " READ_RT_FILE:main.c", mode: "review", repoAccess: "rt", caller: "pi@local",
+      });
+      assert.strictEqual(dC.parsed.ok, true, "remote codex review dispatch failed: " + dC.raw.result.content[0].text);
+      const wC = await mcp.call("wait_turn", { hostId: "remote-b", sessionPath: remoteCodexSession, timeoutMs: 15000 });
+      assert.strictEqual(wC.parsed.status, "done");
+      assert.ok(
+        wC.parsed.replyText.includes("RT_CONTENT:int main(){return 0;}"),
+        "remote codex must read source via rt bridge, got: " + wC.parsed.replyText
+      );
+      const clog = fs.readFileSync(path.join(wdB, "codex_b.log"), "utf8");
+      assert.ok(clog.includes("codx_mcp=true"), "codex must receive injected CODEX_HOME mcp config:\n" + clog);
+      console.log("  [ok] remote Codex review gets injected CODEX_HOME pigui-rt MCP + reads source file");
+    }
 
     console.log("\nAll M3 review-loop E2E tests PASSED.");
   } finally {
