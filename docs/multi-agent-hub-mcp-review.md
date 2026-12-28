@@ -501,3 +501,59 @@ node tools/test_review_loop.js   PASSED
 5. M4 UI/Web/uiauto 与真实 CLI 验证仍未完成。
 
 结论：**尚需修复上述 P1/P2 问题并补齐 M4 与真实 CLI 验证后，才能达到可验收的异构/跨机多 Agent 评审闭环。**
+
+---
+
+# 第五轮复审（提交 `dfc8c50`）
+
+> 复审日期：2026-12-28  
+> 本轮提交修复第四轮列出的 2.1~2.4：UI nonce 独立存储、外部 agent 轮询回退与线程同步、Codex 临时 home 清理、无效 delegateToken 拒绝。4 个 Node 测试套件仍全部通过（本轮未新增测试用例）。
+
+## 1. 本轮确认修复
+
+- **UI nonce 移出 `local-service.json`**：写入独立文件 `ui-nonce-<port>`，不再与 MCP 连接凭据混放。✔（隔离仍不彻底，见 2.1）
+- **外部启动 agent 轮询 nonce 失配**：`remote_list_approvals` 在未传 UI nonce 时会回退读取 agent 自己写出的 `agent-ui-nonce-<port>` 文件；桌面轮询收到 `ok:false` 后也会用 NULL nonce 重试。✔
+- **轮询线程数据竞争**：增加 `s_appr_lock` 互斥量保护 `job->done`；去掉仅记录最后一个 id 的去重，改为按待审批列表循环弹窗。✔
+- **Codex 临时 `CODEX_HOME` 清理**：`runner.cleanup()` 已移出 `if (hub.tempCwd)` 块，`hubScheduleIdle` 与 `hub.finishExit` 都会调用。✔
+- **无效 `delegateToken`**：`subscribe` 携带未知 token 时返回 `INVALID_DELEGATE_TOKEN` 并拒绝。✔（未带 token 的根调用仍无法区分，属于上一轮已说明的限制）
+
+## 2. 本轮剩余问题
+
+### 2.1 P1：UI nonce 仍落盘为同用户可读文件，审批隔离仍不彻底
+
+- `ensure_local_ui_nonce()` 生成/加载的桌面 nonce 会通过 `ui_nonce_save_file()` 写到 `%LOCALAPPDATA%/piGui/ui-nonce-<port>`（或平台等价目录）。
+- 本机以同一 OS 用户运行的 Codex/Hermes/Pi 等 Agent（或它们执行的 shell）仍可直接读取该文件，从 loopback 调 `approval_respond` 自审批。
+- 相比上一轮只是不再与 `local-service.json` 混放，秘密仍可被同用户本地进程发现；`write_file_all` 在 POSIX 下通常为默认权限，未必有 0600 保护。
+- 建议：桌面进程使用仅自身可访问的 OS 句柄/受保护存储或本机 IPC，不要以普通文件长期保存 UI nonce；至少应限制文件权限并评估同用户 Agent 读取风险。
+
+### 2.2 P2：切换本机服务端口后 nonce 持久化可能失配
+
+- `local_service_load()` 会按加载到的 `s_local_port` 读取 `ui-nonce-<port>`。
+- 如果用户在桌面远程弹窗修改端口并启动新 agent：`s_local_ui_nonce` 若已有旧端口 nonce 则不为空，`ensure_local_ui_nonce()` 不会为新端口生成并保存文件。
+- 之后桌面重启：读取新端口对应的 `ui-nonce-<port>` 文件不存在，会生成新 nonce；若旧新端口 agent 仍存活并使用旧 nonce，则出现失配。
+- 建议：只在切换到新端口时重新加载/保存该端口的 nonce，确保 nonce 与端口绑定一致。
+
+### 2.3 P2：轮询回退依赖字符串匹配，且 C 端未补自动化测试
+
+- 轮询线程用 `strstr(json, "\"ok\":false")` 判断 nonce 失配，依赖 JSON 字符串格式；建议解析 JSON 明确判断错误码，避免格式差异导致回退失效。
+- 本轮提交没有新增任何测试文件，Node 测试仍是上一轮用例；nonce 文件读写、轮询回退、清理条件、无效 delegateToken 等均缺少自动化验证（C 侧也没有 uiauto 覆盖）。
+- 此外 `write_codex_home` 复制整个 `CODEX_HOME` 后直接追加 `[mcp_servers.pigui-rt]`；若用户原配置已存在同名 table，TOML 会出现重复 table 错误；建议先检测/合并。
+
+### 2.4 仍未解决的旧项
+
+- **M4 UI/回归仍缺**：M4.3 新建会话后端选择器、M4.5 主机+Agent 选择弹窗、M4.2 多格式配置复制、M4.4 Web caller 渲染、M4.7 Web 审批卡片、uiauto 回归测试。
+- **depth 守卫仍可被无 token 调用绕过**：Hub 只能校验请求里自带的 delegateToken；不带 token 直接 WS `subscribe` 仍可用 `origin.depth=0`。本轮仅补了“带无效 token 时拒绝”。
+- **回源仍依赖远端反向直连源主机** LAN IP:端口，跨 NAT/防火墙可用性未解决。
+- **Hermes/Antigravity 真实 CLI 行为未验证**（`reject_once` 策略、`agy --read-only`、helper 命令）。
+- **`open_workspace` 未真正绑定任务/会话**；**`read_session` needResync 历史补齐**未实现。
+
+## 3. 第五轮结论
+
+`dfc8c50` 正确修复了上一轮列出的 4 个具体问题中的 3.5 个（nonce 分离、回退、清理、token 校验），4 个 Node 套件全部通过，但：
+
+1. UI nonce 仍以普通文件落盘且同用户可读，审批自审批风险未彻底消除；
+2. 端口切换场景 nonce 持久化/加载不一致；
+3. 轮询错误判断依赖字符串匹配，且本轮修复均无新增自动化测试；
+4. M4 UI/回归、depth 省略 token 绕过、回源网络模型等旧项仍未解决。
+
+结论：**可演示、测试通过，但仍未达到严格验收要求；建议继续修复 2.1、2.2 并补齐测试与 M4 缺口。**

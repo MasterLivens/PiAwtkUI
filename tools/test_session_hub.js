@@ -664,6 +664,28 @@ async function main() {
           await cDeep.waitClose(2000);
         }
 
+        // 无效 delegateToken 必须被拒绍
+        {
+          const cTok = new TestWsClient(portM0, token);
+          await cTok.handshake();
+          cTok.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            cwd: projDirM0,
+            sessionPath: path.join(sFolderM0, "s_badtok.jsonl"),
+            fromSeq: 0,
+            clientId: "m0-badtok",
+            agentKind: "pi",
+            origin: { clientKind: "mcp", caller: "bad@local", depth: 0, delegateToken: "dlg_bogus_token" },
+          });
+          const hTok = await cTok.nextJson();
+          assert.strictEqual(hTok.op, "hello");
+          assert.strictEqual(hTok.ok, false);
+          assert.strictEqual(hTok.code, "INVALID_DELEGATE_TOKEN");
+          await cTok.waitClose(2000);
+          console.log("  [ok] invalid delegateToken rejected with INVALID_DELEGATE_TOKEN");
+        }
+
         cSub.sendJson({
           type: "__hub",
           op: "input",
@@ -1086,6 +1108,31 @@ async function main() {
         assert.strictEqual(reqEvt.op, "approval_request");
         assert.strictEqual(reqEvt.approval.approvalId, r1.approvalId);
         assert.ok(reqEvt.approval.requestedPath.includes(".env"));
+
+        // list_approvals 需要本地 UI nonce；带 nonce 时可拉取待审批列表
+        {
+          const laNo = new TestWsClient(port9, token);
+          await laNo.handshake();
+          laNo.sendJson({ type: "__agent", action: "list_approvals" });
+          const rLaNo = await laNo.nextJson();
+          assert.strictEqual(rLaNo.ok, false, "list_approvals without nonce must be rejected");
+          await laNo.waitClose(2000);
+
+          const laOk = new TestWsClient(port9, token);
+          await laOk.handshake();
+          const nonceLa = fs.existsSync(path.join(wd9, "ui-nonce"))
+            ? fs.readFileSync(path.join(wd9, "ui-nonce"), "utf8").trim()
+            : "";
+          laOk.sendJson({ type: "__agent", action: "list_approvals", uiNonce: nonceLa });
+          const rLaOk = await laOk.nextJson();
+          assert.strictEqual(rLaOk.ok, true, "list_approvals with nonce must succeed");
+          assert.ok(
+            Array.isArray(rLaOk.approvals) && rLaOk.approvals.some((a) => a.approvalId === r1.approvalId),
+            "pending approval must be listed"
+          );
+          await laOk.waitClose(2000);
+          console.log("  [ok] list_approvals requires UI nonce and returns pending approvals");
+        }
 
         // 没有本地 UI nonce 的 approval_respond 必须被拒绍（防自审批）
         {

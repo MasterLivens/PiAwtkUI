@@ -677,6 +677,7 @@ static remote_status_t s_remote_status[REMOTE_STATUS_MAX];
 static char s_local_port[16] = "";
 static char s_local_token[192] = "";
 static char s_local_ui_nonce[80] = "";
+static int32_t s_local_ui_nonce_port = 0;
 static void ui_nonce_load_file(int32_t port);
 static void ui_nonce_save_file(int32_t port);
 static bool_t s_local_cfg_loaded = FALSE;
@@ -1046,8 +1047,12 @@ static char* ui_nonce_file_path(int32_t port) {
 }
 
 static void ui_nonce_load_file(int32_t port) {
-  char* p = ui_nonce_file_path(port);
-  char* t = (p == NULL) ? NULL : read_file_all(p, NULL);
+  char* p;
+  char* t;
+  s_local_ui_nonce[0] = '\0';
+  s_local_ui_nonce_port = port;
+  p = ui_nonce_file_path(port);
+  t = (p == NULL) ? NULL : read_file_all(p, NULL);
   TKMEM_FREE(p);
   if (t != NULL) {
     size_t n = strlen(t);
@@ -1064,14 +1069,26 @@ static void ui_nonce_save_file(int32_t port) {
   char* p = ui_nonce_file_path(port);
   if (p != NULL) {
     write_file_all(p, s_local_ui_nonce, strlen(s_local_ui_nonce));
+#ifdef _WIN32
+    _chmod(p, _S_IREAD | _S_IWRITE);
+#else
+    chmod(p, 0600);
+#endif
     TKMEM_FREE(p);
   }
+  s_local_ui_nonce_port = port;
 }
 
 static void ensure_local_ui_nonce(void) {
+  int32_t port = atoi(s_local_port);
+  if (port <= 0) port = REMOTE_DEFAULT_PORT;
+  if (s_local_ui_nonce_port != port) {
+    /* 切换端口：重新加载/生成与该端口绑定的 nonce */
+    ui_nonce_load_file(port);
+  }
   if (s_local_ui_nonce[0] == '\0') {
     remote_gen_token(s_local_ui_nonce, sizeof(s_local_ui_nonce));
-    ui_nonce_save_file(atoi(s_local_port));
+    ui_nonce_save_file(port);
   }
 }
 
@@ -3050,13 +3067,24 @@ static approval_poll_job_t* s_appr_poll = NULL;
 static tk_thread_t* s_appr_thread = NULL;
 static tk_mutex_t* s_appr_lock = NULL;
 
+static bool_t approval_reply_ok(const char* json) {
+  bool_t ok = FALSE;
+  cJSON* root = (json == NULL) ? NULL : cJSON_Parse(json);
+  if (root != NULL) {
+    cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+    ok = cJSON_IsTrue(okv) ? TRUE : FALSE;
+    cJSON_Delete(root);
+  }
+  return ok;
+}
+
 static void* approval_poll_thread(void* arg) {
   approval_poll_job_t* job = (approval_poll_job_t*)arg;
   char* json = NULL;
   char* err = NULL;
   if (remote_list_approvals(job->port, job->token, job->nonce[0] != '\0' ? job->nonce : NULL,
                             &json, &err)) {
-    if (json != NULL && strstr(json, "\"ok\":false") != NULL) {
+    if (!approval_reply_ok(json)) {
       /* nonce 失配（外部启动 agent）→ 用文件 nonce 重试 */
       TKMEM_FREE(json);
       json = NULL;

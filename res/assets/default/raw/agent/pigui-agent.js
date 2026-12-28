@@ -3127,11 +3127,12 @@ function writeCodexRtHome(hub) {
     }
     const add = [];
     if (!/mcp_optional_startup_grace_ms\s*=/.test(prev)) add.push("mcp_optional_startup_grace_ms = 0");
+    const serverName = /\[mcp_servers\.pigui-rt\]/.test(prev) ? "pigui-rt-bridge" : "pigui-rt";
     add.push("");
-    add.push("[mcp_servers.pigui-rt]");
+    add.push("[mcp_servers." + serverName + "]");
     add.push('command = ' + JSON.stringify(process.execPath));
     add.push("args = [\"" + fwd(helper) + "\", \"mcp\"]");
-    add.push("[mcp_servers.pigui-rt.env]");
+    add.push("[mcp_servers." + serverName + ".env]");
     add.push("PIGUI_LOCAL_HUB_HOST = \"" + fwd(host) + "\"");
     add.push("PIGUI_LOCAL_HUB_PORT = \"" + fwd(port) + "\"");
     add.push("PIGUI_LOCAL_HUB_TOKEN = \"" + fwd(tok) + "\"");
