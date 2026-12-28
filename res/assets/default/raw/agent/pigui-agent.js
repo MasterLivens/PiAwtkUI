@@ -666,7 +666,8 @@ const ALLOWED_TEXT_EXTS = new Set([
   ".tsx", ".jsx", ".py", ".rb", ".go", ".rs", ".java", ".kt", ".swift", ".cs", ".php", ".sh",
   ".bat", ".ps1", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".xml",
   ".html", ".css", ".scss", ".less", ".vue", ".sql", ".cmake", ".mk", ".gradle", ".dockerfile",
-  ".gitignore", ".gitattributes", "makefile", "dockerfile", "cmakelists.txt", ".rc", ".in",
+  ".gitignore", ".gitattributes", ".env", ".npmrc", ".editorconfig", ".eslintrc", ".prettierrc",
+  ".babelrc", ".browserslistrc", ".dockerignore", "makefile", "dockerfile", "cmakelists.txt", ".rc", ".in",
 ]);
 
 const workspaces = new Map(); /* workspaceId -> { root, repoRoot, commit, treeDigest, mode, sessionPath, createdAt, quotaLeft, fileSet } */
@@ -710,6 +711,32 @@ function gitSnapshot(cwd) {
   }
   snap.treeDigest = h.digest("hex");
   return snap;
+}
+
+/* FR7.1：远端 mode=review 派发时必须确认能访问与编写方相同 commit 的仓库。
+ * - 无 workspace：纯本地评审，无跨机一致性要求；
+ * - repoAccess=rt：走只读回源，无需本地同 commit checkout；
+ * - repoAccess=local：本地必须同 commit（且 treeDigest 一致），否则失败；
+ * - repoAccess=auto：优先本地同 commit，否则回源。 */
+function verifyReviewRepo(cwd, workspace, repoAccess) {
+  const wa = workspace && typeof workspace === "object" ? workspace : null;
+  if (!wa) return { ok: true };
+  const access = repoAccess === "local" || repoAccess === "rt" ? repoAccess : "auto";
+  if (access === "rt") return { ok: true, useRt: true };
+  const snap = gitSnapshot(cwd);
+  if (!snap.isRepo) {
+    return access === "local"
+      ? { ok: false, code: "REPO_NOT_AVAILABLE" }
+      : { ok: true, useRt: true };
+  }
+  const commitMismatch = snap.commit !== wa.commit;
+  const treeMismatch = wa.treeDigest && snap.treeDigest !== wa.treeDigest;
+  if (commitMismatch || treeMismatch) {
+    return access === "local"
+      ? { ok: false, code: "COMMIT_MISMATCH" }
+      : { ok: true, useRt: true };
+  }
+  return { ok: true };
 }
 
 /* 签发 workspaceId：绑定 源仓库路径 + commit + treeDigest + 访问范围 + 会话，只读句柄不可伪造。 */
@@ -793,6 +820,91 @@ function resolveWorkspace(workspaceId) {
   return { ok: true, ws };
 }
 
+/* ==================== 工作区外访问的用户授权（approvalId 单次有效 + 审计） ==================== */
+
+const APPROVAL_TTL_MS =
+  parseInt(process.env.PIGUI_APPROVAL_TTL_MS || String(5 * 60 * 1000), 10) || 5 * 60 * 1000;
+const pendingApprovals = new Map(); /* approvalId -> { workspaceId, op, absPath, relPath, sessionPath, reason, createdAt, expiresAt, granted, used, decision } */
+
+function auditLogLine(s) {
+  const auditFile = process.env.PIGUI_AGENT_AUDIT_LOG || LOG_FILE;
+  const line = "[" + new Date().toISOString() + "] " + s;
+  if (auditFile) {
+    try {
+      fs.appendFileSync(auditFile, line + "\n");
+      return;
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  logLine("audit " + s);
+}
+
+/* 向所有在线订阅者（各房间）广播授权询问，供源主机 piGui 展示授权卡片。 */
+function broadcastApprovalRequest(approval) {
+  const packet = { type: "__hub", op: "approval_request", approval };
+  for (const hub of hubs.values()) {
+    if (!hub) continue;
+    for (const sub of hub.subscribers) {
+      if (sub.ready && !sub.conn.closed) sub.conn.sendJson(packet);
+    }
+    for (const sub of hub.pendingSubscribers) {
+      if (!sub.conn.closed) sub.conn.sendJson(packet);
+    }
+  }
+}
+
+function requestApproval(ws, op, absPath, relPath, reason) {
+  const approvalId = "ap_" + crypto.randomBytes(8).toString("hex");
+  const now = Date.now();
+  const approval = {
+    approvalId,
+    workspaceId: ws.workspaceId,
+    op,
+    absPath: path.resolve(absPath),
+    requestedPath: path.resolve(absPath),
+    relPath: relPath || "",
+    sessionPath: ws.sessionPath || "",
+    reason: reason || "",
+    createdAt: now,
+    expiresAt: now + APPROVAL_TTL_MS,
+    granted: false,
+    used: false,
+    decision: "",
+  };
+  pendingApprovals.set(approvalId, approval);
+  auditLogLine("approval_request " + approvalId + " " + op + " " + approval.absPath + " reason=" + reason);
+  broadcastApprovalRequest(approval);
+  return {
+    ok: false,
+    code: "NEED_USER_APPROVAL",
+    approvalId,
+    requestedPath: approval.absPath,
+    expiresAt: approval.expiresAt,
+  };
+}
+
+/* 校验并消费一次性授权：绑定 workspaceId + 操作 + 绝对路径，过期/未授权/已用/不匹配均拒绝。 */
+function consumeApproval(approvalId, ws, op, absPath) {
+  const id = String(approvalId || "").trim();
+  if (!id) return { ok: false, code: "APPROVAL_DENIED" };
+  const a = pendingApprovals.get(id);
+  if (!a) return { ok: false, code: "APPROVAL_DENIED" };
+  if (Date.now() > a.expiresAt) {
+    pendingApprovals.delete(id);
+    return { ok: false, code: "APPROVAL_EXPIRED" };
+  }
+  if (a.used) return { ok: false, code: "APPROVAL_EXPIRED" };
+  if (!a.granted || a.decision !== "allow") return { ok: false, code: "APPROVAL_DENIED" };
+  if (a.workspaceId !== ws.workspaceId || a.op !== op) return { ok: false, code: "APPROVAL_DENIED" };
+  const cmp = (x, y) =>
+    process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
+  if (!cmp(path.resolve(a.absPath), path.resolve(absPath))) return { ok: false, code: "APPROVAL_DENIED" };
+  a.used = true;
+  auditLogLine("approval_consume " + id + " " + op + " " + a.absPath);
+  return { ok: true, absPath: a.absPath, relPath: a.relPath };
+}
+
 /* 相对 ws.root 的路径解析 + 词法/realpath 双重校验，拒绝越界与 symlink 逃逸。 */
 function workspaceSafePath(ws, relPath) {
   const raw = String(relPath || "").trim();
@@ -848,9 +960,8 @@ function isSensitivePath(p) {
 }
 
 function isTextFilePath(p) {
-  const lower = String(p || "").toLowerCase();
-  const base = lower.split("/").pop() || "";
-  const ext = path.extname(base);
+  const base = path.basename(String(p || "")).toLowerCase();
+  const ext = path.extname(base).toLowerCase();
   if (ext && ALLOWED_TEXT_EXTS.has(ext)) return true;
   return ALLOWED_TEXT_EXTS.has(base);
 }
@@ -897,16 +1008,38 @@ function rtLs(ws, req) {
 }
 
 function rtRead(ws, req) {
-  const sp = workspaceSafePath(ws, req.path || ".");
-  if (!sp.ok) return { ok: false, code: sp.code };
-  const rel = sp.relPath;
-  if (isSensitivePath(rel)) return { ok: false, code: "NEED_USER_APPROVAL", approvalId: null, requestedPath: path.resolve(ws.root, rel) };
-  const fileSet = workspaceFileSet(ws);
-  if (!fileSet.has(rel)) return { ok: false, code: "OUT_OF_WORKSPACE" };
-  if (!isTextFilePath(rel)) return { ok: false, code: "NOT_TEXT" };
+  let absPath;
+  let relPath;
+  if (req.approvalId) {
+    /* 带授权重试：读取已批准的文件（可能是工作区外或敏感文件）。 */
+    const target = path.resolve(ws.root, req.path || ".");
+    const ap = consumeApproval(req.approvalId, ws, "rt_read", target);
+    if (!ap.ok) return { ok: false, code: ap.code };
+    absPath = ap.absPath;
+    relPath = ap.relPath || String(req.path || "");
+  } else {
+    const sp = workspaceSafePath(ws, req.path || ".");
+    if (!sp.ok) {
+      if (sp.code === "OUT_OF_WORKSPACE") {
+        /* .git 内部永远拒绝，不进入授权流程；其余越界/逃逸走用户授权。 */
+        if (String(req.path || "").includes(".git")) return { ok: false, code: "OUT_OF_WORKSPACE" };
+        return requestApproval(ws, "rt_read", path.resolve(ws.root, String(req.path || "")), String(req.path || ""), "out-of-workspace path");
+      }
+      return { ok: false, code: sp.code };
+    }
+    relPath = sp.relPath;
+    if (isSensitivePath(relPath)) {
+      return requestApproval(ws, "rt_read", sp.target, relPath, "sensitive file");
+    }
+    const fileSet = workspaceFileSet(ws);
+    if (!fileSet.has(relPath)) return { ok: false, code: "OUT_OF_WORKSPACE" };
+    absPath = sp.target;
+  }
+
+  if (!isTextFilePath(absPath)) return { ok: false, code: "NOT_TEXT" };
   let st;
   try {
-    st = fs.statSync(sp.target);
+    st = fs.statSync(absPath);
   } catch (e) {
     return { ok: false, code: "NOT_FOUND" };
   }
@@ -921,7 +1054,7 @@ function rtRead(ws, req) {
 
   let content = "";
   try {
-    content = fs.readFileSync(sp.target, "utf8");
+    content = fs.readFileSync(absPath, "utf8");
   } catch (e) {
     return { ok: false, code: "NOT_TEXT" };
   }
@@ -936,12 +1069,12 @@ function rtRead(ws, req) {
     ok: true,
     workspaceId: ws.workspaceId,
     commit: ws.commit,
-    path: rel,
+    path: relPath,
     content: sliced,
     offset,
     lines: end - (offset - 1),
     totalLines,
-    truncated: end < lines.length,
+    truncated: end < totalLines,
   };
 }
 
@@ -2013,6 +2146,9 @@ function hubCompleteSubscribe(hub, sub) {
     lastTurnEndSeq: hub.lastTurnEndSeq || 0,
     mode: hub.mode || "edit",
     origin: hub.origin || null,
+    workspace: hub.workspace || null,
+    repoAccess: hub.repoAccess || "auto",
+    useRt: !!hub.useRt,
     controller: null,
   });
 
@@ -2052,6 +2188,9 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     agentKind,
     mode,
     origin: o.origin && typeof o.origin === "object" ? o.origin : null,
+    workspace: o.workspace && typeof o.workspace === "object" ? o.workspace : null,
+    repoAccess: o.repoAccess === "local" || o.repoAccess === "rt" ? o.repoAccess : "auto",
+    useRt: !!o.useRt,
     running: false,
     lastTurnEndSeq: 0,
     turnCount: 0,
@@ -2305,6 +2444,43 @@ function handleSubscribe(conn, req, leftover) {
         }
       : null;
   const subscribeOpts = { agentKind, mode, origin };
+
+  /* FR7.1：review 派发携带 workspace 时，必须确认远端能访问相同 commit 仓库（本地同 commit 或 rt 回源）。 */
+  const workspace =
+    req.workspace && typeof req.workspace === "object"
+      ? {
+          workspaceId: typeof req.workspace.workspaceId === "string" ? req.workspace.workspaceId : "",
+          commit: typeof req.workspace.commit === "string" ? req.workspace.commit : "",
+          treeDigest: typeof req.workspace.treeDigest === "string" ? req.workspace.treeDigest : "",
+          rootLabel: typeof req.workspace.rootLabel === "string" ? req.workspace.rootLabel : "",
+        }
+      : null;
+  const repoAccess = req.repoAccess === "local" || req.repoAccess === "rt" || req.repoAccess === "auto"
+    ? req.repoAccess
+    : "auto";
+  if (mode === "review" && workspace && workspace.commit) {
+    const check = verifyReviewRepo(cwd, workspace, repoAccess);
+    if (!check.ok) {
+      conn.sendJson({
+        type: "__hub",
+        op: "hello",
+        ok: false,
+        error: check.code === "REPO_NOT_AVAILABLE"
+          ? "remote review requires same-commit repo or rt backsource access"
+          : "remote review repo commit/treeDigest mismatch",
+        code: check.code,
+      });
+      conn.end();
+      return;
+    }
+    subscribeOpts.workspace = workspace;
+    subscribeOpts.repoAccess = repoAccess;
+    subscribeOpts.useRt = !!check.useRt;
+  } else if (workspace) {
+    subscribeOpts.workspace = workspace;
+    subscribeOpts.repoAccess = repoAccess;
+    subscribeOpts.useRt = repoAccess === "rt";
+  }
 
   const blockedHub = hubFindBlockedForKey(key);
   if (blockedHub) {
@@ -3089,6 +3265,7 @@ function handleRelaySubscribe(conn, hostCfg, req, leftover) {
       if (req.mode === "review" || req.mode === "edit") fwd.mode = req.mode;
       if (req.origin && typeof req.origin === "object") fwd.origin = req.origin;
       if (req.workspace && typeof req.workspace === "object") fwd.workspace = req.workspace;
+      if (req.repoAccess === "local" || req.repoAccess === "rt" || req.repoAccess === "auto") fwd.repoAccess = req.repoAccess;
       up.sendJson(fwd);
       if (pendingClientBuf) {
         up.sendPlain(pendingClientBuf);
@@ -3286,6 +3463,23 @@ function handleWsConnection(ws) {
         const rw = resolveWorkspace(req.workspaceId);
         const r = rw.ok ? rtRead(rw.ws, req) : { ok: false, code: rw.code };
         conn.sendJson(Object.assign({ type: "__agent_response", action: "rt_read" }, r));
+        conn.end();
+        return;
+      }
+      if (action === "approval_respond") {
+        const id = String(req.approvalId || "").trim();
+        const a = pendingApprovals.get(id);
+        if (!a) {
+          conn.sendJson({ type: "__agent_response", action: "approval_respond", ok: false, error: "unknown approval" });
+        } else if (Date.now() > a.expiresAt) {
+          pendingApprovals.delete(id);
+          conn.sendJson({ type: "__agent_response", action: "approval_respond", ok: false, error: "approval expired" });
+        } else {
+          a.decision = req.allow === true ? "allow" : "deny";
+          a.granted = req.allow === true;
+          auditLogLine("approval_decision " + id + " " + a.decision + " " + a.absPath);
+          conn.sendJson({ type: "__agent_response", action: "approval_respond", ok: true, approvalId: id, granted: a.granted });
+        }
         conn.end();
         return;
       }

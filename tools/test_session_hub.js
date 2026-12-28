@@ -734,7 +734,8 @@ async function main() {
       c3.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: "../outside.txt" });
       const r3 = await c3.nextJson();
       assert.strictEqual(r3.ok, false);
-      assert.strictEqual(r3.code, "OUT_OF_WORKSPACE");
+      assert.strictEqual(r3.code, "NEED_USER_APPROVAL");
+      assert.ok(r3.approvalId && r3.requestedPath, "path escape must yield an approval request");
       await c3.waitClose(2000);
 
       const c4 = new TestWsClient(port, token);
@@ -802,6 +803,253 @@ async function main() {
       await c10.waitClose(2000);
 
       console.log("  [ok] rt_ls/rt_read read-only workspace + path-escape/sensitive/non-text/commit-mismatch guards");
+    }
+
+    // 6e. M0：review 派发仓库一致性（同 commit 本地 checkout / rt 回源 / 不匹配快速失败）+ subscribe 透传 workspace
+    {
+      const wd8 = path.join(wd, "host_m08");
+      const sessionsDir8 = path.join(wd8, "sessions");
+      const projDir8 = path.join(wd8, "proj8");
+      const sFolder8 = path.join(sessionsDir8, "proj8");
+      fs.mkdirSync(sFolder8, { recursive: true });
+      fs.mkdirSync(projDir8, { recursive: true });
+      const runGit8 = (cwd, args) => {
+        const r = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+        if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || ""));
+        return String(r.stdout || "").trim();
+      };
+      runGit8(projDir8, ["init", "-q"]);
+      runGit8(projDir8, ["config", "user.email", "t@e.com"]);
+      runGit8(projDir8, ["config", "user.name", "T"]);
+      fs.writeFileSync(path.join(projDir8, "a.c"), "int a;\n");
+      runGit8(projDir8, ["add", "-A"]);
+      runGit8(projDir8, ["commit", "-q", "-m", "c1"]);
+
+      const otherRepo = path.join(wd8, "other_repo");
+      fs.mkdirSync(otherRepo, { recursive: true });
+      runGit8(otherRepo, ["init", "-q"]);
+      runGit8(otherRepo, ["config", "user.email", "t@e.com"]);
+      runGit8(otherRepo, ["config", "user.name", "T"]);
+      fs.writeFileSync(path.join(otherRepo, "b.c"), "int b;\n");
+      runGit8(otherRepo, ["add", "-A"]);
+      runGit8(otherRepo, ["commit", "-q", "-m", "other"]);
+
+      const nonGit = path.join(wd8, "nongit");
+      fs.mkdirSync(nonGit, { recursive: true });
+
+      const fakeLog8 = path.join(wd8, "fakepi8.log");
+      const port8 = await getFreePort();
+      const agent8 = await startAgent(port8, token, {
+        PIGUI_AGENT_SESSION_DIR: sessionsDir8,
+        PIGUI_AGENT_HOME: wd8,
+        PIGUI_AGENT_NO_WEB: "1",
+        PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
+        FAKEPI_LOG: fakeLog8,
+        PIGUI_AGENT_IDLE_MS: "400",
+      });
+      try {
+        const c = new TestWsClient(port8, token);
+        await c.handshake();
+        c.sendJson({ type: "__agent", action: "open_workspace", cwd: projDir8, mode: "review" });
+        const r = await c.nextJson();
+        assert.strictEqual(r.ok, true);
+        const ws = r.workspace;
+        await c.waitClose(2000);
+
+        const cBad = new TestWsClient(port8, token);
+        await cBad.handshake();
+        cBad.sendJson({
+          type: "__agent", action: "subscribe", cwd: otherRepo,
+          sessionPath: path.join(sFolder8, "bad.jsonl"), fromSeq: 0, clientId: "m08-bad",
+          agentKind: "pi", mode: "review", repoAccess: "local", workspace: ws,
+        });
+        const hBad = await cBad.nextJson();
+        assert.strictEqual(hBad.op, "hello");
+        assert.strictEqual(hBad.ok, false);
+        assert.strictEqual(hBad.code, "COMMIT_MISMATCH");
+        await cBad.waitClose(2000);
+
+        const cNg = new TestWsClient(port8, token);
+        await cNg.handshake();
+        cNg.sendJson({
+          type: "__agent", action: "subscribe", cwd: nonGit,
+          sessionPath: path.join(sFolder8, "nongit.jsonl"), fromSeq: 0, clientId: "m08-nongit",
+          agentKind: "pi", mode: "review", repoAccess: "local", workspace: ws,
+        });
+        const hNg = await cNg.nextJson();
+        assert.strictEqual(hNg.ok, false);
+        assert.strictEqual(hNg.code, "REPO_NOT_AVAILABLE");
+        await cNg.waitClose(2000);
+
+        const cOk = new TestWsClient(port8, token);
+        await cOk.handshake();
+        cOk.sendJson({
+          type: "__agent", action: "subscribe", cwd: projDir8,
+          sessionPath: path.join(sFolder8, "ok.jsonl"), fromSeq: 0, clientId: "m08-ok",
+          agentKind: "pi", mode: "review", repoAccess: "local", workspace: ws,
+        });
+        const hOk = await cOk.nextJson();
+        assert.strictEqual(hOk.ok, true);
+        assert.strictEqual(hOk.workspace && hOk.workspace.workspaceId, ws.workspaceId);
+        assert.strictEqual(hOk.useRt, false);
+        await cOk.close();
+
+        const cRt = new TestWsClient(port8, token);
+        await cRt.handshake();
+        cRt.sendJson({
+          type: "__agent", action: "subscribe", cwd: nonGit,
+          sessionPath: path.join(sFolder8, "rt.jsonl"), fromSeq: 0, clientId: "m08-rt",
+          agentKind: "pi", mode: "review", repoAccess: "rt", workspace: ws,
+        });
+        const hRt = await cRt.nextJson();
+        assert.strictEqual(hRt.ok, true);
+        assert.strictEqual(hRt.useRt, true);
+        await cRt.close();
+
+        console.log("  [ok] review repo consistency (local same-commit / rt backsource / mismatch fail-fast) + workspace passthrough");
+      } finally {
+        try { agent8.kill(); } catch (e) { /* ignore */ }
+      }
+    }
+
+    // 6f. M0：工作区外/敏感文件访问的用户授权（approval_request 事件 + approval_respond + approvalId 单次有效 + 审计）
+    {
+      const wd9 = path.join(wd, "host_m09");
+      const sessionsDir9 = path.join(wd9, "sessions");
+      const projDir9 = path.join(wd9, "proj9");
+      const sFolder9 = path.join(sessionsDir9, "proj9");
+      fs.mkdirSync(sFolder9, { recursive: true });
+      fs.mkdirSync(projDir9, { recursive: true });
+      const runGit9 = (cwd, args) => {
+        const r = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+        if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + (r.stderr || ""));
+        return String(r.stdout || "").trim();
+      };
+      runGit9(projDir9, ["init", "-q"]);
+      runGit9(projDir9, ["config", "user.email", "t@e.com"]);
+      runGit9(projDir9, ["config", "user.name", "T"]);
+      fs.writeFileSync(path.join(projDir9, "main.c"), "int main(){return 0;}\n");
+      fs.writeFileSync(path.join(projDir9, ".env"), "TOKEN=supersecret\n");
+      const outsideSecret = path.join(wd9, "outside_secret.txt");
+      fs.writeFileSync(outsideSecret, "external secret\n");
+      runGit9(projDir9, ["add", "-A"]);
+      runGit9(projDir9, ["commit", "-q", "-m", "c1"]);
+
+      const fakeLog9 = path.join(wd9, "fakepi9.log");
+      const auditLog9 = path.join(wd9, "audit.log");
+      const port9 = await getFreePort();
+      const agent9 = await startAgent(port9, token, {
+        PIGUI_AGENT_SESSION_DIR: sessionsDir9,
+        PIGUI_AGENT_HOME: wd9,
+        PIGUI_AGENT_NO_WEB: "1",
+        PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
+        FAKEPI_LOG: fakeLog9,
+        PIGUI_AGENT_AUDIT_LOG: auditLog9,
+        PIGUI_AGENT_IDLE_MS: "400",
+      });
+      try {
+        // 一个在线订阅者：用于接收 approval_request 广播（模拟源主机 piGui 授权卡片）
+        const sub = new TestWsClient(port9, token);
+        await sub.handshake();
+        sub.sendJson({
+          type: "__agent", action: "subscribe", cwd: projDir9,
+          sessionPath: path.join(sFolder9, "watch.jsonl"), fromSeq: 0, clientId: "approval-watch",
+        });
+        const hWatch = await sub.nextJson();
+        assert.strictEqual(hWatch.ok, true);
+
+        const c = new TestWsClient(port9, token);
+        await c.handshake();
+        c.sendJson({ type: "__agent", action: "open_workspace", cwd: projDir9, mode: "review" });
+        const r = await c.nextJson();
+        assert.strictEqual(r.ok, true);
+        const wsId = r.workspace.workspaceId;
+        await c.waitClose(2000);
+
+        const askRead = async (path_) => {
+          const cc = new TestWsClient(port9, token);
+          await cc.handshake();
+          cc.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: path_ });
+          const rr = await cc.nextJson();
+          await cc.waitClose(2000);
+          return rr;
+        };
+        const respond = async (approvalId, allow) => {
+          const cc = new TestWsClient(port9, token);
+          await cc.handshake();
+          cc.sendJson({ type: "__agent", action: "approval_respond", approvalId, allow });
+          const rr = await cc.nextJson();
+          await cc.waitClose(2000);
+          return rr;
+        };
+
+        // 敏感文件 .env → NEED_USER_APPROVAL，且在线订阅者收到 approval_request 广播
+        const r1 = await askRead(".env");
+        assert.strictEqual(r1.ok, false);
+        assert.strictEqual(r1.code, "NEED_USER_APPROVAL");
+        assert.ok(r1.approvalId, "approvalId missing");
+        const reqEvt = await sub.nextJson(3000);
+        assert.strictEqual(reqEvt.op, "approval_request");
+        assert.strictEqual(reqEvt.approval.approvalId, r1.approvalId);
+        assert.ok(reqEvt.approval.requestedPath.includes(".env"));
+
+        // 拒绝 -> 重试被拒绝
+        await respond(r1.approvalId, false);
+        const ccDeny = new TestWsClient(port9, token);
+        await ccDeny.handshake();
+        ccDeny.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: ".env", approvalId: r1.approvalId });
+        const rDeny = await ccDeny.nextJson();
+        assert.strictEqual(rDeny.ok, false);
+        assert.strictEqual(rDeny.code, "APPROVAL_DENIED");
+        await ccDeny.waitClose(2000);
+
+        // 允许 -> 重试读取成功（单次有效）
+        const r2 = await askRead(".env");
+        assert.strictEqual(r2.code, "NEED_USER_APPROVAL");
+        await sub.nextJson(3000); // 消费第二次 approval_request 广播
+        await respond(r2.approvalId, true);
+        const ccOk = new TestWsClient(port9, token);
+        await ccOk.handshake();
+        ccOk.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: ".env", approvalId: r2.approvalId });
+        const rOk = await ccOk.nextJson();
+        assert.strictEqual(rOk.ok, true, "approved read must succeed: " + JSON.stringify(rOk));
+        assert.strictEqual(rOk.content, "TOKEN=supersecret");
+        await ccOk.waitClose(2000);
+
+        // 单次有效：第二次用同一 approvalId 必须失败
+        const ccAgain = new TestWsClient(port9, token);
+        await ccAgain.handshake();
+        ccAgain.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: ".env", approvalId: r2.approvalId });
+        const rAgain = await ccAgain.nextJson();
+        assert.strictEqual(rAgain.ok, false);
+        assert.strictEqual(rAgain.code, "APPROVAL_EXPIRED");
+        await ccAgain.waitClose(2000);
+
+        // 工作区外文件：越界 -> 授权 -> 读取成功
+        const r3 = await askRead("../outside_secret.txt");
+        assert.strictEqual(r3.ok, false);
+        assert.strictEqual(r3.code, "NEED_USER_APPROVAL");
+        await sub.nextJson(3000); // 消费 approval_request
+        await respond(r3.approvalId, true);
+        const ccOut = new TestWsClient(port9, token);
+        await ccOut.handshake();
+        ccOut.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: "../outside_secret.txt", approvalId: r3.approvalId });
+        const rOut = await ccOut.nextJson();
+        assert.strictEqual(rOut.ok, true, "out-of-workspace approved read must succeed: " + JSON.stringify(rOut));
+        assert.strictEqual(rOut.content, "external secret");
+        await ccOut.waitClose(2000);
+
+        await sub.close();
+
+        // 审计日志包含请求/决定/消费记录
+        const audit = fs.readFileSync(auditLog9, "utf8");
+        assert.ok(audit.includes("approval_request"), "audit must log approval_request");
+        assert.ok(audit.includes("approval_decision"), "audit must log approval_decision");
+        assert.ok(audit.includes("approval_consume"), "audit must log approval_consume");
+        console.log("  [ok] out-of-workspace/sensitive access user approval (request/respond/single-use/audit)");
+      } finally {
+        try { agent9.kill(); } catch (e) { /* ignore */ }
+      }
     }
 
     // 7. 两端订阅同一 session：单 pi 进程 + 用户消息合成与去重 + 流式同步 + 响应隔离
