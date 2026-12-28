@@ -557,3 +557,71 @@ node tools/test_review_loop.js   PASSED
 4. M4 UI/回归、depth 省略 token 绕过、回源网络模型等旧项仍未解决。
 
 结论：**可演示、测试通过，但仍未达到严格验收要求；建议继续修复 2.1、2.2 并补齐测试与 M4 缺口。**
+
+---
+
+# 第六轮复审（提交 `ca4c89e`）
+
+> 复审日期：2026-12-28  
+> 本轮提交只处理第五轮的小项（端口绑定 nonce、文件权限、JSON 轮询判断、Codex TOML 去重与两个测试），**截图中列出的“第五节旧项”本轮均未修改**。4 个 Node 测试套件仍全部通过。
+
+## 1. 本轮确认修复（第五轮剩余项）
+
+- **端口绑定 UI nonce**：新增 `s_local_ui_nonce_port`，`ensure_local_ui_nonce` 检测端口变化时按新端口重新加载/生成 nonce。✔
+- **nonce 文件权限**：保存后 POSIX `chmod(0600)`，Windows `_chmod(_S_IREAD|_S_IWRITE)`。✔（同 OS 用户仍可读，见 2.1）
+- **轮询 JSON 判断**：改为 `approval_reply_ok()` 用 cJSON 解析 `ok`，不再依赖 `strstr("\"ok\":false")`。✔
+- **Codex TOML 去重**：检测已有 `[mcp_servers.pigui-rt]` 时改用 `pigui-rt-bridge` 避免重复表。✔
+- **新增测试**：
+  - 无效 `delegateToken` 被 `INVALID_DELEGATE_TOKEN` 拒绝；
+  - `list_approvals` 无 UI nonce 被拒、带 nonce 可列待审批项。✔
+
+## 2. 截图中列出的旧项核对（仍未解决）
+
+### 2.1 M4 交互 UI / 回归（未改）
+
+本轮未触碰 M4 相关代码，仍缺失：
+- **M4.3** 新建会话入口选择目标后端 Agent：无实现；
+- **M4.5** “多 Agent 评审”仅右键注入通用 prompt，没有“勾选主机 + Agent”弹窗；
+- **M4.2** “复制 MCP 配置”只复制通用 `mcpServers` JSON，无 Antigravity/Codex/Hermes/Pi 格式选择；
+- **M4.4** Web 端 `web_app.c` 只解析 `item->caller`，没有渲染 caller 角标；
+- **M4.7** Web 端没有 `__approval_request` / 审批卡片处理，只有桌面端有；
+- 缺少 `uiauto` 回归测试（tools 下没有相关新增脚本）。
+
+### 2.2 depth 无 token 绕过（未改）
+
+- Hub 现在只在请求**自带** `origin.delegateToken` 时校验：未知 token 返回 `INVALID_DELEGATE_TOKEN`。
+- 如果被委派 Agent 不带 `delegateToken`（直接构造 `subscribe` 或剥离环境变量重起 MCP），代码直接接受 `origin.depth = 0`（`pigui-agent.js` 3755 行 `if (origin && req.origin && typeof req.origin.delegateToken === "string")`）。
+- 没有根级 spawn 凭证/签名，Hub 仍无法区分普通根调用与“丢了 token 的子调用”，递归深度仍可被绕过。
+
+### 2.3 回源网络模型（未改）
+
+- 仍为远端 Runner 直接连接 `pickAdvertiseHost()` 选出的源主机 LAN IP + 端口（`tools/pigui-mcp.js:722,800`）。
+- 没有改为经现有 1 跳中继连接代理 `rt_ls/rt_read`；NAT/防火墙/跨网段场景仍可能不可达，测试通过 `PIGUI_RT_HUB_HOST=127.0.0.1` 同机绕过。
+
+### 2.4 真实 CLI 验证（未改）
+
+- 测试仍只使用 `fake_codex.js`、`fake_agy.js`、`fake_hermes_acp.js`；
+- 真实 Hermes ACP `reject_once` 分类、真实 `agy --read-only` 与 helper 命令/网络可用性均未验证。
+
+### 2.5 `open_workspace` 绑定与 `read_session` needResync（未改）
+
+- `open_workspace` 仍只在 localhost 上校验 `sessionPath` 非空（`pigui-agent.js:4850` 附近），不验证它是否属于真实 dispatch 任务；MCP 仍传合成 `auto@<cwd>#<timestamp>`。
+- `tools/pigui-mcp.js` 中仍没有 `needResync` / `get_entries` / `get_messages` 恢复逻辑；重连遇到环缓冲缺口时 `read_session` 只能返回已收到的事件。
+
+## 3. 本轮仍存在的少量新/旧细节
+
+- **UI nonce 仍以普通文件落盘**：即使 `chmod 0600`，同一 OS 用户运行的本地 Agent 仍可读取 `ui-nonce-<port>` 并调用 `approval_respond` 自审批；Windows `_chmod` 也不是按用户 ACL 隔离。该风险已被提交说明承认，但未通过 OS IPC/受限句柄真正消除。
+- **Codex TOML 去重仅匹配精确 `[mcp_servers.pigui-rt]`**：若原配置已有 `[mcp_servers.pigui-rt-bridge]`、带空白变体或点分表写法，仍可能重复。
+- 截图中列出的五项旧项本轮提交说明也确认“未改”，仅处理第五轮小项。
+
+## 4. 第六轮结论
+
+`ca4c89e` 修掉了第五轮的小项并补了两个测试，4 个 Node 套件全部通过；但**截图里的五项旧项确实都还没改**：
+
+1. M4 交互 UI / 回归缺失；
+2. depth 无 token 仍可绕过；
+3. 回源仍直连源主机，未走 1 跳中继；
+4. 真实 Hermes/Antigravity CLI 未验证；
+5. `open_workspace` 未强绑定任务、`read_session` 的 `needResync` 补齐未实现。
+
+因此当前仍不通过验收，需要针对上述五项继续开发，而不是继续打磨非阻塞细节。
