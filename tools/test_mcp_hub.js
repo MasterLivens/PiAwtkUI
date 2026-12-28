@@ -464,6 +464,7 @@ async function main() {
     PIGUI_AGENT_RELAY_LIST_TIMEOUT_MS: "1200",
     PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
     FAKEPI_LOG: fakeLog,
+    PIGUI_UI_NONCE_FILE: path.join(wd, "ui-nonce"),
     PIGUI_AGENT_IDLE_MS: "500",
   });
 
@@ -519,6 +520,11 @@ async function main() {
       (m) => m.op === "event" && m.event.type === "message_start" && m.event.message && m.event.message.role === "user"
     );
     assert.ok(userStarts.length >= 1, "watcher must see the dispatched user message");
+    assert.ok(
+      userStarts[0].event.message.meta && userStarts[0].event.message.meta.caller === "mcp@local",
+      "message_start must carry meta.caller: " + JSON.stringify(userStarts[0].event.message)
+    );
+    console.log("  [ok] message_start carries meta.caller (M4.4/P0-4)");
     console.log("  [ok] dispatch_task streams events to another subscriber");
 
     const w1 = await mcp.call("wait_turn", { sessionPath, timeoutMs: 8000 });
@@ -533,6 +539,12 @@ async function main() {
     const w2 = await mcp.call("wait_turn", { sessionPath, timeoutMs: 8000 });
     assert.strictEqual(w2.parsed.status, "done");
     assert.strictEqual(w2.parsed.replyText, "echo:2:second turn");
+    {
+      const wSeq = await mcp.call("wait_turn", { sessionPath, fromSeq: w2.parsed.lastSeq, timeoutMs: 400 });
+      assert.strictEqual(wSeq.parsed.status, "timeout", "fromSeq after last turn should time out");
+      const rsIncr = await mcp.call("read_session", { sessionPath, fromSeq: w2.parsed.lastSeq, limit: 10 });
+      assert.strictEqual(rsIncr.parsed.events.length, 0, "read_session fromSeq must return only newer events");
+    }
     console.log("  [ok] send_message multi-turn interaction");
 
     // 4. read_session + interrupt_session
@@ -550,6 +562,20 @@ async function main() {
     const intr = await mcp.call("interrupt_session", { sessionPath });
     assert.strictEqual(intr.parsed.ok, true);
     console.log("  [ok] interrupt_session stops the session");
+
+    // autoSession：未传 sessionPath 时由目标 Hub 在自己 sessionsRoot 下生成会话文件
+    {
+      const dAuto = await mcp.call("dispatch_task", { cwd: projDir, prompt: "auto session turn" });
+      assert.strictEqual(dAuto.parsed.ok, true, "auto dispatch failed: " + dAuto.raw.result.content[0].text);
+      assert.ok(
+        dAuto.parsed.sessionPath && path.resolve(dAuto.parsed.sessionPath).startsWith(path.resolve(sessionsDir)),
+        "auto session must live under target sessionsRoot, got: " + dAuto.parsed.sessionPath
+      );
+      assert.ok(fs.existsSync(dAuto.parsed.sessionPath), "auto session file must exist");
+      const wAuto = await mcp.call("wait_turn", { sessionPath: dAuto.parsed.sessionPath, timeoutMs: 8000 });
+      assert.strictEqual(wAuto.parsed.status, "done");
+      console.log("  [ok] dispatch without sessionPath generates session under target sessionsRoot");
+    }
 
     // 6. hostId 派发经 1 跳中继到远端 Hub
     const dRelay = await mcp.call("dispatch_task", {
@@ -620,7 +646,8 @@ async function main() {
     // 用户授权（直接向本机 Hub approval_respond）
     const approver = new TestWsClient(port, token);
     await approver.handshake();
-    approver.sendJson({ type: "__agent", action: "approval_respond", approvalId: rEnv.parsed.approvalId, allow: true });
+    const nonce = fs.readFileSync(path.join(wd, "ui-nonce"), "utf8").trim();
+    approver.sendJson({ type: "__agent", action: "approval_respond", approvalId: rEnv.parsed.approvalId, allow: true, uiNonce: nonce });
     const rApproved = await approver.nextJson();
     assert.strictEqual(rApproved.ok, true);
     await approver.waitClose(2000);

@@ -92,6 +92,6 @@ mcp:
 ## 安全与护栏要点
 
 - `depth` 递归深度守卫：默认上限 `1`（`PIGUI_MAX_DISPATCH_DEPTH` 可调）；超过阈值 `dispatch_task`/`send_message` 报错，Hub 亦以 `DEPTH_EXCEEDED` 拒绝。
-- `mode: "review"` 只读保护：Codex 走 `--sandbox read-only`，其它 Runner 通过 prompt 约束并禁止改工作区。
+- `mode: "review"` 只读保护：Codex 走 `--sandbox read-only`；Antigravity 传 `--read-only` 并注入 `PIGUI_REVIEW_READONLY=1`；Hermes ACP 对写/执行类权限请求（`session/request_permission`）返回 `reject_once`；Pi 仍以 prompt 约束为主。
 - 远端 `mode: "review"` 派发需要相同 commit 仓库（本地同 commit checkout 或 `rt` 回源），否则快速失败（`COMMIT_MISMATCH` / `REPO_NOT_AVAILABLE`）。
 - `rt_ls` / `rt_read` 仅限绑定工作区只读访问，路径逃逸 / symlink / `.git` 一律拒绝；工作区外或敏感文件访问必须由源主机用户显式授权（`NEED_USER_APPROVAL` → `approvalId` 单次有效）。

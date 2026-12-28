@@ -26,12 +26,21 @@ function handle(msg) {
   const id = msg.id;
   const method = msg.method;
   const params = msg.params || {};
+  if (method === undefined) {
+    /* 客户端响应（如 session/request_permission 的结果） */
+    const res = msg.result || {};
+    const outcome = (res.outcome && res.outcome.outcome) || "";
+    log(`perm_response id=${id} outcome=${outcome}`);
+    return;
+  }
   if (method === "initialize") {
     send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentInfo: { name: "fake-hermes" } } });
     return;
   }
   if (method === "session/new") {
     const sessionId = "acp-" + ++sessionSeq;
+    const servers = Array.isArray(params.mcpServers) ? params.mcpServers.map((s) => s.name || "?") : [];
+    log(`session/new mcpServers=${servers.join(",")}`);
     send({ jsonrpc: "2.0", id, result: { sessionId } });
     return;
   }
@@ -46,12 +55,25 @@ function handle(msg) {
         ? "## Review Verdict: APPROVE\n\n### Summary\n- hermes 复审通过\n\n### Findings\n- （无）"
         : "## Review Verdict: REQUEST_CHANGES\n\n### Summary\n- hermes 发现 P2 建议\n\n### Findings\n1. **[P2]** `main.c:3` — 命名不清晰\n   - **问题**：变量名模糊\n   - **建议**：重命名为 indexCount";
       setTimeout(() => {
+        /* 主动发一个写权限请求，供客户端测试 review 只读拦截（应在 review 下返回 reject_once） */
+        send({
+          jsonrpc: "2.0",
+          id: 9001,
+          method: "session/request_permission",
+          params: { sessionId, toolCall: { toolCallId: "tc-write", title: "write_file" } },
+        });
         notify({ sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: body } } });
         send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
       }, 20);
       return;
     }
     setTimeout(() => {
+      send({
+        jsonrpc: "2.0",
+        id: 9002,
+        method: "session/request_permission",
+        params: { sessionId, toolCall: { toolCallId: "tc-write2", title: "write_file" } },
+      });
       notify({
         sessionId,
         update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hermes:" } },

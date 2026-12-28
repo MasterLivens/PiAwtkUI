@@ -392,6 +392,7 @@ async function main() {
     FAKEPI_LOG: logPi,
     PIGUI_CODEX_CMD: `"${process.execPath}" "${FAKE_CODEX_JS}"`,
     FAKECODEX_LOG: logCodex,
+    FAKECODEX_DELAY_MS: "80",
     PIGUI_AGY_CMD: `"${process.execPath}" "${FAKE_AGY_JS}"`,
     FAKEAGY_LOG: logAgy,
     PIGUI_HERMES_CMD: `"${process.execPath}" "${FAKE_HERMES_JS}"`,
@@ -404,6 +405,16 @@ async function main() {
     const codexSession = await runOne(port, token, wd, "codex", projDir, sFolder, "codex:", {});
     await runOne(port, token, wd, "antigravity", projDir, sFolder, "agy:", {});
     await runOne(port, token, wd, "hermes", projDir, sFolder, "hermes:", {});
+
+    // review 只读强制：Hermes 权限请求在 review 下必须被拒绝；Antigravity 携带 --read-only
+    {
+      const hl = fs.readFileSync(logHermes, "utf8");
+      assert.ok(hl.includes("perm_response") && hl.includes("reject_once"),
+        "hermes review permission must be rejected (reject_once):\n" + hl);
+      const al = fs.readFileSync(logAgy, "utf8");
+      assert.ok(al.includes("--read-only"), "antigravity review must pass --read-only:\n" + al);
+      console.log("  [ok] review read-only enforcement (hermes deny permission, antigravity --read-only)");
+    }
 
     // 2. Codex review 模式必须带 read-only 沙箱
     const codexLog = fs.readFileSync(logCodex, "utf8");
@@ -431,19 +442,28 @@ async function main() {
         clientId: "codex-multi",
         payload: { type: "prompt", id: "c1", message: "first" },
       });
-      await collectUntil(c, (m) => m.op === "event" && m.event && m.event.type === "agent_settled");
       c.sendJson({
         type: "__hub",
         op: "input",
         clientId: "codex-multi",
         payload: { type: "prompt", id: "c2", message: "second" },
       });
-      await collectUntil(c, (m) => m.op === "event" && m.event && m.event.type === "agent_settled");
+      const qmsgs = await collectUntil(
+        c,
+        (m, out) =>
+          out.filter((x) => x.op === "event" && x.event && x.event.type === "agent_settled").length >= 2,
+        12000
+      );
+      const texts = qmsgs
+        .filter((x) => x.op === "event" && x.event && x.event.type === "message_end" && x.event.message && x.event.message.role === "assistant")
+        .map((x) => extractText(x.event.message.content))
+        .join("|");
+      assert.ok(texts.includes("first") && texts.includes("second"), "queued turn must not be dropped: " + texts);
       c.close();
       await c.waitClose(2000);
       const cl = fs.readFileSync(logCodex, "utf8");
       assert.ok(cl.includes("resume=true"), "codex second turn should resume thread:\n" + cl);
-      console.log("  [ok] codex multi-turn resumes via thread_id");
+      console.log("  [ok] codex multi-turn resumes via thread_id + queued prompt not dropped");
     }
 
     // 4. list_sessions 应识别非 Pi 会话的 agent_kind

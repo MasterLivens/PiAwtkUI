@@ -712,8 +712,15 @@ function gitSnapshot(cwd) {
     const p = line.slice(3).trim().split(" -> ").pop().trim();
     if (!p) continue;
     try {
-      const s = fs.statSync(path.join(cwd, p));
-      h.update(p + ":" + s.size + ":" + Math.floor(s.mtimeMs) + "\n");
+      const fp = path.join(cwd, p);
+      const s = fs.statSync(fp);
+      if (s.isFile() && s.size <= 8 * 1024 * 1024) {
+        const buf = fs.readFileSync(fp);
+        const ch = crypto.createHash("sha256").update(buf).digest("hex");
+        h.update(p + ":file:" + s.size + ":" + ch + "\n");
+      } else {
+        h.update(p + ":meta:" + s.size + ":" + Math.floor(s.mtimeMs) + "\n");
+      }
     } catch (e) {
       h.update(p + ":gone\n");
     }
@@ -732,6 +739,9 @@ function verifyReviewRepo(cwd, workspace, repoAccess) {
   if (!wa) return { ok: true };
   const access = repoAccess === "local" || repoAccess === "rt" ? repoAccess : "auto";
   if (access === "rt") return { ok: true, useRt: true };
+  if (!wa.commit) {
+    return access === "local" ? { ok: false, code: "REPO_NOT_AVAILABLE" } : { ok: true, useRt: true };
+  }
   const snap = gitSnapshot(cwd);
   if (!snap.isRepo) {
     return access === "local"
@@ -864,14 +874,23 @@ function broadcastApprovalRequest(approval) {
 }
 
 function requestApproval(ws, op, absPath, relPath, reason) {
+  /* 清出已过期/已用条目，避免长期运行内存增长 */
+  {
+    const now0 = Date.now();
+    for (const [k, v] of pendingApprovals.entries()) {
+      if (v.used || now0 > v.expiresAt) pendingApprovals.delete(k);
+    }
+  }
   const approvalId = "ap_" + crypto.randomBytes(8).toString("hex");
   const now = Date.now();
+  const lexical = path.resolve(absPath);
+  const resolved = realpathOrNull(lexical) || lexical;
   const approval = {
     approvalId,
     workspaceId: ws.workspaceId,
     op,
-    absPath: path.resolve(absPath),
-    requestedPath: path.resolve(absPath),
+    absPath: resolved,
+    requestedPath: resolved,
     relPath: relPath || "",
     sessionPath: ws.sessionPath || "",
     reason: reason || "",
@@ -893,7 +912,7 @@ function requestApproval(ws, op, absPath, relPath, reason) {
   };
 }
 
-/* 校验并消费一次性授权：绑定 workspaceId + 操作 + 绝对路径，过期/未授权/已用/不匹配均拒绝。 */
+/* 校验并消费一次性授权：绑定 workspaceId + 操作 + 绝对路径（realpath），过期/未授权/已用/不匹配均拒绝。 */
 function consumeApproval(approvalId, ws, op, absPath) {
   const id = String(approvalId || "").trim();
   if (!id) return { ok: false, code: "APPROVAL_DENIED" };
@@ -906,12 +925,24 @@ function consumeApproval(approvalId, ws, op, absPath) {
   if (a.used) return { ok: false, code: "APPROVAL_EXPIRED" };
   if (!a.granted || a.decision !== "allow") return { ok: false, code: "APPROVAL_DENIED" };
   if (a.workspaceId !== ws.workspaceId || a.op !== op) return { ok: false, code: "APPROVAL_DENIED" };
+  const lexical = path.resolve(absPath);
+  const candidate = realpathOrNull(lexical) || lexical;
   const cmp = (x, y) =>
     process.platform === "win32" ? x.toLowerCase() === y.toLowerCase() : x === y;
-  if (!cmp(path.resolve(a.absPath), path.resolve(absPath))) return { ok: false, code: "APPROVAL_DENIED" };
+  if (!cmp(path.resolve(a.absPath), path.resolve(candidate))) return { ok: false, code: "APPROVAL_DENIED" };
   a.used = true;
   auditLogLine("approval_consume " + id + " " + op + " " + a.absPath);
   return { ok: true, absPath: a.absPath, relPath: a.relPath };
+}
+
+/* 仅拒绍路径分段中的 .git 目录/文件（避免误杀 .github / foo.gitignore）。 */
+function hasGitSegment(p) {
+  const parts = String(p || "").split(/[\\/]+/);
+  for (const seg of parts) {
+    const s = process.platform === "win32" ? seg.toLowerCase() : seg;
+    if (s === ".git") return true;
+  }
+  return false;
 }
 
 /* 相对 ws.root 的路径解析 + 词法/realpath 双重校验，拒绝越界与 symlink 逃逸。 */
@@ -919,7 +950,7 @@ function workspaceSafePath(ws, relPath) {
   const raw = String(relPath || "").trim();
   if (!raw || raw.includes("\0")) return { ok: false, code: "NOT_FOUND" };
   if (path.isAbsolute(raw)) return { ok: false, code: "OUT_OF_WORKSPACE" };
-  if (raw.includes(".git")) return { ok: false, code: "OUT_OF_WORKSPACE" };
+  if (hasGitSegment(raw)) return { ok: false, code: "OUT_OF_WORKSPACE" };
   const rootResolved = path.resolve(ws.root);
   const target = path.resolve(rootResolved, raw);
   const rel = path.relative(rootResolved, target);
@@ -976,44 +1007,125 @@ function isTextFilePath(p) {
 }
 
 function rtLs(ws, req) {
-  const sp = workspaceSafePath(ws, req.path || ".");
-  if (!sp.ok) return { ok: false, code: sp.code };
+  let absDir;
+  let relPath;
+  let approved = false;
+  if (req.approvalId) {
+    const cand = path.resolve(ws.root, req.path || ".");
+    const ap = consumeApproval(req.approvalId, ws, "rt_ls", cand);
+    if (!ap.ok) return { ok: false, code: ap.code };
+    absDir = ap.absPath;
+    relPath = ap.relPath || String(req.path || "");
+    approved = true;
+  } else {
+    const sp = workspaceSafePath(ws, req.path || ".");
+    if (!sp.ok) {
+      if (sp.code === "OUT_OF_WORKSPACE") {
+        if (hasGitSegment(req.path)) return { ok: false, code: "OUT_OF_WORKSPACE" };
+        return requestApproval(ws, "rt_ls", path.resolve(ws.root, String(req.path || "")), String(req.path || ""), "out-of-workspace ls");
+      }
+      return { ok: false, code: sp.code };
+    }
+    relPath = sp.relPath;
+    if (isSensitivePath(relPath)) {
+      return requestApproval(ws, "rt_ls", sp.target, relPath, "sensitive path");
+    }
+    absDir = sp.target;
+  }
   let depth = Number.isFinite(Number(req.depth)) ? Math.floor(Number(req.depth)) : RT_LS_DEFAULT_DEPTH;
   if (depth < 1) depth = 1;
   if (depth > RT_LS_MAX_DEPTH) depth = RT_LS_MAX_DEPTH;
   const maxEntries = Math.min(RT_LS_MAX_ENTRIES, Number.isFinite(Number(req.maxEntries)) ? Math.floor(Number(req.maxEntries)) : RT_LS_MAX_ENTRIES);
 
-  const fileSet = workspaceFileSet(ws);
-  const base = sp.relPath;
-  const prefix = base && base !== "." ? base.replace(/\/+$/, "") + "/" : "";
-  const dirs = new Set();
-  const entries = [];
-  for (const f of fileSet) {
-    if (prefix && !f.startsWith(prefix)) continue;
-    const rel = prefix ? f.slice(prefix.length) : f;
-    if (!rel) continue;
-    const parts = rel.split("/");
-    if (parts.length > depth) {
-      /* 更深层仅聚合为目录条目 */
-      dirs.add(parts[0]);
-      continue;
+  const rootReal = realpathOrNull(path.resolve(ws.root)) || path.resolve(ws.root);
+  const absReal = realpathOrNull(absDir) || absDir;
+  const inside = absReal === rootReal || isSubpath(rootReal, absReal);
+  if (inside && !approved) {
+    const fileSet = workspaceFileSet(ws);
+    const base = relPath;
+    const prefix = base && base !== "." ? base.replace(/\/+$/, "") + "/" : "";
+    const dirs = new Set();
+    const entries = [];
+    for (const f of fileSet) {
+      if (prefix && !f.startsWith(prefix)) continue;
+      const rel = prefix ? f.slice(prefix.length) : f;
+      if (!rel) continue;
+      const parts = rel.split("/");
+      if (parts.length > depth) {
+        dirs.add(parts[0]);
+        continue;
+      }
+      const full = path.join(ws.root, f.split("/").join(path.sep));
+      let size;
+      try {
+        size = fs.statSync(full).size;
+      } catch (e) {
+        size = 0;
+      }
+      entries.push({ path: f, type: "file", size });
+      for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
+      if (entries.length >= maxEntries) break;
     }
-    const full = path.join(ws.root, f.split("/").join(path.sep));
-    let size;
-    try {
-      size = fs.statSync(full).size;
-    } catch (e) {
-      size = 0;
-    }
-    entries.push({ path: f, type: "file", size });
-    /* 中间目录 */
-    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
-    if (entries.length >= maxEntries) break;
+    const dirEntries = Array.from(dirs).sort().map((d) => ({ path: d, type: "dir" }));
+    const merged = dirEntries.concat(entries).sort((a, b) => a.path.localeCompare(b.path));
+    const truncated = entries.length >= maxEntries;
+    return { ok: true, workspaceId: ws.workspaceId, commit: ws.commit, entries: merged.slice(0, maxEntries), truncated };
   }
-  const dirEntries = Array.from(dirs).sort().map((d) => ({ path: d, type: "dir" }));
-  const merged = dirEntries.concat(entries).sort((a, b) => a.path.localeCompare(b.path));
-  const truncated = entries.length >= maxEntries;
-  return { ok: true, workspaceId: ws.workspaceId, commit: ws.commit, entries: merged.slice(0, maxEntries), truncated };
+
+  /* 已授权的工作区外/敏感目录：按文件系统列举（仍拒绝 .git）。 */
+  let st;
+  try {
+    st = fs.statSync(absDir);
+  } catch (e) {
+    return { ok: false, code: "NOT_FOUND" };
+  }
+  if (!st.isDirectory()) {
+    return {
+      ok: true,
+      workspaceId: ws.workspaceId,
+      commit: ws.commit,
+      entries: [{ path: path.basename(absDir), type: "file", size: st.size }],
+      truncated: false,
+    };
+  }
+  const entries = [];
+  let truncated = false;
+  const walk = (dir, relBase, d) => {
+    if (entries.length >= maxEntries) {
+      truncated = true;
+      return;
+    }
+    let ents;
+    try {
+      ents = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      return;
+    }
+    for (const ent of ents) {
+      if (entries.length >= maxEntries) {
+        truncated = true;
+        break;
+      }
+      if (ent.name === ".git") continue;
+      const childRel = relBase ? relBase + "/" + ent.name : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        entries.push({ path: childRel, type: "dir" });
+        if (d < depth) walk(full, childRel, d + 1);
+      } else if (ent.isFile()) {
+        let size = 0;
+        try {
+          size = fs.statSync(full).size;
+        } catch (e) {
+          /* ignore */
+        }
+        entries.push({ path: childRel, type: "file", size });
+      }
+    }
+  };
+  walk(absDir, "", 1);
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  return { ok: true, workspaceId: ws.workspaceId, commit: ws.commit, entries, truncated };
 }
 
 function rtRead(ws, req) {
@@ -1030,9 +1142,13 @@ function rtRead(ws, req) {
     const sp = workspaceSafePath(ws, req.path || ".");
     if (!sp.ok) {
       if (sp.code === "OUT_OF_WORKSPACE") {
-        /* .git 内部永远拒绝，不进入授权流程；其余越界/逃逸走用户授权。 */
-        if (String(req.path || "").includes(".git")) return { ok: false, code: "OUT_OF_WORKSPACE" };
-        return requestApproval(ws, "rt_read", path.resolve(ws.root, String(req.path || "")), String(req.path || ""), "out-of-workspace path");
+        /* .git 内部永远拒绝，不进入授权流程；其余越界/逃逸走用户授权（报 realpath）。 */
+        if (hasGitSegment(req.path)) return { ok: false, code: "OUT_OF_WORKSPACE" };
+        {
+          const lexical = path.resolve(ws.root, String(req.path || ""));
+          const real = realpathOrNull(lexical) || lexical;
+          return requestApproval(ws, "rt_read", real, String(req.path || ""), "out-of-workspace path");
+        }
       }
       return { ok: false, code: sp.code };
     }
@@ -1100,6 +1216,38 @@ const HUB_IDLE_MS = (() => {
   return Number.isFinite(v) && v >= 0 ? v : 5 * 60 * 1000;
 })();
 const HUB_MAX_STDOUT_LINE = 128 * 1024 * 1024;
+const UI_NONCE =
+  process.env.PIGUI_UI_NONCE && process.env.PIGUI_UI_NONCE.trim()
+    ? process.env.PIGUI_UI_NONCE.trim()
+    : crypto.randomBytes(16).toString("hex");
+
+function uiNoncePath() {
+  if (process.env.PIGUI_UI_NONCE_FILE && String(process.env.PIGUI_UI_NONCE_FILE).trim()) {
+    return path.resolve(String(process.env.PIGUI_UI_NONCE_FILE).trim());
+  }
+  const fileName = "agent-ui-nonce-" + PORT;
+  if (process.platform === "win32") {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(base, "piGui", fileName);
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "piGui", fileName);
+  }
+  const xdg = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+  return path.join(xdg, "piGui", fileName);
+}
+
+function writeUiNonceFile() {
+  if (process.env.PIGUI_UI_NONCE) return;
+  try {
+    const p = uiNoncePath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, UI_NONCE, { encoding: "utf8", mode: 0o600 });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 const MAX_DISPATCH_DEPTH = (() => {
   const v = parseInt(process.env.PIGUI_MAX_DISPATCH_DEPTH || "1", 10);
   return Number.isFinite(v) && v >= 0 ? v : 1;
@@ -1635,7 +1783,32 @@ function hubTrackTurn(hub, eventObj, seq) {
   }
 }
 
+function hubAttachCallerMeta(hub, ev) {
+  if (!ev || typeof ev !== "object") return ev;
+  if (ev.type !== "message_start" || !ev.message || ev.message.role !== "user") return ev;
+  const origin = hub && hub.origin ? hub.origin : null;
+  if (!origin) return ev;
+  const caller = typeof origin.caller === "string" ? origin.caller : undefined;
+  const clientKind = typeof origin.clientKind === "string" ? origin.clientKind : undefined;
+  const depth = Number.isFinite(Number(origin.depth)) ? Number(origin.depth) : 0;
+  if (!caller && !clientKind) return ev;
+  const existing = ev.message.meta && typeof ev.message.meta === "object" ? ev.message.meta : {};
+  ev.message.meta = Object.assign({}, existing, {
+    caller: caller || existing.caller,
+    clientKind: clientKind || existing.clientKind,
+    depth,
+  });
+  const emeta = ev.meta && typeof ev.meta === "object" ? ev.meta : {};
+  ev.meta = Object.assign({}, emeta, {
+    caller: ev.message.meta.caller,
+    clientKind: ev.message.meta.clientKind,
+    depth,
+  });
+  return ev;
+}
+
 function hubBroadcast(hub, eventObj) {
+  hubAttachCallerMeta(hub, eventObj);
   const seq = ++hub.seq;
   hubTrackTurn(hub, eventObj, seq);
   let bytes = 0;
@@ -1961,6 +2134,30 @@ function hubHandleClientInput(hub, sub, payload) {
     hubWriteStdin(hub, JSON.stringify(payload) + "\n");
     return;
   }
+  /* 深度守卫：send_message 等客户端带 depth 时，Hub 侧按 max(调用方深度, 会话 origin 深度) 强制校验。 */
+  if (payload.depth !== undefined && payload.depth !== null) {
+    const rawD = Number(payload.depth);
+    const inD = Number.isFinite(rawD) ? Math.max(0, Math.floor(rawD)) : 0;
+    const hubD =
+      hub.origin && Number.isFinite(Number(hub.origin.depth)) ? Number(hub.origin.depth) : 0;
+    const eff = Math.max(inD, hubD);
+    if (eff > MAX_DISPATCH_DEPTH) {
+      const hadIdD = Object.prototype.hasOwnProperty.call(payload, "id") && payload.id !== undefined;
+      const originalIdD = hadIdD ? payload.id : null;
+      const replyD = {
+        type: "response",
+        command: payload.type,
+        success: false,
+        error: "dispatch depth exceeded (depth=" + eff + " > max=" + MAX_DISPATCH_DEPTH + ")",
+        code: "DEPTH_EXCEEDED",
+      };
+      if (hadIdD) replyD.id = originalIdD;
+      if (!sub.conn.closed) {
+        sub.conn.sendJson({ type: "__hub", op: "reply", requestId: originalIdD, payload: replyD });
+      }
+      return;
+    }
+  }
   /* 多订阅者（含等待就绪的 pendingSubscribers）共享同一 pi 进程时，
    * 禁止原地 switch_session / new_session / fork / clone，避免把其他在线端的共享进程切走串台；
    * 客户端应通过新 subscribe 订阅目标/新建会话。 */
@@ -2186,6 +2383,7 @@ function hubCompleteSubscribe(hub, sub) {
     workspace: hub.workspace || null,
     repoAccess: hub.repoAccess || "auto",
     useRt: !!hub.useRt,
+    rt: hub.rt ? { workspaceId: hub.rt.workspaceId } : null,
     controller: null,
   });
 
@@ -2228,6 +2426,7 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     workspace: o.workspace && typeof o.workspace === "object" ? o.workspace : null,
     repoAccess: o.repoAccess === "local" || o.repoAccess === "rt" ? o.repoAccess : "auto",
     useRt: !!o.useRt,
+    rt: o.rt && typeof o.rt === "object" ? o.rt : null,
     running: false,
     lastTurnEndSeq: 0,
     turnCount: 0,
@@ -2539,8 +2738,52 @@ function createStreamState(hub) {
   };
 }
 
-function spawnSpecEnv(specEnv) {
-  return Object.assign({}, process.env, { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" }, specEnv || {});
+function findRtHelperPath() {
+  if (process.env.PIGUI_RT_HELPER) {
+    try {
+      if (fs.existsSync(process.env.PIGUI_RT_HELPER)) return process.env.PIGUI_RT_HELPER;
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  const cands = [
+    path.resolve(__dirname, "../../../../../tools/pigui-rt.js"),
+    path.resolve(__dirname, "../../../../tools/pigui-rt.js"),
+    path.resolve(process.cwd(), "tools/pigui-rt.js"),
+  ];
+  for (const c of cands) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch (e) {
+      /* ignore */
+    }
+  }
+  return "";
+}
+
+/* 将 review 只读标志与远端回源桥（rt hub 连接信息 + helper 路径）注入 Runner 子进程环境。 */
+function runtimeEnvForHub(hub) {
+  const env = {};
+  if (hub.mode === "review") env.PIGUI_REVIEW_READONLY = "1";
+  if (hub.rt && hub.rt.workspaceId) {
+    env.PIGUI_RT_WORKSPACE_ID = hub.rt.workspaceId;
+    if (hub.rt.host) env.PIGUI_RT_HUB_HOST = hub.rt.host;
+    if (hub.rt.port) env.PIGUI_RT_HUB_PORT = String(hub.rt.port);
+    if (hub.rt.token) env.PIGUI_RT_HUB_TOKEN = hub.rt.token;
+    const helper = findRtHelperPath();
+    if (helper) env.PIGUI_RT_HELPER = helper;
+  }
+  return env;
+}
+
+function spawnSpecEnv(specEnv, extraEnv) {
+  return Object.assign(
+    {},
+    process.env,
+    { PYTHONIOENCODING: "utf-8", PYTHONUTF8: "1" },
+    extraEnv || {},
+    specEnv || {}
+  );
 }
 
 /* 通用“按轮 spawn” Runner：Codex / Antigravity 复用。
@@ -2549,7 +2792,7 @@ function spawnSpecEnv(specEnv) {
  */
 function createTurnBasedRunner(kind, hub, opts, cfg) {
   const stream = createStreamState(hub);
-  const state = { child: null, threadId: null, turnActive: false, destroyed: false };
+  const state = { child: null, threadId: null, turnActive: false, destroyed: false, queue: [] };
 
   function finishTurn(code) {
     if (!state.turnActive) return;
@@ -2559,6 +2802,11 @@ function createTurnBasedRunner(kind, hub, opts, cfg) {
     hub.child = null;
     state.child = null;
     hubBroadcast(hub, { type: "agent_settled", aborted: false, exitCode: typeof code === "number" ? code : 0 });
+    if (state.queue.length > 0) {
+      const next = state.queue.shift();
+      startTurn(next);
+      return;
+    }
     if (hub.subscribers.size === 0) hubScheduleIdle(hub);
   }
 
@@ -2587,7 +2835,7 @@ function createTurnBasedRunner(kind, hub, opts, cfg) {
     try {
       child = spawn(spec.cmd, spec.args, {
         cwd: hub.cwd,
-        env: spawnSpecEnv(spec.env),
+        env: spawnSpecEnv(spec.env, runtimeEnvForHub(hub)),
         shell: spec.shell === true,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
@@ -2649,6 +2897,7 @@ function createTurnBasedRunner(kind, hub, opts, cfg) {
       }
     }
     if (state.turnActive) {
+      state.queue.length = 0;
       state.turnActive = false;
       const asst = stream.end();
       if (asst) appendSessionMessage(hub.sessionPath, asst);
@@ -2686,7 +2935,7 @@ function createTurnBasedRunner(kind, hub, opts, cfg) {
       const t = req.type;
       if (t === "prompt" || t === "steer" || t === "follow_up") {
         if (state.turnActive) {
-          runnerRespond(hub, req, { disposition: "queued" });
+          state.queue.push(req);
           return true;
         }
         startTurn(req);
@@ -2832,6 +3081,7 @@ function buildAgyCmd(hub, opts, promptText, state) {
   const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "agy.exe" : "agy"];
   const args = base.slice();
   const extra = ["-p", "--output-format", "json"];
+  if (hub.mode === "review") extra.push("--read-only");
   if (state.threadId) extra.push("--conversation", state.threadId);
   extra.push(promptText);
   return { cmd: args[0], args: args.slice(1).concat(extra), shell: false };
@@ -2974,9 +3224,7 @@ function createAcpRunner(hub, opts) {
     const asst = stream.end();
     if (asst) appendSessionMessage(hub.sessionPath, asst);
     hubBroadcast(hub, { type: "agent_settled", aborted: stopReason === "cancelled", stopReason: stopReason || "end" });
-    const req = state.turnReq;
     state.turnReq = null;
-    if (req) runnerRespond(hub, req, { stopReason: stopReason || "end" });
     /* 处理排队中的 prompt */
     if (state.queued.length > 0) {
       const next = state.queued.shift();
@@ -2988,6 +3236,7 @@ function createAcpRunner(hub, opts) {
 
   function sendPrompt(req) {
     const text = typeof req.message === "string" ? req.message : "";
+    runnerRespond(hub, req, { disposition: "started" });
     runnerEmitUserMessage(hub, text);
     appendSessionMessage(hub.sessionPath, { role: "user", content: [{ type: "text", text }] });
     hubBroadcast(hub, { type: "agent_start" });
@@ -3066,7 +3315,9 @@ function createAcpRunner(hub, opts) {
     /* 服务端发起的请求（有 id + method） */
     if (msg.id !== undefined && msg.method !== undefined) {
       if (msg.method === "session/request_permission") {
-        sendMsg({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome: "allow_once" } } });
+        /* review 模式强制只读：拒绝写/执行类权限请求，不得无条件 allow_once。 */
+        const outcome = hub.mode === "review" ? "reject_once" : "allow_once";
+        sendMsg({ jsonrpc: "2.0", id: msg.id, result: { outcome: { outcome } } });
       } else {
         sendMsg({ jsonrpc: "2.0", id: msg.id, result: {} });
       }
@@ -3110,7 +3361,7 @@ function createAcpRunner(hub, opts) {
       try {
         child = spawn(base[0], args, {
           cwd: hub.cwd,
-          env: spawnSpecEnv(),
+          env: spawnSpecEnv(null, runtimeEnvForHub(hub)),
           shell: process.platform === "win32" && !(custom && custom.trim()),
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
@@ -3134,7 +3385,23 @@ function createAcpRunner(hub, opts) {
         if (hub.exited) return;
         markReadyAndFlush();
         rpc("initialize", { protocolVersion: 1, clientCapabilities: {} }, (resp) => {
-          rpc("session/new", { cwd: hub.cwd, mcpServers: [] }, (r2) => {
+          const rtEnv = runtimeEnvForHub(hub);
+          const mcpServers = [];
+          if (hub.rt && hub.rt.workspaceId && rtEnv.PIGUI_RT_HELPER) {
+            const envObj = {
+              PIGUI_RT_WORKSPACE_ID: hub.rt.workspaceId,
+              PIGUI_RT_HUB_HOST: hub.rt.host || "127.0.0.1",
+              PIGUI_RT_HUB_PORT: String(hub.rt.port || ""),
+              PIGUI_RT_HUB_TOKEN: hub.rt.token || "",
+            };
+            mcpServers.push({
+              name: "pigui-rt",
+              command: process.execPath,
+              args: [rtEnv.PIGUI_RT_HELPER, "mcp"],
+              env: envObj,
+            });
+          }
+          rpc("session/new", { cwd: hub.cwd, mcpServers }, (r2) => {
             if (r2 && r2.result && r2.result.sessionId) {
               state.sessionId = r2.result.sessionId;
             } else {
@@ -3181,22 +3448,15 @@ function createAcpRunner(hub, opts) {
       if (!req || typeof req !== "object") return false;
       const t = req.type;
       if (t === "prompt" || t === "steer" || t === "follow_up") {
-        if (!state.ready || !state.sessionId) {
+        if (!state.ready || !state.sessionId || state.turnActive) {
           state.queued.push(req);
-          runnerRespond(hub, req, { disposition: "started" });
-          runnerEmitUserMessage(hub, typeof req.message === "string" ? req.message : "");
           return true;
         }
-        if (state.turnActive) {
-          state.queued.push(req);
-          runnerRespond(hub, req, { disposition: "queued" });
-          return true;
-        }
-        runnerRespond(hub, req, { disposition: "started" });
         sendPrompt(req);
         return true;
       }
       if (t === "abort") {
+        state.queued.length = 0;
         if (state.sessionId) {
           rpc("session/cancel", { sessionId: state.sessionId });
         }
@@ -3230,33 +3490,25 @@ function createAcpRunner(hub, opts) {
   return runner;
 }
 
-function handleSubscribe(conn, req, leftover) {
-  const cwd = req.cwd;
-  const rawSession = req.sessionPath;
-  const sessionPath =
-    typeof rawSession === "string" && rawSession.trim() ? rawSession.trim() : null;
-  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-    conn.sendJson({
-      type: "__hub",
-      op: "hello",
-      ok: false,
-      error: "remote cwd does not exist: " + (cwd || ""),
-    });
-    conn.end();
-    return;
-  }
-  const fromSeq = Number.isFinite(Number(req.fromSeq)) ? Math.max(0, Math.floor(Number(req.fromSeq))) : 0;
-  const clientId =
-    typeof req.clientId === "string" && req.clientId.trim()
-      ? req.clientId.trim()
-      : "client-" + crypto.randomBytes(6).toString("hex");
-  const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
+function autoSessionPathFor(cwd, agentKind) {
+  const root = sessionsRoot();
+  const proj = path.basename(String(cwd || "project").replace(/[\\/]+$/, "")) || "project";
+  const safeProj = proj.replace(/[^A-Za-z0-9._-]/g, "_") || "project";
+  const dir = path.join(root, safeProj);
+  fs.mkdirSync(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + crypto.randomBytes(3).toString("hex");
+  const sp = path.join(dir, "dispatch-" + stamp + ".jsonl");
+  ensureSessionHeader(sp, agentKind, cwd);
+  return sp;
+}
 
+function handleSubscribe(conn, req, leftover) {
   const agentKind =
     typeof req.agentKind === "string" && KNOWN_RUNNER_KINDS.includes(req.agentKind.trim())
       ? req.agentKind.trim()
       : "pi";
   const mode = req.mode === "review" ? "review" : "edit";
+  const modeProvided = req.mode === "review" || req.mode === "edit";
   const origin =
     req.origin && typeof req.origin === "object"
       ? {
@@ -3267,6 +3519,48 @@ function handleSubscribe(conn, req, leftover) {
             : 0,
         }
       : null;
+
+  let cwd = req.cwd;
+  let cwdMissing = !cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory();
+  const hasWorkspace = !!(req.workspace && typeof req.workspace === "object");
+  if (cwdMissing) {
+    /* 跨机路径不可用时，若携带只读回源 workspace，则落到远端临时工作目录。 */
+    if (hasWorkspace) {
+      try {
+        cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pigui-agent-cwd-"));
+        cwdMissing = false;
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    if (cwdMissing) {
+      conn.sendJson({
+        type: "__hub",
+        op: "hello",
+        ok: false,
+        error: "remote cwd does not exist: " + (req.cwd || ""),
+      });
+      conn.end();
+      return;
+    }
+  }
+
+  const rawSession = req.sessionPath;
+  let sessionPath =
+    typeof rawSession === "string" && rawSession.trim() ? rawSession.trim() : null;
+  if (!sessionPath && req.autoSession === true) {
+    sessionPath = autoSessionPathFor(cwd, agentKind);
+  } else if (sessionPath && req.autoSession === true) {
+    ensureSessionHeader(sessionPath, agentKind, cwd);
+  }
+
+  const fromSeq = Number.isFinite(Number(req.fromSeq)) ? Math.max(0, Math.floor(Number(req.fromSeq))) : 0;
+  const clientId =
+    typeof req.clientId === "string" && req.clientId.trim()
+      ? req.clientId.trim()
+      : "client-" + crypto.randomBytes(6).toString("hex");
+  const key = sessionPath ? normalizeSessionKey(sessionPath) : "ephemeral:" + ++ephemeralSeq;
+
   const subscribeOpts = { agentKind, mode, origin };
 
   if (origin && origin.depth > MAX_DISPATCH_DEPTH) {
@@ -3309,7 +3603,18 @@ function handleSubscribe(conn, req, leftover) {
   const repoAccess = req.repoAccess === "local" || req.repoAccess === "rt" || req.repoAccess === "auto"
     ? req.repoAccess
     : "auto";
-  if (mode === "review" && workspace && workspace.commit) {
+  if (mode === "review" && req.viaRelay && !workspace) {
+    conn.sendJson({
+      type: "__hub",
+      op: "hello",
+      ok: false,
+      error: "remote review requires same-commit repo or rt backsource access",
+      code: "REPO_NOT_AVAILABLE",
+    });
+    conn.end();
+    return;
+  }
+  if (mode === "review" && workspace) {
     const check = verifyReviewRepo(cwd, workspace, repoAccess);
     if (!check.ok) {
       conn.sendJson({
@@ -3331,6 +3636,18 @@ function handleSubscribe(conn, req, leftover) {
     subscribeOpts.workspace = workspace;
     subscribeOpts.repoAccess = repoAccess;
     subscribeOpts.useRt = repoAccess === "rt";
+  }
+
+  /* 远端回源桥信息（仅当 workspace 与 rt 启用时）：供远端 Runner 回调源 Hub 的 rt_ls/rt_read。 */
+  if (workspace && workspace.workspaceId && req.rt && typeof req.rt === "object") {
+    if (req.rt.workspaceId === workspace.workspaceId) {
+      subscribeOpts.rt = {
+        workspaceId: workspace.workspaceId,
+        host: typeof req.rt.host === "string" ? req.rt.host : "127.0.0.1",
+        port: Number.isFinite(Number(req.rt.port)) ? Number(req.rt.port) : 0,
+        token: typeof req.rt.token === "string" ? req.rt.token : "",
+      };
+    }
   }
 
   const blockedHub = hubFindBlockedForKey(key);
@@ -3360,6 +3677,9 @@ function handleSubscribe(conn, req, leftover) {
       return;
     }
   } else {
+    if (subscribeOpts.origin) hub.origin = subscribeOpts.origin;
+    if (modeProvided) hub.mode = mode;
+    if (subscribeOpts.rt && !hub.rt) hub.rt = subscribeOpts.rt;
     logLine(`subscribe reuse cwd=${cwd} session=${sessionPath || ""} subscribers=${hub.subscribers.size}`);
   }
   if (hub.idleTimer) {
@@ -4117,6 +4437,8 @@ function handleRelaySubscribe(conn, hostCfg, req, leftover) {
       if (req.origin && typeof req.origin === "object") fwd.origin = req.origin;
       if (req.workspace && typeof req.workspace === "object") fwd.workspace = req.workspace;
       if (req.repoAccess === "local" || req.repoAccess === "rt" || req.repoAccess === "auto") fwd.repoAccess = req.repoAccess;
+      if (req.rt && typeof req.rt === "object") fwd.rt = req.rt;
+      fwd.viaRelay = true;
       up.sendJson(fwd);
       if (pendingClientBuf) {
         up.sendPlain(pendingClientBuf);
@@ -4293,11 +4615,18 @@ function handleWsConnection(ws) {
         return;
       }
       if (action === "open_workspace") {
+        const peerOw = ws.socket ? ws.socket.remoteAddress : "";
         let r;
-        try {
-          r = createWorkspace(req);
-        } catch (e) {
-          r = { ok: false, error: String(e && e.message ? e.message : e) };
+        if (!isLoopbackAddr(peerOw)) {
+          r = { ok: false, error: "open_workspace is only allowed from localhost" };
+        } else if (!req.sessionPath || !String(req.sessionPath).trim()) {
+          r = { ok: false, error: "open_workspace requires sessionPath (bound to the dispatch session)" };
+        } else {
+          try {
+            r = createWorkspace(req);
+          } catch (e) {
+            r = { ok: false, error: String(e && e.message ? e.message : e) };
+          }
         }
         conn.sendJson(Object.assign({ type: "__agent_response", action: "open_workspace" }, r));
         conn.end();
@@ -4318,6 +4647,18 @@ function handleWsConnection(ws) {
         return;
       }
       if (action === "approval_respond") {
+        const peerAp = ws.socket ? ws.socket.remoteAddress : "";
+        const nonce = typeof req.uiNonce === "string" ? req.uiNonce : "";
+        if (!isLoopbackAddr(peerAp)) {
+          conn.sendJson({ type: "__agent_response", action: "approval_respond", ok: false, error: "approval_respond is only allowed from localhost UI" });
+          conn.end();
+          return;
+        }
+        if (nonce !== UI_NONCE) {
+          conn.sendJson({ type: "__agent_response", action: "approval_respond", ok: false, error: "approval_respond requires local UI nonce" });
+          conn.end();
+          return;
+        }
         const id = String(req.approvalId || "").trim();
         const a = pendingApprovals.get(id);
         if (!a) {
@@ -4946,6 +5287,7 @@ server.on("upgrade", (req, socket, head) => {
 
 server.listen(PORT, BIND, () => {
   logLine(`listen ws://${BIND}:${PORT} sessions=${sessionsRoot()}`);
+  writeUiNonceFile();
   console.log(`piGui agent listening on ws://${BIND}:${PORT}`);
   startMdns();
 });

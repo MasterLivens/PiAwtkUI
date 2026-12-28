@@ -1109,6 +1109,20 @@ bool_t remote_approval_respond(const char* host, int32_t port, const char* token
   if (extra == NULL) return FALSE;
   cJSON_AddStringToObject(extra, "approvalId", approval_id);
   cJSON_AddBoolToObject(extra, "allow", allow ? 1 : 0);
+  {
+    /* 读取本机 UI nonce（agent-ui-nonce-<port>），作为本地 UI 授权凭证 */
+    char* base = app_state_dir();
+    char* np = (base == NULL) ? NULL : xstrdupf("%s/agent-ui-nonce-%d", base, (int)port);
+    char* txt = (np == NULL) ? NULL : read_file_all(np, NULL);
+    TKMEM_FREE(base);
+    TKMEM_FREE(np);
+    if (txt != NULL) {
+      size_t n = strlen(txt);
+      while (n > 0 && (txt[n - 1] == '\n' || txt[n - 1] == '\r' || txt[n - 1] == ' ')) txt[--n] = '\0';
+      if (n > 0) cJSON_AddStringToObject(extra, "uiNonce", txt);
+      TKMEM_FREE(txt);
+    }
+  }
   if (remote_request_obj(&h, "approval_respond", extra, &line, err_msg)) {
     cJSON* resp = cJSON_Parse(line);
     if (resp != NULL) {

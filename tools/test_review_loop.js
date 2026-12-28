@@ -268,7 +268,7 @@ async function main() {
   fs.mkdirSync(path.join(lsBase, "piGui"), { recursive: true });
   fs.writeFileSync(path.join(lsBase, "piGui", "local-service.json"), JSON.stringify({ port, token }));
 
-  const mcp = new McpClient([], { LOCALAPPDATA: lsBase });
+  const mcp = new McpClient([], { LOCALAPPDATA: lsBase, PIGUI_RT_HUB_HOST: "127.0.0.1" });
 
   try {
     const reviewPrompt = "REVIEW_VERDICT_MODE 目标：评审 main.c 的改动，输出统一评审契约。";
@@ -331,9 +331,11 @@ async function main() {
 
     // 6. 跨机远端评审（remote-b，rt 回源）：派发签发 workspace，turn 正常完成，rt_ls 可读
     const remoteSession = path.join(sFolderB, "remote_review.jsonl");
+    const nonexistentRemoteCwd = path.join(wdB, "remote_only_work");
     const dRemote = await mcp.call("dispatch_task", {
-      hostId: "remote-b", agentKind: "antigravity", cwd: projDir, sessionPath: remoteSession,
-      prompt: reviewPrompt, mode: "review", repoAccess: "rt", caller: "pi@local",
+      hostId: "remote-b", agentKind: "antigravity", cwd: projDir,
+      remoteCwd: nonexistentRemoteCwd, sessionPath: remoteSession,
+      prompt: reviewPrompt + " READ_RT_FILE:main.c", mode: "review", repoAccess: "rt", caller: "pi@local",
     });
     assert.strictEqual(dRemote.parsed.ok, true, "remote review dispatch failed: " + dRemote.raw.result.content[0].text);
     assert.ok(dRemote.parsed.workspace && dRemote.parsed.workspace.workspaceId, "remote review must sign workspace");
@@ -341,6 +343,10 @@ async function main() {
     const wRemote = await mcp.call("wait_turn", { hostId: "remote-b", sessionPath: remoteSession, timeoutMs: 10000 });
     assert.strictEqual(wRemote.parsed.status, "done");
     assert.ok(wRemote.parsed.replyText.includes("## Review Verdict: REQUEST_CHANGES"));
+    assert.ok(
+      wRemote.parsed.replyText.includes("RT_CONTENT:int main(){return 0;}"),
+      "remote runner must read source file via rt bridge, got: " + wRemote.parsed.replyText
+    );
     const rls = await mcp.call("rt_ls", { workspaceId: wsId, path: "" });
     assert.strictEqual(rls.parsed.ok, true);
     assert.ok(rls.parsed.entries.some((e) => e.path === "main.c"));

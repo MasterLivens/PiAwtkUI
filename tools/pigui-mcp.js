@@ -448,7 +448,11 @@ function localHubConfig() {
   } catch (e) {
     /* ignore */
   }
-  return { host: "127.0.0.1", port, token };
+  return {
+    host: (process.env.PIGUI_LOCAL_HUB_HOST || "127.0.0.1").trim() || "127.0.0.1",
+    port,
+    token,
+  };
 }
 
 /* 单入口：本 MCP 只连本机 Hub；远端主机（hostId）由本机 Hub 经 1 跳中继触达 hosts.json。 */
@@ -491,6 +495,7 @@ function openHubSession(hostCfg, subscribeReq, timeoutMs) {
           waiters: [],
           lastSeq: 0,
           running: false,
+          eventLog: [],
           clientId: subscribeReq.clientId || "mcp-" + crypto.randomBytes(6).toString("hex"),
         };
 
@@ -527,7 +532,11 @@ function openHubSession(hostCfg, subscribeReq, timeoutMs) {
               continue;
             }
             if (msg && msg.type === "__hub") {
-              if (typeof msg.seq === "number") sess.lastSeq = msg.seq;
+              if (typeof msg.seq === "number") {
+                sess.lastSeq = msg.seq;
+                sess.eventLog.push({ seq: msg.seq, msg });
+                if (sess.eventLog.length > 5000) sess.eventLog.splice(0, sess.eventLog.length - 5000);
+              }
               if (msg.op === "event" && msg.event) {
                 const t = msg.event.type;
                 if (t === "agent_start") sess.running = true;
@@ -592,7 +601,7 @@ function openHubSession(hostCfg, subscribeReq, timeoutMs) {
           return sess.up.sendJson({ type: "__hub", op: "input", clientId: sess.clientId, payload });
         };
 
-        sess.collectUntil = async (predicate, tMs) => {
+        sess.collectUntil = async (predicate, tMs, afterSeq) => {
           const deadline = Date.now() + (tMs || 15000);
           const out = [];
           while (Date.now() < deadline) {
@@ -601,13 +610,24 @@ function openHubSession(hostCfg, subscribeReq, timeoutMs) {
             try {
               m = await sess.next(left);
             } catch (e) {
-              if (out.length === 0) throw e;
               break;
             }
+            if (afterSeq != null && typeof m.seq === "number" && m.seq <= afterSeq) continue;
             out.push(m);
-            if (predicate(m, out)) return out;
+            if (predicate(m, out)) return { timedOut: false, items: out };
           }
-          throw new Error("collectUntil timeout");
+          return { timedOut: true, items: out };
+        };
+
+        /* 从已记录的历史事件中查找 fromSeq 之后的第一个轮次结束（用于已完成后重查/跨进程）。 */
+        sess.findTurnEndAfter = (fromSeq) => {
+          const items = [];
+          for (const e of sess.eventLog) {
+            if (fromSeq != null && e.seq <= fromSeq) continue;
+            items.push(e.msg);
+            if (e.msg.op === "event" && isTurnEndEvent(e.msg.event)) return items;
+          }
+          return null;
         };
 
         sess.drain = () => {
@@ -683,17 +703,34 @@ async function toolListAgents(args) {
   return resp;
 }
 
+function pickAdvertiseHost() {
+  if (process.env.PIGUI_RT_HUB_HOST && process.env.PIGUI_RT_HUB_HOST.trim()) {
+    return process.env.PIGUI_RT_HUB_HOST.trim();
+  }
+  try {
+    const ifs = os.networkInterfaces();
+    for (const name of Object.keys(ifs)) {
+      for (const info of ifs[name] || []) {
+        const isV4 = info.family === "IPv4" || info.family === 4;
+        if (!isV4 || info.internal) continue;
+        if (!info.address || info.address.startsWith("169.254.")) continue;
+        return info.address;
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return "127.0.0.1";
+}
+
 async function toolDispatchTask(args) {
   const hostId = (args.hostId && String(args.hostId).trim()) || "";
   const agentKind = typeof args.agentKind === "string" && args.agentKind.trim() ? args.agentKind.trim() : "pi";
   const cwd = String(args.cwd || "").trim();
   if (!cwd) throw new Error("dispatch_task requires cwd");
   const mode = args.mode === "review" ? "review" : "edit";
-  let sessionPath = typeof args.sessionPath === "string" ? args.sessionPath.trim() : "";
-  if (!sessionPath) {
-    const stamp = Date.now().toString(36) + crypto.randomBytes(4).toString("hex");
-    sessionPath = path.join(os.tmpdir(), "pigui-mcp", "dispatch-" + stamp + ".jsonl");
-  }
+  const explicitSession = typeof args.sessionPath === "string" && args.sessionPath.trim() ? args.sessionPath.trim() : "";
+  const remoteCwd = typeof args.remoteCwd === "string" && args.remoteCwd.trim() ? args.remoteCwd.trim() : cwd;
   const prompt = String(args.prompt || "");
   if (!prompt) throw new Error("dispatch_task requires prompt");
   let depth = Number.isFinite(Number(args.depth)) ? Math.max(0, Math.floor(Number(args.depth))) : 0;
@@ -707,9 +744,10 @@ async function toolDispatchTask(args) {
   /* review 派发到远端时，先从源（本机）Hub 签发 workspace，供远端做仓库一致性校验 + rt 回源。 */
   let workspace;
   if (mode === "review" && hostId) {
+    const signSession = explicitSession || ("auto@" + cwd + "#" + Date.now());
     const ws = await shortRequest(
       localHubConfig(),
-      { type: "__agent", action: "open_workspace", cwd, mode: "review" },
+      { type: "__agent", action: "open_workspace", cwd, mode: "review", sessionPath: signSession },
       10000
     ).catch((err) => {
       throw new Error("open_workspace on source hub failed: " + (err && err.message ? err.message : err));
@@ -727,17 +765,26 @@ async function toolDispatchTask(args) {
   const subscribeReq = {
     type: "__agent",
     action: "subscribe",
-    cwd,
+    cwd: hostId ? remoteCwd : cwd,
     fromSeq: 0,
     agentKind,
     mode,
     origin,
+    autoSession: !explicitSession,
   };
   if (hostId) subscribeReq.hostId = hostId;
-  if (sessionPath) subscribeReq.sessionPath = sessionPath;
+  if (explicitSession) subscribeReq.sessionPath = explicitSession;
   if (workspace) {
     subscribeReq.workspace = workspace;
     subscribeReq.repoAccess = args.repoAccess || "auto";
+    if (hostId && (args.repoAccess || "auto") !== "local") {
+      subscribeReq.rt = {
+        workspaceId: workspace.workspaceId,
+        host: pickAdvertiseHost(),
+        port: hostCfg.port,
+        token: hostCfg.token,
+      };
+    }
   }
 
   const sess = await openHubSession(hostCfg, subscribeReq, 10000).catch((err) => {
@@ -749,16 +796,18 @@ async function toolDispatchTask(args) {
   });
   if (!hello || hello.ok !== true) {
     sess.close();
-    throw new Error("subscribe rejected: " + (hello && hello.error ? hello.error : "unknown"));
+    const extra = hello && hello.code ? " [" + hello.code + "]" : "";
+    throw new Error("subscribe rejected: " + (hello && hello.error ? hello.error : "unknown") + extra);
   }
+  const finalSession = (hello && hello.sessionPath) || explicitSession || "";
 
-  const key = sessionKey(hostId, sessionPath);
-  sessions.set(key, { hostId, hostCfg, cwd, sessionPath, agentKind, sess });
+  const key = sessionKey(hostId, finalSession);
+  sessions.set(key, { hostId, hostCfg, cwd: hostId ? remoteCwd : cwd, sessionPath: finalSession, agentKind, sess });
   sess.sendInput({ type: "prompt", message: prompt });
   return ok({
     hostId,
     agentKind,
-    sessionPath,
+    sessionPath: finalSession,
     startSeq: hello.seq || 0,
     depth,
     workspace,
@@ -772,37 +821,95 @@ function getSession(hostId, sessionPath) {
   return rec;
 }
 
+async function resolveCwdForSession(hostId, sessionPath) {
+  try {
+    const resp = await shortRequest(
+      localHubConfig(),
+      { type: "__agent", action: "list_sessions", includeRemote: !!hostId },
+      8000
+    );
+    const projects = (resp && resp.projects) || [];
+    for (const p of projects) {
+      if (hostId && p.hostId !== hostId) continue;
+      for (const s of p.sessions || []) {
+        if (s.path === sessionPath) return s.cwd || p.dir;
+      }
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return null;
+}
+
+async function ensureSessionOpen(hostId, sessionPath, fromSeq) {
+  let rec = getSession(hostId, sessionPath);
+  if (rec) return rec;
+  const cwd = (await resolveCwdForSession(hostId, sessionPath)) || path.dirname(sessionPath);
+  const subReq = {
+    type: "__agent",
+    action: "subscribe",
+    cwd,
+    sessionPath,
+    fromSeq: fromSeq || 0,
+    clientId: "mcp-" + crypto.randomBytes(6).toString("hex"),
+  };
+  if (hostId) subReq.hostId = hostId;
+  const sess = await openHubSession(localHubConfig(), subReq, 10000).catch((err) => {
+    throw new Error(friendlyConnectError(err));
+  });
+  const hello = await sess.waitHello(10000).catch((err) => {
+    sess.close();
+    throw new Error("reopen session failed: " + err.message);
+  });
+  if (!hello || hello.ok !== true) {
+    sess.close();
+    throw new Error("reopen session rejected: " + (hello && hello.error ? hello.error : "unknown"));
+  }
+  rec = { hostId, hostCfg: localHubConfig(), cwd, sessionPath, agentKind: hello.agentKind || "pi", sess };
+  sessions.set(sessionKey(hostId, sessionPath), rec);
+  return rec;
+}
+
+function buildTurnResult(items, statusOverride) {
+  const last = items[items.length - 1];
+  const lastSeq = last && last.seq ? last.seq : 0;
+  const endEv = items.map((m) => m.event).find((ev) => ev && ev.type === "__process_exit");
+  const summary = summarizeTurn(items);
+  return {
+    status: statusOverride || (endEv ? "exited" : "done"),
+    lastSeq,
+    replyText: summary.replyText,
+    toolSummary: summary.toolSummary,
+    error: endEv ? (endEv.stderr || ("process exited code " + endEv.exitCode)) : undefined,
+  };
+}
+
 async function toolWaitTurn(args) {
   const hostId = (args.hostId && String(args.hostId).trim()) || "";
   const sessionPath = String(args.sessionPath || "");
   const timeoutMs = Number.isFinite(Number(args.timeoutMs)) && Number(args.timeoutMs) > 0
     ? Math.floor(Number(args.timeoutMs))
     : 15000;
-  const rec = getSession(hostId, sessionPath);
-  if (!rec) throw new Error("session not open (call dispatch_task first): " + sessionPath);
-  let events;
-  try {
-    events = await rec.sess.collectUntil((m) => m.op === "event" && isTurnEndEvent(m.event), timeoutMs);
-  } catch (e) {
-    const drained = rec.sess.drain();
-    return {
-      status: "timeout",
-      lastSeq: (drained[drained.length - 1] && drained[drained.length - 1].seq) || 0,
-      replyText: "",
-      error: "wait_turn timeout",
-    };
+  const fromSeq =
+    args.fromSeq !== undefined && args.fromSeq !== null && Number.isFinite(Number(args.fromSeq))
+      ? Math.max(0, Math.floor(Number(args.fromSeq)))
+      : null;
+  const rec = await ensureSessionOpen(hostId, sessionPath, fromSeq == null ? 0 : fromSeq);
+  if (fromSeq != null) {
+    const already = rec.sess.findTurnEndAfter(fromSeq);
+    if (already) return buildTurnResult(already);
   }
-  const last = events[events.length - 1];
-  const lastSeq = last && last.seq ? last.seq : 0;
-  const endEv = events.map((m) => m.event).find((ev) => ev && ev.type === "__process_exit");
-  const summary = summarizeTurn(events);
-  return {
-    status: endEv ? "exited" : "done",
-    lastSeq,
-    replyText: summary.replyText,
-    toolSummary: summary.toolSummary,
-    error: endEv ? (endEv.stderr || ("process exited code " + endEv.exitCode)) : undefined,
-  };
+  const res = await rec.sess.collectUntil(
+    (m) => m.op === "event" && isTurnEndEvent(m.event),
+    timeoutMs,
+    fromSeq
+  );
+  if (res.timedOut) {
+    const out = buildTurnResult(res.items, "timeout");
+    out.error = "wait_turn timeout";
+    return out;
+  }
+  return buildTurnResult(res.items);
 }
 
 async function toolSendMessage(args) {
@@ -815,22 +922,25 @@ async function toolSendMessage(args) {
   if (depth > MAX_DISPATCH_DEPTH) {
     throw new Error("dispatch depth limit reached (" + depth + " > " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
   }
-  const rec = getSession(hostId, sessionPath);
-  if (!rec) throw new Error("session not open (call dispatch_task first): " + sessionPath);
-  const okSend = rec.sess.sendInput({ type: mode, message });
+  const rec = await ensureSessionOpen(hostId, sessionPath, null);
+  const okSend = rec.sess.sendInput({ type: mode, message, depth });
   if (!okSend) throw new Error("session closed");
-  return ok({ startSeq: rec.sess.hello ? rec.sess.hello.seq : 0 });
+  return ok({ startSeq: rec.sess.lastSeq || 0 });
 }
 
 async function toolReadSession(args) {
   const hostId = (args.hostId && String(args.hostId).trim()) || "";
   const sessionPath = String(args.sessionPath || "");
-  const rec = getSession(hostId, sessionPath);
-  if (!rec) throw new Error("session not open (call dispatch_task first): " + sessionPath);
-  const pending = rec.sess.drain();
+  const fromSeq = Number.isFinite(Number(args.fromSeq)) ? Math.max(0, Math.floor(Number(args.fromSeq))) : 0;
+  const limit = Number.isFinite(Number(args.limit)) ? Math.max(1, Math.floor(Number(args.limit))) : 200;
+  const rec = await ensureSessionOpen(hostId, sessionPath, fromSeq);
+  const items = rec.sess.eventLog
+    .filter((e) => e.seq > fromSeq)
+    .slice(0, limit)
+    .map((e) => e.msg);
   const events = [];
   const messages = [];
-  for (const m of pending) {
+  for (const m of items) {
     if (m.op === "event" && m.event) {
       events.push(m.event);
       if (m.event.type === "message_end" && m.event.message) {
@@ -944,8 +1054,9 @@ const TOOL_DEFS = [
       properties: {
         hostId: { type: "string", description: "Target host name (omit for local)." },
         agentKind: { type: "string", enum: ["pi", "codex", "antigravity", "hermes"], description: "Backend agent (default pi)." },
-        cwd: { type: "string", description: "Working directory for the task." },
-        sessionPath: { type: "string", description: "Existing session file path (optional; a new one is generated if omitted)." },
+        cwd: { type: "string", description: "Working directory for the task (also source workspace root for review)." },
+        remoteCwd: { type: "string", description: "Target-host working directory when hostId is set (defaults to cwd)." },
+        sessionPath: { type: "string", description: "Existing session file path (optional; a new one is generated on the target under its sessions root if omitted)." },
         prompt: { type: "string", description: "Task prompt." },
         mode: { type: "string", enum: ["review", "edit"], description: "review = read-only policy." },
         caller: { type: "string" },
@@ -964,6 +1075,7 @@ const TOOL_DEFS = [
       properties: {
         hostId: { type: "string" },
         sessionPath: { type: "string" },
+        fromSeq: { type: "integer", description: "Wait for a turn end after this sequence number." },
         timeoutMs: { type: "integer", description: "Default 15000." },
       },
     },
@@ -989,7 +1101,12 @@ const TOOL_DEFS = [
     inputSchema: {
       type: "object",
       required: ["sessionPath"],
-      properties: { hostId: { type: "string" }, sessionPath: { type: "string" } },
+      properties: {
+        hostId: { type: "string" },
+        sessionPath: { type: "string" },
+        fromSeq: { type: "integer" },
+        limit: { type: "integer", description: "Max events returned (default 200)." },
+      },
     },
   },
   {

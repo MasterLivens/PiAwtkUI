@@ -719,12 +719,14 @@ async function main() {
       fs.writeFileSync(path.join(wsRepo, "README.md"), "# ws repo\n");
       fs.mkdirSync(path.join(wsRepo, "src"));
       fs.writeFileSync(path.join(wsRepo, "src", "util.c"), "// util\n");
+      fs.mkdirSync(path.join(wsRepo, ".github", "workflows"), { recursive: true });
+      fs.writeFileSync(path.join(wsRepo, ".github", "workflows", "ci.yml"), "name: ci\n");
       runGit(["add", "-A"]);
       runGit(["commit", "-q", "-m", "init"]);
 
       const c = new TestWsClient(port, token);
       await c.handshake();
-      c.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review" });
+      c.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review", sessionPath: "t-session" });
       const r = await c.nextJson();
       assert.strictEqual(r.ok, true, "open_workspace must succeed: " + JSON.stringify(r));
       assert.ok(r.workspace && r.workspace.workspaceId, "workspaceId missing");
@@ -750,6 +752,17 @@ async function main() {
       assert.strictEqual(r2.content, "line2\nline3");
       await c2.waitClose(2000);
 
+      // .github 正常路径不应被 .git 误杀
+      {
+        const cGh = new TestWsClient(port, token);
+        await cGh.handshake();
+        cGh.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: ".github/workflows/ci.yml" });
+        const rGh = await cGh.nextJson();
+        assert.strictEqual(rGh.ok, true, ".github path must be readable: " + JSON.stringify(rGh));
+        assert.strictEqual(rGh.content, "name: ci");
+        await cGh.waitClose(2000);
+      }
+
       const c3 = new TestWsClient(port, token);
       await c3.handshake();
       c3.sendJson({ type: "__agent", action: "rt_read", workspaceId: wsId, path: "../outside.txt" });
@@ -773,7 +786,7 @@ async function main() {
       runGit(["commit", "-q", "-m", "add env"]);
       const c5 = new TestWsClient(port, token);
       await c5.handshake();
-      c5.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review" });
+      c5.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review", sessionPath: "t-session" });
       const r5 = await c5.nextJson();
       assert.strictEqual(r5.ok, true);
       const wsId2 = r5.workspace.workspaceId;
@@ -793,7 +806,7 @@ async function main() {
       runGit(["commit", "-q", "-m", "add png"]);
       const c7 = new TestWsClient(port, token);
       await c7.handshake();
-      c7.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review" });
+      c7.sendJson({ type: "__agent", action: "open_workspace", cwd: wsRepo, mode: "review", sessionPath: "t-session" });
       const r7 = await c7.nextJson();
       const wsId3 = r7.workspace.workspaceId;
       await c7.waitClose(2000);
@@ -871,7 +884,7 @@ async function main() {
       try {
         const c = new TestWsClient(port8, token);
         await c.handshake();
-        c.sendJson({ type: "__agent", action: "open_workspace", cwd: projDir8, mode: "review" });
+        c.sendJson({ type: "__agent", action: "open_workspace", cwd: projDir8, mode: "review", sessionPath: "t-session" });
         const r = await c.nextJson();
         assert.strictEqual(r.ok, true);
         const ws = r.workspace;
@@ -966,6 +979,7 @@ async function main() {
         PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
         FAKEPI_LOG: fakeLog9,
         PIGUI_AGENT_AUDIT_LOG: auditLog9,
+        PIGUI_UI_NONCE_FILE: path.join(wd9, "ui-nonce"),
         PIGUI_AGENT_IDLE_MS: "400",
       });
       try {
@@ -981,7 +995,7 @@ async function main() {
 
         const c = new TestWsClient(port9, token);
         await c.handshake();
-        c.sendJson({ type: "__agent", action: "open_workspace", cwd: projDir9, mode: "review" });
+        c.sendJson({ type: "__agent", action: "open_workspace", cwd: projDir9, mode: "review", sessionPath: "t-session" });
         const r = await c.nextJson();
         assert.strictEqual(r.ok, true);
         const wsId = r.workspace.workspaceId;
@@ -996,9 +1010,11 @@ async function main() {
           return rr;
         };
         const respond = async (approvalId, allow) => {
+          const noncePath = path.join(wd9, "ui-nonce");
+          const nonce = fs.existsSync(noncePath) ? fs.readFileSync(noncePath, "utf8").trim() : "";
           const cc = new TestWsClient(port9, token);
           await cc.handshake();
-          cc.sendJson({ type: "__agent", action: "approval_respond", approvalId, allow });
+          cc.sendJson({ type: "__agent", action: "approval_respond", approvalId, allow, uiNonce: nonce });
           const rr = await cc.nextJson();
           await cc.waitClose(2000);
           return rr;
@@ -1013,6 +1029,16 @@ async function main() {
         assert.strictEqual(reqEvt.op, "approval_request");
         assert.strictEqual(reqEvt.approval.approvalId, r1.approvalId);
         assert.ok(reqEvt.approval.requestedPath.includes(".env"));
+
+        // 没有本地 UI nonce 的 approval_respond 必须被拒绍（防自审批）
+        {
+          const ccNo = new TestWsClient(port9, token);
+          await ccNo.handshake();
+          ccNo.sendJson({ type: "__agent", action: "approval_respond", approvalId: r1.approvalId, allow: true });
+          const rNo = await ccNo.nextJson();
+          assert.strictEqual(rNo.ok, false, "approval_respond without uiNonce must be rejected");
+          await ccNo.waitClose(2000);
+        }
 
         // 拒绝 -> 重试被拒绝
         await respond(r1.approvalId, false);
@@ -1059,6 +1085,53 @@ async function main() {
         assert.strictEqual(rOut.ok, true, "out-of-workspace approved read must succeed: " + JSON.stringify(rOut));
         assert.strictEqual(rOut.content, "external secret");
         await ccOut.waitClose(2000);
+
+        // rt_ls 工作区外访问也必须走授权流程
+        {
+          const ccLs = new TestWsClient(port9, token);
+          await ccLs.handshake();
+          ccLs.sendJson({ type: "__agent", action: "rt_ls", workspaceId: wsId, path: ".." });
+          const rLsAsk = await ccLs.nextJson();
+          await ccLs.waitClose(2000);
+          assert.strictEqual(rLsAsk.ok, false);
+          assert.strictEqual(rLsAsk.code, "NEED_USER_APPROVAL");
+          await sub.nextJson(3000); // 消费 approval_request 广播
+          await respond(rLsAsk.approvalId, true);
+          const ccLs2 = new TestWsClient(port9, token);
+          await ccLs2.handshake();
+          ccLs2.sendJson({ type: "__agent", action: "rt_ls", workspaceId: wsId, path: "..", approvalId: rLsAsk.approvalId });
+          const rLsOk = await ccLs2.nextJson();
+          await ccLs2.waitClose(2000);
+          assert.strictEqual(rLsOk.ok, true, "approved out-of-workspace rt_ls must succeed: " + JSON.stringify(rLsOk));
+          assert.ok(
+            rLsOk.entries.some((e) => e.path === "outside_secret.txt"),
+            "approved listing must include outside file: " + JSON.stringify(rLsOk)
+          );
+        }
+
+        // symlink 指向工作区外：审批路径必须显示 realpath（而非词法上的工作区内路径）
+        {
+          const linkPath = path.join(projDir9, "link_to_outside.txt");
+          let linked = false;
+          try {
+            fs.symlinkSync(outsideSecret, linkPath);
+            linked = true;
+          } catch (e) {
+            /* Windows 无权限时跳过 */
+          }
+          if (linked) {
+            const rSym = await askRead("link_to_outside.txt");
+            assert.strictEqual(rSym.ok, false);
+            assert.strictEqual(rSym.code, "NEED_USER_APPROVAL");
+            const norm = (p) => path.resolve(p).toLowerCase();
+            assert.strictEqual(
+              norm(rSym.requestedPath),
+              norm(outsideSecret),
+              "symlink approval must show realpath target, got: " + rSym.requestedPath
+            );
+            await sub.nextJson(3000);
+          }
+        }
 
         await sub.close();
 
@@ -1818,18 +1891,39 @@ async function main() {
             fromSeq: 0,
             clientId: "relay-m0",
             agentKind: "pi",
-            mode: "review",
+            mode: "edit",
             origin: { clientKind: "mcp", caller: "antigravity@local", depth: 1 },
           });
           const hello = await rc.nextJson(4000);
           assert.strictEqual(hello.op, "hello");
           assert.strictEqual(hello.ok, true);
           assert.strictEqual(hello.agentKind, "pi");
-          assert.strictEqual(hello.mode, "review", "mode must be forwarded through relay");
+          assert.strictEqual(hello.mode, "edit", "mode must be forwarded through relay");
           assert.ok(hello.origin && hello.origin.caller === "antigravity@local" && hello.origin.depth === 1,
             "origin must be forwarded through relay");
           await rc.close();
           console.log("  [ok] relay subscribe forwards agentKind/mode/origin to remote hub");
+
+          // 远端 mode=review 但无 workspace（绕过 MCP 直接订阅）必须被拒绍 REPO_NOT_AVAILABLE
+          const rcBad = new TestWsClient(portA, token);
+          await rcBad.handshake();
+          rcBad.sendJson({
+            type: "__agent",
+            action: "subscribe",
+            hostId: "remote-b",
+            cwd: projDirB,
+            sessionPath: path.join(sFolderB, "b_bad_review.jsonl"),
+            fromSeq: 0,
+            clientId: "relay-bad-review",
+            agentKind: "pi",
+            mode: "review",
+          });
+          const hBadR = await rcBad.nextJson(4000);
+          assert.strictEqual(hBadR.op, "hello");
+          assert.strictEqual(hBadR.ok, false);
+          assert.strictEqual(hBadR.code, "REPO_NOT_AVAILABLE");
+          await rcBad.close();
+          console.log("  [ok] relay review without workspace rejected with REPO_NOT_AVAILABLE");
         }
 
         // 12b. subscribe 中继 + prompt 流式同步 + 断线 fromSeq 补发
