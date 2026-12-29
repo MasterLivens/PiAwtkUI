@@ -632,12 +632,16 @@ async function main() {
           clientId: "m0-state",
           agentKind: "pi",
           mode: "review",
+          model: "test-model-x",
+          thinkingLevel: "high",
           origin: { clientKind: "mcp", caller: "codex@local", depth: "1.9" },
         });
         const hSub = await cSub.nextJson();
         assert.strictEqual(hSub.ok, true);
         assert.strictEqual(hSub.agentKind, "pi");
         assert.strictEqual(hSub.mode, "review");
+        assert.strictEqual(hSub.model, "test-model-x");
+        assert.strictEqual(hSub.thinkingLevel, "high");
         assert.strictEqual(hSub.running, false);
         assert.strictEqual(hSub.lastTurnEndSeq, 0);
         assert.ok(hSub.origin && hSub.origin.clientKind === "mcp" && hSub.origin.caller === "codex@local");

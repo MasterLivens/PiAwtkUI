@@ -549,9 +549,11 @@ function splitCommandLine(line) {
   return out;
 }
 
-function buildPiSpawnArgs(cwd, sessionPath) {
+function buildPiSpawnArgs(cwd, sessionPath, hub) {
   const extra = ["--mode", "rpc"];
   if (sessionPath) extra.push("--session", sessionPath);
+  if (hub && hub.model) extra.push("--model", String(hub.model));
+  if (hub && hub.thinkingLevel) extra.push("--thinking", String(hub.thinkingLevel));
   const custom = process.env.PIGUI_PI_CMD;
   if (custom && custom.trim()) {
     const parts = splitCommandLine(custom.trim());
@@ -1810,7 +1812,9 @@ function hubTrackTurn(hub, eventObj, seq) {
   const t = eventObj.type;
   if (t === "agent_start") {
     hub.running = true;
-  } else if (t === "agent_end" || t === "agent_settled") {
+  } else if (t === "agent_end") {
+    hub.running = false;
+  } else if (t === "agent_settled") {
     hub.running = false;
     hub.turnCount += 1;
     hub.lastTurnEndSeq = seq;
@@ -2432,6 +2436,8 @@ function hubCompleteSubscribe(hub, sub) {
     running: !!hub.running,
     lastTurnEndSeq: hub.lastTurnEndSeq || 0,
     mode: hub.mode || "edit",
+    model: hub.model || "",
+    thinkingLevel: hub.thinkingLevel || "",
     origin: hub.origin || null,
     workspace: hub.workspace || null,
     repoAccess: hub.repoAccess || "auto",
@@ -2475,6 +2481,8 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     aliases: new Set(sessionPath ? [normalizeSessionKey(sessionPath)] : []),
     agentKind,
     mode,
+    model: typeof o.model === "string" ? o.model : "",
+    thinkingLevel: typeof o.thinkingLevel === "string" ? o.thinkingLevel : "",
     origin: o.origin && typeof o.origin === "object" ? o.origin : null,
     workspace: o.workspace && typeof o.workspace === "object" ? o.workspace : null,
     repoAccess: o.repoAccess === "local" || o.repoAccess === "rt" ? o.repoAccess : "auto",
@@ -2594,7 +2602,7 @@ function createPiRunner(hub, opts) {
   const runner = {
     kind: "pi",
     start() {
-      const spec = buildPiSpawnArgs(hub.cwd, hub.sessionPath);
+      const spec = buildPiSpawnArgs(hub.cwd, hub.sessionPath, hub);
       const childEnv = Object.assign(childBaseEnv(), runtimeEnvForHub(hub), {
         PYTHONIOENCODING: "utf-8",
         PYTHONUTF8: "1",
@@ -2942,6 +2950,13 @@ function createTurnBasedRunner(kind, hub, opts, cfg) {
       } catch (e) {
         /* ignore */
       }
+    } else {
+      /* 关闭 stdin（EOF）：真实 codex exec 会等待 stdin 结束才开始本轮 */
+      try {
+        child.stdin.end();
+      } catch (e) {
+        /* ignore */
+      }
     }
     let buf = "";
     child.stdout.setEncoding("utf8");
@@ -3154,11 +3169,13 @@ function buildCodexCmd(hub, opts, promptText, state) {
   const review = hub.mode === "review";
   const extra = [];
   if (state.threadId) {
-    extra.push("exec", "resume", state.threadId, "--json");
+    extra.push("exec", "resume", state.threadId, "--json", "--skip-git-repo-check");
+    if (review) extra.push("-c", 'sandbox_mode="read-only"');
   } else {
-    extra.push("exec", "--json");
+    extra.push("exec", "--json", "--skip-git-repo-check");
+    if (review) extra.push("--sandbox", "read-only");
   }
-  if (review) extra.push("--sandbox", "read-only");
+  if (hub.model) extra.push("--model", String(hub.model));
   extra.push(promptText);
   let env;
   if (hub.rt && hub.rt.workspaceId) {
@@ -3255,6 +3272,11 @@ function buildAgyCmd(hub, opts, promptText, state) {
   const base = custom && custom.trim() ? splitCommandLine(custom.trim()) : [process.platform === "win32" ? "agy.exe" : "agy"];
   const args = base.slice();
   const extra = ["--output-format", "json"];
+  if (hub.model) extra.push("--model", String(hub.model));
+  if (hub.thinkingLevel) {
+    const m = { off: "low", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" };
+    extra.push("--effort", m[String(hub.thinkingLevel).toLowerCase()] || String(hub.thinkingLevel));
+  }
   if (hub.mode === "review") {
     extra.push("--mode", "plan");
     extra.push("--sandbox");
@@ -3772,7 +3794,10 @@ function handleSubscribe(conn, req, leftover) {
       return;
     }
   }
-  const subscribeOpts = { agentKind, mode, origin };
+  const model = typeof req.model === "string" && req.model.trim() ? req.model.trim() : "";
+  const thinkingLevel =
+    typeof req.thinkingLevel === "string" && req.thinkingLevel.trim() ? req.thinkingLevel.trim() : "";
+  const subscribeOpts = { agentKind, mode, origin, model, thinkingLevel };
   if (tempCwd) subscribeOpts.tempCwd = tempCwd;
 
   if (origin && origin.depth > MAX_DISPATCH_DEPTH) {
@@ -3892,6 +3917,8 @@ function handleSubscribe(conn, req, leftover) {
   } else {
     if (subscribeOpts.origin) hub.origin = subscribeOpts.origin;
     if (modeProvided) hub.mode = mode;
+    if (subscribeOpts.model) hub.model = subscribeOpts.model;
+    if (subscribeOpts.thinkingLevel) hub.thinkingLevel = subscribeOpts.thinkingLevel;
     if (subscribeOpts.rt && !hub.rt) hub.rt = subscribeOpts.rt;
     logLine(`subscribe reuse cwd=${cwd} session=${sessionPath || ""} subscribers=${hub.subscribers.size}`);
   }
@@ -4652,6 +4679,8 @@ function handleRelaySubscribe(conn, hostCfg, req, leftover) {
       if (req.workspace && typeof req.workspace === "object") fwd.workspace = req.workspace;
       if (req.repoAccess === "local" || req.repoAccess === "rt" || req.repoAccess === "auto") fwd.repoAccess = req.repoAccess;
       if (req.rt && typeof req.rt === "object") fwd.rt = req.rt;
+      if (req.model) fwd.model = req.model;
+      if (req.thinkingLevel) fwd.thinkingLevel = req.thinkingLevel;
       fwd.viaRelay = true;
       up.sendJson(fwd);
       if (pendingClientBuf) {

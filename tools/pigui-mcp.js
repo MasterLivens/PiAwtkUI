@@ -668,7 +668,7 @@ function extractText(content) {
 
 function isTurnEndEvent(ev) {
   if (!ev) return false;
-  return ev.type === "agent_end" || ev.type === "agent_settled" || ev.type === "__process_exit";
+  return ev.type === "agent_settled" || ev.type === "__process_exit";
 }
 
 function summarizeTurn(events) {
@@ -754,6 +754,13 @@ async function toolDispatchTask(args) {
     throw new Error("dispatch depth limit reached (" + depth + " > " + MAX_DISPATCH_DEPTH + "); refusing to re-dispatch");
   }
   const caller = typeof args.caller === "string" ? args.caller : undefined;
+  const model = typeof args.model === "string" && args.model.trim() ? args.model.trim() : "";
+  const thinkingLevel =
+    typeof args.thinkingLevel === "string" && args.thinkingLevel.trim()
+      ? args.thinkingLevel.trim()
+      : typeof args.effort === "string" && args.effort.trim()
+        ? args.effort.trim()
+        : "";
 
   const hostCfg = localHubConfig(); /* 单入口：只连本机 Hub，hostId 交由本机 Hub 1 跳中继 */
 
@@ -789,6 +796,8 @@ async function toolDispatchTask(args) {
     origin,
     autoSession: !explicitSession,
   };
+  if (model) subscribeReq.model = model;
+  if (thinkingLevel) subscribeReq.thinkingLevel = thinkingLevel;
   if (hostId) subscribeReq.hostId = hostId;
   if (explicitSession) subscribeReq.sessionPath = explicitSession;
   if (workspace) {
@@ -835,6 +844,8 @@ async function toolDispatchTask(args) {
     sessionPath: finalSession,
     startSeq: hello.seq || 0,
     depth,
+    model: model || undefined,
+    thinkingLevel: thinkingLevel || undefined,
     workspace: workspace
       ? {
           workspaceId: workspace.workspaceId,
@@ -1119,6 +1130,8 @@ const TOOL_DEFS = [
         caller: { type: "string" },
         depth: { type: "integer", description: "Dispatch depth (recursion guard, default 0)." },
         repoAccess: { type: "string", enum: ["local", "rt", "auto"], description: "Review repo consistency policy." },
+        model: { type: "string", description: "Model for the reviewer (e.g. provider/id for Pi; agy model name; default = backend default)." },
+        thinkingLevel: { type: "string", description: "Thinking/effort level: default/off/minimal/low/medium/high/xhigh/max." },
       },
     },
   },
