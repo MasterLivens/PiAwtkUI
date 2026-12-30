@@ -1847,6 +1847,13 @@ function hubAttachCallerMeta(ev, origin) {
 function hubBroadcast(hub, eventObj) {
   const seq = ++hub.seq;
   hubTrackTurn(hub, eventObj, seq);
+  if (typeof hub.onEvent === "function") {
+    try {
+      hub.onEvent(eventObj, seq);
+    } catch (e) {
+      logLine("hub onEvent error: " + (e && e.message ? e.message : String(e)));
+    }
+  }
   let bytes = 0;
   try {
     bytes = JSON.stringify(eventObj).length;
@@ -1877,10 +1884,10 @@ function hubScheduleIdle(hub) {
     clearTimeout(hub.idleTimer);
     hub.idleTimer = null;
   }
-  if (hub.exited || hub.subscribers.size > 0 || hub.pendingSubscribers.length > 0) return;
+  if (hub.exited || hub.subscribers.size > 0 || hub.pendingSubscribers.length > 0 || hub.groupActive > 0) return;
   hub.idleTimer = setTimeout(() => {
     hub.idleTimer = null;
-    if (hub.exited || hub.subscribers.size > 0 || hub.pendingSubscribers.length > 0) return;
+    if (hub.exited || hub.subscribers.size > 0 || hub.pendingSubscribers.length > 0 || hub.groupActive > 0) return;
     logLine(`hub idle recycle key=${hub.key}`);
     hub.exited = true;
     if (hubs.get(hub.key) === hub) hubs.delete(hub.key);
@@ -2490,6 +2497,8 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     rt: o.rt && typeof o.rt === "object" ? o.rt : null,
     tempCwd: typeof o.tempCwd === "string" && o.tempCwd ? o.tempCwd : null,
     delegateToken: "dlg_" + crypto.randomBytes(12).toString("hex"),
+    groupActive: o.groupActive ? 1 : 0,
+    onEvent: null,
     running: false,
     lastTurnEndSeq: 0,
     turnCount: 0,
@@ -2564,6 +2573,15 @@ function hubSpawn(key, cwd, sessionPath, opts) {
               (errTail ? "): " + errTail : ")"),
           });
           s.conn.end();
+        }
+      }
+      if (typeof hub.onEvent === "function") {
+        const ev0 = { type: "__process_exit", exitCode: hub.exitCode };
+        if (errTail) ev0.stderr = errTail;
+        try {
+          hub.onEvent(ev0, hub.seq);
+        } catch (e) {
+          /* ignore */
         }
       }
     } else {
@@ -4750,6 +4768,790 @@ function gracefulShutdown(reason) {
   if (force.unref) force.unref();
 }
 
+/* ==================== 群组功能最小可执行版本（Group MVP-0） ==================== */
+
+const GROUP_MSG_MAX_BYTES = 128 * 1024;
+const GROUP_SUMMARY_RECENT = 12;
+const GROUPS_MAP = new Map(); /* groupId -> group state */
+
+function groupsDir() {
+  const env = process.env.PIGUI_AGENT_GROUPS_DIR;
+  if (env && String(env).trim()) return path.resolve(expandHome(String(env).trim()));
+  return path.join(agentHome(), ".pi", "agent", "groups");
+}
+
+function groupDir(groupId) {
+  const safe = String(groupId || "").replace(/[^A-Za-z0-9._-]/g, "_");
+  return path.join(groupsDir(), safe);
+}
+
+function groupAtomicWriteJson(filePath, obj) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = filePath + ".tmp." + process.pid + "." + crypto.randomBytes(3).toString("hex");
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch (e) {
+      try {
+        fs.rmSync(filePath, { force: true });
+      } catch (e2) {
+        /* ignore */
+      }
+      fs.renameSync(tmp, filePath);
+    }
+    return true;
+  } catch (e) {
+    logLine("group persist failed " + filePath + ": " + (e && e.message ? e.message : e));
+    return false;
+  }
+}
+
+function groupSerialize(g) {
+  const o = {
+    version: 1,
+    groupId: g.groupId,
+    name: g.name,
+    cwd: g.cwd,
+    state: g.state,
+    lastGseq: g.lastGseq,
+    createdAt: g.createdAt,
+    updatedAt: g.updatedAt,
+    policy: g.policy,
+    budgetUsed: g.budgetUsed,
+    members: g.members.map((m) => Object.assign({}, m)),
+  };
+  if (g.restartReason) o.restartReason = g.restartReason;
+  if (g.pendingGate) o.pendingGate = g.pendingGate;
+  return o;
+}
+
+function groupSave(g) {
+  if (!g) return false;
+  g.updatedAt = Date.now();
+  return groupAtomicWriteJson(path.join(groupDir(g.groupId), "group.json"), groupSerialize(g));
+}
+
+function groupMessagesPath(groupId) {
+  return path.join(groupDir(groupId), "messages.jsonl");
+}
+
+function groupAppendMessageFile(groupId, msg) {
+  try {
+    const p = groupMessagesPath(groupId);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.appendFileSync(p, JSON.stringify(msg) + "\n", "utf8");
+  } catch (e) {
+    logLine("group append message failed: " + (e && e.message ? e.message : e));
+  }
+}
+
+function groupLoadMessages(groupId) {
+  const out = [];
+  let text = "";
+  try {
+    text = fs.readFileSync(groupMessagesPath(groupId), "utf8");
+  } catch (e) {
+    return out;
+  }
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (!t) continue;
+    let rec;
+    try {
+      rec = JSON.parse(t);
+    } catch (e) {
+      continue; /* 跳过损坏尾行/坏行 */
+    }
+    if (!rec || typeof rec !== "object" || !Number.isFinite(Number(rec.gseq))) continue;
+    out.push(rec);
+  }
+  out.sort((a, b) => Number(a.gseq) - Number(b.gseq));
+  return out;
+}
+
+function groupSummary(g) {
+  const o = {
+    groupId: g.groupId,
+    name: g.name,
+    cwd: g.cwd,
+    state: g.state,
+    lastGseq: g.lastGseq,
+    createdAt: g.createdAt,
+    updatedAt: g.updatedAt,
+    policy: g.policy,
+    budgetUsed: g.budgetUsed,
+    members: g.members.map((m) => Object.assign({}, m)),
+  };
+  if (g.restartReason) o.restartReason = g.restartReason;
+  if (g.pendingGate) o.pendingGate = g.pendingGate;
+  return o;
+}
+
+function groupResp(action, ok, extra) {
+  return Object.assign({ type: "__group_response", action, ok }, extra || {});
+}
+
+function groupErr(action, code, error) {
+  return { type: "__group_response", action, ok: false, code, error: error || code };
+}
+
+function groupPeer(ws) {
+  return ws && ws.socket ? ws.socket.remoteAddress : "";
+}
+
+function groupUiToken(req) {
+  if (!req || typeof req !== "object") return "";
+  if (typeof req.authToken === "string" && req.authToken) return req.authToken;
+  if (typeof req.uiNonce === "string" && req.uiNonce) return req.uiNonce;
+  if (typeof req.uiControlToken === "string" && req.uiControlToken) return req.uiControlToken;
+  return "";
+}
+
+function groupIsOwner(ws, req) {
+  return isLoopbackAddr(groupPeer(ws)) && groupUiToken(req) === UI_NONCE;
+}
+
+function groupRequireOwner(ws, req) {
+  if (groupIsOwner(ws, req)) return null;
+  return { code: "ERR_FORBIDDEN", error: "forbidden: loopback + UI token required" };
+}
+
+const GROUP_ROLE_FORCE_REVIEW = new Set(["reviewer", "researcher", "coordinator"]);
+const GROUP_ROLE_FORCE_EDIT = new Set(["writer", "fixer"]);
+
+function groupModeForRole(role, requested) {
+  if (GROUP_ROLE_FORCE_REVIEW.has(role)) return "review";
+  if (GROUP_ROLE_FORCE_EDIT.has(role)) return "edit";
+  return requested === "edit" ? "edit" : "review";
+}
+
+function groupNormPolicy(raw) {
+  const p = raw && typeof raw === "object" ? raw : {};
+  const maxAutoHops = Number.isFinite(Number(p.maxAutoHops))
+    ? Math.max(0, Math.floor(Number(p.maxAutoHops)))
+    : 2;
+  const maxTotalTurns = Number.isFinite(Number(p.maxTotalTurns))
+    ? Math.max(0, Math.floor(Number(p.maxTotalTurns)))
+    : 20;
+  return { maxAutoHops, maxTotalTurns };
+}
+
+function groupNormalizeMemberInit(g, raw) {
+  if (!raw || typeof raw !== "object") return { ok: false, code: "MEMBER_NOT_FOUND", error: "invalid member" };
+  let role = typeof raw.role === "string" && raw.role.trim() ? raw.role.trim().toLowerCase() : "custom";
+  let handle = String(raw.handle || raw.displayName || role || "member").trim();
+  if (handle.startsWith("@")) handle = handle.slice(1);
+  if (!handle || !/^[A-Za-z0-9_.-]+$/.test(handle)) {
+    return { ok: false, code: "MEMBER_NOT_FOUND", error: "invalid handle" };
+  }
+  const lower = handle.toLowerCase();
+  if (g.members.some((m) => String(m.handle || "").toLowerCase() === lower)) {
+    return { ok: false, code: "HANDLE_CONFLICT", error: "handle conflict: " + handle };
+  }
+  const hostRaw = typeof raw.hostId === "string" ? raw.hostId.trim() : "";
+  const hostId = !hostRaw || hostRaw === "local" ? "local" : hostRaw;
+  if (hostId !== "local") {
+    return { ok: false, code: "ERR_FORBIDDEN", error: "only local hostId supported in MVP-0" };
+  }
+  const agentKind =
+    typeof raw.agentKind === "string" && KNOWN_RUNNER_KINDS.includes(raw.agentKind.trim())
+      ? raw.agentKind.trim()
+      : "pi";
+  const mode = groupModeForRole(role, raw.mode);
+  let sessionPath =
+    typeof raw.sessionPath === "string" && raw.sessionPath.trim() ? raw.sessionPath.trim() : "";
+  if (!sessionPath) sessionPath = autoSessionPathFor(g.cwd, agentKind);
+  else ensureSessionHeader(sessionPath, agentKind, g.cwd);
+  let memberId = "m_" + crypto.randomBytes(4).toString("hex");
+  if (typeof raw.memberId === "string" && raw.memberId.trim() && !g.members.some((m) => m.memberId === raw.memberId.trim())) {
+    memberId = raw.memberId.trim();
+  }
+  const member = {
+    memberId,
+    handle,
+    displayName: typeof raw.displayName === "string" && raw.displayName.trim() ? raw.displayName.trim() : handle,
+    role,
+    mode,
+    agentKind,
+    hostId,
+    sessionPath,
+    model: typeof raw.model === "string" ? raw.model : "",
+    thinkingLevel: typeof raw.thinkingLevel === "string" ? raw.thinkingLevel : "",
+    enabled: raw.enabled === false ? false : true,
+    status: "idle",
+  };
+  return { ok: true, member };
+}
+
+function parseGroupMentions(text) {
+  let s = String(text == null ? "" : text);
+  s = s.replace(/```[\s\S]*?```/g, " ");
+  s = s.replace(/`[^`\n]*`/g, " ");
+  const out = [];
+  const re = /@([A-Za-z0-9_-]+)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const h = m[1];
+    if (!out.includes(h)) out.push(h);
+  }
+  return out;
+}
+
+function truncateGroupText(text) {
+  const s = String(text == null ? "" : text);
+  if (Buffer.byteLength(s, "utf8") <= GROUP_MSG_MAX_BYTES) return s;
+  const buf = Buffer.from(s, "utf8").subarray(0, GROUP_MSG_MAX_BYTES);
+  return buf.toString("utf8");
+}
+
+function groupBroadcast(g, packet) {
+  if (!g || !g.subscribers) return;
+  for (const conn of g.subscribers) {
+    if (conn && !conn.closed) {
+      try {
+        conn.sendJson(packet);
+      } catch (e) {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function groupAddMessage(g, sender, text, hop, replyToGseq, opts) {
+  const o = opts || {};
+  const msgText = truncateGroupText(text);
+  const msg = {
+    gseq: ++g.lastGseq,
+    ts: Date.now(),
+    sender,
+    text: msgText,
+    mentions: o.mentions ? o.mentions : parseGroupMentions(msgText),
+    hop: Number.isFinite(Number(hop)) ? Number(hop) : 0,
+  };
+  if (replyToGseq !== undefined && replyToGseq !== null && Number.isFinite(Number(replyToGseq))) {
+    msg.replyToGseq = Number(replyToGseq);
+  }
+  g._messages.push(msg);
+  groupAppendMessageFile(g.groupId, msg);
+  groupSave(g);
+  groupBroadcast(g, { type: "__group", op: "message", groupId: g.groupId, message: msg });
+  return msg;
+}
+
+function groupFindMemberByHandle(g, token) {
+  const lower = String(token || "").toLowerCase();
+  return g.members.find((m) => m.enabled && String(m.handle || "").toLowerCase() === lower) || null;
+}
+
+function groupEnterBudgetGate(g) {
+  if (g.state === "waiting_human" && g.pendingGate && g.pendingGate.gateType === "budget_exceeded") return;
+  g.queue.length = 0;
+  g.state = "waiting_human";
+  g.pendingGate = { gateType: "budget_exceeded" };
+  groupSave(g);
+  logLine("group budget gate group=" + g.groupId);
+  groupBroadcast(g, {
+    type: "__group",
+    op: "gate",
+    groupId: g.groupId,
+    gate: { gateType: "budget_exceeded" },
+  });
+}
+
+function groupEnqueueMentions(g, parentMsg) {
+  if (!g || !parentMsg) return;
+  if (g.state === "paused" || g.state === "dissolved" || g.state === "waiting_human") return;
+  const maxHops = Number.isFinite(Number(g.policy.maxAutoHops))
+    ? Number(g.policy.maxAutoHops)
+    : 2;
+  if (Number(parentMsg.hop || 0) >= maxHops) return;
+  const tokens = Array.isArray(parentMsg.mentions) ? parentMsg.mentions : [];
+  const targets = [];
+  const seen = new Set();
+  for (const tok of tokens) {
+    const lower = String(tok || "").toLowerCase();
+    if (!lower || lower === "human") continue;
+    if (lower === "all") {
+      for (const m of g.members) {
+        if (!m.enabled || seen.has(m.memberId)) continue;
+        seen.add(m.memberId);
+        targets.push(m);
+      }
+    } else {
+      const m = groupFindMemberByHandle(g, lower);
+      if (!m || seen.has(m.memberId)) continue;
+      seen.add(m.memberId);
+      targets.push(m);
+    }
+  }
+  for (const m of targets) {
+    if (parentMsg.sender && parentMsg.sender.type === "member" && parentMsg.sender.memberId === m.memberId) {
+      continue; /* 防自回声 */
+    }
+    g.queue.push({ memberId: m.memberId, parentGseq: parentMsg.gseq });
+  }
+  groupPump(g);
+}
+
+function groupBuildMemberPrompt(g, member) {
+  const recent = g._messages
+    .slice(-GROUP_SUMMARY_RECENT)
+    .map((msg) => {
+      const who = msg.sender && msg.sender.type === "member" ? "@" + msg.sender.handle : "human";
+      let t = String(msg.text || "");
+      if (t.length > 1000) t = t.slice(0, 1000) + "…";
+      return "#" + msg.gseq + " " + who + ": " + t;
+    })
+    .join("\n");
+  const env =
+    "[piGui Group | groupId=" + g.groupId + " | you=@" + member.handle +
+    " | role=" + member.role + " | mode=" + member.mode + "]";
+  const reqText =
+    "请以 @" + member.handle +
+    " 身份回复本轮群任务：直接输出本轮回复内容；如需 @其他成员接力可在回复中使用 @handle。不要重复已有消息。";
+  return env + "\n--- 最近群消息 ---\n" + recent + "\n---\n" + reqText;
+}
+
+function groupFinishMemberTurn(g, member, replyText, reason, ev, hub, handler) {
+  if (hub) {
+    if (handler && hub.onEvent === handler) hub.onEvent = null;
+    if (typeof hub.groupActive === "number" && hub.groupActive > 0) hub.groupActive -= 1;
+    if ((hub.groupActive || 0) === 0) hubScheduleIdle(hub);
+  }
+  member.status = "idle";
+  const active = g.active;
+  g.active = null;
+  const text = String(replyText == null ? "" : replyText).trim();
+  if (g.state === "dissolved") {
+    groupSave(g);
+    groupPump(g);
+    return;
+  }
+  const parentGseq = active && active.parentGseq ? active.parentGseq : null;
+  const parentMsg = parentGseq ? g._messages.find((m) => m.gseq === parentGseq) || null : null;
+  let newMsg = null;
+  if (text) {
+    const hop = parentMsg ? Number(parentMsg.hop || 0) + 1 : 1;
+    newMsg = groupAddMessage(
+      g,
+      { type: "member", memberId: member.memberId, handle: member.handle },
+      text,
+      hop,
+      parentMsg ? parentMsg.gseq : undefined
+    );
+  }
+  if (g.state === "running") g.state = "idle";
+  groupSave(g);
+  const maxTurns = Number.isFinite(Number(g.policy.maxTotalTurns))
+    ? Number(g.policy.maxTotalTurns)
+    : 20;
+  if (maxTurns > 0 && Number(g.budgetUsed.totalTurns || 0) >= maxTurns) {
+    groupEnterBudgetGate(g);
+    return;
+  }
+  if (newMsg) groupEnqueueMentions(g, newMsg);
+  else groupPump(g);
+}
+
+function groupStartMemberTurn(g, member, parentMsg) {
+  if (!g || !member) return;
+  if (g.state === "paused" || g.state === "dissolved" || g.state === "waiting_human") return;
+  g.active = { memberId: member.memberId, parentGseq: parentMsg ? parentMsg.gseq : 0 };
+  g.state = "running";
+  g.pendingGate = undefined;
+  g.restartReason = undefined;
+  member.status = "running";
+  g.budgetUsed.totalTurns = Number(g.budgetUsed.totalTurns || 0) + 1;
+  groupSave(g);
+
+  const key = normalizeSessionKey(member.sessionPath);
+  let hub = hubs.get(key);
+  if (!hub || hub.exited) {
+    hub = hubSpawn(key, g.cwd, member.sessionPath, {
+      agentKind: member.agentKind,
+      mode: member.mode,
+      model: member.model,
+      thinkingLevel: member.thinkingLevel,
+      origin: { clientKind: "group", caller: "group:" + g.groupId, depth: 0 },
+      groupActive: true,
+    });
+  } else {
+    hub.groupActive = (hub.groupActive || 0) + 1;
+    if (hub.idleTimer) {
+      clearTimeout(hub.idleTimer);
+      hub.idleTimer = null;
+    }
+  }
+  if (!hub) {
+    logLine("group member hub spawn failed group=" + g.groupId + " member=" + member.handle);
+    groupFinishMemberTurn(g, member, "", "spawn_failed", null, null, null);
+    return;
+  }
+
+  let acc = "";
+  let finished = false;
+  let endTimer = null;
+  const finish = (reason, evObj) => {
+    if (finished) return;
+    finished = true;
+    if (endTimer) {
+      clearTimeout(endTimer);
+      endTimer = null;
+    }
+    groupFinishMemberTurn(g, member, acc, reason, evObj, hub, handler);
+  };
+  const handler = (ev) => {
+    if (!ev || typeof ev !== "object") return;
+    if (ev.type === "message_end" && ev.message && ev.message.role === "assistant") {
+      const t = extractMessageText(ev.message.content);
+      if (t) {
+        if (acc && !acc.endsWith("\n")) acc += "\n";
+        acc += t;
+      }
+      return;
+    }
+    if (ev.type === "agent_settled" || ev.type === "__process_exit") {
+      finish(ev.type, ev);
+    } else if (ev.type === "agent_end") {
+      if (!endTimer) {
+        endTimer = setTimeout(() => {
+          endTimer = null;
+          finish("agent_end", ev);
+        }, 100);
+        if (endTimer.unref) endTimer.unref();
+      }
+    }
+  };
+  hub.onEvent = handler;
+  if (hub.exited) {
+    finish("__process_exit", null);
+    return;
+  }
+  const promptText = groupBuildMemberPrompt(g, member);
+  const internalSub = {
+    clientId: "group-" + g.groupId + "-" + member.memberId,
+    origin: { clientKind: "group", caller: "group:" + g.groupId, depth: 0 },
+    ready: true,
+    conn: { closed: false, sendJson: () => {}, end: () => {} },
+  };
+  hubHandleClientInput(hub, internalSub, {
+    type: "prompt",
+    id: "gturn-" + g.groupId + "-" + member.memberId + "-" + Date.now(),
+    message: promptText,
+  });
+}
+
+function groupPump(g) {
+  if (!g) return;
+  if (g.active) return;
+  if (g.state === "paused" || g.state === "dissolved" || g.state === "waiting_human") return;
+  if (!g.queue.length) return;
+  const maxTurns = Number.isFinite(Number(g.policy.maxTotalTurns))
+    ? Number(g.policy.maxTotalTurns)
+    : 20;
+  if (maxTurns > 0 && Number(g.budgetUsed.totalTurns || 0) >= maxTurns) {
+    groupEnterBudgetGate(g);
+    return;
+  }
+  const task = g.queue.shift();
+  if (!task) return;
+  const parentMsg = g._messages.find((m) => m.gseq === task.parentGseq) || null;
+  const member = g.members.find((m) => m.memberId === task.memberId);
+  if (!member || !member.enabled) {
+    groupPump(g);
+    return;
+  }
+  groupStartMemberTurn(g, member, parentMsg);
+}
+
+function groupHandleAction(action, req, ws) {
+  if (action === "group_create") {
+    const aerr = groupRequireOwner(ws, req);
+    if (aerr) return groupErr(action, aerr.code, aerr.error);
+    const name = String(req.name || "").trim() || "group";
+    const cwdRaw = String(req.cwd || "").trim();
+    const cwd = path.resolve(expandHome(cwdRaw || agentHome()));
+    let st;
+    try {
+      st = fs.statSync(cwd);
+    } catch (e) {
+      return groupErr(action, "ERR_INVALID_ARG", "cwd not found: " + cwd);
+    }
+    if (!st.isDirectory()) return groupErr(action, "ERR_INVALID_ARG", "cwd is not a directory");
+    let groupId = "grp_" + crypto.randomBytes(4).toString("hex");
+    while (GROUPS_MAP.has(groupId)) groupId = "grp_" + crypto.randomBytes(4).toString("hex");
+    const now = Date.now();
+    const g = {
+      groupId,
+      name,
+      cwd,
+      state: "idle",
+      lastGseq: 0,
+      createdAt: now,
+      updatedAt: now,
+      policy: groupNormPolicy(req.policy),
+      budgetUsed: { totalTurns: 0 },
+      members: [],
+      pendingGate: undefined,
+      restartReason: "",
+      _messages: [],
+      queue: [],
+      subscribers: new Set(),
+      active: null,
+    };
+    const memberInits = Array.isArray(req.members) ? req.members : [];
+    for (const mi of memberInits) {
+      const r = groupNormalizeMemberInit(g, mi);
+      if (!r.ok) return groupErr(action, r.code, r.error);
+      g.members.push(r.member);
+    }
+    try {
+      fs.mkdirSync(groupDir(groupId), { recursive: true });
+      fs.writeFileSync(groupMessagesPath(groupId), "", { flag: "a" });
+    } catch (e) {
+      logLine("group create mkdir failed: " + (e && e.message ? e.message : e));
+    }
+    GROUPS_MAP.set(groupId, g);
+    groupSave(g);
+    logLine("group created id=" + groupId + " name=" + name + " members=" + g.members.length);
+    return groupResp(action, true, { group: groupSummary(g) });
+  }
+
+  if (action === "group_list") {
+    const owner = groupIsOwner(ws, req);
+    const groups = [];
+    for (const g of GROUPS_MAP.values()) {
+      if (owner) groups.push(groupSummary(g));
+      else groups.push({ groupId: g.groupId, name: g.name, state: g.state, lastGseq: g.lastGseq });
+    }
+    return groupResp(action, true, { groups });
+  }
+
+  if (action === "group_add_member") {
+    const aerr = groupRequireOwner(ws, req);
+    if (aerr) return groupErr(action, aerr.code, aerr.error);
+    const g = GROUPS_MAP.get(String(req.groupId || ""));
+    if (!g) return groupErr(action, "GROUP_NOT_FOUND", "group not found");
+    if (g.state === "dissolved") return groupErr(action, "GROUP_DISSOLVED", "group dissolved");
+    const r = groupNormalizeMemberInit(g, req.member);
+    if (!r.ok) return groupErr(action, r.code, r.error);
+    g.members.push(r.member);
+    groupSave(g);
+    logLine("group add member group=" + g.groupId + " handle=@" + r.member.handle);
+    return groupResp(action, true, { member: r.member, group: groupSummary(g) });
+  }
+
+  if (action === "group_history") {
+    const g = GROUPS_MAP.get(String(req.groupId || ""));
+    if (!g) return groupErr(action, "GROUP_NOT_FOUND", "group not found");
+    const afterGseq = Number.isFinite(Number(req.afterGseq)) ? Math.max(0, Math.floor(Number(req.afterGseq))) : 0;
+    let limit = Number.isFinite(Number(req.limit)) ? Math.floor(Number(req.limit)) : 100;
+    limit = Math.min(500, Math.max(1, limit));
+    const filtered = g._messages.filter((m) => Number(m.gseq) > afterGseq);
+    const messages = filtered.slice(0, limit);
+    return groupResp(action, true, {
+      groupId: g.groupId,
+      messages,
+      lastGseq: g.lastGseq,
+      hasMore: filtered.length > messages.length,
+    });
+  }
+
+  if (action === "group_post") {
+    const aerr = groupRequireOwner(ws, req);
+    if (aerr) return groupErr(action, aerr.code, aerr.error);
+    const g = GROUPS_MAP.get(String(req.groupId || ""));
+    if (!g) return groupErr(action, "GROUP_NOT_FOUND", "group not found");
+    if (g.state === "dissolved") return groupErr(action, "GROUP_DISSOLVED", "group dissolved");
+    const msg = groupAddMessage(
+      g,
+      { type: "human", handle: "human" },
+      String(req.text == null ? "" : req.text),
+      0,
+      req.replyToGseq
+    );
+    groupEnqueueMentions(g, msg);
+    return groupResp(action, true, {
+      groupId: g.groupId,
+      gseq: msg.gseq,
+      mentions: msg.mentions,
+    });
+  }
+
+  if (action === "group_control") {
+    const aerr = groupRequireOwner(ws, req);
+    if (aerr) return groupErr(action, aerr.code, aerr.error);
+    const g = GROUPS_MAP.get(String(req.groupId || ""));
+    if (!g) return groupErr(action, "GROUP_NOT_FOUND", "group not found");
+    const op = String(req.op || "").trim();
+    if (op !== "pause" && op !== "resume" && op !== "dissolve") {
+      return groupErr(action, "ERR_INVALID_ARG", "unsupported op: " + op);
+    }
+    if (op === "pause") {
+      if (g.state === "dissolved") return groupErr(action, "GROUP_DISSOLVED", "group dissolved");
+      g.state = "paused";
+      g.queue.length = 0;
+      groupSave(g);
+      groupBroadcast(g, { type: "__group", op: "state", groupId: g.groupId, state: g.state });
+      return groupResp(action, true, { groupId: g.groupId, state: g.state });
+    }
+    if (op === "resume") {
+      if (g.state === "dissolved") return groupErr(action, "GROUP_DISSOLVED", "group dissolved");
+      g.state = "idle";
+      g.queue.length = 0;
+      g.restartReason = undefined;
+      g.pendingGate = undefined;
+      groupSave(g);
+      groupBroadcast(g, { type: "__group", op: "state", groupId: g.groupId, state: g.state });
+      return groupResp(action, true, { groupId: g.groupId, state: g.state });
+    }
+    /* dissolve */
+    g.state = "dissolved";
+    g.queue.length = 0;
+    g.pendingGate = undefined;
+    g.restartReason = undefined;
+    groupSave(g);
+    groupBroadcast(g, { type: "__group", op: "state", groupId: g.groupId, state: g.state });
+    return groupResp(action, true, { groupId: g.groupId, state: g.state });
+  }
+
+  return groupErr(action, "ERR_INVALID_ARG", "unknown group action");
+}
+
+function groupHandleSubscribe(conn, req, ws) {
+  const action = "group_subscribe";
+  const aerr = groupRequireOwner(ws, req);
+  if (aerr) {
+    conn.sendJson({
+      type: "__group",
+      op: "hello",
+      action,
+      ok: false,
+      code: aerr.code,
+      error: aerr.error,
+    });
+    conn.end();
+    return;
+  }
+  const g = GROUPS_MAP.get(String(req.groupId || ""));
+  if (!g) {
+    conn.sendJson({
+      type: "__group",
+      op: "hello",
+      action,
+      ok: false,
+      code: "GROUP_NOT_FOUND",
+      error: "group not found",
+    });
+    conn.end();
+    return;
+  }
+  const fromGseq = Number.isFinite(Number(req.fromGseq))
+    ? Math.max(0, Math.floor(Number(req.fromGseq)))
+    : 0;
+  conn.sendJson({
+    type: "__group",
+    op: "hello",
+    action,
+    ok: true,
+    groupId: g.groupId,
+    name: g.name,
+    state: g.state,
+    gseq: g.lastGseq,
+    lastGseq: g.lastGseq,
+  });
+  for (const msg of g._messages) {
+    if (Number(msg.gseq) > fromGseq) {
+      conn.sendJson({ type: "__group", op: "message", groupId: g.groupId, message: msg });
+    }
+  }
+  g.subscribers.add(conn);
+  conn.onClose = () => {
+    g.subscribers.delete(conn);
+  };
+  conn.onData = () => {};
+}
+
+function loadGroupsFromDisk() {
+  const root = groupsDir();
+  let ents = [];
+  try {
+    ents = fs.readdirSync(root, { withFileTypes: true });
+  } catch (e) {
+    return;
+  }
+  for (const ent of ents) {
+    if (!ent.isDirectory()) continue;
+    const gp = path.join(root, ent.name, "group.json");
+    let obj;
+    try {
+      if (!fs.existsSync(gp)) continue;
+      obj = JSON.parse(fs.readFileSync(gp, "utf8"));
+    } catch (e) {
+      logLine("group load skip corrupt " + gp);
+      continue;
+    }
+    if (!obj || typeof obj !== "object" || !obj.groupId) continue;
+    const g = {
+      groupId: String(obj.groupId),
+      name: String(obj.name || obj.groupId),
+      cwd: String(obj.cwd || ""),
+      state: typeof obj.state === "string" ? obj.state : "idle",
+      lastGseq: Number.isFinite(Number(obj.lastGseq)) ? Number(obj.lastGseq) : 0,
+      createdAt: Number(obj.createdAt) || Date.now(),
+      updatedAt: Number(obj.updatedAt) || Date.now(),
+      policy: groupNormPolicy(obj.policy),
+      budgetUsed: Object.assign(
+        { totalTurns: 0 },
+        obj.budgetUsed && typeof obj.budgetUsed === "object" ? obj.budgetUsed : {}
+      ),
+      members: Array.isArray(obj.members)
+        ? obj.members.map((m) =>
+            Object.assign(
+              {
+                mode: "review",
+                role: "custom",
+                agentKind: "pi",
+                hostId: "local",
+                model: "",
+                thinkingLevel: "",
+                enabled: true,
+                status: "idle",
+              },
+              m || {},
+              { status: "idle" }
+            )
+          )
+        : [],
+      pendingGate: obj.pendingGate && typeof obj.pendingGate === "object" ? obj.pendingGate : undefined,
+      restartReason: typeof obj.restartReason === "string" ? obj.restartReason : "",
+      _messages: [],
+      queue: [],
+      subscribers: new Set(),
+      active: null,
+    };
+    g._messages = groupLoadMessages(g.groupId);
+    const maxValid = g._messages.reduce((mx, m) => Math.max(mx, Number(m.gseq) || 0), 0);
+    g.lastGseq = Math.max(g.lastGseq, maxValid);
+    let changed = false;
+    const savedLast = Number(obj.lastGseq) || 0;
+    if (g.state === "running") {
+      g.state = "waiting_human";
+      g.restartReason = "hub_restarted";
+      g.pendingGate = { gateType: "hub_restarted" };
+      for (const m of g.members) m.status = "idle";
+      changed = true;
+    } else if (g.lastGseq > savedLast) {
+      changed = true;
+    }
+    GROUPS_MAP.set(g.groupId, g);
+    if (changed) groupSave(g);
+    logLine("group loaded id=" + g.groupId + " state=" + g.state + " lastGseq=" + g.lastGseq);
+  }
+}
+
+
 function handleWsConnection(ws) {
   const conn = createSecureConn(ws, {
     resolveRtToken: (wid) => {
@@ -4796,6 +5598,18 @@ function handleWsConnection(ws) {
           conn.end();
           return;
         }
+      }
+      if (typeof action === "string" && action.indexOf("group_") === 0) {
+        if (action === "group_subscribe") {
+          groupHandleSubscribe(conn, req, ws);
+          subscribed = true;
+          plainText = "";
+          return;
+        }
+        const gresp = groupHandleAction(action, req, ws);
+        conn.sendJson(gresp);
+        conn.end();
+        return;
       }
       if (action === "ping") {
         let user = "";
@@ -5577,6 +6391,8 @@ server.on("upgrade", (req, socket, head) => {
   const ws = createWsConn(socket, head);
   handleWsConnection(ws);
 });
+
+loadGroupsFromDisk();
 
 server.listen(PORT, BIND, () => {
   logLine(`listen ws://${BIND}:${PORT} sessions=${sessionsRoot()}`);
