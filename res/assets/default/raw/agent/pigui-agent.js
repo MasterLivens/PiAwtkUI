@@ -1844,9 +1844,8 @@ function hubAttachCallerMeta(ev, origin) {
   return ev;
 }
 
-function hubBroadcast(hub, eventObj) {
-  const seq = ++hub.seq;
-  hubTrackTurn(hub, eventObj, seq);
+function hubEmitOnEvent(hub, eventObj, seq) {
+  if (!hub) return;
   if (typeof hub.onEvent === "function") {
     try {
       hub.onEvent(eventObj, seq);
@@ -1854,6 +1853,22 @@ function hubBroadcast(hub, eventObj) {
       logLine("hub onEvent error: " + (e && e.message ? e.message : String(e)));
     }
   }
+  if (Array.isArray(hub.onEvents)) {
+    for (const fn of hub.onEvents.slice()) {
+      if (typeof fn !== "function") continue;
+      try {
+        fn(eventObj, seq);
+      } catch (e2) {
+        logLine("hub onEvents error: " + (e2 && e2.message ? e2.message : String(e2)));
+      }
+    }
+  }
+}
+
+function hubBroadcast(hub, eventObj) {
+  const seq = ++hub.seq;
+  hubTrackTurn(hub, eventObj, seq);
+  hubEmitOnEvent(hub, eventObj, seq);
   let bytes = 0;
   try {
     bytes = JSON.stringify(eventObj).length;
@@ -2280,6 +2295,7 @@ function hubHandleClientInput(hub, sub, payload) {
       event: { type: "__process_exit", exitCode: hub.exitCode },
     });
   }
+  return ok;
 }
 
 function hubHandleClientLine(hub, sub, line) {
@@ -2499,6 +2515,7 @@ function hubSpawn(key, cwd, sessionPath, opts) {
     delegateToken: "dlg_" + crypto.randomBytes(12).toString("hex"),
     groupActive: o.groupActive ? 1 : 0,
     onEvent: null,
+    onEvents: [],
     running: false,
     lastTurnEndSeq: 0,
     turnCount: 0,
@@ -2575,14 +2592,10 @@ function hubSpawn(key, cwd, sessionPath, opts) {
           s.conn.end();
         }
       }
-      if (typeof hub.onEvent === "function") {
+      {
         const ev0 = { type: "__process_exit", exitCode: hub.exitCode };
         if (errTail) ev0.stderr = errTail;
-        try {
-          hub.onEvent(ev0, hub.seq);
-        } catch (e) {
-          /* ignore */
-        }
+        hubEmitOnEvent(hub, ev0, hub.seq);
       }
     } else {
       const ev = { type: "__process_exit", exitCode: hub.exitCode };
@@ -4848,12 +4861,14 @@ function groupAppendMessageFile(groupId, msg) {
 
 function groupLoadMessages(groupId) {
   const out = [];
+  const p = groupMessagesPath(groupId);
   let text = "";
   try {
-    text = fs.readFileSync(groupMessagesPath(groupId), "utf8");
+    text = fs.readFileSync(p, "utf8");
   } catch (e) {
     return out;
   }
+  let dirty = false;
   for (const line of text.split("\n")) {
     const t = line.trim();
     if (!t) continue;
@@ -4861,12 +4876,32 @@ function groupLoadMessages(groupId) {
     try {
       rec = JSON.parse(t);
     } catch (e) {
-      continue; /* 跳过损坏尾行/坏行 */
+      dirty = true;
+      continue; /* 损坏行 */
     }
-    if (!rec || typeof rec !== "object" || !Number.isFinite(Number(rec.gseq))) continue;
+    if (!rec || typeof rec !== "object" || !Number.isFinite(Number(rec.gseq))) {
+      dirty = true;
+      continue;
+    }
     out.push(rec);
   }
   out.sort((a, b) => Number(a.gseq) - Number(b.gseq));
+  if (dirty) {
+    try {
+      const tmp = p + ".tmp." + process.pid + "." + crypto.randomBytes(3).toString("hex");
+      const cleaned = out.map((r) => JSON.stringify(r)).join("\n") + (out.length ? "\n" : "");
+      fs.writeFileSync(tmp, cleaned, "utf8");
+      try {
+        fs.renameSync(tmp, p);
+      } catch (e) {
+        try { fs.rmSync(p, { force: true }); } catch (e2) { /* ignore */ }
+        fs.renameSync(tmp, p);
+      }
+      logLine("group messages repaired (removed invalid lines) " + p);
+    } catch (e) {
+      logLine("group messages repair failed: " + (e && e.message ? e.message : e));
+    }
+  }
   return out;
 }
 
@@ -4908,8 +4943,18 @@ function groupUiToken(req) {
   return "";
 }
 
+function groupTokenEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (a.length !== b.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+  } catch (e) {
+    return false;
+  }
+}
+
 function groupIsOwner(ws, req) {
-  return isLoopbackAddr(groupPeer(ws)) && groupUiToken(req) === UI_NONCE;
+  return isLoopbackAddr(groupPeer(ws)) && groupTokenEqual(groupUiToken(req), UI_NONCE);
 }
 
 function groupRequireOwner(ws, req) {
@@ -4934,16 +4979,19 @@ function groupNormPolicy(raw) {
   const maxTotalTurns = Number.isFinite(Number(p.maxTotalTurns))
     ? Math.max(0, Math.floor(Number(p.maxTotalTurns)))
     : 20;
-  return { maxAutoHops, maxTotalTurns };
+  const maxMessages = Number.isFinite(Number(p.maxMessages))
+    ? Math.max(1, Math.floor(Number(p.maxMessages)))
+    : 5000;
+  return { maxAutoHops, maxTotalTurns, maxMessages };
 }
 
 function groupNormalizeMemberInit(g, raw) {
-  if (!raw || typeof raw !== "object") return { ok: false, code: "MEMBER_NOT_FOUND", error: "invalid member" };
+  if (!raw || typeof raw !== "object") return { ok: false, code: "INVALID_MEMBER", error: "invalid member" };
   let role = typeof raw.role === "string" && raw.role.trim() ? raw.role.trim().toLowerCase() : "custom";
   let handle = String(raw.handle || raw.displayName || role || "member").trim();
   if (handle.startsWith("@")) handle = handle.slice(1);
-  if (!handle || !/^[A-Za-z0-9_.-]+$/.test(handle)) {
-    return { ok: false, code: "MEMBER_NOT_FOUND", error: "invalid handle" };
+  if (!handle || !/^[A-Za-z0-9_.-]{1,40}$/.test(handle)) {
+    return { ok: false, code: "INVALID_MEMBER", error: "invalid handle" };
   }
   const lower = handle.toLowerCase();
   if (g.members.some((m) => String(m.handle || "").toLowerCase() === lower)) {
@@ -4989,11 +5037,11 @@ function parseGroupMentions(text) {
   s = s.replace(/```[\s\S]*?```/g, " ");
   s = s.replace(/`[^`\n]*`/g, " ");
   const out = [];
-  const re = /@([A-Za-z0-9_-]+)/g;
+  const re = /@([A-Za-z0-9_.-]+)/g;
   let m;
   while ((m = re.exec(s))) {
-    const h = m[1];
-    if (!out.includes(h)) out.push(h);
+    const h = m[1].replace(/[.-]+$/, "");
+    if (h && !out.includes(h)) out.push(h);
   }
   return out;
 }
@@ -5001,19 +5049,26 @@ function parseGroupMentions(text) {
 function truncateGroupText(text) {
   const s = String(text == null ? "" : text);
   if (Buffer.byteLength(s, "utf8") <= GROUP_MSG_MAX_BYTES) return s;
-  const buf = Buffer.from(s, "utf8").subarray(0, GROUP_MSG_MAX_BYTES);
-  return buf.toString("utf8");
+  const buf = Buffer.from(s, "utf8");
+  let cut = GROUP_MSG_MAX_BYTES;
+  if (cut < buf.length && (buf[cut] & 0xc0) === 0x80) {
+    while (cut > 0 && (buf[cut] & 0xc0) === 0x80) cut--;
+    /* cut 是跨界字符的首字节，丢弃该不完整字符 */
+  }
+  return buf.subarray(0, cut).toString("utf8");
 }
 
 function groupBroadcast(g, packet) {
   if (!g || !g.subscribers) return;
-  for (const conn of g.subscribers) {
-    if (conn && !conn.closed) {
-      try {
-        conn.sendJson(packet);
-      } catch (e) {
-        /* ignore */
-      }
+  for (const conn of Array.from(g.subscribers)) {
+    if (!conn || conn.closed) {
+      g.subscribers.delete(conn);
+      continue;
+    }
+    try {
+      conn.sendJson(packet);
+    } catch (e) {
+      g.subscribers.delete(conn);
     }
   }
 }
@@ -5033,6 +5088,12 @@ function groupAddMessage(g, sender, text, hop, replyToGseq, opts) {
     msg.replyToGseq = Number(replyToGseq);
   }
   g._messages.push(msg);
+  const cap = Number.isFinite(Number(g.policy.maxMessages))
+    ? Math.max(1, Math.floor(Number(g.policy.maxMessages)))
+    : 5000;
+  if (g._messages.length > cap) {
+    g._messages.splice(0, g._messages.length - cap);
+  }
   groupAppendMessageFile(g.groupId, msg);
   groupSave(g);
   groupBroadcast(g, { type: "__group", op: "message", groupId: g.groupId, message: msg });
@@ -5115,7 +5176,13 @@ function groupBuildMemberPrompt(g, member) {
 
 function groupFinishMemberTurn(g, member, replyText, reason, ev, hub, handler) {
   if (hub) {
-    if (handler && hub.onEvent === handler) hub.onEvent = null;
+    if (handler) {
+      if (Array.isArray(hub.onEvents)) {
+        const idx = hub.onEvents.indexOf(handler);
+        if (idx >= 0) hub.onEvents.splice(idx, 1);
+      }
+      if (hub.onEvent === handler) hub.onEvent = null;
+    }
     if (typeof hub.groupActive === "number" && hub.groupActive > 0) hub.groupActive -= 1;
     if ((hub.groupActive || 0) === 0) hubScheduleIdle(hub);
   }
@@ -5130,8 +5197,13 @@ function groupFinishMemberTurn(g, member, replyText, reason, ev, hub, handler) {
   }
   const parentGseq = active && active.parentGseq ? active.parentGseq : null;
   const parentMsg = parentGseq ? g._messages.find((m) => m.gseq === parentGseq) || null : null;
+  const aborted = !!(ev && ev.aborted === true);
+  const badExit =
+    reason === "__process_exit" ||
+    !!(ev && ev.exitCode !== undefined && ev.exitCode !== null && Number(ev.exitCode) !== 0);
+  const normal = (reason === "agent_settled" || reason === "agent_end") && !aborted && !badExit;
   let newMsg = null;
-  if (text) {
+  if (text && normal) {
     const hop = parentMsg ? Number(parentMsg.hop || 0) + 1 : 1;
     newMsg = groupAddMessage(
       g,
@@ -5140,6 +5212,8 @@ function groupFinishMemberTurn(g, member, replyText, reason, ev, hub, handler) {
       hop,
       parentMsg ? parentMsg.gseq : undefined
     );
+  } else if (text) {
+    logLine("group discard abnormal member reply group=" + g.groupId + " member=" + member.handle + " reason=" + reason);
   }
   if (g.state === "running") g.state = "idle";
   groupSave(g);
@@ -5167,21 +5241,26 @@ function groupStartMemberTurn(g, member, parentMsg) {
 
   const key = normalizeSessionKey(member.sessionPath);
   let hub = hubs.get(key);
-  if (!hub || hub.exited) {
-    hub = hubSpawn(key, g.cwd, member.sessionPath, {
-      agentKind: member.agentKind,
-      mode: member.mode,
-      model: member.model,
-      thinkingLevel: member.thinkingLevel,
-      origin: { clientKind: "group", caller: "group:" + g.groupId, depth: 0 },
-      groupActive: true,
-    });
-  } else {
-    hub.groupActive = (hub.groupActive || 0) + 1;
-    if (hub.idleTimer) {
-      clearTimeout(hub.idleTimer);
-      hub.idleTimer = null;
+  try {
+    if (!hub || hub.exited) {
+      hub = hubSpawn(key, g.cwd, member.sessionPath, {
+        agentKind: member.agentKind,
+        mode: member.mode,
+        model: member.model,
+        thinkingLevel: member.thinkingLevel,
+        origin: { clientKind: "group", caller: "group:" + g.groupId, depth: 0 },
+        groupActive: true,
+      });
+    } else {
+      hub.groupActive = (hub.groupActive || 0) + 1;
+      if (hub.idleTimer) {
+        clearTimeout(hub.idleTimer);
+        hub.idleTimer = null;
+      }
     }
+  } catch (e) {
+    logLine("group hub spawn exception: " + (e && e.message ? e.message : e));
+    hub = null;
   }
   if (!hub) {
     logLine("group member hub spawn failed group=" + g.groupId + " member=" + member.handle);
@@ -5223,7 +5302,8 @@ function groupStartMemberTurn(g, member, parentMsg) {
       }
     }
   };
-  hub.onEvent = handler;
+  if (!Array.isArray(hub.onEvents)) hub.onEvents = [];
+  hub.onEvents.push(handler);
   if (hub.exited) {
     finish("__process_exit", null);
     return;
@@ -5235,11 +5315,12 @@ function groupStartMemberTurn(g, member, parentMsg) {
     ready: true,
     conn: { closed: false, sendJson: () => {}, end: () => {} },
   };
-  hubHandleClientInput(hub, internalSub, {
+  const sent = hubHandleClientInput(hub, internalSub, {
     type: "prompt",
     id: "gturn-" + g.groupId + "-" + member.memberId + "-" + Date.now(),
     message: promptText,
   });
+  if (sent === false) finish("write_failed", null);
 }
 
 function groupPump(g) {
@@ -5263,6 +5344,56 @@ function groupPump(g) {
     return;
   }
   groupStartMemberTurn(g, member, parentMsg);
+}
+
+function groupFindActiveGroupBySessionPath(sessionPath, exceptGroupId) {
+  if (!sessionPath) return null;
+  const key = normalizeSessionKey(sessionPath);
+  for (const g of GROUPS_MAP.values()) {
+    if (g.groupId === exceptGroupId) continue;
+    if (g.state === "dissolved") continue;
+    for (const m of g.members) {
+      if (m && m.sessionPath && normalizeSessionKey(m.sessionPath) === key) return g;
+    }
+  }
+  return null;
+}
+
+function groupPrecheckMemberInit(g, raw, pendingHandles, pendingSessions) {
+  if (!raw || typeof raw !== "object") {
+    return { ok: false, code: "INVALID_MEMBER", error: "invalid member" };
+  }
+  let role = typeof raw.role === "string" && raw.role.trim() ? raw.role.trim().toLowerCase() : "custom";
+  let handle = String(raw.handle || raw.displayName || role || "member").trim();
+  if (handle.startsWith("@")) handle = handle.slice(1);
+  if (!handle || !/^[A-Za-z0-9_.-]{1,40}$/.test(handle)) {
+    return { ok: false, code: "INVALID_MEMBER", error: "invalid handle" };
+  }
+  const lower = handle.toLowerCase();
+  if (
+    g.members.some((m) => String(m.handle || "").toLowerCase() === lower) ||
+    (pendingHandles && pendingHandles.has(lower))
+  ) {
+    return { ok: false, code: "HANDLE_CONFLICT", error: "handle conflict: " + handle };
+  }
+  if (pendingHandles) pendingHandles.add(lower);
+  const hostRaw = typeof raw.hostId === "string" ? raw.hostId.trim() : "";
+  const hostId = !hostRaw || hostRaw === "local" ? "local" : hostRaw;
+  if (hostId !== "local") {
+    return { ok: false, code: "ERR_FORBIDDEN", error: "only local hostId supported in MVP-0" };
+  }
+  if (typeof raw.sessionPath === "string" && raw.sessionPath.trim()) {
+    const sp = raw.sessionPath.trim();
+    const key = normalizeSessionKey(sp);
+    if (pendingSessions && pendingSessions.has(key)) {
+      return { ok: false, code: "SESSION_ALREADY_IN_GROUP", error: "session already selected in group" };
+    }
+    if (groupFindActiveGroupBySessionPath(sp, g.groupId)) {
+      return { ok: false, code: "SESSION_ALREADY_IN_GROUP", error: "session already in an active group" };
+    }
+    if (pendingSessions) pendingSessions.add(key);
+  }
+  return { ok: true };
 }
 
 function groupHandleAction(action, req, ws) {
@@ -5301,6 +5432,14 @@ function groupHandleAction(action, req, ws) {
       active: null,
     };
     const memberInits = Array.isArray(req.members) ? req.members : [];
+    {
+      const pendingHandles = new Set();
+      const pendingSessions = new Set();
+      for (const mi of memberInits) {
+        const chk = groupPrecheckMemberInit(g, mi, pendingHandles, pendingSessions);
+        if (!chk.ok) return groupErr(action, chk.code, chk.error);
+      }
+    }
     for (const mi of memberInits) {
       const r = groupNormalizeMemberInit(g, mi);
       if (!r.ok) return groupErr(action, r.code, r.error);
@@ -5334,6 +5473,8 @@ function groupHandleAction(action, req, ws) {
     const g = GROUPS_MAP.get(String(req.groupId || ""));
     if (!g) return groupErr(action, "GROUP_NOT_FOUND", "group not found");
     if (g.state === "dissolved") return groupErr(action, "GROUP_DISSOLVED", "group dissolved");
+    const chk = groupPrecheckMemberInit(g, req.member, null, null);
+    if (!chk.ok) return groupErr(action, chk.code, chk.error);
     const r = groupNormalizeMemberInit(g, req.member);
     if (!r.ok) return groupErr(action, r.code, r.error);
     g.members.push(r.member);
@@ -5343,6 +5484,8 @@ function groupHandleAction(action, req, ws) {
   }
 
   if (action === "group_history") {
+    const aerrH = groupRequireOwner(ws, req);
+    if (aerrH) return groupErr(action, aerrH.code, aerrH.error);
     const g = GROUPS_MAP.get(String(req.groupId || ""));
     if (!g) return groupErr(action, "GROUP_NOT_FOUND", "group not found");
     const afterGseq = Number.isFinite(Number(req.afterGseq)) ? Math.max(0, Math.floor(Number(req.afterGseq))) : 0;
@@ -5450,6 +5593,9 @@ function groupHandleSubscribe(conn, req, ws) {
   const fromGseq = Number.isFinite(Number(req.fromGseq))
     ? Math.max(0, Math.floor(Number(req.fromGseq)))
     : 0;
+  const oldestKept = g._messages.length ? Number(g._messages[0].gseq) : g.lastGseq + 1;
+  const needResync =
+    fromGseq > g.lastGseq || (g._messages.length > 0 && fromGseq > 0 && fromGseq < oldestKept - 1);
   conn.sendJson({
     type: "__group",
     op: "hello",
@@ -5460,6 +5606,8 @@ function groupHandleSubscribe(conn, req, ws) {
     state: g.state,
     gseq: g.lastGseq,
     lastGseq: g.lastGseq,
+    fromGseq,
+    needResync,
   });
   for (const msg of g._messages) {
     if (Number(msg.gseq) > fromGseq) {
@@ -5534,6 +5682,14 @@ function loadGroupsFromDisk() {
     g._messages = groupLoadMessages(g.groupId);
     const maxValid = g._messages.reduce((mx, m) => Math.max(mx, Number(m.gseq) || 0), 0);
     g.lastGseq = Math.max(g.lastGseq, maxValid);
+    {
+      const cap = Number.isFinite(Number(g.policy.maxMessages))
+        ? Math.max(1, Math.floor(Number(g.policy.maxMessages)))
+        : 5000;
+      if (g._messages.length > cap) {
+        g._messages.splice(0, g._messages.length - cap);
+      }
+    }
     let changed = false;
     const savedLast = Number(obj.lastGseq) || 0;
     if (g.state === "running") {

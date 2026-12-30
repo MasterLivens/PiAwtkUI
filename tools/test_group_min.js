@@ -208,6 +208,14 @@ async function main() {
   fs.mkdirSync(path.join(sessionsDir, "proj"), { recursive: true });
   fs.mkdirSync(projDir, { recursive: true });
   const nonceFile = path.join(wd, "ui-nonce");
+  const failCodexPath = path.join(wd, "fake_fail_codex.js");
+  fs.writeFileSync(
+    failCodexPath,
+    "process.stdout.write(JSON.stringify({type:\"thread.started\",thread_id:\"tfail\"})+\"\\n\");\n" +
+    "process.stdout.write(JSON.stringify({type:\"item.delta\",delta:\"PARTIAL_SHOULD_NOT_COMMIT\"})+\"\\n\");\n" +
+    "process.exit(1);\n",
+    "utf8"
+  );
   const fakeLog = path.join(wd, "fakepi.log");
   const agentLog = path.join(wd, "agent.log");
   const port = await getFreePort();
@@ -220,6 +228,8 @@ async function main() {
     PIGUI_AGENT_IDLE_MS: "300",
     PIGUI_PI_CMD: `"${process.execPath}" "${FAKEPI_JS}"`,
     FAKEPI_LOG: fakeLog,
+    PIGUI_CODEX_CMD: `"${process.execPath}" "${failCodexPath}"`,
+    PIGUI_AGY_CMD: `"C:/definitely/not/real/agy.exe"`,
     PIGUI_UI_NONCE_FILE: nonceFile,
   };
   let agent = await startAgent(port, token, agentEnv);
@@ -254,7 +264,7 @@ async function main() {
   async function history(groupId, afterGseq = 0) {
     const c = new TestWsClient(port, token);
     await c.handshake();
-    c.sendJson({ type: "__agent", action: "group_history", groupId, afterGseq });
+    c.sendJson({ type: "__agent", action: "group_history", groupId, afterGseq, authToken: nonce });
     const r = await c.nextJson(5000);
     await c.waitClose(2000).catch(() => {});
     return r;
@@ -498,6 +508,11 @@ async function main() {
     const g7raw = fs.readFileSync(g7JsonPath, "utf8");
     assert.ok(g7raw.includes("hub_restarted"), "group.json must mark hub_restarted");
     assert.strictEqual(sg7.members[0].status, "idle");
+    {
+      const lines = fs.readFileSync(msgsPath, "utf8").split("\n").filter((l) => l.trim());
+      assert.strictEqual(lines.length, 2, "messages.jsonl repaired to valid lines only");
+      for (const l of lines) JSON.parse(l); // must all be valid JSON
+    }
     console.log("  [ok] 7. persistence + corrupt tail skip + lastGseq calibration + running->waiting_human(hub_restarted)");
 
     // ---------- 8. minimal auth ----------
@@ -518,7 +533,9 @@ async function main() {
       await ph.handshake();
       ph.sendJson({ type: "__agent", action: "group_history", groupId: g1, afterGseq: 0 });
       const ghPlain = await ph.nextJson(4000);
-      assert.strictEqual(ghPlain.ok, true, "group_history allowed with transport token");
+      assert.strictEqual(ghPlain.type, "__group_response");
+      assert.strictEqual(ghPlain.ok, false, "group_history without UI token must be forbidden");
+      assert.strictEqual(ghPlain.code, "ERR_FORBIDDEN");
       await ph.waitClose(2000).catch(() => {});
     }
 
@@ -554,6 +571,126 @@ async function main() {
       await c.waitClose(2000).catch(() => {});
     }
     console.log("  [ok] 8. auth: non-owner minimal list, write/subscribe require loopback UI token, uiNonce compat");
+
+
+    // ---------- 9. dotted handle @a.b ----------
+    {
+      const g9r = await ownerReq({
+        action: "group_create", name: "g9", cwd: projDir,
+        members: [{ handle: "a.b", role: "reviewer", agentKind: "pi" }],
+      });
+      assert.strictEqual(g9r.ok, true, "dotted handle create failed: " + JSON.stringify(g9r));
+      const g9 = g9r.group.groupId;
+      const post9 = await ownerReq({ action: "group_post", groupId: g9, text: "@a.b hi" });
+      assert.strictEqual(post9.ok, true);
+      assert.ok(post9.mentions.includes("a.b"), "dotted handle must be parsed: " + JSON.stringify(post9.mentions));
+      let h9 = null;
+      const deadline9 = Date.now() + 6000;
+      while (Date.now() < deadline9) {
+        h9 = await history(g9, 0);
+        if (h9.messages.length >= 2) break;
+        await sleep(80);
+      }
+      assert.ok(h9 && h9.messages.length >= 2, "dotted handle member should reply");
+      assert.strictEqual(h9.messages[1].sender.handle, "a.b");
+      console.log("  [ok] 9. dotted handle @a.b mention triggers member");
+    }
+
+    // ---------- 10. same session cannot join two active groups ----------
+    {
+      const dupSession = amRev.member.sessionPath;
+      const dup1 = await ownerReq({
+        action: "group_create", name: "gdup1", cwd: projDir,
+        members: [{ handle: "dup", role: "reviewer", agentKind: "pi", sessionPath: dupSession }],
+      });
+      assert.strictEqual(dup1.ok, false, "duplicate session across active groups must be rejected");
+      assert.strictEqual(dup1.code, "SESSION_ALREADY_IN_GROUP");
+      const g10r = await ownerReq({ action: "group_create", name: "g10", cwd: projDir });
+      const g10 = g10r.group.groupId;
+      const dup2 = await ownerReq({
+        action: "group_add_member", groupId: g10,
+        member: { handle: "dup2", role: "reviewer", agentKind: "pi", sessionPath: dupSession },
+      });
+      assert.strictEqual(dup2.ok, false);
+      assert.strictEqual(dup2.code, "SESSION_ALREADY_IN_GROUP");
+      const samePath = path.join(sessionsDir, "same-path.jsonl");
+      const dup3 = await ownerReq({
+        action: "group_create", name: "gdup3", cwd: projDir,
+        members: [
+          { handle: "s1", role: "reviewer", agentKind: "pi", sessionPath: samePath },
+          { handle: "s2", role: "reviewer", agentKind: "pi", sessionPath: samePath },
+        ],
+      });
+      assert.strictEqual(dup3.ok, false);
+      assert.strictEqual(dup3.code, "SESSION_ALREADY_IN_GROUP");
+      console.log("  [ok] 10. duplicate session rejected with SESSION_ALREADY_IN_GROUP");
+    }
+
+    // ---------- 11. abnormal member exit discards partial reply and continues queue ----------
+    {
+      const g11r = await ownerReq({
+        action: "group_create", name: "g11", cwd: projDir,
+        members: [
+          { handle: "fail", role: "custom", agentKind: "codex" },
+          { handle: "bad", role: "custom", agentKind: "antigravity" },
+          { handle: "rev", role: "reviewer", agentKind: "pi" },
+        ],
+      });
+      assert.strictEqual(g11r.ok, true, "g11 create failed: " + JSON.stringify(g11r));
+      const g11 = g11r.group.groupId;
+      const post11 = await ownerReq({ action: "group_post", groupId: g11, text: "@fail @bad @rev go" });
+      assert.strictEqual(post11.ok, true);
+      let h11 = null;
+      const deadline11 = Date.now() + 8000;
+      while (Date.now() < deadline11) {
+        h11 = await history(g11, 0);
+        if (h11.messages.some((m) => m.sender.type === "member")) break;
+        await sleep(100);
+      }
+      assert.ok(h11 && h11.messages.length >= 2, "rev should still be processed after failed members");
+      const memberMsgs11 = h11.messages.filter((m) => m.sender.type === "member");
+      assert.strictEqual(memberMsgs11.length, 1, "only rev reply should be posted: " + JSON.stringify(memberMsgs11.map((m) => [m.sender.handle, m.text.slice(0, 40)])));
+      assert.strictEqual(memberMsgs11[0].sender.handle, "rev");
+      assert.ok(!JSON.stringify(h11.messages).includes("PARTIAL_SHOULD_NOT_COMMIT"), "partial reply from failed codex must be discarded");
+      assert.ok(!JSON.stringify(h11.messages).includes("antigravity error"), "spawn error text must be discarded");
+      await sleep(400);
+      h11 = await history(g11, 0);
+      assert.strictEqual(h11.messages.filter((m) => m.sender.type === "member").length, 1);
+      const gl11 = await ownerReq({ action: "group_list" });
+      const sg11 = gl11.groups.find((g) => g.groupId === g11);
+      assert.strictEqual(sg11.state, "idle", "group must not stay running after failed turns");
+      console.log("  [ok] 11. abort/failed/spawn-error turns discard partial replies and continue queue");
+    }
+
+    // ---------- 12. UTF-8 safe truncation + memory maxMessages trimming ----------
+    {
+      const g12r = await ownerReq({
+        action: "group_create", name: "g12", cwd: projDir,
+        policy: { maxMessages: 2, maxAutoHops: 2, maxTotalTurns: 20 },
+      });
+      assert.strictEqual(g12r.ok, true);
+      const g12 = g12r.group.groupId;
+      const longText = "中".repeat(50000); // 150KB UTF-8
+      const lp = await ownerReq({ action: "group_post", groupId: g12, text: longText });
+      assert.strictEqual(lp.ok, true);
+      const h12a = await history(g12, 0);
+      assert.strictEqual(h12a.messages.length, 1);
+      const t12 = h12a.messages[0].text;
+      assert.ok(Buffer.byteLength(t12, "utf8") <= 128 * 1024, "text must be capped at 128KB");
+      assert.ok(!t12.includes("\uFFFD"), "truncation must not split UTF-8 char");
+      assert.ok(t12.length > 0);
+      for (let i = 0; i < 3; i++) {
+        await ownerReq({ action: "group_post", groupId: g12, text: "msg" + i });
+      }
+      const h12b = await history(g12, 0);
+      assert.strictEqual(h12b.lastGseq, 4);
+      assert.strictEqual(h12b.messages.length, 2, "memory trimmed to maxMessages");
+      assert.deepStrictEqual(h12b.messages.map((m) => m.gseq), [3, 4]);
+      const file12 = fs.readFileSync(path.join(groupsDir, g12, "messages.jsonl"), "utf8").split("\n").filter((l) => l.trim());
+      assert.strictEqual(file12.length, 4, "disk messages.jsonl retains all messages");
+      for (const l of file12) JSON.parse(l);
+      console.log("  [ok] 12. UTF-8 safe truncation + maxMessages memory trimming keeps lastGseq/disk correct");
+    }
 
     console.log("\nAll Group MVP-0 tests PASSED.");
   } finally {
