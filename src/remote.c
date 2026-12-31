@@ -1092,6 +1092,23 @@ static bool_t remote_request_obj(const remote_host_t* h, const char* action, cJS
   return TRUE;
 }
 
+bool_t remote_local_action(int32_t port, const char* token, const char* action, cJSON* extra,
+                           char** out_line, char** err_msg) {
+  remote_host_t h;
+  if (err_msg != NULL) *err_msg = NULL;
+  if (out_line != NULL) *out_line = NULL;
+  if (port <= 0 || port > 65535) {
+    if (err_msg != NULL) *err_msg = xstrdup("invalid port");
+    return FALSE;
+  }
+  memset(&h, 0, sizeof(h));
+  h.name = "local-service";
+  h.host = "127.0.0.1";
+  h.port = port;
+  h.token = (char*)(token == NULL ? "" : token);
+  return remote_request_obj(&h, action == NULL ? "" : action, extra, out_line, err_msg);
+}
+
 bool_t remote_approval_respond_ex(const char* host, int32_t port, const char* token,
                                   const char* approval_id, bool_t allow, const char* ui_nonce,
                                   char** err_msg) {

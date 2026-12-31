@@ -12,6 +12,7 @@
 
 #include "awtk.h"
 #include "sessions.h"
+#include <cJSON.h>
 
 #define REMOTE_DEFAULT_PORT 8765
 
@@ -50,6 +51,9 @@ bool_t remote_ping(const remote_host_t* h, char** err_msg);
 bool_t remote_ping_info(const remote_host_t* h, char** out_info, char** err_msg);
 /** 向本机回环地址上运行中的 agent 发送加密 shutdown 请求（用于关闭跨重启保留的本机服务）。 */
 bool_t remote_shutdown_local(int32_t port, const char* token, char** err_msg);
+/** 向本机/指定地址 Hub 发送任意短连接 __agent action（extra 为附加字段对象，可为 NULL）。 */
+bool_t remote_local_action(int32_t port, const char* token, const char* action, cJSON* extra,
+                           char** out_line, char** err_msg);
 /** 向本机/远端 Hub 发送 approval_respond（allow/deny），用于工作区外访问授权。 */
 bool_t remote_approval_respond(const char* host, int32_t port, const char* token,
                                const char* approval_id, bool_t allow, char** err_msg);

@@ -16,6 +16,7 @@
     <button name="btn_refresh" x="8" y="54" w="36" h="34" style="rail" text="" focusable="false"/>
     <button name="btn_lang" x="8" y="94" w="36" h="34" style="rail" text="" focusable="false"/>
     <button name="btn_remote" x="8" y="134" w="36" h="34" style="rail" text="" focusable="false"/>
+    <button name="btn_group" x="8" y="174" w="36" h="34" style="rail" text="G" tips="Group chat" focusable="false"/>
     <button name="btn_about" x="8" y="700" w="36" h="34" style="rail" text="" focusable="false"/>
   </view>
 

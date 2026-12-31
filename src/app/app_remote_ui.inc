@@ -3724,3 +3724,660 @@ static ret_t on_btn_about(void* ctx, event_t* e) {
   return RET_OK;
 }
 
+
+/* ==================== Group Chat 简易 UI（Group MVP-0） ==================== */
+#define GROUP_UI_MAX 64
+typedef struct _group_ui_item_t {
+  char groupId[80];
+  char name[160];
+  char state[32];
+  int32_t lastGseq;
+  char members[1024];
+} group_ui_item_t;
+
+static widget_t* s_group_dlg = NULL;
+static group_ui_item_t s_group_items[GROUP_UI_MAX];
+static int32_t s_group_n = 0;
+static char s_group_sel[80] = "";
+static int32_t s_group_sel_last_gseq = -1;
+
+static void group_ui_nonce_file(const char* prefix, int32_t port, char* out, size_t cap) {
+  char* base;
+  char* p;
+  char* t;
+  out[0] = '\0';
+  base = app_state_dir();
+  p = (base == NULL) ? NULL : xstrdupf("%s/%s-%d", base, prefix, (int)port);
+  TKMEM_FREE(base);
+  t = (p == NULL) ? NULL : read_file_all(p, NULL);
+  TKMEM_FREE(p);
+  if (t != NULL) {
+    size_t n = strlen(t);
+    while (n > 0 && (t[n - 1] == '\n' || t[n - 1] == '\r' || t[n - 1] == ' ')) t[--n] = '\0';
+    if (n > 0 && n < cap) tk_strncpy(out, t, cap - 1);
+    TKMEM_FREE(t);
+  }
+}
+
+/* 调本地群组 action；自动尝试桌面 nonce 与 agent 文件 nonce。成功拿到响应行返回 TRUE。 */
+static bool_t group_ui_action(const char* action, cJSON* extra, char** out_line, char** out_err) {
+  int32_t port;
+  const char* token;
+  char cand2[80];
+  const char* cands[2];
+  int32_t ncand = 0;
+  int32_t i;
+  if (out_line != NULL) *out_line = NULL;
+  if (out_err != NULL) *out_err = NULL;
+  local_service_load();
+  port = atoi(s_local_port);
+  if (port <= 0) port = REMOTE_DEFAULT_PORT;
+  token = s_local_token;
+  ensure_local_ui_nonce();
+  cands[ncand++] = s_local_ui_nonce;
+  group_ui_nonce_file("agent-ui-nonce", port, cand2, sizeof(cand2));
+  if (cand2[0] != '\0' && !tk_str_eq(cand2, s_local_ui_nonce)) cands[ncand++] = cand2;
+  for (i = 0; i < ncand; i++) {
+    char* line = NULL;
+    char* err = NULL;
+    bool_t ok;
+    bool_t forbidden = FALSE;
+    cJSON* root = NULL;
+    if (extra == NULL) return FALSE;
+    cJSON_DeleteItemFromObjectCaseSensitive(extra, "authToken");
+    cJSON_AddStringToObject(extra, "authToken", cands[i] == NULL ? "" : cands[i]);
+    ok = remote_local_action(port, token, action, extra, &line, &err);
+    if (!ok) {
+      if (out_err != NULL) {
+        *out_err = err;
+      } else {
+        TKMEM_FREE(err);
+      }
+      TKMEM_FREE(line);
+      return FALSE;
+    }
+    root = (line == NULL) ? NULL : cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      cJSON* codev = cJSON_GetObjectItemCaseSensitive(root, "code");
+      if (!cJSON_IsTrue(okv) && cJSON_IsString(codev) && codev->valuestring != NULL &&
+          tk_str_eq(codev->valuestring, "ERR_FORBIDDEN")) {
+        forbidden = TRUE;
+      }
+      cJSON_Delete(root);
+    }
+    if (forbidden && i + 1 < ncand) {
+      TKMEM_FREE(line);
+      TKMEM_FREE(err);
+      continue;
+    }
+    if (out_line != NULL) *out_line = line;
+    else TKMEM_FREE(line);
+    if (out_err != NULL) *out_err = err;
+    else TKMEM_FREE(err);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void group_ui_status(widget_t* dlg, const char* text) {
+  widget_t* w = (dlg == NULL) ? NULL : widget_lookup(dlg, "lb_group_status", TRUE);
+  if (w != NULL) set_text_safe(w, text == NULL ? "" : text);
+}
+
+static void group_ui_err_from_root(cJSON* root, char* out, size_t cap) {
+  const char* code = NULL;
+  const char* error = NULL;
+  if (out == NULL || cap == 0) return;
+  out[0] = '\0';
+  if (root == NULL) return;
+  {
+    cJSON* v = cJSON_GetObjectItemCaseSensitive(root, "code");
+    if (cJSON_IsString(v) && v->valuestring != NULL) code = v->valuestring;
+    v = cJSON_GetObjectItemCaseSensitive(root, "error");
+    if (cJSON_IsString(v) && v->valuestring != NULL) error = v->valuestring;
+  }
+  if (code != NULL && error != NULL) tk_snprintf(out, cap, "%s: %s", code, error);
+  else if (error != NULL) tk_snprintf(out, cap, "%s", error);
+  else if (code != NULL) tk_snprintf(out, cap, "%s", code);
+  else tk_snprintf(out, cap, "request failed");
+}
+
+static group_ui_item_t* group_ui_find_item(const char* groupId) {
+  int32_t i;
+  if (groupId == NULL || groupId[0] == '\0') return NULL;
+  for (i = 0; i < s_group_n; i++) {
+    if (tk_str_eq(s_group_items[i].groupId, groupId)) return &s_group_items[i];
+  }
+  return NULL;
+}
+
+/* 前向声明（回调里互调） */
+static void group_ui_refresh(widget_t* dlg, bool_t force);
+
+static ret_t on_group_pick2(void* ctx, event_t* e) {
+  widget_t* btn = (e == NULL) ? NULL : WIDGET(e->target);
+  const char* gid = (btn == NULL) ? NULL : widget_get_prop_str(btn, "gid", NULL);
+  (void)ctx;
+  if (gid != NULL && gid[0] != '\0') {
+    tk_strncpy(s_group_sel, gid, sizeof(s_group_sel) - 1);
+    s_group_sel_last_gseq = -1;
+    if (s_group_dlg != NULL) group_ui_refresh(s_group_dlg, TRUE);
+  }
+  return RET_STOP;
+}
+
+static void group_ui_rebuild_list(widget_t* dlg) {
+  widget_t* sv = (dlg == NULL) ? NULL : widget_lookup(dlg, "grp_list", TRUE);
+  int32_t i, y = 0;
+  int32_t row_h = SC(38);
+  int32_t gap = SC(4);
+  if (sv == NULL) return;
+  chat_destroy_rows(sv);
+  scroll_view_set_offset(sv, 0, 0);
+  for (i = 0; i < s_group_n; i++) {
+    char label[300];
+    widget_t* btn;
+    bool_t sel = tk_str_eq(s_group_items[i].groupId, s_group_sel);
+    tk_snprintf(label, sizeof(label), "%s%s  [%s]", sel ? "> " : "  ", s_group_items[i].name,
+                s_group_items[i].state);
+    btn = button_create(sv, 0, y, sv->w, row_h);
+    if (btn == NULL) continue;
+    widget_set_name(btn, "btn_group_row");
+    widget_use_style(btn, sel ? "send" : "default");
+    widget_set_text_utf8(btn, label);
+    widget_set_prop_str(btn, "gid", s_group_items[i].groupId);
+    widget_on(btn, EVT_CLICK, on_group_pick2, NULL);
+    y += row_h + gap;
+  }
+  if (s_group_n == 0) {
+    label_create(sv, SC(8), SC(8), sv->w - SC(16), SC(24));
+  }
+  scroll_view_set_virtual_h(sv, y > sv->h ? y : sv->h);
+  style_scale_apply_tree(sv);
+  widget_invalidate_force(sv, NULL);
+}
+
+static void group_ui_load_history(widget_t* dlg, group_ui_item_t* item) {
+  widget_t* msgs = (dlg == NULL) ? NULL : widget_lookup(dlg, "grp_msgs", TRUE);
+  widget_t* sel_lb = (dlg == NULL) ? NULL : widget_lookup(dlg, "lb_group_sel", TRUE);
+  widget_t* mem_lb = (dlg == NULL) ? NULL : widget_lookup(dlg, "lb_group_members", TRUE);
+  cJSON* extra;
+  char* line = NULL;
+  char* err = NULL;
+  if (dlg == NULL || item == NULL) {
+    if (msgs != NULL) set_text_safe(msgs, "");
+    if (sel_lb != NULL) set_text_safe(sel_lb, TR("No group selected"));
+    if (mem_lb != NULL) set_text_safe(mem_lb, "");
+    return;
+  }
+  {
+    char hbuf[300];
+    tk_snprintf(hbuf, sizeof(hbuf), "%s  [%s]  #%d", item->name, item->state, (int)item->lastGseq);
+    if (sel_lb != NULL) set_text_safe(sel_lb, hbuf);
+    if (mem_lb != NULL) set_text_safe(mem_lb, item->members);
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) return;
+  cJSON_AddStringToObject(extra, "groupId", item->groupId);
+  cJSON_AddNumberToObject(extra, "afterGseq", 0);
+  cJSON_AddNumberToObject(extra, "limit", 300);
+  if (!group_ui_action("group_history", extra, &line, &err)) {
+    char sbuf[512];
+    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Group request failed"), err == NULL ? "?" : err);
+    group_ui_status(dlg, sbuf);
+    cJSON_Delete(extra);
+    TKMEM_FREE(err);
+    TKMEM_FREE(line);
+    return;
+  }
+  if (line != NULL) {
+    cJSON* root = cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      if (cJSON_IsTrue(okv)) {
+        cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, "messages");
+        sb_t sb;
+        cJSON* m = NULL;
+        sb_init(&sb);
+        if (cJSON_IsArray(arr)) {
+          cJSON_ArrayForEach(m, arr) {
+            cJSON* gv = cJSON_GetObjectItemCaseSensitive(m, "gseq");
+            cJSON* sv = cJSON_GetObjectItemCaseSensitive(m, "sender");
+            cJSON* tv = cJSON_GetObjectItemCaseSensitive(m, "text");
+            const char* who = "human";
+            char whobuf[160];
+            whobuf[0] = '\0';
+            if (sv != NULL) {
+              cJSON* st = cJSON_GetObjectItemCaseSensitive(sv, "type");
+              cJSON* sh = cJSON_GetObjectItemCaseSensitive(sv, "handle");
+              if (cJSON_IsString(st) && tk_str_eq(st->valuestring, "member")) {
+                tk_snprintf(whobuf, sizeof(whobuf), "@%s",
+                            (cJSON_IsString(sh) && sh->valuestring) ? sh->valuestring : "member");
+                who = whobuf;
+              }
+            }
+            sb_appendf(&sb, "#%d %s: %s\n", (int)(cJSON_IsNumber(gv) ? gv->valuedouble : 0), who,
+                       (cJSON_IsString(tv) && tv->valuestring) ? tv->valuestring : "");
+            if (sb.len > 120000) {
+              sb_append(&sb, "\n... (truncated)\n");
+              break;
+            }
+          }
+        }
+        if (msgs != NULL) {
+          set_text_safe(msgs, sb_str(&sb));
+          mledit_scroll_to_offset(msgs, 100000000);
+        }
+        sb_free(&sb);
+      } else {
+        char ebuf[256];
+        group_ui_err_from_root(root, ebuf, sizeof(ebuf));
+        group_ui_status(dlg, ebuf);
+      }
+      cJSON_Delete(root);
+    }
+  }
+  cJSON_Delete(extra);
+  TKMEM_FREE(err);
+  TKMEM_FREE(line);
+}
+
+static void group_ui_refresh(widget_t* dlg, bool_t force) {
+  cJSON* extra;
+  char* line = NULL;
+  char* err = NULL;
+  if (dlg == NULL) return;
+  extra = cJSON_CreateObject();
+  if (extra == NULL) return;
+  if (!group_ui_action("group_list", extra, &line, &err)) {
+    char sbuf[512];
+    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Local service not reachable"),
+                err == NULL ? "?" : err);
+    group_ui_status(dlg, sbuf);
+    cJSON_Delete(extra);
+    TKMEM_FREE(err);
+    TKMEM_FREE(line);
+    return;
+  }
+  if (line != NULL) {
+    cJSON* root = cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      if (cJSON_IsTrue(okv)) {
+        cJSON* arr = cJSON_GetObjectItemCaseSensitive(root, "groups");
+        cJSON* g = NULL;
+        bool_t selected_still = FALSE;
+        s_group_n = 0;
+        if (cJSON_IsArray(arr)) {
+          cJSON_ArrayForEach(g, arr) {
+            cJSON* idv;
+            cJSON* namev;
+            cJSON* statev;
+            cJSON* lgv;
+            group_ui_item_t* it;
+            if (s_group_n >= GROUP_UI_MAX) break;
+            idv = cJSON_GetObjectItemCaseSensitive(g, "groupId");
+            if (!cJSON_IsString(idv) || idv->valuestring == NULL) continue;
+            it = &s_group_items[s_group_n++];
+            memset(it, 0, sizeof(*it));
+            tk_strncpy(it->groupId, idv->valuestring, sizeof(it->groupId) - 1);
+            namev = cJSON_GetObjectItemCaseSensitive(g, "name");
+            statev = cJSON_GetObjectItemCaseSensitive(g, "state");
+            lgv = cJSON_GetObjectItemCaseSensitive(g, "lastGseq");
+            tk_strncpy(it->name, (cJSON_IsString(namev) && namev->valuestring) ? namev->valuestring : it->groupId, sizeof(it->name) - 1);
+            tk_strncpy(it->state, (cJSON_IsString(statev) && statev->valuestring) ? statev->valuestring : "?", sizeof(it->state) - 1);
+            it->lastGseq = cJSON_IsNumber(lgv) ? (int32_t)lgv->valuedouble : 0;
+            {
+              cJSON* members = cJSON_GetObjectItemCaseSensitive(g, "members");
+              sb_t msb;
+              cJSON* m = NULL;
+              sb_init(&msb);
+              if (cJSON_IsArray(members)) {
+                cJSON_ArrayForEach(m, members) {
+                  cJSON* hv = cJSON_GetObjectItemCaseSensitive(m, "handle");
+                  cJSON* rv = cJSON_GetObjectItemCaseSensitive(m, "role");
+                  cJSON* mv = cJSON_GetObjectItemCaseSensitive(m, "mode");
+                  cJSON* av = cJSON_GetObjectItemCaseSensitive(m, "agentKind");
+                  const char* h = (cJSON_IsString(hv) && hv->valuestring) ? hv->valuestring : "?";
+                  if (msb.len > 0) sb_append(&msb, "  ");
+                  sb_appendf(&msb, "@%s(%s/%s/%s)", h,
+                             (cJSON_IsString(rv) && rv->valuestring) ? rv->valuestring : "?",
+                             (cJSON_IsString(mv) && mv->valuestring) ? mv->valuestring : "?",
+                             (cJSON_IsString(av) && av->valuestring) ? av->valuestring : "?");
+                  if (msb.len > 900) break;
+                }
+              }
+              tk_strncpy(it->members, sb_str(&msb), sizeof(it->members) - 1);
+              sb_free(&msb);
+            }
+            if (tk_str_eq(it->groupId, s_group_sel)) selected_still = TRUE;
+          }
+        }
+        if (!selected_still) {
+          if (s_group_n > 0) tk_strncpy(s_group_sel, s_group_items[0].groupId, sizeof(s_group_sel) - 1);
+          else s_group_sel[0] = '\0';
+          s_group_sel_last_gseq = -1;
+          force = TRUE;
+        }
+        group_ui_rebuild_list(dlg);
+        {
+          group_ui_item_t* sel = group_ui_find_item(s_group_sel);
+          if (sel == NULL) {
+            group_ui_load_history(dlg, NULL);
+          } else if (force || sel->lastGseq != s_group_sel_last_gseq) {
+            s_group_sel_last_gseq = sel->lastGseq;
+            group_ui_load_history(dlg, sel);
+          }
+        }
+      } else {
+        char ebuf[256];
+        group_ui_err_from_root(root, ebuf, sizeof(ebuf));
+        group_ui_status(dlg, ebuf);
+      }
+      cJSON_Delete(root);
+    }
+  }
+  cJSON_Delete(extra);
+  TKMEM_FREE(err);
+  TKMEM_FREE(line);
+}
+
+static ret_t on_group_tick(const timer_info_t* info) {
+  (void)info;
+  if (s_group_dlg != NULL) group_ui_refresh(s_group_dlg, FALSE);
+  return RET_REPEAT;
+}
+
+static ret_t on_group_dlg_destroy(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_group_dlg = NULL;
+  return RET_OK;
+}
+
+static ret_t on_group_create_click(void* ctx, event_t* e) {
+  widget_t* dlg = s_group_dlg;
+  char* name;
+  cJSON* extra;
+  char* line = NULL;
+  char* err = NULL;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  name = remote_dlg_field(dlg, "ed_group_new");
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    TKMEM_FREE(name);
+    return RET_OK;
+  }
+  {
+    char* state_dir = app_state_dir();
+    const char* cwd = (a.cwd != NULL && a.cwd[0] != '\0') ? a.cwd : (state_dir != NULL ? state_dir : ".");
+    cJSON_AddStringToObject(extra, "name", (name != NULL && name[0] != '\0') ? name : "group");
+    cJSON_AddStringToObject(extra, "cwd", cwd);
+    TKMEM_FREE(state_dir);
+  }
+  if (!group_ui_action("group_create", extra, &line, &err)) {
+    char sbuf[512];
+    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Create group failed"), err == NULL ? "?" : err);
+    group_ui_status(dlg, sbuf);
+  } else if (line != NULL) {
+    cJSON* root = cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      if (cJSON_IsTrue(okv)) {
+        cJSON* g = cJSON_GetObjectItemCaseSensitive(root, "group");
+        cJSON* idv = (g == NULL) ? NULL : cJSON_GetObjectItemCaseSensitive(g, "groupId");
+        if (cJSON_IsString(idv) && idv->valuestring != NULL) {
+          tk_strncpy(s_group_sel, idv->valuestring, sizeof(s_group_sel) - 1);
+          s_group_sel_last_gseq = -1;
+        }
+        group_ui_status(dlg, TR("Group created"));
+        remote_edit_set(dlg, "ed_group_new", "");
+      } else {
+        char ebuf[256];
+        group_ui_err_from_root(root, ebuf, sizeof(ebuf));
+        group_ui_status(dlg, ebuf);
+      }
+      cJSON_Delete(root);
+    }
+  }
+  cJSON_Delete(extra);
+  TKMEM_FREE(err);
+  TKMEM_FREE(line);
+  TKMEM_FREE(name);
+  group_ui_refresh(dlg, TRUE);
+  return RET_OK;
+}
+
+static void group_ui_add_member_common(const char* role) {
+  widget_t* dlg = s_group_dlg;
+  char* handle;
+  char* agent;
+  cJSON* extra;
+  cJSON* member;
+  char* line = NULL;
+  char* err = NULL;
+  if (dlg == NULL) return;
+  if (s_group_sel[0] == '\0') {
+    group_ui_status(dlg, TR("Select a group first"));
+    return;
+  }
+  handle = remote_dlg_field(dlg, "ed_member_handle");
+  agent = remote_dlg_field(dlg, "ed_member_agent");
+  if (handle == NULL || handle[0] == '\0') {
+    group_ui_status(dlg, TR("Enter member handle"));
+    TKMEM_FREE(handle);
+    TKMEM_FREE(agent);
+    return;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    TKMEM_FREE(handle);
+    TKMEM_FREE(agent);
+    return;
+  }
+  cJSON_AddStringToObject(extra, "groupId", s_group_sel);
+  member = cJSON_CreateObject();
+  cJSON_AddStringToObject(member, "handle", handle);
+  cJSON_AddStringToObject(member, "role", role);
+  cJSON_AddStringToObject(member, "agentKind",
+                          (agent != NULL && agent[0] != '\0') ? agent : "pi");
+  cJSON_AddItemToObject(extra, "member", member);
+  if (!group_ui_action("group_add_member", extra, &line, &err)) {
+    char sbuf[512];
+    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Add member failed"), err == NULL ? "?" : err);
+    group_ui_status(dlg, sbuf);
+  } else if (line != NULL) {
+    cJSON* root = cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      if (cJSON_IsTrue(okv)) {
+        group_ui_status(dlg, TR("Member added"));
+        remote_edit_set(dlg, "ed_member_handle", "");
+      } else {
+        char ebuf[256];
+        group_ui_err_from_root(root, ebuf, sizeof(ebuf));
+        group_ui_status(dlg, ebuf);
+      }
+      cJSON_Delete(root);
+    }
+  }
+  cJSON_Delete(extra);
+  TKMEM_FREE(err);
+  TKMEM_FREE(line);
+  TKMEM_FREE(handle);
+  TKMEM_FREE(agent);
+  group_ui_refresh(dlg, TRUE);
+}
+
+static ret_t on_group_add_rev_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  group_ui_add_member_common("reviewer");
+  return RET_OK;
+}
+static ret_t on_group_add_writer_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  group_ui_add_member_common("writer");
+  return RET_OK;
+}
+
+static ret_t on_group_send_click(void* ctx, event_t* e) {
+  widget_t* dlg = s_group_dlg;
+  char* text;
+  cJSON* extra;
+  char* line = NULL;
+  char* err = NULL;
+  (void)ctx;
+  (void)e;
+  if (dlg == NULL) return RET_OK;
+  if (s_group_sel[0] == '\0') {
+    group_ui_status(dlg, TR("Select a group first"));
+    return RET_OK;
+  }
+  text = remote_dlg_field(dlg, "ed_group_msg");
+  if (text == NULL || text[0] == '\0') {
+    TKMEM_FREE(text);
+    return RET_OK;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) {
+    TKMEM_FREE(text);
+    return RET_OK;
+  }
+  cJSON_AddStringToObject(extra, "groupId", s_group_sel);
+  cJSON_AddStringToObject(extra, "text", text);
+  if (!group_ui_action("group_post", extra, &line, &err)) {
+    char sbuf[512];
+    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Send failed"), err == NULL ? "?" : err);
+    group_ui_status(dlg, sbuf);
+  } else if (line != NULL) {
+    cJSON* root = cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      if (cJSON_IsTrue(okv)) {
+        cJSON* gv = cJSON_GetObjectItemCaseSensitive(root, "gseq");
+        char sbuf[128];
+        tk_snprintf(sbuf, sizeof(sbuf), "%s #%d", TR("Sent"), (int)(cJSON_IsNumber(gv) ? gv->valuedouble : 0));
+        group_ui_status(dlg, sbuf);
+        remote_edit_set(dlg, "ed_group_msg", "");
+        s_group_sel_last_gseq = -1;
+      } else {
+        char ebuf[256];
+        group_ui_err_from_root(root, ebuf, sizeof(ebuf));
+        group_ui_status(dlg, ebuf);
+      }
+      cJSON_Delete(root);
+    }
+  }
+  cJSON_Delete(extra);
+  TKMEM_FREE(err);
+  TKMEM_FREE(line);
+  TKMEM_FREE(text);
+  group_ui_refresh(dlg, TRUE);
+  return RET_OK;
+}
+
+static void group_ui_control(const char* op) {
+  widget_t* dlg = s_group_dlg;
+  cJSON* extra;
+  char* line = NULL;
+  char* err = NULL;
+  if (dlg == NULL) return;
+  if (s_group_sel[0] == '\0') {
+    group_ui_status(dlg, TR("Select a group first"));
+    return;
+  }
+  extra = cJSON_CreateObject();
+  if (extra == NULL) return;
+  cJSON_AddStringToObject(extra, "groupId", s_group_sel);
+  cJSON_AddStringToObject(extra, "op", op);
+  if (!group_ui_action("group_control", extra, &line, &err)) {
+    char sbuf[512];
+    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Control failed"), err == NULL ? "?" : err);
+    group_ui_status(dlg, sbuf);
+  } else if (line != NULL) {
+    cJSON* root = cJSON_Parse(line);
+    if (root != NULL) {
+      cJSON* okv = cJSON_GetObjectItemCaseSensitive(root, "ok");
+      if (cJSON_IsTrue(okv)) {
+        char sbuf[128];
+        tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", op, TR("OK"));
+        group_ui_status(dlg, sbuf);
+      } else {
+        char ebuf[256];
+        group_ui_err_from_root(root, ebuf, sizeof(ebuf));
+        group_ui_status(dlg, ebuf);
+      }
+      cJSON_Delete(root);
+    }
+  }
+  cJSON_Delete(extra);
+  TKMEM_FREE(err);
+  TKMEM_FREE(line);
+  group_ui_refresh(dlg, TRUE);
+}
+
+static ret_t on_group_pause_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  group_ui_control("pause");
+  return RET_OK;
+}
+static ret_t on_group_resume_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  group_ui_control("resume");
+  return RET_OK;
+}
+static ret_t on_group_refresh_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  s_group_sel_last_gseq = -1;
+  if (s_group_dlg != NULL) group_ui_refresh(s_group_dlg, TRUE);
+  return RET_OK;
+}
+static ret_t on_group_close_click(void* ctx, event_t* e) {
+  (void)ctx;
+  (void)e;
+  if (s_group_dlg != NULL) window_close(s_group_dlg);
+  return RET_OK;
+}
+
+static ret_t on_group_open(void* ctx, event_t* e) {
+  widget_t* dlg;
+  (void)ctx;
+  (void)e;
+  if (s_group_dlg != NULL) return RET_OK;
+  local_service_load();
+  ensure_local_ui_nonce();
+  dlg = open_dialog_no_fit("dlg_group");
+  if (dlg == NULL) return RET_OK;
+  s_group_dlg = dlg;
+  s_group_sel_last_gseq = -1;
+  widget_on(dlg, EVT_DESTROY, on_group_dlg_destroy, NULL);
+  {
+    widget_t* b = widget_lookup(dlg, "btn_group_create", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_create_click, NULL);
+    b = widget_lookup(dlg, "btn_group_add_rev", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_add_rev_click, NULL);
+    b = widget_lookup(dlg, "btn_group_add_writer", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_add_writer_click, NULL);
+    b = widget_lookup(dlg, "btn_group_send", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_send_click, NULL);
+    b = widget_lookup(dlg, "btn_group_refresh", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_refresh_click, NULL);
+    b = widget_lookup(dlg, "btn_group_pause", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_pause_click, NULL);
+    b = widget_lookup(dlg, "btn_group_resume", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_resume_click, NULL);
+    b = widget_lookup(dlg, "btn_group_close", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_close_click, NULL);
+  }
+  group_ui_refresh(dlg, TRUE);
+  widget_add_timer(dlg, on_group_tick, 1200);
+  return RET_OK;
+}

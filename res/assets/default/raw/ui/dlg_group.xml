@@ -1,0 +1,40 @@
+<dialog name="dlg_group" x="c" y="m" w="1040" h="680" title="Group Chat" style="default" resize="false"
+        highlight="default(alpha=90)">
+  <label name="lb_group_title" x="20" y="14" w="300" h="30" style="t_head" text="Group Chat"/>
+  <label name="lb_group_tip" x="20" y="46" w="-40" h="20" style="t_meta"
+         text="Local Group MVP: create a group, add local Agent members, post @handle messages to relay."/>
+
+  <label name="lb_group_groups" x="20" y="78" w="280" h="22" style="t_head" text="Groups"/>
+  <view name="grp_list_box" x="20" y="106" w="280" h="452" style="remote_well">
+    <scroll_view name="grp_list" x="6" y="6" w="-12" h="-12">
+      <scroll_bar_m name="scroll_bar" x="r" y="0" w="8" h="100%" visible="false"/>
+    </scroll_view>
+  </view>
+  <edit name="ed_group_new" x="20" y="572" w="196" h="38" style="default" tips="New group name"
+        open_im_when_focused="false"/>
+  <button name="btn_group_create" x="224" y="572" w="76" h="38" style="send" text="Create"/>
+
+  <label name="lb_group_sel" x="320" y="78" w="-340" h="30" style="t_head" text="No group selected"/>
+  <label name="lb_group_members" x="320" y="112" w="-340" h="42" style="t_meta" text="" line_wrap="true"
+         word_wrap="true"/>
+  <mledit name="grp_msgs" x="320" y="160" w="-340" h="286" style="default" readonly="true"
+          focusable="false" open_im_when_focused="false" text=""/>
+
+  <edit name="ed_member_handle" x="320" y="458" w="150" h="38" style="default" tips="handle"
+        open_im_when_focused="false"/>
+  <edit name="ed_member_agent" x="480" y="458" w="100" h="38" style="default" tips="agent" text="pi"
+        open_im_when_focused="false"/>
+  <button name="btn_group_add_rev" x="590" y="458" w="140" h="38" style="default" text="Add Reviewer"/>
+  <button name="btn_group_add_writer" x="738" y="458" w="150" h="38" style="default" text="Add Writer"/>
+
+  <edit name="ed_group_msg" x="320" y="508" w="572" h="42" style="default" tips="Message (@handle)"
+        open_im_when_focused="false"/>
+  <button name="btn_group_send" x="900" y="508" w="116" h="42" style="send" text="Send"/>
+
+  <button name="btn_group_refresh" x="320" y="566" w="100" h="36" style="default" text="Refresh"/>
+  <button name="btn_group_pause" x="428" y="566" w="86" h="36" style="default" text="Pause"/>
+  <button name="btn_group_resume" x="522" y="566" w="86" h="36" style="default" text="Resume"/>
+  <button name="btn_group_close" x="900" y="566" w="116" h="36" style="default" text="Close"/>
+  <label name="lb_group_status" x="320" y="612" w="-340" h="48" style="t_meta" text="" line_wrap="true"
+         word_wrap="true"/>
+</dialog>

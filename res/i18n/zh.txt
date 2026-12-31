@@ -428,3 +428,26 @@ An agent requests read access outside the workspace (or to a sensitive file):\n%
 Multi-agent review…=多 Agent 评审…
 
 Please run a heterogeneous multi-agent code review: call list_agents(includeRemote=true), then dispatch_task(mode=\"review\") to 1-3 available reviewers (agentKind != your own), collect structured findings with wait_turn, and iterate until APPROVE.=请发起异构多 Agent 代码评审：调用 list_agents(includeRemote=true)，对 1-3 个可用评审者（agentKind 与自身不同）并发 dispatch_task(mode=\"review\")，用 wait_turn 回收结构化意见，循环直到 APPROVE。
+Group Chat=群组聊天
+Local Group MVP: create a group, add local Agent members, post @handle messages to relay.=本地群组 MVP：创建群、添加本地 Agent 成员，发送含 @handle 的消息即可自动接力。
+Groups=群组
+New group name=新群名称
+Create=创建
+No group selected=未选择群组
+handle=成员昵称
+agent=Agent 类型
+Add Reviewer=添加评审者
+Add Writer=添加编写者
+Message (@handle)=消息内容（@成员接力）
+Refresh=刷新
+Pause=暂停
+Resume=恢复
+Select a group first=请先选择群组
+Create group failed=创建群失败
+Group created=群已创建
+Add member failed=添加成员失败
+Member added=成员已添加
+Sent=已发送
+Control failed=群控制失败
+Local service not reachable=无法连接本机服务
+Group request failed=群请求失败

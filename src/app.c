@@ -580,6 +580,8 @@ ret_t app_open(int argc, char* argv[]) {
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_lang, NULL);
     b = widget_lookup(a.win, "btn_remote", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_btn_remote, NULL);
+    b = widget_lookup(a.win, "btn_group", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_open, NULL);
   }
   /* 诊断用：PIGUI_FPS=1 打开 AWTK 自带 FPS 显示（右上角）；PIGUI_MAX_FPS=N 限制最大帧率 */
   {
