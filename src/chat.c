@@ -1862,6 +1862,13 @@ bool_t chat_copy_selection(chat_view_t* cv) {
     b = s_sel.a_off;
   }
   if (lo < 0 || hi < 0) return FALSE;
+  /* 选区落在同一个叶子内且往回拖（key 相同、偏移 a > b）时要交换，不然 leaf_append 看到
+     b <= a 直接不取文字，复制就“失败”了（高亮那边 sel_range_of 有交换，所以只在复制时露馅）。 */
+  if (lo == hi && a > b) {
+    int32_t t = a;
+    a = b;
+    b = t;
+  }
   memset(&s, 0, sizeof(s));
   s.lo = lo;
   s.hi = hi;

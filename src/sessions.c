@@ -337,12 +337,67 @@ static void scan_session_info_buf(char* buf, char** out_custom) {
   }
 }
 
-/* 读取文件开头（+ 大文件末尾的 session_info 改名记录），解析会话头与标题。 */
+/* 全文件流式扫描 session_info 改名记录。
+   改名记录是追加在 jsonl 里的时间线记录，改名后又继续聊了很多内容的话，它会落在几 MB
+   文件的中间 —— 以前 parse_session_head 只看开头 96KB 和末尾 64KB，大文件中间的改名记录
+   看不到，侧栏就退回成第一条用户消息，与头部（pi 的 sessionName）不一致。
+   逐块读、只累积长度 <= 8KB 的小行（session_info 行很小；超长消息行直接跳过），开销可控。 */
+#define SESSION_INFO_LINE_MAX 8192
+static void info_line_append(sb_t* line, bool_t* skip, const char* seg, size_t n) {
+  if (*skip || n == 0) return;
+  if (line->len + n > SESSION_INFO_LINE_MAX) {
+    *skip = TRUE;
+    sb_clear(line);
+    return;
+  }
+  sb_append_n(line, seg, n);
+}
+
+static void info_line_process(sb_t* line, char** out_custom) {
+  if (line->len > 0 && sb_str(line)[0] == '{' &&
+      strstr(sb_str(line), "\"session_info\"") != NULL) {
+    scan_session_info_buf((char*)sb_str(line), out_custom);
+  }
+}
+
+static void scan_session_info_file(fs_file_t* f, char** out_custom) {
+  char* chunk = NULL;
+  sb_t line;
+  bool_t skip = FALSE;
+  int32_t got = 0;
+  if (f == NULL) return;
+  chunk = (char*)TKMEM_ALLOC(64 * 1024);
+  if (chunk == NULL) return;
+  sb_init(&line);
+  fs_file_seek(f, 0);
+  while ((got = fs_file_read(f, chunk, 64 * 1024)) > 0) {
+    int32_t i;
+    int32_t start = 0;
+    for (i = 0; i < got; i++) {
+      if (chunk[i] == '\n') {
+        info_line_append(&line, &skip, chunk + start, (size_t)(i - start));
+        if (!skip) info_line_process(&line, out_custom);
+        sb_clear(&line);
+        skip = FALSE;
+        start = i + 1;
+      }
+    }
+    if (start < got) {
+      info_line_append(&line, &skip, chunk + start, (size_t)(got - start));
+    }
+  }
+  if (!skip) {
+    info_line_process(&line, out_custom);
+  }
+  sb_free(&line);
+  TKMEM_FREE(chunk);
+}
+
+/* 读取文件开头（+ 全文件扫描 session_info 改名记录），解析会话头与标题。 */
 static void parse_session_head(const char* path, session_info_t* out) {
   fs_file_t* f = NULL;
   char* buf;
   int32_t got;
-  int64_t fsize = 0;
   char* p;
   char* line_end;
   char* custom_name = NULL;
@@ -354,7 +409,6 @@ static void parse_session_head(const char* path, session_info_t* out) {
     out->damaged = TRUE;
     return;
   }
-  fsize = fs_file_size(f);
   buf = (char*)TKMEM_ALLOC(HEAD_BYTES + 1);
   if (buf == NULL) {
     fs_file_close(f);
@@ -423,16 +477,8 @@ static void parse_session_head(const char* path, session_info_t* out) {
     p = line_end == NULL ? NULL : line_end + 1;
   }
 
-  /* 文件超过 HEAD_BYTES 时，再读末尾 64KB 找追加在文件尾的 session_info 改名记录 */
-  if (fsize > (int64_t)HEAD_BYTES) {
-    int64_t off = fsize > (int64_t)TAIL_BYTES ? (fsize - (int64_t)TAIL_BYTES) : 0;
-    if (fs_file_seek(f, (int32_t)off) == RET_OK) {
-      int32_t tgot = fs_file_read(f, buf, TAIL_BYTES);
-      if (tgot < 0) tgot = 0;
-      buf[tgot] = '\0';
-      scan_session_info_buf(buf, &custom_name);
-    }
-  }
+  /* 改名记录可能在文件任意位置（改名后继续聊就会落到中间），全文件过一遍 */
+  scan_session_info_file(f, &custom_name);
   fs_file_close(f);
   TKMEM_FREE(buf);
 
