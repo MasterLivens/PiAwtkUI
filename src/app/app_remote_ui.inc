@@ -3991,9 +3991,15 @@ static void group_ui_refresh(widget_t* dlg, bool_t force) {
   extra = cJSON_CreateObject();
   if (extra == NULL) return;
   if (!group_ui_action("group_list", extra, &line, &err)) {
-    char sbuf[512];
-    tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Local service not reachable"),
-                err == NULL ? "?" : err);
+    char sbuf[768];
+    const char* em = err == NULL ? "?" : err;
+    if (strstr(em, "WebSocket") != NULL || strstr(em, "升级") != NULL) {
+      tk_snprintf(sbuf, sizeof(sbuf),
+                  "%s: %s\n%s", TR("Local service not reachable"), em,
+                  TR("Start the local service in Remote hosts; if the port is used by another program, change the port."));
+    } else {
+      tk_snprintf(sbuf, sizeof(sbuf), "%s: %s", TR("Local service not reachable"), em);
+    }
     group_ui_status(dlg, sbuf);
     cJSON_Delete(extra);
     TKMEM_FREE(err);

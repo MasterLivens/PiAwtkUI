@@ -376,6 +376,7 @@ static widget_t* s_btnFolder = NULL;
 static widget_t* s_btnRefresh = NULL;
 static widget_t* s_btnLang = NULL;
 static widget_t* s_btnRemote = NULL;
+static widget_t* s_btnGroup = NULL;
 static widget_t* s_lbSideTitle = NULL;
 static widget_t* s_wSideFootSep = NULL;
 
@@ -575,6 +576,7 @@ static void cache_layout_widgets(void) {
   s_btnRefresh = widget_lookup(a.win, "btn_refresh", TRUE);
   s_btnLang = widget_lookup(a.win, "btn_lang", TRUE);
   s_btnRemote = widget_lookup(a.win, "btn_remote", TRUE);
+  s_btnGroup = widget_lookup(a.win, "btn_group", TRUE);
   s_lbSideTitle = widget_lookup(a.win, "lb_side_title", TRUE);
   s_wSideFootSep = widget_lookup(a.win, "side_foot_sep", TRUE);
   s_edFilter = widget_lookup(a.win, "filter", TRUE);
@@ -791,6 +793,7 @@ static void relayout_window(void) {
     if (s_btnRefresh != NULL) pin_move_resize(s_btnRefresh, b_x, b_y + (b_h + gap), b_w, b_h);
     if (s_btnLang != NULL) pin_move_resize(s_btnLang, b_x, b_y + (b_h + gap) * 2, b_w, b_h);
     if (s_btnRemote != NULL) pin_move_resize(s_btnRemote, b_x, b_y + (b_h + gap) * 3, b_w, b_h);
+    if (s_btnGroup != NULL) pin_move_resize(s_btnGroup, b_x, b_y + (b_h + gap) * 4, b_w, b_h);
   }
   if (s_lbSideTitle != NULL)
     pin_move_resize(s_lbSideTitle, SC(16), SC(10), side_w - SC(32), SC(28));
