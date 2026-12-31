@@ -24,8 +24,9 @@
         open_im_when_focused="false"/>
   <edit name="ed_member_agent" x="480" y="458" w="100" h="38" style="default" tips="agent" text="pi"
         open_im_when_focused="false"/>
-  <button name="btn_group_add_rev" x="590" y="458" w="140" h="38" style="default" text="Add Reviewer"/>
-  <button name="btn_group_add_writer" x="738" y="458" w="150" h="38" style="default" text="Add Writer"/>
+  <edit name="ed_member_role" x="590" y="458" w="110" h="38" style="default" tips="role" text="reviewer"
+        open_im_when_focused="false"/>
+  <button name="btn_group_add" x="710" y="458" w="140" h="38" style="default" text="Add Member"/>
 
   <edit name="ed_group_msg" x="320" y="508" w="572" h="42" style="default" tips="Message (@handle)"
         open_im_when_focused="false"/>

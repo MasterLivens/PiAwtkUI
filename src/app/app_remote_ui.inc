@@ -4157,10 +4157,11 @@ static ret_t on_group_create_click(void* ctx, event_t* e) {
   return RET_OK;
 }
 
-static void group_ui_add_member_common(const char* role) {
+static void group_ui_add_member_common(void) {
   widget_t* dlg = s_group_dlg;
   char* handle;
   char* agent;
+  char* role;
   cJSON* extra;
   cJSON* member;
   char* line = NULL;
@@ -4172,22 +4173,25 @@ static void group_ui_add_member_common(const char* role) {
   }
   handle = remote_dlg_field(dlg, "ed_member_handle");
   agent = remote_dlg_field(dlg, "ed_member_agent");
+  role = remote_dlg_field(dlg, "ed_member_role");
   if (handle == NULL || handle[0] == '\0') {
     group_ui_status(dlg, TR("Enter member handle"));
     TKMEM_FREE(handle);
     TKMEM_FREE(agent);
+    TKMEM_FREE(role);
     return;
   }
   extra = cJSON_CreateObject();
   if (extra == NULL) {
     TKMEM_FREE(handle);
     TKMEM_FREE(agent);
+    TKMEM_FREE(role);
     return;
   }
   cJSON_AddStringToObject(extra, "groupId", s_group_sel);
   member = cJSON_CreateObject();
   cJSON_AddStringToObject(member, "handle", handle);
-  cJSON_AddStringToObject(member, "role", role);
+  cJSON_AddStringToObject(member, "role", (role != NULL && role[0] != '\0') ? role : "reviewer");
   cJSON_AddStringToObject(member, "agentKind",
                           (agent != NULL && agent[0] != '\0') ? agent : "pi");
   cJSON_AddItemToObject(extra, "member", member);
@@ -4215,19 +4219,14 @@ static void group_ui_add_member_common(const char* role) {
   TKMEM_FREE(line);
   TKMEM_FREE(handle);
   TKMEM_FREE(agent);
+  TKMEM_FREE(role);
   group_ui_refresh(dlg, TRUE);
 }
 
-static ret_t on_group_add_rev_click(void* ctx, event_t* e) {
+static ret_t on_group_add_member_click(void* ctx, event_t* e) {
   (void)ctx;
   (void)e;
-  group_ui_add_member_common("reviewer");
-  return RET_OK;
-}
-static ret_t on_group_add_writer_click(void* ctx, event_t* e) {
-  (void)ctx;
-  (void)e;
-  group_ui_add_member_common("writer");
+  group_ui_add_member_common();
   return RET_OK;
 }
 
@@ -4368,10 +4367,8 @@ static ret_t on_group_open(void* ctx, event_t* e) {
   {
     widget_t* b = widget_lookup(dlg, "btn_group_create", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_group_create_click, NULL);
-    b = widget_lookup(dlg, "btn_group_add_rev", TRUE);
-    if (b != NULL) widget_on(b, EVT_CLICK, on_group_add_rev_click, NULL);
-    b = widget_lookup(dlg, "btn_group_add_writer", TRUE);
-    if (b != NULL) widget_on(b, EVT_CLICK, on_group_add_writer_click, NULL);
+    b = widget_lookup(dlg, "btn_group_add", TRUE);
+    if (b != NULL) widget_on(b, EVT_CLICK, on_group_add_member_click, NULL);
     b = widget_lookup(dlg, "btn_group_send", TRUE);
     if (b != NULL) widget_on(b, EVT_CLICK, on_group_send_click, NULL);
     b = widget_lookup(dlg, "btn_group_refresh", TRUE);

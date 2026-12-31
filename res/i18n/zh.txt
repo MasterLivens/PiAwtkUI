@@ -452,3 +452,5 @@ Control failed=群控制失败
 Local service not reachable=无法连接本机服务
 Group request failed=群请求失败
 Start the local service in Remote hosts; if the port is used by another program, change the port.=请先在左侧远程主机里启动本机服务；若端口被其他程序占用，请更换端口。
+Add Member=添加成员
+role=角色
