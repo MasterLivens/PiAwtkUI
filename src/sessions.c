@@ -337,12 +337,49 @@ static void scan_session_info_buf(char* buf, char** out_custom) {
   }
 }
 
-/* 全文件流式扫描 session_info 改名记录。
-   改名记录是追加在 jsonl 里的时间线记录，改名后又继续聊了很多内容的话，它会落在几 MB
-   文件的中间 —— 以前 parse_session_head 只看开头 96KB 和末尾 64KB，大文件中间的改名记录
-   看不到，侧栏就退回成第一条用户消息，与头部（pi 的 sessionName）不一致。
-   逐块读、只累积长度 <= 8KB 的小行（session_info 行很小；超长消息行直接跳过），开销可控。 */
+/* 流式扫描 [start_off, EOF) 里的 session_info 改名记录（取最后一条）。
+   改名记录是追加在 jsonl 里的时间线记录，改名后继续聊就会落在几 MB 文件的中间 ——
+   以前只看开头 96KB/末尾 64KB，看不到中间的改名记录，侧栏退回第一条用户消息。
+   为了不让长会话多时每次重扫都重读全部文件：
+   - 只扫头部 96KB 之后的部分（头里已经解析过）；
+   - 用 memchr 找换行，只累积长度 <= 8KB 的小行（超长消息行直接跳过）；
+   - 结果按 (路径, mtime, size) 缓存：文件没变直接复用；文件只是追加了内容就从上一次
+     扫到的位置接着扫新增部分。 */
 #define SESSION_INFO_LINE_MAX 8192
+#define TITLE_CACHE_MAX 128
+
+typedef struct _session_title_cache_t {
+  char* path;
+  int64_t mtime_ms;
+  int64_t size;
+  char* custom;
+} session_title_cache_t;
+
+static session_title_cache_t s_title_cache[TITLE_CACHE_MAX];
+static int32_t s_title_cache_next = 0;
+
+static session_title_cache_t* title_cache_find(const char* path, bool_t create) {
+  int32_t i;
+  session_title_cache_t* slot = NULL;
+  if (path == NULL || path[0] == '\0') return NULL;
+  for (i = 0; i < TITLE_CACHE_MAX; i++) {
+    if (s_title_cache[i].path != NULL && tk_str_eq(s_title_cache[i].path, path)) {
+      return &s_title_cache[i];
+    }
+    if (slot == NULL && s_title_cache[i].path == NULL) slot = &s_title_cache[i];
+  }
+  if (!create) return NULL;
+  if (slot == NULL) {
+    slot = &s_title_cache[s_title_cache_next];
+    s_title_cache_next = (s_title_cache_next + 1) % TITLE_CACHE_MAX;
+    TKMEM_FREE(slot->path);
+    TKMEM_FREE(slot->custom);
+    memset(slot, 0, sizeof(*slot));
+  }
+  slot->path = xstrdup(path);
+  return slot;
+}
+
 static void info_line_append(sb_t* line, bool_t* skip, const char* seg, size_t n) {
   if (*skip || n == 0) return;
   if (line->len + n > SESSION_INFO_LINE_MAX) {
@@ -360,7 +397,7 @@ static void info_line_process(sb_t* line, char** out_custom) {
   }
 }
 
-static void scan_session_info_file(fs_file_t* f, char** out_custom) {
+static void scan_session_info_range(fs_file_t* f, int64_t start_off, char** out_custom) {
   char* chunk = NULL;
   sb_t line;
   bool_t skip = FALSE;
@@ -369,26 +406,26 @@ static void scan_session_info_file(fs_file_t* f, char** out_custom) {
   chunk = (char*)TKMEM_ALLOC(64 * 1024);
   if (chunk == NULL) return;
   sb_init(&line);
-  fs_file_seek(f, 0);
+  fs_file_seek(f, (int32_t)start_off);
   while ((got = fs_file_read(f, chunk, 64 * 1024)) > 0) {
-    int32_t i;
-    int32_t start = 0;
-    for (i = 0; i < got; i++) {
-      if (chunk[i] == '\n') {
-        info_line_append(&line, &skip, chunk + start, (size_t)(i - start));
+    int32_t pos = 0;
+    while (pos < got) {
+      char* nl = (char*)memchr(chunk + pos, '\n', (size_t)(got - pos));
+      if (nl == NULL) {
+        info_line_append(&line, &skip, chunk + pos, (size_t)(got - pos));
+        break;
+      }
+      {
+        int32_t end = (int32_t)(nl - chunk);
+        info_line_append(&line, &skip, chunk + pos, (size_t)(end - pos));
         if (!skip) info_line_process(&line, out_custom);
         sb_clear(&line);
         skip = FALSE;
-        start = i + 1;
+        pos = end + 1;
       }
     }
-    if (start < got) {
-      info_line_append(&line, &skip, chunk + start, (size_t)(got - start));
-    }
   }
-  if (!skip) {
-    info_line_process(&line, out_custom);
-  }
+  if (!skip) info_line_process(&line, out_custom);
   sb_free(&line);
   TKMEM_FREE(chunk);
 }
@@ -398,6 +435,8 @@ static void parse_session_head(const char* path, session_info_t* out) {
   fs_file_t* f = NULL;
   char* buf;
   int32_t got;
+  int64_t fsize = 0;
+  int32_t tail_off = 0; /* 头部缓冲区里最后一行（可能不完整）的起始偏移 */
   char* p;
   char* line_end;
   char* custom_name = NULL;
@@ -409,6 +448,7 @@ static void parse_session_head(const char* path, session_info_t* out) {
     out->damaged = TRUE;
     return;
   }
+  fsize = fs_file_size(f);
   buf = (char*)TKMEM_ALLOC(HEAD_BYTES + 1);
   if (buf == NULL) {
     fs_file_close(f);
@@ -420,6 +460,7 @@ static void parse_session_head(const char* path, session_info_t* out) {
 
   p = buf;
   while (p != NULL && *p != '\0') {
+    tail_off = (int32_t)(p - buf);
     line_end = strchr(p, '\n');
     if (line_end != NULL) *line_end = '\0';
     if (*p == '{') {
@@ -477,15 +518,54 @@ static void parse_session_head(const char* path, session_info_t* out) {
     p = line_end == NULL ? NULL : line_end + 1;
   }
 
-  /* 改名记录可能在文件任意位置（改名后继续聊就会落到中间），全文件过一遍 */
-  scan_session_info_file(f, &custom_name);
-  fs_file_close(f);
-  TKMEM_FREE(buf);
+  /* 改名记录可能在文件任意位置（改名后继续聊就会落到中间）：按缓存增量扫描剩余部分 */
+  {
+    fs_stat_info_t fst;
+    int64_t mtime_ms = (fs_stat(os_fs(), path, &fst) == RET_OK) ? (int64_t)fst.mtime * 1000LL : 0;
+    session_title_cache_t* tc = title_cache_find(path, TRUE);
+    char* final_custom = NULL;
+    if (tc != NULL && tc->mtime_ms == mtime_ms && tc->size == fsize) {
+      /* 文件没变：直接用上次结果，不再读文件内容 */
+      final_custom = tc->custom != NULL ? xstrdup(tc->custom) : NULL;
+      if (final_custom == NULL && custom_name != NULL) {
+        final_custom = custom_name;
+        custom_name = NULL;
+      }
+    } else {
+      bool_t do_scan = (fsize > (int64_t)got);
+      int64_t scan_from = tail_off;
+      if (tc != NULL && tc->mtime_ms != mtime_ms && fsize > tc->size && tc->size > 0) {
+        /* 只是追加了新内容：老结果当基准，只扫上一次结尾之后的新增部分 */
+        scan_from = tc->size;
+        do_scan = TRUE;
+        final_custom = tc->custom != NULL ? xstrdup(tc->custom) : NULL;
+        if (final_custom == NULL && custom_name != NULL) {
+          final_custom = custom_name;
+          custom_name = NULL;
+        }
+      } else {
+        /* 首次扫 / 文件被截断改写过：头部已解析，剩下的从 tail_off 扫到尾 */
+        final_custom = custom_name;
+        custom_name = NULL;
+      }
+      if (do_scan) scan_session_info_range(f, scan_from, &final_custom);
+      if (tc != NULL) {
+        TKMEM_FREE(tc->custom);
+        tc->custom = final_custom != NULL ? xstrdup(final_custom) : NULL;
+        tc->size = fsize;
+        tc->mtime_ms = mtime_ms;
+      }
+    }
+    fs_file_close(f);
+    TKMEM_FREE(buf);
+    TKMEM_FREE(custom_name);
 
-  out->damaged = !got_header;
-  if (custom_name != NULL) {
-    TKMEM_FREE(out->title);
-    out->title = custom_name;
+    out->damaged = !got_header;
+    if (final_custom != NULL) {
+      TKMEM_FREE(out->title);
+      out->title = final_custom;
+    }
+    return;
   }
 }
 
